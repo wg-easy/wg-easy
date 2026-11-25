@@ -1,7 +1,14 @@
 <template>
   <div v-if="data">
-    <p v-if="data.restartRequired" role="status" class="callout mb-4">
-      {{ $t('admin.interface.restartRequired') }}
+    <p v-if="status?.restartRequired" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.restartRequired') }}</span>
+      <span v-if="status.restartReason" class="block">
+        {{ status.restartReason }}
+      </span>
+    </p>
+    <p v-if="status?.syncReason" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.retryingChanges') }}</span>
+      <span class="block">{{ status.syncReason }}</span>
     </p>
     <FormElement @submit.prevent="submit">
       <FormGroup>
@@ -247,6 +254,18 @@ const { data: _data, refresh } = await useFetch(`/api/admin/interface`, {
 });
 
 const data = toRef(_data.value);
+// Refresh the notice while maintenance retries, preserving the editable form.
+const status = computed(() => _data.value ?? data.value);
+const { pause, resume } = useTimeoutPoll(() => refresh(), 5000, {
+  immediate: false,
+});
+onMounted(() => {
+  watch(
+    () => status.value?.restartReason ?? status.value?.syncReason,
+    (reason) => (reason ? resume() : pause()),
+    { immediate: true }
+  );
+});
 
 const _submit = useSubmit(
   (data) =>

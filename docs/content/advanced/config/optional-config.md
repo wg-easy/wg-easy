@@ -101,9 +101,13 @@ implications and the planned default enforcement in the next major release.
 
 ## WireGuard Interface
 
-Set `WG_INTERFACE` to specify a custom interface name, useful if you are running multiple wg-easy instances on the same host with `network_mode: host`:
+wg-easy manages the VPN tunnel named by `WG_INTERFACE` and can remove and recreate it during startup. The default is `wg0`. Give each tunnel a distinct name when sharing a network namespace, including with `network_mode: host`.
 
 ```yaml
 environment:
     - WG_INTERFACE=wg1
 ```
+
+Use 1–15 ASCII letters, digits or the characters `_`, `=`, `+`, `.` and `-`. wg-easy rejects `.`, `..` and names ending in `+`.
+
+If your current name ends in `+`, stop wg-easy, set `WG_INTERFACE` to an unused name and start it with the same volume. Update any custom hooks or host rules that use the old name.

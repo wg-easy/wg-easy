@@ -1,0 +1,179 @@
+package network_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+)
+
+func TestMain(m *testing.M) {
+	hooks.MaybeRunSupervisor()
+	os.Exit(m.Run())
+}
+
+func TestHookSupervisorReportsMissingShell(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	const script = "echo private-hook-value"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "--supervise-hook", script)
+	output, err := cmd.CombinedOutput()
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), "start bash") || strings.Contains(string(output), script) {
+		t.Errorf("missing shell: output %q, error %v", output, err)
+	}
+}
+
+func TestInterruptedServerHook(t *testing.T) {
+	if phase := os.Getenv("WG_TEST_CRASH_HOOK"); phase != "" {
+		// Each child is a real manager generation. Bash kills it after writing
+		// evidence of its side effect, before it can commit the hook outcome.
+		runtime.LockOSThread()
+		t.Setenv("WG_TEST_MANAGER", strconv.Itoa(os.Getpid()))
+		cmd := func(hook string) string {
+			body := "echo " + hook + ` >> "${CONFIG_FILE%/*}/effects"`
+			if hook == phase {
+				// Leave Bash waiting on a separate foreground process when Go dies.
+				body += `; sh -c 'echo $$ > "$WG_TEST_LOG.child"; kill -KILL "$WG_TEST_MANAGER"; exec sleep 60'; :`
+			}
+			return body
+		}
+		m := network.NewManager(filepath.Dir(os.Getenv("WG_TEST_LOG")))
+		s := testStartup(t)
+		s.Hooks = hooks.Commands{
+			PreUp: cmd("PreUp"), PostUp: cmd("PostUp"), PreDown: cmd("PreDown"), PostDown: cmd("PostDown"),
+		}
+		if _, err := m.StartTunnel("wg-hook", "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("expected hook to kill the manager during teardown:", m.Close())
+	}
+	for _, tc := range []struct{ phase, want string }{
+		{"PreUp", "PreUp\n"},
+		{"PostUp", "PreUp\nPostUp\n"},
+		{"PreDown", "PreUp\nPostUp\nPreDown\nPostDown\n"},
+		{"PostDown", "PreUp\nPostUp\nPreDown\nPostDown\n"},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			log := filepath.Join(dir, "effects")
+			child := exec.Command(os.Args[0], "-test.run=^TestInterruptedServerHook$")
+			child.Env = append(os.Environ(), "WG_TEST_CRASH_HOOK="+tc.phase, "WG_TEST_LOG="+log)
+			output, err := child.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("expected SIGKILL, got %v: %s", err, output)
+			}
+			m := testManager(t, dir)
+			// The saved name can also change between processes.
+			for range 2 {
+				if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), tc.phase) {
+					t.Fatalf("expected inspection hold for %s: %v", tc.phase, err)
+				}
+				if s, err := m.Status("wg-hook"); err != nil || s != nil {
+					t.Fatalf("held interface is still present: %+v, %v", s, err)
+				}
+			}
+			childPID, err := os.ReadFile(log + ".child")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(childPID)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+				t.Fatalf("interrupted hook child %d still exists after recovery: %v", pid, err)
+			}
+			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err == nil {
+				t.Fatal("startup bypassed the hold")
+			}
+			if err := m.Recover("wg-new", true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("effects = %q (%v), want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfiguredHookOrder(t *testing.T) {
+	enterNetworkNamespace(t)
+	t.Setenv("DISABLE_IPV6", "inherited")
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg.json"
+	s := testStartup(t)
+	s.MTU = 1400
+	s.DisableIPv6 = true
+	s.Hooks = hooks.Commands{
+		PreUp: `grep -qx "ListenPort = 51820" "$CONFIG_FILE"; [[  %i == "$INTERFACE" && $TABLE == off && $DISABLE_IPV6 == inherited ]];
+[[ $MTU == 1400 && $INTERFACE == @(wg.json|other) ]]; if get_fwmark mark; then exit 1; fi;
+[[ $(ip -o link show dev %i) == *'state DOWN'* ]];
+[[ $(wg show %i public-key) == "(none)" ]];
+cmd echo pre >> "$CONFIG_FILE.log"`,
+		PostUp:   `[[ $(wg show %i public-key) != "(none)" ]]; wg set %i fwmark 0xca6c; get_fwmark mark; [[ $mark == 51820 ]]; echo up >> "$CONFIG_FILE.log"`,
+		PreDown:  "[[ $DISABLE_IPV6 == true && $MTU == 1400 ]]; get_fwmark mark; [[ $mark == 51820 ]]; echo\r\ndown >> \"$CONFIG_FILE.log\"",
+		PostDown: `if get_fwmark mark; then exit 1; fi; echo removed >> "$CONFIG_FILE.log"`,
+	}
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil || link == nil || !link.Up {
+		t.Fatalf("startup: %+v (%v)", link, err)
+	}
+	t.Setenv("DISABLE_IPV6", "false")
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, name+".conf.log"))
+	if err != nil || string(got) != "pre\nup\ndown\nremoved\n" {
+		t.Fatalf("hook effects: %q (%v)", got, err)
+	}
+}
+
+func TestDownHookKeepsOriginalSiteTable(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-site-table"
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key, "2001:db8:777::/64")
+	s.RoutingTable = "100"
+	s.Hooks.PostUp = "ip -6 rule add pref 12500 table {{table}}"
+	s.Hooks.PreDown = `table=$(awk '$1 == "Table" {print $3}' "$CONFIG_FILE"); [[ $TABLE == "$table" ]] && ip -6 rule del pref 12500 table "$table"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"200", "300"} {
+		s.RoutingTable = table
+		if err := m.ApplySettings(name, s); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.ReadFile(filepath.Join(dir, name+".conf"))
+		if err != nil || !strings.Contains(string(file), "Table = "+table+"\n") {
+			t.Fatalf("public export missing saved table %s (%v)", table, err)
+		}
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if rules := runCommand(t, "ip", "-6", "rule"); strings.Contains(rules, "12500:") {
+		t.Fatal("down hook left its policy rule behind:", rules)
+	}
+}

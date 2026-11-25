@@ -1,5 +1,6 @@
+import { peerStats } from './lifecycle';
+
 import { getDatabase } from '#db';
-import { wg } from '#server/utils/wgHelper';
 import { mergeClientStatuses } from '#server/utils/clientStatus';
 import { isPeerConnected } from '#shared/utils/time';
 
@@ -8,7 +9,7 @@ async function read() {
     network: await tx.interfaces.get(),
     clients: await tx.clients.getAllPublic(),
   }));
-  const peers = await wg.dump(network.name);
+  const peers = await peerStats(network.name);
   const now = Date.now();
   const status = mergeClientStatuses(clients, peers);
   return {

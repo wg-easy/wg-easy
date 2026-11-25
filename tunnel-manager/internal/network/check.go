@@ -1,0 +1,201 @@
+package network
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"syscall"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+var ErrRoutedReply = errors.New("routed reply firewall check failed")
+
+// Check verifies host requirements before SQLite commits a new routed reply
+// family or an explicit restart tears down a working generation.
+func (m *Manager) Check(name string, filter bool, families []string, s Startup) error {
+	_, err := m.check(name, filter, families, s)
+	return err
+}
+
+// PrepareRestart returns the exact addresses that passed preflight on the
+// running link. A cold start resolves its own endpoints.
+func (m *Manager) PrepareRestart(name string, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
+	var checked map[string]vpn.CheckedEndpoint
+	if m.tunnels[name].record != nil {
+		checked = make(map[string]vpn.CheckedEndpoint)
+	}
+	peers, err := m.check(name, false, families, s)
+	if err != nil {
+		return checked, err
+	}
+	for _, peer := range peers {
+		if endpoint, ok := peer.CheckedEndpoint(); ok {
+			checked[peer.PublicKey] = endpoint
+		}
+	}
+	return checked, nil
+}
+
+func (m *Manager) check(name string, filter bool, families []string, s Startup) ([]vpn.Peer, error) {
+	link, err := m.Status(name)
+	if err != nil {
+		return nil, err
+	}
+	if link != nil && !link.Owned {
+		return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+	}
+	ctx := m.lifetime(name)
+	r := m.tunnels[name].record
+	if filter {
+		var filterID uint64
+		if r != nil {
+			filterID = r.FilterID
+		}
+		if err := firewall.Check(ctx, name, !s.DisableIPv6, filterID); err != nil {
+			return nil, err
+		}
+	}
+	if r != nil && s.RoutingTable != "" {
+		return m.checkSavedRestart(r, families, s)
+	}
+	if err := checkReplyFamilies(ctx, families); err != nil {
+		return nil, err
+	}
+	if r == nil || s.Device == nil {
+		return nil, nil
+	}
+	return nil, m.checkDeviceSave(r, s)
+}
+
+func checkReplyFamilies(ctx context.Context, families []string) error {
+	for _, family := range families {
+		if err := firewall.CheckReply(ctx, family); err != nil {
+			return fmt.Errorf("%w: %w", ErrRoutedReply, err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
+	s := tunnelConfig{Startup: input}
+	if err := m.checkAmnezia(r.Name, s.Device.Amnezia); err != nil {
+		return err
+	}
+	// A save keeps the running port and address families until restart.
+	s.Device = &vpn.DeviceSettings{Amnezia: s.Device.Amnezia, ListenPort: m.configured[r.Name].port}
+	s.DisableIPv6 = r.Env.DisableIPv6
+	if s.Clients != nil {
+		s.peers = make([]vpn.Peer, len(s.Clients))
+		for i, client := range s.Clients {
+			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
+		}
+	}
+	return m.checkLiveEndpoints(r.Name, s)
+}
+
+func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup) ([]vpn.Peer, error) {
+	name := r.Name
+	saved, err := input.parseConfig()
+	if err != nil {
+		return nil, err
+	}
+	running, err := m.prepareUpdate(name, saved)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkReplyFamilies(m.lifetime(name), families); err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	if err := m.checkAmnezia(name, running.Device.Amnezia); err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	plan, err := running.routePlan()
+	if err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	// Explicit restart uses the saved port, addresses and hook expansion.
+	next, err := saved.forGeneration(name, configuredTunnel{}, nil)
+	if err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	err = m.checkRestart(r, next, plan)
+	if err == nil {
+		return next.peers, nil
+	}
+	if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	// A routing conflict still permits live updates on the serving link.
+	deviceRestart, routeErr, applyErr := m.applyLive(r, running, plan, running.MTU == 0)
+	if applyErr != nil {
+		applyErr = m.reconcileRejectedUpdate(name, running, applyErr)
+	}
+	if deviceRestart {
+		plan = nil
+	}
+	return nil, errors.Join(err, applyErr, routeErr, m.exportUpdate(name, running, plan))
+}
+
+// A running device exposes the backend capabilities for a save or restart.
+func (m *Manager) checkAmnezia(name string, s *vpn.AmneziaSettings) error {
+	if s == nil {
+		return nil
+	}
+	d, err := vpn.OpenDevice(m, name)
+	if err != nil {
+		return err
+	}
+	defer d.Release()
+	return d.CheckSavedAmnezia(*s)
+}
+
+func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *routePlan) error {
+	if err := s.Device.ValidateWireGuard(s.peers); err != nil {
+		return err
+	}
+	live, err := m.deviceStats(r.Name)
+	if err != nil {
+		return err
+	}
+	if port := s.Device.ListenPort; live.ListenPort != int(port) {
+		if err := probeListenPort(r.Name, port); err != nil {
+			return err
+		}
+	}
+	mark, err := m.restartMark(r, s, routes)
+	if err != nil {
+		return err
+	}
+	if !routes.table.automatic {
+		if err := routes.checkNumericDefaults(r.Index); err != nil {
+			return err
+		}
+	}
+	if err := routes.checkLearnedRoutes(r, s, mark, live.Peers); err != nil {
+		return err
+	}
+	return m.checkRestartEndpoints(r.Name, s, mark)
+}
+
+func probeListenPort(name string, port uint16) error {
+	// WireGuard binds both available outer families even on IPv4-only tunnels.
+	// Startup binds again after the old generation releases its sockets.
+	for _, family := range []string{"udp4", "udp6"} {
+		conn, err := net.ListenUDP(family, &net.UDPAddr{Port: int(port)})
+		if errors.Is(err, syscall.EAFNOSUPPORT) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check listen port for %s: %w", name, err)
+		}
+		if err := conn.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

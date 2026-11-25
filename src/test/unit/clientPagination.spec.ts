@@ -5,7 +5,10 @@ import { computed, ref, type ComputedRef } from 'vue';
 import { useClientsStore } from '../../app/stores/clients';
 import type { LocalClient } from '../../app/utils/client';
 
-type Client = Pick<LocalClient, 'id' | 'name' | 'transferRx' | 'transferTx'>;
+type Client = Pick<
+  LocalClient,
+  'id' | 'name' | 'transferRx' | 'transferTx' | 'statsAvailable'
+>;
 type Query = {
   page: number;
   pageSize: number;
@@ -40,6 +43,7 @@ function page(pageNumber = 1, total = 51, pageSize = 25): Page {
       (_, index) => ({
         id: start + index + 1,
         name: `Client ${start + index + 1}`,
+        statsAvailable: true,
         transferRx: 100,
         transferTx: 200,
       })
@@ -305,6 +309,22 @@ describe('client list pagination', () => {
     await store.refresh({ updateCharts: true });
     expect(store.clients![0]!.transferRxCurrent).toBe(100);
     expect(store.clients![0]!.transferTxCurrent).toBe(200);
+  });
+
+  test('resumes traffic sampling after an unavailable observation without counting an entire session', async () => {
+    const store = useClientsStore();
+    data.value = page(1, 1);
+    await store.refresh();
+    Object.assign(data.value.clients[0]!, {
+      statsAvailable: false,
+      transferRx: null,
+      transferTx: null,
+    });
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(0);
+    data.value = page(1, 1);
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(0);
   });
 
   test.each(['throw', 'error ref'])(

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- wg-easy now manages the VPN directly. Restart the interface after changing its listen port. If you route all server traffic through a VPN peer, check your custom routing rules before updating. [Upgrade from 15.5 to 15.6](docs/content/advanced/migrate/from-15.5-to-15.6.md)
+
+### Deprecated
+
+- For new server hooks, use wg-easy placeholders and call commands directly. Existing `wg-quick` helpers still work as listed in the [server hook reference](docs/content/guides/admin.md#hooks).
+- Custom images should put `wireguard-go` or `amneziawg-go` on `PATH`. The `WG_QUICK_USERSPACE_IMPLEMENTATION` override is deprecated.
+
+### Fixed
+
+- With automatic routing, a site subnet inside another managed site route now keeps its own route. Traffic for the narrower site stays in the tunnel when the uplink learns an intermediate prefix.
+- Automatic MTU detection now uses the network interface specified in an IPv6 endpoint such as `[fe80::1%eth1]:51820`.
+
 ## [15.5.0] - 2026-10-24
 
 ### Added

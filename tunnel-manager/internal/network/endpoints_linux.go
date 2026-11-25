@@ -1,0 +1,118 @@
+package network
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"slices"
+
+	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+	"golang.org/x/sys/unix"
+)
+
+type socketRoute struct {
+	index, mtu             int
+	table                  uint32
+	unicast, localDelivery bool
+}
+
+// Include the WireGuard UDP socket selectors so policy routing resolves the
+// same underlay as an encrypted packet, including for a learned endpoint.
+func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socketRoute {
+	ip, family := endpoint.Addr().AsSlice(), unix.AF_INET
+	if endpoint.Addr().Is6() {
+		family = unix.AF_INET6
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_REQUEST)
+	msg := unix.RtMsg{Family: uint8(family), Dst_len: uint8(len(ip) * 8), Flags: flags}
+	if family == unix.AF_INET {
+		msg.Flags |= unix.RTM_F_LOOKUP_TABLE // IPv4 otherwise reports the main table.
+	}
+	req.AddData(&nl.RtMsg{RtMsg: msg})
+	req.AddData(nl.NewRtAttr(unix.RTA_DST, ip))
+	req.AddData(nl.NewRtAttr(unix.RTA_MARK, nl.Uint32Attr(uint32(paths.firewallMark))))
+	req.AddData(nl.NewRtAttr(unix.RTA_IP_PROTO, []byte{unix.IPPROTO_UDP}))
+	req.AddData(nl.NewRtAttr(unix.RTA_SPORT, binary.BigEndian.AppendUint16(nil, uint16(paths.listenPort))))
+	req.AddData(nl.NewRtAttr(unix.RTA_DPORT, binary.BigEndian.AppendUint16(nil, endpoint.Port())))
+	if zone := endpoint.Addr().Zone(); zone != "" {
+		scope, err := iputil.ZoneIndex(zone)
+		if err != nil {
+			return socketRoute{}
+		}
+		req.AddData(nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(scope)))
+	}
+	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+	if err != nil || len(messages) == 0 || len(messages[0]) < unix.SizeofRtMsg {
+		return socketRoute{}
+	}
+	attrs, err := nl.ParseRouteAttr(messages[0][unix.SizeofRtMsg:])
+	if err != nil {
+		return socketRoute{}
+	}
+	reply := nl.DeserializeRtMsg(messages[0])
+	route := socketRoute{
+		table:         uint32(reply.Table),
+		unicast:       reply.Type == unix.RTN_UNICAST,
+		localDelivery: reply.Type == unix.RTN_LOCAL || reply.Type == unix.RTN_BROADCAST || reply.Type == unix.RTN_ANYCAST,
+	}
+	for _, attr := range attrs {
+		switch attr.Attr.Type &^ (unix.NLA_F_NESTED | unix.NLA_F_NET_BYTEORDER) {
+		case unix.RTA_TABLE:
+			if len(attr.Value) == 4 {
+				route.table = nl.NativeEndian().Uint32(attr.Value)
+			}
+		case unix.RTA_OIF:
+			if len(attr.Value) == 4 {
+				route.index = int(nl.NativeEndian().Uint32(attr.Value))
+			}
+		case unix.RTA_METRICS:
+			metrics, _ := nl.ParseRouteAttr(attr.Value)
+			for _, metric := range metrics {
+				if metric.Attr.Type == unix.RTAX_MTU && len(metric.Value) == 4 {
+					route.mtu = int(nl.NativeEndian().Uint32(metric.Value))
+				}
+			}
+		}
+	}
+	return route
+}
+
+// A live update keeps learned endpoints when a saved address cannot be used.
+// ProposedEndpoints records each failure on its peer for the subsequent apply.
+func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
+	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
+	if !checkPools && s.automaticPadding() == 0 {
+		return nil
+	}
+	device, err := m.deviceStats(name)
+	if err != nil {
+		return err
+	}
+	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark}
+	peerCount := len(s.peers)
+	if s.peers == nil {
+		// A device-only save keeps every peer.
+		paths.endpoints = device.Endpoints()
+		peerCount = len(device.Peers)
+	} else {
+		paths.endpoints, _ = vpn.ProposedEndpoints(m.lifetime(name), s.peers, device.Peers, func(ep netip.AddrPort) error {
+			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
+		})
+	}
+	return s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
+}
+
+// A replacement link starts without learned endpoints. Resolve and check the
+// saved addresses before teardown, using the proposed socket mark and port.
+func (m *Manager) checkRestartEndpoints(name string, s tunnelConfig, mark uint32) error {
+	endpoints, err := vpn.ProposedEndpoints(m.lifetime(name), s.peers, nil, nil)
+	if err != nil {
+		return err
+	}
+	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
+	if err := checkPoolRoutes(m.active[name].index, s.addresses, paths); err != nil {
+		return err
+	}
+	return s.checkPadding(name, paths, len(s.peers), nil)
+}

@@ -1,0 +1,47 @@
+//go:build !linux
+
+package network
+
+import (
+	"errors"
+	"net/netip"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+var errLinuxRequired = errors.New("kernel tunnel interfaces require Linux")
+
+type mtuInputs struct{}
+
+func lookup(string) (*Status, error) { return nil, errLinuxRequired }
+func create(string, string, string, chan<- error) (*supervisor.Process, error) {
+	return nil, errLinuxRequired
+}
+func recoverLegacyStagedLink(string, string) error { return errLinuxRequired }
+func recoverSockets(string, string) error          { return errLinuxRequired }
+func suspend(int) error                            { return errLinuxRequired }
+func bringUp(int) error                            { return errLinuxRequired }
+func setMTU(int, int) error                        { return errLinuxRequired }
+func remove(int) error                             { return errLinuxRequired }
+
+func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
+func syncRoutes(int, routeState, routeState, bool, routeEndpoints) (error, error) {
+	return nil, errLinuxRequired
+}
+func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
+func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, uint32, []vpn.PeerStat) error {
+	return errLinuxRequired
+}
+func (m *Manager) checkStartedPools(string, []netip.Prefix, *mtuInputs) error {
+	return errLinuxRequired
+}
+func (m *Manager) checkLiveEndpoints(string, tunnelConfig) error            { return errLinuxRequired }
+func (m *Manager) checkRestartEndpoints(string, tunnelConfig, uint32) error { return errLinuxRequired }
+func (m *Manager) configureMTU(string, int, bool, *mtuInputs) (*mtuInputs, error) {
+	return nil, errLinuxRequired
+}
+func (m *Manager) refreshPostUpMTU(string, bool, int) (*mtuInputs, error) {
+	return nil, errLinuxRequired
+}

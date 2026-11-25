@@ -27,14 +27,7 @@ export function normalizeAddress(address: string) {
 function gatewayNumber(cidr: ParsedCidr) {
   const { number } = parseIp(cidr.ip);
   // Network-address CIDRs keep the first host as the gateway for older setups.
-  return number === cidr.start ? cidr.start + 1n : number;
-}
-
-export function getGatewayAddress(cidr: ParsedCidr) {
-  return stringifyIp(
-    { number: gatewayNumber(cidr), version: cidr.version },
-    { hexify: true }
-  );
+  return number === cidr.start && number < cidr.end ? cidr.start + 1n : number;
 }
 
 export function assertSubnetCapacity(
@@ -43,11 +36,7 @@ export function assertSubnetCapacity(
 ) {
   for (const value of [cidrs.ipv4Cidr, cidrs.ipv6Cidr]) {
     const pool = parseCidr(value);
-    const reserved = new Set([pool.start, pool.end]);
-    const gateway = gatewayNumber(pool);
-    if (gateway <= pool.end) {
-      reserved.add(gateway);
-    }
+    const reserved = new Set([pool.start, pool.end, gatewayNumber(pool)]);
     if (BigInt(count) > pool.end - pool.start + 1n - BigInt(reserved.size)) {
       throw createError({
         status: 422,

@@ -1,0 +1,176 @@
+package state
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+)
+
+// HookPhase is persisted before a transition so recovery can avoid replaying commands.
+type HookPhase string
+
+const (
+	HookStarting HookPhase = "starting"
+	HookPreUp    HookPhase = "PreUp"
+	HookPostUp   HookPhase = "PostUp"
+	HookReady    HookPhase = "ready"
+	HookPreDown  HookPhase = "PreDown"
+	HookDeleting HookPhase = "deleting"
+	HookPostDown HookPhase = "PostDown"
+	HookHeld     HookPhase = "held"
+)
+
+type HookRecord struct {
+	Name      string            `json:"name"`
+	Owner     string            `json:"owner"`
+	Index     int               `json:"index"`
+	Namespace string            `json:"namespace"`
+	Filtering bool              `json:"filtering,omitempty"`
+	FilterID  uint64            `json:"filterId,omitempty,string"`
+	Gateway   *policy.Gateway   `json:"gateway,omitempty"`
+	Phase     HookPhase         `json:"phase"`
+	Failed    string            `json:"failed,omitempty"`
+	PreDown   string            `json:"preDown"`
+	PostDown  string            `json:"postDown"`
+	Env       hooks.Environment `json:"environment"`
+}
+
+// HasDownHooks reports whether a generation has a command to run during teardown.
+func (r *HookRecord) HasDownHooks() bool {
+	return r != nil && (r.PreDown != "" || r.PostDown != "")
+}
+
+const hookPrefix = "go-hooks-"
+
+type HookJournal struct {
+	*os.File
+	path  string
+	owner string
+}
+
+// Release unpins the journal directory after a lifecycle operation. Mutations
+// sync the directory before returning, so a close failure cannot undo them.
+func (j *HookJournal) Release() { closeDirectory(j.File) }
+
+func closeDirectory(dir io.Closer) {
+	if err := dir.Close(); err != nil {
+		slog.Warn("close state directory", "error", err)
+	}
+}
+
+func (o *Owner) OpenHookJournal() (*HookJournal, error) {
+	if !o.Held() {
+		return nil, errors.New("reading hook state requires the volume lease")
+	}
+	// Pin the private directory while operating on its entries.
+	d, err := openPrivate(filepath.Join(o.Dir, stateDir), true)
+	if err != nil {
+		return nil, err
+	}
+	// A previous manager can die while its hook supervisor is still reaping
+	// the foreground group. Wait before reading or advancing the journal.
+	if err := hooks.WaitForHook(d); err != nil {
+		return nil, errors.Join(err, d.Close())
+	}
+	return &HookJournal{File: d, path: fdPath(d), owner: o.id}, nil
+}
+
+func openPrivate(path string, directory bool) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|ownerOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkHookFile(f, directory); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
+func (j *HookJournal) Names() ([]string, error) {
+	entries, err := os.ReadDir(j.path)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if name, ok := strings.CutPrefix(entry.Name(), hookPrefix); ok {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+func (j *HookJournal) Read(name string) (*HookRecord, error) {
+	f, err := openPrivate(filepath.Join(j.path, hookPrefix+name), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r HookRecord
+	data, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("decode hook record for %s: %w", name, err)
+	}
+	if err := r.validate(name, j.owner); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (r *HookRecord) validate(name, owner string) error {
+	if r.Name != name || r.Owner != owner || r.Index <= 0 || r.Namespace == "" {
+		return fmt.Errorf("invalid hook record for %s", name)
+	}
+	switch r.Phase {
+	case HookStarting, HookPreUp, HookPostUp, HookReady, HookPreDown, HookDeleting, HookPostDown:
+	case HookHeld:
+		if r.Failed == "" || r.HasDownHooks() {
+			return fmt.Errorf("invalid held hook record for %s", name)
+		}
+	default:
+		return fmt.Errorf("invalid hook phase %q for %s", r.Phase, name)
+	}
+	return nil
+}
+
+func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
+	next := *r
+	next.Phase, next.Owner = phase, j.owner
+	if err := next.validate(r.Name, j.owner); err != nil {
+		return err
+	}
+	data, err := json.Marshal(&next)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(j.File, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data))); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
+func (j *HookJournal) Remove(name string) error {
+	if err := j.ClearDownConfig(name); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(j.path, hookPrefix+name)); err != nil {
+		return err
+	}
+	return j.Sync()
+}

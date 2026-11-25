@@ -50,6 +50,72 @@ for (const backend of ['wg', 'awg'] as const) {
   });
 }
 
+for (const [field, invalid, message, status] of [
+  ['server_endpoint', 'missing-port', 'invalid endpoint', 422],
+  [
+    'server_allowed_ips',
+    JSON.stringify(['invalid-prefix']),
+    'invalid allowed IP',
+    422,
+  ],
+  ['server_endpoint', 'unresolvable.invalid:51820', 'resolve endpoint', 500],
+] as const) {
+  test(`revokes a peer and updates the export after a peer error (${message})`, async ({
+    request,
+    api: { headers, create, download, json, post },
+    app,
+  }) => {
+    const broken = await create('Needs correction');
+    const saved = await json(broken);
+    const witness = await create('Stays connected');
+    const revoke = await create('Disable');
+    await app.connectClient(await download(witness));
+    await app.connectClient(await download(revoke), 2);
+    for (const i of [1, 2]) {
+      await expect.poll(() => app.pingFromClient('10.8.0.1', i)).toBe(true);
+    }
+    const ifindex = await app.read('/sys/class/net/wg0/ifindex');
+
+    // Start the disable request with the failing peer already saved in SQLite.
+    await app.execServer([
+      'node',
+      '-e',
+      `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+       db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
+      invalid,
+      String(saved.id),
+    ]);
+    const result = await request.post(revoke + '/disable', { headers });
+    expect(result.status()).toBe(status);
+    expect((await json(revoke)).enabled).toBe(false);
+    expect(await app.peers()).not.toContain((await json(revoke)).publicKey);
+    expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
+    expect(await app.pingFromClient('10.8.0.1')).toBe(true);
+    expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(ifindex);
+    const expectedKeys = [
+      saved.publicKey,
+      (await json(witness)).publicKey,
+    ].sort();
+    const file = await app.read('/etc/wireguard/wg0.conf');
+    const exportedKeys = [...file.matchAll(/^PublicKey = (.+)$/gm)].map(
+      ([, key]) => key
+    );
+    expect(exportedKeys.sort()).toEqual(expectedKeys);
+    if (field === 'server_endpoint') {
+      const endpoints = file
+        .split('\n')
+        .filter((line) => line.startsWith('Endpoint = '));
+      expect(endpoints).toEqual([`Endpoint = ${invalid}`]);
+    }
+    expect((await result.json()).message).toContain(
+      status === 422 ? `client ${saved.id} has an ${message}` : message
+    );
+
+    await post(broken, saved);
+    expect((await app.peers()).sort()).toEqual(expectedKeys);
+  });
+}
+
 test('disable, deletion and expiry revoke running peers despite a failing endpoint lookup', async ({
   request,
   api: { headers, create, download, json, post },
@@ -112,9 +178,15 @@ test('disable, deletion and expiry revoke running peers despite a failing endpoi
       })
     ).status()
   ).toBe(500);
+  // Go repairs the misplaced AllowedIP even though the endpoint lookup fails.
+  const assignments = (await app.show('allowed-ips')).split('\n');
+  const original = (await json(disable)).publicKey;
+  expect(assignments.find((line) => line.startsWith(original))).toContain(
+    '10.8.0.2/32'
+  );
   expect(
-    await app.execServer(['iptables', '-S', 'WG_CLIENTS_wg0'])
-  ).not.toContain(' -s 10.8.0.2/32 ');
+    assignments.find((line) => line.startsWith(enabled.publicKey))
+  ).not.toContain('10.8.0.2/32');
   expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
   expect(await app.pingFromClient('10.8.0.1', 4)).toBe(true);
   expect((await request.post(disable + '/disable', { headers })).status()).toBe(
@@ -129,4 +201,54 @@ test('disable, deletion and expiry revoke running peers despite a failing endpoi
   expect((await json(expire)).enabled).toBe(false);
   expect(await app.pingFromClient('10.8.0.1', 3)).toBe(false);
   expect(await app.pingFromClient('10.8.0.1', 4)).toBe(true);
+});
+
+test('maintenance retries the latest peer settings while a route conflict is pending', async ({
+  app,
+  request,
+  api: { headers, json, post, create, download },
+}) => {
+  test.slow();
+  const witness = await create('Witness');
+  await app.connectClient(await download(witness));
+  await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
+  const handshakes = () => app.show('latest-handshakes');
+  const witnessKey = (await json(witness)).publicKey;
+  const handshake = async () =>
+    (await handshakes())
+      .split('\n')
+      .find((line) => line.startsWith(witnessKey));
+  const original = await handshake();
+  const revoked = await create('Revoked site');
+  const revokedRoute = '198.51.100.0/24';
+  await post(revoked, {
+    ...(await json(revoked)),
+    serverAllowedIps: [revokedRoute],
+  });
+  const other = await create('Conflicting site');
+  const conflict = '192.0.2.0/24';
+  const route = (...args: string[]) => app.execServer(['ip', 'route', ...args]);
+  await route('add', conflict, 'dev', 'lo');
+  expect(
+    (
+      await request.post(other, {
+        headers,
+        data: { ...(await json(other)), serverAllowedIps: [conflict] },
+      })
+    ).status()
+  ).toBe(409);
+  expect((await request.post(revoked + '/disable', { headers })).status()).toBe(
+    409
+  );
+  await route('del', conflict, 'dev', 'lo');
+  await expect
+    .poll(() => route('show', 'exact', conflict), {
+      timeout: 75000,
+      intervals: [1000],
+    })
+    .toContain('dev wg0');
+  expect(await route('show', 'exact', revokedRoute)).toBe('');
+  expect(await app.peers()).not.toContain((await json(revoked)).publicKey);
+  expect(await app.pingFromClient('10.8.0.1')).toBe(true);
+  expect(await handshake()).toBe(original);
 });

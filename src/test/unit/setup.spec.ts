@@ -19,7 +19,7 @@ vi.mock('#server/utils/ip', async (original) => ({
 async function fixture() {
   const database = await databaseFixture();
   resetCryptoMocks();
-  const { writeConfiguration, commands } = mockVpnHost();
+  const { manager } = mockVpnHost();
   const ipInformation = vi
     .mocked(getIpInformation)
     .mockReset()
@@ -27,15 +27,13 @@ async function fixture() {
   return {
     ...database,
     ipInformation,
-    writeConfiguration,
-    sync: commands.sync,
-    up: commands.up,
+    up: manager.startTunnel,
   };
 }
 
 describe('setup', () => {
   test('creates the first administrator and completes endpoint setup in order', async () => {
-    const { store, writeConfiguration, sync } = await fixture();
+    const { store, up } = await fixture();
     await expect(
       setup.configureEndpoint('vpn.example.com', 51820)
     ).rejects.toMatchObject({ status: 400 });
@@ -55,21 +53,15 @@ describe('setup', () => {
       port: 51900,
     });
     expect((await store.interfaces.get()).port).toBe(51900);
-    expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-      'ListenPort = 51900'
-    );
-    expect(sync).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ name: 'wg0' }),
-      expect.any(Array),
-      true
-    );
+    expect(up.mock.lastCall?.[0].device.listenPort).toBe(51900);
+    expect(up.mock.lastCall?.[0].name).toBe('wg0');
     await expect(
       setup.configureEndpoint('changed', 51901)
     ).rejects.toMatchObject({ status: 400 });
   });
 
   test('retains a completed setup and retries the selected listener after a host failure', async () => {
-    const { up, sync } = await fixture();
+    const { up } = await fixture();
     await setup.createAdministrator('admin', 'a-long-password');
     up.mockRejectedValueOnce(new Error('Tunnel unavailable'));
     await expect(
@@ -77,11 +69,10 @@ describe('setup', () => {
     ).rejects.toThrow('Tunnel unavailable');
     expect(await setup.status()).toEqual({ done: true, step: 0 });
     await maintain();
-    expect(sync).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ port: 51830 }),
-      [],
-      true
-    );
+    expect(up.mock.lastCall?.[0]).toMatchObject({
+      device: { listenPort: 51830 },
+      clients: [],
+    });
   });
 
   test('rolls back account creation when the setup transition cannot be saved', async () => {
@@ -226,7 +217,7 @@ describe('setup', () => {
   ] as const)(
     'rejects %s on a disabled peer and rolls back the import',
     async (_, fields, field) => {
-      const { store, writeConfiguration } = await fixture();
+      const { store, up } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const second = {
         ...peer,
@@ -246,7 +237,7 @@ describe('setup', () => {
       });
       expect(await store.clients.getAll()).toEqual([]);
       expect((await setup.status()).step).toBe(3);
-      expect(writeConfiguration).not.toHaveBeenCalled();
+      expect(up).not.toHaveBeenCalled();
     }
   );
 
@@ -277,7 +268,7 @@ describe('setup', () => {
   test.each([false, true])(
     'preserves imported keys, client addresses, and the gateway (retry=%s)',
     async (failRestart) => {
-      const { store, writeConfiguration, up, sync } = await fixture();
+      const { store, up } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const file = JSON.stringify(legacyBackup);
       if (failRestart) {
@@ -285,26 +276,17 @@ describe('setup', () => {
         await expect(setup.importConfiguration(file)).rejects.toThrow(
           'Restart failed'
         );
-        expect(sync).not.toHaveBeenCalled();
         await maintain();
       } else {
         await setup.importConfiguration(file);
       }
       expect(up).toHaveBeenCalledTimes(failRestart ? 2 : 1);
-      expect(sync).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ name: 'wg0' }),
-        expect.any(Array),
-        true
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        `PrivateKey = ${server.privateKey}`
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        'Address = 10.9.0.15/24'
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        `PublicKey = ${peer.publicKey}`
-      );
+      expect(up.mock.lastCall?.[0].name).toBe('wg0');
+      expect(up.mock.lastCall?.[0]).toMatchObject({
+        device: { privateKey: server.privateKey },
+        network: { ipv4Cidr: '10.9.0.15/24' },
+        clients: [{ publicKey: peer.publicKey }],
+      });
       expect((await store.interfaces.get()).ipv4Cidr).toBe('10.9.0.15/24');
       expect(await store.clients.getAll()).toMatchObject([
         { ipv4Address: '10.9.0.1', preSharedKey: peer.preSharedKey },
