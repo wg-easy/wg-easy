@@ -1,13 +1,16 @@
-import fs from 'node:fs/promises';
-
 import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { mockTunnelManager } from '../helpers/tunnelManager';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
+import {
+  keyPair,
+  mockWireGuardKeys,
+  expectNoKeyGeneration,
+} from '../helpers/wireguardKeys';
 
-import * as recovery from '#server/features/vpn/tunnelRecord';
-import { LinuxTunnel } from '#server/utils/linuxTunnel';
+import { start } from '#server/features/vpn/lifecycle';
 import * as clientOperations from '#server/features/vpn/clients';
 import { roles } from '#shared/utils/permissions';
 import * as schema from '#db/schema';
@@ -21,26 +24,22 @@ import replacePublicKey from '#server/api/client/[clientId]/publicKey.put';
 import setKeyMode from '#server/api/client/[clientId]/keyMode.put';
 import qrCode from '#server/api/client/[clientId]/qrcode.svg.get';
 import * as provisioning from '#server/features/vpn/provisioning';
-import {
-  generateClientConfig,
-  generateServerConfig,
-} from '#server/features/vpn/configuration';
+import { generateClientConfig } from '#server/features/vpn/configuration';
 
-const { getCurrentUser, exec } = vi.hoisted(() => ({
+const { getCurrentUser } = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
-  exec: vi.fn(),
 }));
 
 vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
-vi.mock('#server/utils/cmd', () => ({ exec }));
 vi.mock('#server/http/translation', () => ({
   useRequestTranslation: () => (key: string) => key,
 }));
 vi.mock('#server/utils/config', () => ({
   OLD_ENV: {},
-  WG_ENV: { WG_EXECUTABLE: 'wg', WG_INTERFACE: 'wg0', PORT: '51821' },
+  WG_ENV: { WG_KIND: 'wireguard', WG_INTERFACE: 'wg0', PORT: '51821' },
 }));
-const writeFile = vi.spyOn(fs, 'writeFile');
+let manager: ReturnType<typeof mockTunnelManager>;
+let keys: ReturnType<typeof mockWireGuardKeys>;
 
 let store: Awaited<ReturnType<typeof databaseFixture>>['store'];
 let clients: typeof store.clients;
@@ -64,39 +63,9 @@ function event(clientId = '1', body?: Record<string, unknown>) {
 
 beforeEach(async () => {
   vi.resetAllMocks();
-  vi.spyOn(recovery, 'readPostUpMarker').mockResolvedValue(undefined);
-  vi.spyOn(LinuxTunnel.prototype, 'checkOwnership').mockResolvedValue(
-    undefined
-  );
-  writeFile.mockResolvedValue();
+  manager = mockTunnelManager();
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
-  exec.mockImplementation(async (command: string) => {
-    if (command.includes('route show table 254')) {
-      const dst = command.startsWith('ip -4')
-        ? '10.8.0.0/24'
-        : 'fdcc:ad94:bacf:61a4::/64';
-      return JSON.stringify([{ dst, dev: 'wg0', protocol: 'kernel' }]);
-    }
-    if (command === 'wg genpsk') {
-      return 'new-preshared-key';
-    }
-    if (command === 'wg genkey') {
-      return 'new-private-key';
-    }
-    if (command === 'echo new-private-key | wg pubkey') {
-      return 'new-public-key';
-    }
-    if (command === 'wg show wg0 fwmark' || command === 'wg show wg0 dump') {
-      return '';
-    }
-    if (
-      command.includes(' syncconf ') ||
-      /^(?:while )?ip6?tables /.test(command)
-    ) {
-      return '';
-    }
-    throw new Error(`Unexpected command: ${command}`);
-  });
+  keys = mockWireGuardKeys();
 
   ({ db, store } = await databaseFixture());
   await db.insert(schema.user).values({
@@ -125,6 +94,8 @@ beforeEach(async () => {
     }))
   );
   clients = store.clients;
+  await start();
+  keys.generateKeyPair.mockClear();
 });
 
 async function configurations(clientId = 1) {
@@ -132,9 +103,10 @@ async function configurations(clientId = 1) {
   const wgInterface = await store.interfaces.get();
   const userConfig = await store.userConfigs.get();
   return {
-    server: generateServerConfig(wgInterface, await store.hooks.get(), [
-      client,
-    ]),
+    peer: (manager.applyTunnel.mock.lastCall ??
+      manager.startTunnel.mock.lastCall)?.[0].clients.find(
+      (peer) => peer.id === clientId
+    ),
     client: generateClientConfig(wgInterface, userConfig, client),
   };
 }
@@ -179,7 +151,7 @@ describe('device-held private keys', () => {
     async (generate) => {
       await store.userConfigs.update({ defaultGeneratePreSharedKey: generate });
       const { clientId } = await register(`  ${firstKey}\n`);
-      expect(exec).not.toHaveBeenCalledWith('wg genkey');
+      expect(keys.generateKeyPair).not.toHaveBeenCalled();
       expect(await clients.get(clientId)).toMatchObject({
         privateKey: null,
         publicKey: firstKey,
@@ -197,9 +169,9 @@ describe('device-held private keys', () => {
       expect(
         download.contents.includes('PresharedKey = new-preshared-key')
       ).toBe(generate);
-      expect(String(writeFile.mock.calls[0]?.[1])).toContain(
-        `PublicKey = ${firstKey}`
-      );
+      expect(
+        manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+      ).toContain(firstKey);
       const token = await issueLink(clientId);
       expect(await provisioning.redeemOneTimeLink(token)).toEqual(download);
       await expect(qrCode(event(String(clientId)))).rejects.toMatchObject({
@@ -221,21 +193,23 @@ describe('device-held private keys', () => {
     const { clientId } = await register(firstKey);
     const before = await clients.get(clientId);
     getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
-    writeFile.mockClear();
+    manager.applyTunnel.mockClear();
     await replace(clientId, firstKey, ` ${nextKey} `);
     expect(await clients.get(clientId)).toEqual({
       ...before,
       publicKey: nextKey,
       updatedAt: expect.any(String),
     });
-    const config = String(writeFile.mock.calls[0]?.[1]);
+    const config = manager.applyTunnel.mock.lastCall?.[0].clients.map(
+      (p) => p.publicKey
+    );
     expect(config).toContain(nextKey);
     expect(config).not.toContain(firstKey);
     await replace(clientId, firstKey, nextKey);
     await expect(replace(clientId, firstKey, firstKey)).rejects.toMatchObject({
       status: 409,
     });
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
     await expect(rotateKeyPair(event(String(clientId)))).rejects.toMatchObject({
       status: 409,
     });
@@ -247,7 +221,7 @@ describe('device-held private keys', () => {
       status: 403,
     });
     expect((await clients.get(clientId))?.publicKey).toBe(nextKey);
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
 
   test('creation and replacement reject invalid or conflicting keys before applying changes', async () => {
@@ -255,7 +229,7 @@ describe('device-held private keys', () => {
     const serverKey = Buffer.alloc(32, 3).toString('base64');
     await store.interfaces.update({ publicKey: serverKey });
     await clients.update(2, { publicKey: nextKey, enabled: false });
-    writeFile.mockClear();
+    manager.applyTunnel.mockClear();
     for (const [key, status] of [
       ['bad', 400],
       [Buffer.alloc(32).toString('base64'), 400],
@@ -273,7 +247,7 @@ describe('device-held private keys', () => {
     });
     expect(await clients.getAll()).toHaveLength(3);
     expect((await clients.get(clientId))?.publicKey).toBe(firstKey);
-    expect(writeFile).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
   });
 });
 
@@ -336,10 +310,10 @@ describe('converting client keys', () => {
       expect(await provisioning.redeemOneTimeLink(freshLink)).toMatchObject({
         isTemplate: false,
       });
-      exec.mockClear();
+      keys.generateKeyPair.mockClear();
       await useManaged();
-      expect(exec).not.toHaveBeenCalled();
-      expect(writeFile).toHaveBeenCalledTimes(2);
+      expectNoKeyGeneration();
+      expect(manager.applyTunnel).toHaveBeenCalledTimes(2);
     }
   );
 
@@ -368,14 +342,16 @@ describe('converting client keys', () => {
     expect(await provisioning.redeemOneTimeLink(token)).toMatchObject({
       isTemplate: false,
     });
-    expect(writeFile).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
   });
 
   test('a failed key generation preserves the device key and its template link', async () => {
     await clients.update(1, { publicKey: original, privateKey: null });
     const before = await clients.get(1);
     const token = await issueLink();
-    exec.mockRejectedValueOnce(new Error('Failed to generate key'));
+    keys.generateKeyPair.mockRejectedValueOnce(
+      new Error('Failed to generate key')
+    );
     await expect(
       setKeyMode(event('1', { mode: 'managed', currentPublicKey: original }))
     ).rejects.toThrow('Failed to generate key');
@@ -396,8 +372,8 @@ describe('client key actions', () => {
         privateKey: operation === 'convert' ? null : 'private-key-1',
       });
       const entered = Promise.withResolvers<undefined>();
-      const generation = Promise.withResolvers<string>();
-      exec.mockImplementationOnce(() => {
+      const generation = Promise.withResolvers<typeof keyPair>();
+      keys.generateKeyPair.mockImplementationOnce(() => {
         entered.resolve(undefined);
         return generation.promise;
       });
@@ -416,11 +392,13 @@ describe('client key actions', () => {
       await entered.promise;
       const disable = clientOperations.apply(owner, 2, 'disable');
       try {
-        await vi.waitFor(() => expect(writeFile).toHaveBeenCalledOnce());
+        await vi.waitFor(() =>
+          expect(manager.applyTunnel).toHaveBeenCalledOnce()
+        );
         await disable;
         expect((await clients.get(2))?.enabled).toBe(false);
       } finally {
-        generation.resolve('new-private-key');
+        generation.resolve(keyPair);
         await Promise.all([pending, disable]);
       }
     }
@@ -431,12 +409,12 @@ describe('client key actions', () => {
     const replacement = Buffer.alloc(32, 2).toString('base64');
     await clients.update(1, { publicKey: original, privateKey: null });
     const link = await issueLink();
-    exec.mockImplementationOnce(async () => {
+    keys.generateKeyPair.mockImplementationOnce(async () => {
       await clientOperations.replacePublicKey(owner, 1, {
         currentPublicKey: original,
         publicKey: replacement,
       });
-      return 'new-private-key';
+      return keyPair;
     });
     await expect(
       setKeyMode(event('1', { mode: 'managed', currentPublicKey: original }))
@@ -448,7 +426,7 @@ describe('client key actions', () => {
     expect(await provisioning.redeemOneTimeLink(link)).toMatchObject({
       isTemplate: true,
     });
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
 
   test.each([true, false])(
@@ -493,7 +471,7 @@ describe('client key actions', () => {
     expect(await clients.getPublic(1)).toMatchObject({ hasPreSharedKey: true });
     const original = await configurations();
     expect(original.client).toContain('PresharedKey = preshared-key-1\n');
-    expect(original.server).toContain('PresharedKey = preshared-key-1\n');
+    expect(original.peer?.preSharedKey).toBe('preshared-key-1');
 
     expect(await removePreSharedKey(event())).toEqual({ success: true });
     expect(await clients.get(1)).toEqual({
@@ -505,14 +483,11 @@ describe('client key actions', () => {
     expect(await clients.getPublic(1)).toMatchObject({
       hasPreSharedKey: false,
     });
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
 
     const updated = await configurations();
     expect(updated.client).not.toMatch(/^PresharedKey\s*=/m);
-    // A zero key explicitly clears the active peer's key during syncconf.
-    expect(updated.server).toContain(
-      '\nPresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n'
-    );
+    expect(updated.peer?.preSharedKey).toBeNull();
 
     expect(await removePreSharedKey(event())).toEqual({ success: true });
     expect(await configurations()).toEqual(updated);
@@ -529,17 +504,14 @@ describe('client key actions', () => {
       updatedAt: expect.any(String),
     });
     expect(await clients.get(2)).toEqual(other);
-    expect(writeFile).toHaveBeenCalledOnce();
-    expect(String(writeFile.mock.calls[0]?.[1])).toContain(
-      'PublicKey = new-public-key'
-    );
-    expect(String(writeFile.mock.calls[0]?.[1])).not.toContain(
-      'PublicKey = public-key-1'
-    );
-    expect(exec).toHaveBeenCalledWith(
-      expect.stringContaining('wg syncconf wg0 '),
-      expect.objectContaining({ input: expect.any(String) })
-    );
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(
+      manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+    ).toContain('new-public-key');
+    expect(
+      manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+    ).not.toContain('public-key-1');
+    expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
 
     const publicClient = await clients.getPublic(1);
     expect(publicClient).toMatchObject({
@@ -550,7 +522,7 @@ describe('client key actions', () => {
     expect(publicClient).not.toHaveProperty('preSharedKey');
     const updated = await configurations();
     expect(updated.client).toContain('\nPrivateKey = new-private-key\n');
-    expect(updated.server).toContain('\nPublicKey = new-public-key\n');
+    expect(updated.peer?.publicKey).toBe('new-public-key');
   });
 
   test.each([null, 'preshared-key-1'])(
@@ -570,52 +542,48 @@ describe('client key actions', () => {
         updatedAt: expect.any(String),
       });
       expect(await clients.get(2)).toEqual(other);
-      expect(writeFile).toHaveBeenCalledOnce();
+      expect(manager.applyTunnel).toHaveBeenCalledOnce();
 
       const publicClient = await clients.getPublic(1);
       expect(publicClient).toMatchObject({ hasPreSharedKey: true });
       expect(publicClient).not.toHaveProperty('preSharedKey');
       const updated = await configurations();
       expect(updated.client).toContain('\nPresharedKey = new-preshared-key\n');
-      expect(updated.server).toContain('\nPresharedKey = new-preshared-key\n');
+      expect(updated.peer?.preSharedKey).toBe('new-preshared-key');
     }
   );
 
   test('preserves the preshared key when generation fails or returns an empty key', async () => {
     const before = await clients.get(1);
-    exec.mockRejectedValueOnce(new Error('Key generation failed'));
+    keys.generatePreSharedKey.mockRejectedValueOnce(
+      new Error('Key generation failed')
+    );
 
     await expect(rotatePreSharedKey(event())).rejects.toThrow(
       'Key generation failed'
     );
     expect(await clients.get(1)).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
 
-    exec.mockResolvedValueOnce('');
+    keys.generatePreSharedKey.mockResolvedValueOnce('');
     await expect(rotatePreSharedKey(event())).rejects.toThrow(
       'Failed to generate preshared key'
     );
     expect(await clients.get(1)).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
   });
 
-  test.each(['wg genkey', 'echo new-private-key | wg pubkey'])(
-    'preserves the current pair when %s fails',
-    async (failedCommand) => {
-      const before = await clients.get(1);
-      exec.mockImplementation(async (command: string) => {
-        if (command === failedCommand) {
-          throw new Error('Key generation failed');
-        }
-        return 'new-private-key';
-      });
-      await expect(rotateKeyPair(event())).rejects.toThrow(
-        'Key generation failed'
-      );
-      expect(await clients.get(1)).toEqual(before);
-      expect(writeFile).not.toHaveBeenCalled();
-    }
-  );
+  test('preserves the current pair when key generation fails', async () => {
+    const before = await clients.get(1);
+    keys.generateKeyPair.mockRejectedValueOnce(
+      new Error('Key generation failed')
+    );
+    await expect(rotateKeyPair(event())).rejects.toThrow(
+      'Key generation failed'
+    );
+    expect(await clients.get(1)).toEqual(before);
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+  });
 
   test('editing client details preserves the current keys', async () => {
     const stale = await clients.get(1);
@@ -641,7 +609,7 @@ describe('client key actions', () => {
     test('allows the client owner', async () => {
       getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
       expect(await action(event())).toEqual({ success: true });
-      expect(writeFile).toHaveBeenCalledOnce();
+      expect(manager.applyTunnel).toHaveBeenCalledOnce();
     });
 
     test('rejects a different owner without modifying keys', async () => {
@@ -649,16 +617,16 @@ describe('client key actions', () => {
       getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
       await expect(action(event())).rejects.toMatchObject({ status: 403 });
       expect(await clients.get(1)).toEqual(before);
-      expect(exec).not.toHaveBeenCalled();
-      expect(writeFile).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
     });
 
     test('reports a missing client without generating keys or syncing', async () => {
       await expect(action(event('999'))).rejects.toMatchObject({
         status: 404,
       });
-      expect(exec).not.toHaveBeenCalled();
-      expect(writeFile).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
     });
   });
 });

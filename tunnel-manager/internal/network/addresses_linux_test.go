@@ -1,0 +1,365 @@
+package network_test
+
+import (
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+	"golang.org/x/sys/unix"
+)
+
+func TestEnsureInterfaceAddresses(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-addr"
+	s := testStartup(t)
+	s.Network.IPv4CIDR, s.Network.IPv6CIDR = "10.8.0.37/24", "fd00::42/64"
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("requires kernel WireGuard")
+		}
+		t.Fatal(err)
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook, err := netlink.ParseAddr("192.0.2.9/32 " + name + ":hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrAdd(link, hook); err != nil {
+		t.Fatal(err)
+	}
+	gateways := []netip.Prefix{netip.MustParsePrefix(s.Network.IPv4CIDR), netip.MustParsePrefix(s.Network.IPv6CIDR)}
+	ensure := func() {
+		t.Helper()
+		if err := m.EnsureAddresses(name, gateways); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ensure()
+	ensure()
+	v4, err := netlink.ParseAddr(gateways[0].String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrDel(link, v4); err != nil {
+		t.Fatal(err)
+	}
+	ensure()
+	if err := m.EnsureAddresses(name, []netip.Prefix{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnsureAddresses(name, []netip.Prefix{netip.MustParsePrefix("fd00::42/80")}); !errors.Is(err, unix.EEXIST) {
+		t.Fatalf("conflicting IPv6 prefix: got %v, want EEXIST", err)
+	}
+	extra := netip.MustParsePrefix("198.51.100.7/32")
+	if err := m.EnsureAddresses(name, []netip.Prefix{extra, {}}); err == nil {
+		t.Fatal("accepted a malformed address list")
+	}
+	for _, otherDir := range []string{dir, t.TempDir()} {
+		if err := network.NewManager(otherDir).EnsureAddresses(name, []netip.Prefix{extra}); err == nil {
+			t.Fatal("a second manager was allowed to add a gateway")
+		}
+	}
+	addresses, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(map[string]string)
+	for _, addr := range addresses {
+		found[addr.IPNet.String()] = addr.Label
+	}
+	for _, gateway := range gateways {
+		if _, ok := found[gateway.String()]; !ok {
+			t.Errorf("missing gateway %s in %v", gateway, found)
+		}
+	}
+	if found["192.0.2.9/32"] != hook.Label {
+		t.Errorf("hook address changed: %v", found)
+	}
+	if _, ok := found[extra.String()]; ok {
+		t.Errorf("rejected request added %s", extra)
+	}
+}
+
+func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "lan0", "type", "veth", "peer", "name", "lan1")
+	runCommand(t, "ip", "link", "set", "lan0", "mtu", "1400", "up")
+	runCommand(t, "ip", "link", "set", "lan1", "mtu", "1600", "up")
+	for _, lan := range []string{"lan0", "lan1"} {
+		runCommand(t, "ip", "-6", "addr", "add", "fe80::1/128", "dev", lan, "nodad")
+	}
+	runCommand(t, "ip", "-6", "route", "add", "fe80::2/128", "dev", "lan0", "metric", "10")
+	runCommand(t, "ip", "-6", "route", "add", "fe80::2/128", "dev", "lan1", "metric", "20")
+	key := testKey(t)
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(key)
+	lan, err := netlink.LinkByName("lan1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ kind, zone string }{
+		{"wireguard", "lan1"}, {"amneziawg", strconv.Itoa(lan.Attrs().Index)},
+	} {
+		s.Clients[0].ServerEndpoint = new("[fe80::2%" + tc.zone + "]:51820")
+		link, err := m.StartTunnel("wg-mtu", tc.kind, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if link.MTU != 1520 {
+			t.Fatalf("%s endpoint with zone %s: got MTU %d, want 1520", tc.kind, tc.zone, link.MTU)
+		}
+		if err := m.Stop("wg-mtu"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRestartChecksScopedEndpointInterface(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-scope"
+	key := testKey(t)
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(key)
+	s.Clients[0].ServerEndpoint = new("[fe80::2%uplink]:51820")
+	runCommand(t, "ip", "link", "add", "uplink", "type", "dummy")
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "del", "uplink")
+	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "uplink") {
+		t.Fatalf("restart preflight for a removed zone interface: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("serving tunnel after rejected preflight: %+v (%v)", got, err)
+	}
+	runCommand(t, "ip", "link", "add", "uplink", "type", "dummy")
+	if err := m.Check(name, false, nil, s); err != nil {
+		t.Fatalf("restart preflight after restoring zone interface: %v", err)
+	}
+}
+
+func TestPoolProtectsPeerEndpoint(t *testing.T) {
+	for _, tc := range []struct{ family, pool, ip, clientIP, hostBits string }{
+		{"-4", "198.51.100.0/24", "198.51.100.99", "198.51.100.2", "/32"},
+		{"-6", "2001:db8:5::/64", "2001:db8:5::99", "2001:db8:5::2", "/128"},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-pool"
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", tc.family, "route", "add", "default", "dev", "wan")
+			m := testManager(t, t.TempDir())
+			key := testKey(t)
+			s := testStartup(t)
+			s.Clients = testClients(key)
+			endpoint := netip.AddrPortFrom(netip.MustParseAddr(tc.ip), 51821).String()
+			s.Clients[0].ServerEndpoint = &endpoint
+			link, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := *s.Network
+			if tc.family == "-4" {
+				saved.IPv4CIDR = tc.pool
+				s.Clients[0].IPv4Address = tc.clientIP
+			} else {
+				saved.IPv6CIDR = tc.pool
+				s.Clients[0].IPv6Address = tc.clientIP
+			}
+			s.Network = &saved
+			checkConflict := func(err error) {
+				t.Helper()
+				if !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), tc.ip) || !strings.Contains(err.Error(), tc.pool) {
+					t.Fatalf("expected pool/endpoint conflict: %v", err)
+				}
+			}
+			checkConflict(m.Check(name, false, nil, s))
+			s.Clients[0].ServerEndpoint = nil // The serving peer retains its learned endpoint.
+			checkConflict(m.Check(name, false, nil, s))
+			s.Clients[0].ServerEndpoint = &endpoint
+			if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+				t.Fatalf("restart preflight disturbed the running tunnel: %+v, %v", got, err)
+			}
+			runCommand(t, "ip", tc.family, "route", "add", tc.ip+tc.hostBits, "dev", "wan")
+			if err := m.Check(name, false, nil, s); err != nil {
+				t.Fatalf("more-specific uplink route: %v", err)
+			}
+			runCommand(t, "ip", tc.family, "route", "del", tc.ip+tc.hostBits, "dev", "wan")
+			runCommand(t, "ip", tc.family, "route", "add", "default", "dev", "wan", "table", "100")
+			rule := []string{tc.family, "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", "100"}
+			runCommand(t, "ip", rule...)
+			if err := m.Check(name, false, nil, s); err != nil {
+				t.Fatalf("early policy-routed uplink: %v", err)
+			}
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			s.MTU = 1400 // Manual MTU also checks the socket path after startup.
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatalf("cold start with uplink policy: %v", err)
+			}
+			if got := runCommand(t, "ip", tc.family, "route", "get", tc.ip, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan") {
+				t.Fatalf("outer transport should reach the uplink: %s", got)
+			}
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			runCommand(t, "ip", tc.family, "rule", "del", "pref", "100")
+			_, err = m.StartTunnel(name, "wireguard", s)
+			checkConflict(err)
+			if got, err := m.Status(name); err != nil || got != nil {
+				t.Fatalf("failed startup left an unusable tunnel: %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
+func TestLiveEndpointUsesRunningPool(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-live-pool"
+	m := testManager(t, t.TempDir())
+	key := testKey(t)
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Clients = testClients(key)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	endpoint := "10.8.0.77:51821"
+	s.Clients[0].ServerEndpoint = &endpoint
+	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/24"}
+	saved := *s.Network
+	saved.IPv4CIDR = "10.9.0.0/24"
+	s.Network = &saved
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("expected running pool conflict for live endpoint: %v", err)
+	}
+	if got := runCommand(t, "wg", "show", name, "endpoints"); strings.Contains(got, endpoint) {
+		t.Fatalf("conflicting endpoint was applied: %s", got)
+	}
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "192.0.2.0/24") {
+		t.Fatalf("conflicting endpoint prevented a peer access update: %s", got)
+	}
+	runCommand(t, "ip", "route", "add", "10.8.0.77/32", "dev", "wan")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "wg", "show", name, "endpoints"); !strings.Contains(got, endpoint) {
+		t.Fatalf("endpoint missing after adding uplink route: %s", got)
+	}
+}
+
+// Containers can mount /proc/sys read-only. A private proc mount still
+// exposes the sysctls of this test's isolated network namespace.
+func setIPv6Forwarding(t *testing.T, value string) {
+	t.Helper()
+	const knob = "sys/net/ipv6/conf/all/forwarding"
+	err := os.WriteFile(filepath.Join("/proc", knob), []byte(value), 0)
+	if errors.Is(err, unix.EROFS) {
+		dir := t.TempDir()
+		if err := unix.Mount("proc", dir, "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := unix.Unmount(dir, 0); err != nil {
+				t.Error(err)
+			}
+		})
+		err = os.WriteFile(filepath.Join(dir, knob), []byte(value), 0)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPoolLocalRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		pool, ip, forwarding string
+		captured             bool
+	}{
+		{"198.51.100.0/24", "198.51.100.1", "", true},
+		{"198.51.100.0/24", "198.51.100.255", "", true},
+		{"198.51.100.0/24", "198.51.100.0", "", false},
+		{"198.51.100.0/31", "198.51.100.0", "", false},
+		{"198.51.100.0/32", "198.51.100.0", "", true},
+		{"2001:db8:5::/64", "2001:db8:5::1", "0", true},
+		{"2001:db8:5::/64", "2001:db8:5::", "0", false},
+		{"2001:db8:5::/64", "2001:db8:5::", "1", true},
+		{"2001:db8:5::/127", "2001:db8:5::", "1", false},
+	} {
+		t.Run(tc.pool+"/"+tc.ip+"/forward"+tc.forwarding, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-pool"
+			key := testKey(t)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Clients = testClients(key)
+			addr := netip.MustParseAddr(tc.ip)
+			endpoint := netip.AddrPortFrom(addr, 51821).String()
+			s.Clients[0].ServerEndpoint = &endpoint
+			saved := *s.Network
+			family := "-4"
+			if addr.Is6() {
+				family = "-6"
+				setIPv6Forwarding(t, tc.forwarding)
+				saved.IPv6CIDR = tc.pool
+			} else {
+				saved.IPv4CIDR = tc.pool
+			}
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			host := netip.PrefixFrom(addr, addr.BitLen()).String()
+			runCommand(t, "ip", family, "route", "add", host, "dev", "wan")
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			s.Network = &saved
+			check := func(err error) {
+				t.Helper()
+				if !tc.captured && err == nil {
+					return
+				}
+				if !tc.captured || !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), tc.ip) {
+					t.Fatalf("expected local capture %t for %s: %v", tc.captured, tc.ip, err)
+				}
+			}
+			check(m.Check(name, false, nil, s))
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			_, err := m.StartTunnel(name, "wireguard", s)
+			check(err)
+			if !tc.captured {
+				return
+			}
+			// A UDP rule that precedes the local table protects this peer.
+			runCommand(t, "ip", family, "route", "add", host, "dev", "wan", "table", "100")
+			runCommand(t, "ip", family, "rule", "add", "pref", "110", "table", "local")
+			runCommand(t, "ip", family, "rule", "del", "pref", "0", "table", "local")
+			runCommand(t, "ip", family, "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", "100")
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatalf("startup with policy before local: %v", err)
+			}
+			if err := m.Check(name, false, nil, s); err != nil {
+				t.Fatalf("restart with policy before local: %v", err)
+			}
+		})
+	}
+}

@@ -8,15 +8,16 @@ type StatusFields = {
 
 export function mergeClientStatuses<T extends { publicKey: string }>(
   clients: T[],
-  statuses: readonly StatusFields[]
+  statuses: readonly StatusFields[] | null
 ) {
   const byPublicKey = new Map(
-    statuses.map((status) => [status.publicKey, status])
+    statuses?.map((status) => [status.publicKey, status])
   );
   return clients.map((client) => {
     const status = byPublicKey.get(client.publicKey);
     return {
       ...client,
+      statsAvailable: statuses !== null,
       latestHandshakeAt: status?.latestHandshakeAt ?? null,
       endpoint: status?.endpoint ?? null,
       transferRx: status?.transferRx ?? null,

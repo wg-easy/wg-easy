@@ -1,0 +1,75 @@
+import { expect, test } from './fixtures';
+
+for (const backend of ['wg', 'awg'] as const) {
+  test.describe(backend, () => {
+    test.use({ backend });
+    test('reads live peer statistics while a down hook is blocked', async ({
+      api: { create, download, json, post },
+      app,
+      request,
+    }) => {
+      const url = await create('Stats client');
+      const hooks = await json('/api/admin/hooks');
+      await post('/api/admin/hooks', {
+        ...hooks,
+        preDown:
+          'touch /tmp/stats-hook; while ! test -f /tmp/release-hook; do sleep 0.1; done; ' +
+          hooks.preDown,
+      });
+      await post('/api/admin/interface/restart');
+      await post('/api/admin/general', {
+        ...(await json('/api/admin/general')),
+        metricsJson: true,
+        metricsPrometheus: true,
+        metricsPassword: null,
+      });
+      const { publicKey } = await json(url);
+      const before = (await json('/api/client')).clients[0];
+      expect(before).toMatchObject({
+        publicKey,
+        latestHandshakeAt: null,
+        endpoint: null,
+        transferRx: 0,
+        transferTx: 0,
+      });
+      await app.connectClient(await download(url));
+      await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
+
+      const restart = post('/api/admin/interface/restart');
+      try {
+        await expect
+          .poll(() =>
+            app.shell('test -f /tmp/stats-hook && echo ready || true')
+          )
+          .toBe('ready');
+        const list = await request.get('/api/client?status=online', {
+          timeout: 5000,
+          failOnStatusCode: true,
+        });
+        const [peer] = (await list.json()).clients;
+        expect(peer.publicKey).toBe(publicKey);
+        expect(peer.transferRx).toBeGreaterThan(0);
+        expect(peer.transferTx).toBeGreaterThan(0);
+        expect(Date.parse(peer.latestHandshakeAt)).toBeGreaterThan(0);
+        expect(peer.endpoint).toBeTruthy();
+        expect((await json(url)).endpoint).toBe(peer.endpoint);
+        const metrics = await json('/metrics/json');
+        expect(metrics.wireguard_connected_peers).toBe(1);
+        expect(metrics.clients[0]).toMatchObject({
+          publicKey,
+          endpoint: peer.endpoint,
+          latestHandshakeAt: peer.latestHandshakeAt,
+        });
+        const prometheus = await request.get('/metrics/prometheus', {
+          failOnStatusCode: true,
+        });
+        expect(await prometheus.text()).toMatch(
+          /wireguard_received_bytes\{[^\n]+\} [1-9]\d*/
+        );
+      } finally {
+        await app.execServer(['touch', '/tmp/release-hook']);
+        await restart;
+      }
+    });
+  });
+}

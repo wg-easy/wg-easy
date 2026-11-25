@@ -39,6 +39,19 @@ function publicListRow<
   return { ...withTimestamps(row), hasPrivateKey: Boolean(hasPrivateKey) };
 }
 
+function activePeer() {
+  return and(
+    eq(client.enabled, true),
+    or(
+      isNull(client.expiresAt),
+      gt(
+        sql`julianday(${client.expiresAt})`,
+        sql`julianday(${new Date(Date.now()).toISOString()})`
+      )
+    )
+  );
+}
+
 function clientFilter(
   query: ClientQueryType,
   onlinePublicKeys: string[],
@@ -99,11 +112,18 @@ export class ClientRepository {
     return this.db.$count(client);
   }
 
+  getEnabledEndpoints() {
+    return this.db.query.client.findMany({
+      columns: { publicKey: true, serverEndpoint: true },
+      where: activePeer(),
+    });
+  }
+
   getEnabledSiteGateways() {
     return this.db.query.client.findMany({
       columns: { ipv4Address: true, ipv6Address: true, serverAllowedIps: true },
       where: and(
-        eq(client.enabled, true),
+        activePeer(),
         sql`json_array_length(${client.serverAllowedIps}) > 0`
       ),
     });
