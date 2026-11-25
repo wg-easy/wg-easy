@@ -1,15 +1,13 @@
-import { createError } from 'nuxt/server';
-
 import {
+  checkFirewall,
+  checkInterfaceAmnezia,
   commit,
   restart as restartVpn,
-  restartRequired,
+  interfaceStatus,
   stageCidrs,
 } from './lifecycle';
 import { authorize, type Actor } from './policies';
 
-import { firewall } from '#server/utils/firewall';
-import { WG_ENV } from '#server/utils/config';
 import { getDatabase } from '#db';
 import type {
   InterfaceCidrUpdateType,
@@ -23,7 +21,7 @@ export async function get(actor: Actor) {
   const network = await getDatabase().interfaces.get();
   return {
     ...network,
-    restartRequired: restartRequired(network),
+    ...interfaceStatus(network),
     privateKey: undefined,
   };
 }
@@ -31,18 +29,15 @@ export async function get(actor: Actor) {
 export async function update(actor: Actor, data: InterfaceUpdateType) {
   authorize(actor, 'admin', 'any');
   if (data.firewallEnabled) {
-    firewall.clearAvailabilityCache();
-    if (!(await firewall.isAvailable(!WG_ENV.DISABLE_IPV6))) {
-      const tools = !WG_ENV.DISABLE_IPV6
-        ? 'iptables and ip6tables'
-        : 'iptables';
-      throw createError({
-        status: 400,
-        statusText: `Per-Client Firewall requires ${tools} to be installed on the host system. Please install ${tools} before enabling this feature.`,
-      });
-    }
+    await checkFirewall();
   }
-  await commit((tx) => tx.interfaces.update(data));
+  await commit(async (tx) => {
+    await checkInterfaceAmnezia(tx, {
+      ...(await tx.interfaces.get()),
+      ...data,
+    });
+    return tx.interfaces.update(data);
+  });
 }
 
 export async function updateCidr(actor: Actor, data: InterfaceCidrUpdateType) {

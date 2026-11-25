@@ -8,6 +8,7 @@ import { onTestFinished } from 'vitest';
 import * as schema from '#db/schema';
 import { createStore } from '#db/store';
 import { setDatabase } from '#db';
+import { roles } from '#shared/utils/permissions';
 
 const migrations = readMigrationFiles({
   migrationsFolder: fileURLToPath(
@@ -24,4 +25,30 @@ export async function databaseFixture() {
   const store = createStore(db, 'wg0');
   setDatabase(store);
   return { db, connection, store };
+}
+
+export async function vpnDatabaseFixture() {
+  const { db, store } = await databaseFixture();
+  await db.insert(schema.user).values({
+    id: 1,
+    username: 'admin',
+    name: 'Admin',
+    role: roles.ADMIN,
+    enabled: true,
+    totpVerified: false,
+  });
+  await db.insert(schema.client).values({
+    id: 1,
+    userId: 1,
+    interfaceId: 'wg0',
+    name: 'Client',
+    ipv4Address: '10.8.0.2',
+    ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:2',
+    privateKey: 'private',
+    publicKey: 'public',
+    serverAllowedIps: [],
+    persistentKeepalive: 0,
+    enabled: true,
+  });
+  return { db, store };
 }

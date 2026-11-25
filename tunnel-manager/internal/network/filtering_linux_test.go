@@ -1,0 +1,319 @@
+package network_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+)
+
+func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-blocked"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Firewall = &firewall.Config{Enabled: new(true), DefaultAllowedIPs: []string{"192.0.2.0/24"}}
+	key := testKey(t)
+	s.Clients = testClients(key, "198.51.100.0/24")
+	removed := testKey(t)
+	s.Clients = append(s.Clients, network.ClientSettings{
+		PublicKey: removed.PublicKey().String(), IPv4Address: "10.8.0.3", ID: 2,
+	})
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, listener)
+	s.Device.ListenPort = listener.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	psk, err := wgtypes.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].PreSharedKey = new(psk.String())
+	s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/25"}
+	s.Firewall.DefaultAllowedIPs = []string{"192.0.2.42"}
+	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "listen port") {
+		t.Fatalf("expected occupied port: %v", err)
+	}
+	got := runCommand(t, "wg", "show", name, "preshared-keys")
+	if !strings.Contains(got, key.PublicKey().String()+"\t"+psk.String()) {
+		t.Fatal("blocked restart did not rotate the preshared key")
+	}
+	rules := runCommand(t, "iptables", "-S", "WG_CLIENTS_"+name)
+	if strings.Contains(rules, "192.0.2.0/24") || !strings.Contains(rules, "192.0.2.42/32") ||
+		strings.Contains(rules, "198.51.100.0/24") || !strings.Contains(rules, "198.51.100.0/25") {
+		t.Fatal("blocked restart did not narrow the firewall:", rules)
+	}
+	s.Device.ListenPort = 51820
+	s.Clients[0].ServerEndpoint = new("offline.invalid.:51820")
+	resolver := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("DNS unavailable")
+	}}
+	defer func() { net.DefaultResolver = resolver }()
+	s.Clients[0].PreSharedKey = nil
+	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
+		t.Fatalf("expected DNS failure: %v", err)
+	}
+	if got := runCommand(t, "wg", "show", name, "preshared-keys"); strings.Contains(got, psk.String()) {
+		t.Fatal("endpoint lookup failure left the previous preshared key active")
+	}
+	// Fail only the conntrack capability probe; the current filter still works.
+	iptables, err := exec.LookPath("iptables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("WG_TEST_IPTABLES", iptables)
+	if err := os.WriteFile(filepath.Join(bin, "iptables"), []byte("#!/bin/sh\ncase \"$*\" in *WG_CT_*) echo 'probe unavailable' >&2; exit 1;; esac\nexec \"$WG_TEST_IPTABLES\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	s.Clients = s.Clients[:1]
+	for range 2 {
+		if err := m.Check(name, false, []string{"IPv4"}, s); err == nil || !strings.Contains(err.Error(), "probe unavailable") {
+			t.Fatalf("expected reply probe failure: %v", err)
+		}
+		if peers := runCommand(t, "wg", "show", name, "peers"); peers != key.PublicKey().String() {
+			t.Fatalf("unexpected serving peers after failed probe: %s", peers)
+		}
+	}
+}
+
+func TestFilteredPeerUpdates(t *testing.T) {
+	enterNetworkNamespace(t)
+	tools := []string{"iptables", "ip6tables"}
+	for _, tool := range tools {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s required: %v", tool, err)
+		}
+	}
+	const name = "wg-filter"
+	cfg := firewall.Config{Enabled: new(true), IPv4CIDR: "10.8.0.1/24", IPv6CIDR: "fd00::1/64"}
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall = &cfg
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	check := func(guarded bool) {
+		t.Helper()
+		for _, tool := range tools {
+			for _, parent := range []string{"INPUT", "FORWARD"} {
+				out := runCommand(t, tool, "-S", parent)
+				lines := strings.Split(out, "\n")
+				first := "-A " + parent + " -i " + name + " -j WG_CLIENTS_" + name
+				if guarded {
+					first = "-A " + parent + " -i " + name + " -m comment --comment \"wg-easy rebuild " + name + "\" -j DROP"
+				}
+				if len(lines) < 2 || lines[1] != first || (!guarded && len(lines) != 2) {
+					t.Fatalf("unexpected %s rules: %s", tool, out)
+				}
+			}
+		}
+	}
+	check(false)
+	apply := func(beforePeers func(bool) error) error {
+		if err := beforePeers(false); err != nil {
+			return err
+		}
+		check(true)
+		return nil
+	}
+	if err := m.UpdatePeers(name, nil, func(func(bool) error) error { t.Fatal("unguarded peer update"); return nil }); err == nil {
+		t.Fatal("accepted a missing firewall snapshot")
+	}
+	peerErr := errors.New("peer update failed")
+	if err := m.UpdatePeers(name, &cfg, func(beforePeers func(bool) error) error {
+		return errors.Join(apply(beforePeers), peerErr)
+	}); !errors.Is(err, peerErr) {
+		t.Fatal(err)
+	}
+	check(true)
+	// A rebuild must remove every old jump and guard before releasing traffic.
+	for _, tool := range tools {
+		for _, parent := range []string{"INPUT", "FORWARD"} {
+			runCommand(t, tool, "-A", parent, "-i", name, "-j", "WG_CLIENTS_"+name)
+			runCommand(t, tool, "-A", parent, "-i", name, "-m", "comment", "--comment", "wg-easy rebuild "+name, "-j", "DROP")
+		}
+	}
+	// Fail after the IPv4 chain has already been replaced.
+	bad := cfg
+	bad.IPv6CIDR = "invalid"
+	if err := m.UpdatePeers(name, &bad, apply); err == nil {
+		t.Fatal("accepted invalid IPv6 filtering")
+	}
+	check(true)
+	if err := m.UpdatePeers(name, &cfg, func(beforePeers func(bool) error) error {
+		// Retry with matching peers after the interrupted update. The
+		// outstanding guards still require the complete filter to be published.
+		if err := beforePeers(true); err != nil {
+			return err
+		}
+		check(true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := m.UpdatePeers(name, &firewall.Config{Enabled: new(false)}, apply); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools {
+		out, err := exec.Command(tool, "-S").CombinedOutput()
+		if err != nil || strings.Contains(string(out), name) {
+			t.Fatalf("incomplete %s cleanup: %s (%v)", tool, out, err)
+		}
+	}
+}
+
+func TestFilteredApplyKeepsCountersAndRepairsDrift(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-filter"
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key, "192.0.2.0/24", "2001:db8::/64")
+	s.Clients[0].Name = "Test peer"
+	s.Firewall = &firewall.Config{Enabled: new(true), DefaultAllowedIPs: []string{"0.0.0.0/0", "10.8.0.1:443/tcp", "[fd08::1]:53", "::/0"}}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	tools := []string{"iptables", "ip6tables"}
+	mark := func() {
+		t.Helper()
+		for _, tool := range tools {
+			runCommand(t, tool, "-R", "INPUT", "1", "-i", name, "-c", "7", "42", "-j", "WG_CLIENTS_"+name)
+		}
+	}
+	check := func(preserved bool) {
+		t.Helper()
+		for _, tool := range tools {
+			out := runCommand(t, tool, "-S", "INPUT", "-v")
+			if got := strings.Contains(out, "-c 7 42 -j WG_CLIENTS_"+name); got != preserved {
+				t.Fatalf("%s counters preserved = %t, want %t: %s", tool, got, preserved, out)
+			}
+		}
+	}
+	mark()
+	// Another interface can install a higher-priority rule in the same
+	// network namespace without changing this tunnel's effective policy.
+	runCommand(t, "iptables", "-I", "FORWARD", "1", "-i", "other0", "-j", "RETURN")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	s.Clients[0].ServerEndpoint = new("missing.invalid.:51280")
+	if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
+		t.Fatalf("expected lookup failure: %v", err)
+	}
+	check(true)
+	s.Clients[0].ServerEndpoint = nil
+
+	// Ownership changed on the device while the saved policy stayed identical.
+	runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "allowed-ips", "10.8.0.9/32")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.8.0.2/32") || strings.Contains(got, "10.8.0.9/32") {
+		t.Fatalf("unexpected peer AllowedIPs: %s", got)
+	}
+
+	// A changed chain must also be repaired when every peer still matches.
+	mark()
+	runCommand(t, "ip6tables", "-A", "WG_CLIENTS_"+name, "-j", "DROP")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if got := runCommand(t, "ip6tables", "-S", "WG_CLIENTS_"+name); strings.Count(got, "-j DROP") != 1 {
+		t.Fatalf("unexpected filtered chain: %s", got)
+	}
+	if got := runCommand(t, "iptables", "-S", "FORWARD"); !strings.Contains(got, "-i other0 -j RETURN") {
+		t.Fatalf("missing unrelated interface rule: %s", got)
+	}
+}
+
+func TestPostUpRechecksFilteredSources(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-post-filter"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key)
+	s.Firewall = &firewall.Config{Enabled: new(true), DefaultAllowedIPs: []string{"10.8.0.1"}}
+	s.Hooks.PostUp = "wg set %i peer " + key.PublicKey().String() + " remove"
+	if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "source ownership") {
+		t.Fatalf("startup after hook removed the source owner: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("filtered link survived failed ownership check: %+v (%v)", link, err)
+	}
+}
+
+func TestFilteringPreservesForeignChain(t *testing.T) {
+	for _, phase := range []string{"existing", "created-by-hook"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name, chain = "wg-owned", "WG_CLIENTS_wg-owned"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Firewall.Enabled = new(true)
+			if phase == "created-by-hook" {
+				s.Hooks.PreUp = "ip6tables -N " + chain + " && ip6tables -A " + chain + " -j RETURN"
+			} else {
+				runCommand(t, "ip6tables", "-N", chain)
+				runCommand(t, "ip6tables", "-A", chain, "-j", "RETURN")
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "ownership") {
+				t.Fatalf("start with an existing chain: %v", err)
+			}
+			if got := runCommand(t, "ip6tables", "-S", chain); !strings.Contains(got, "-A "+chain+" -j RETURN") {
+				t.Fatalf("foreign chain was changed: %s", got)
+			}
+			if got := runCommand(t, "iptables", "-S"); strings.Contains(got, name) || strings.Contains(got, "WG_OWNER_") {
+				t.Fatalf("IPv4 filter generation survived cleanup: %s", got)
+			}
+		})
+	}
+}
+
+func TestFilterCleanupPreservesReferencedRules(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, chain = "wg-keep", "WG_CLIENTS_wg-keep"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "iptables", "-N", "host_filter")
+	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+	before := runCommand(t, "iptables", "-S", chain)
+	if err := m.Stop(name); err == nil {
+		t.Fatal("cleanup accepted a foreign reference")
+	}
+	if got := runCommand(t, "iptables", "-S", chain); got != before {
+		t.Fatalf("referenced chain changed: %s", got)
+	}
+	runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "iptables", "-S"); strings.Contains(got, chain) || strings.Contains(got, "WG_OWNER_") {
+		t.Fatalf("cleanup retry left the filter behind: %s", got)
+	}
+}

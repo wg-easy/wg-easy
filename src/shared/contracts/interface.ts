@@ -15,9 +15,12 @@ import {
   PortSchema,
   RoutingTableSchema,
   SSchema,
+  checkHeaderRanges,
+  checkJunkSizes,
   safeStringRefine,
   t,
 } from '#shared/contracts/validation';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 
 const device = z
   .string({ message: t('validation.interface.device') })
@@ -68,7 +71,10 @@ export const InterfaceUpdateSchema = z
     i3: ISchema,
     i4: ISchema,
     i5: ISchema,
-    headerProtectionKey: KeySchema,
+    headerProtectionKey: KeySchema.refine(
+      (key) => key !== zeroWireGuardKey,
+      t('validation.interface.headerProtectionZeroKey')
+    ),
     contentPaddingAddition: AwgRangeSchema,
     rekeyAfterTime: AwgRangeSchema,
     rekeyTimeout: AwgRangeSchema,
@@ -82,6 +88,8 @@ export const InterfaceUpdateSchema = z
     firewallEnabled: EnabledSchema,
   })
   .superRefine((data, ctx) => {
+    checkJunkSizes(data.jMin, data.jMax, ctx);
+    checkHeaderRanges([data.h1, data.h2, data.h3, data.h4], ctx);
     if (data.headerProtectionKey === null) {
       return;
     }

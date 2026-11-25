@@ -184,6 +184,10 @@
         "label": "Endpoint",
         "description": "IP of the client from which the WireGuard connection is established"
       },
+      "serverEndpoint": {
+        "label": "Configured peer endpoint",
+        "description": "Host and UDP port the server uses to reach this peer. Leave empty to learn the endpoint from incoming traffic."
+      },
       "firewallIps": {
         "label": "Firewall Allowed IPs",
         "description": "Destination IPs/CIDRs this client can access (server-side enforcement). Leave empty to use Allowed IPs. Supports optional port and protocol filtering. See docs for syntax."
@@ -201,6 +205,7 @@
       "disable": "Disable Client",
       "enable": "Enable Client",
       "notConnected": "Client not connected",
+      "unavailable": "Live status unavailable",
       "disabled": "Disabled",
       "online": "Online",
       "offline": "Offline"
@@ -412,7 +417,7 @@
         "description": "MTU WireGuard will use. Leave empty for automatic detection"
       },
       "port": {
-        "description": "UDP Port WireGuard will listen on (you probably want to change Config Port too)"
+        "description": "WireGuard keeps listening on the current UDP port until you restart the interface. Set the public port separately under Config."
       },
       "changeCidr": "Change CIDR",
       "restart": {
@@ -421,6 +426,7 @@
       },
       "restartWarn": "Are you sure to restart the interface? This will disconnect all clients.",
       "restartRequired": "Restart required",
+      "retryingChanges": "Retrying saved changes",
       "restartSuccess": "Interface restarted",
       "firewall": "Traffic Filtering",
       "firewallEnabled": {
@@ -457,11 +463,11 @@
       },
       "jMin": {
         "label": "Junk packet min size (Jmin)",
-        "description": "Minimum size of junk packets (0-1279*, recommended: 8, must be < Jmax)"
+        "description": "Minimum size of junk packets (0–1279*, recommended: 8). An empty value uses zero."
       },
       "jMax": {
         "label": "Junk packet max size (Jmax)",
-        "description": "Maximum size of junk packets (1-1280*, recommended: 80, must be > Jmin)"
+        "description": "Maximum size of junk packets (0–1280*, recommended: 80). Must be at least Jmin. An empty value uses zero."
       },
       "s1": {
         "label": "Init packet junk size (S1)",
@@ -560,6 +566,7 @@
     "messages": {
       "required": "{field} is required",
       "validNumber": "{field} must be a valid number",
+      "validPacketDescription": "{field} must be a valid AmneziaWG packet description",
       "validNumberRange": "{field} must be a valid number or number range",
       "validString": "{field} must be a valid string",
       "validBoolean": "{field} must be a valid boolean",
@@ -606,11 +613,14 @@
       "device": "Device",
       "cidrValid": "CIDR must be valid",
       "routingTable": "Use auto, off, or a routing table ID from 0 to 4294967295. A leading zero makes the ID octal.",
-      "headerProtectionJunkSize": "Junk sizes S1-S4 must be at least 12 when a Header Protection Key is set"
+      "headerProtectionJunkSize": "Junk sizes S1-S4 must be at least 12 when a Header Protection Key is set",
+      "headerOverlap": "Each AmneziaWG packet header must have a distinct value or non-overlapping range.",
+      "headerProtectionZeroKey": "The header protection key must be nonzero. Clear the field to disable header protection."
     },
     "otl": "One Time link",
     "stringMalformed": "String is malformed",
     "keyMalformed": "Key must be a 32 byte base64 encoded key",
+    "junkSizeBounds": "Jmax must be at least Jmin. An empty value uses zero.",
     "body": "Body must be a valid object",
     "hook": "Hook",
     "enabled": "Enabled",

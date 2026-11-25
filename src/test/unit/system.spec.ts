@@ -7,7 +7,7 @@ const { fetchRelease, environment } = vi.hoisted(() => ({
   environment: {
     DISABLE_VERSION_CHECK: false,
     INSECURE: false,
-    WG_EXECUTABLE: 'awg',
+    WG_KIND: 'amneziawg',
   },
 }));
 

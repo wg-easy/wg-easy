@@ -1,68 +1,37 @@
-import fs from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 
 import { createError } from 'nuxt/server';
 
+import { amneziaSettings } from './configuration';
 import { isExpired } from './policies';
-import { peersWithVerifiedSources } from './activePeers';
-import { renumberClients } from './subnets';
-import {
-  defaultRoutePolicy,
-  expandHook,
-  generateServerConfig,
-  type ServerPeer,
-} from './configuration';
-import { checkDefaultPriorities } from './defaultPolicy';
-import type { DefaultRouteTables } from './linuxRouting';
-import {
-  clearPostUpFailure,
-  readPostUpMarker,
-  writeHookMarker,
-  type DownHookFailure,
-} from './tunnelRecord';
+import { startTunnelManager, type Manager } from './tunnelManager';
+import { readSettings, tunnelSettings } from './tunnelSettings';
 
 import { getDatabase } from '#db';
-import { assertSubnetCapacity } from '#server/utils/ip';
-import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
-import {
-  minimumIpv6Mtu,
-  MtuSchema,
-  RoutingTableSchema,
-} from '#shared/contracts/validation';
-import type { InterfaceType } from '#db/repositories/interface/types';
 import type { DatabaseStore, Repositories } from '#db/store';
+import type { InterfaceType } from '#db/repositories/interface/types';
+import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
+import { MtuSchema, RoutingTableSchema } from '#shared/contracts/validation';
+import { assertSubnetCapacity, normalizePrefix } from '#server/utils/ip';
 import { wg } from '#server/utils/wgHelper';
-import {
-  checkRoutedReplySupport,
-  firewall,
-  routedReplyFamilies,
-} from '#server/utils/firewall';
 import { WG_ENV } from '#server/utils/config';
-import { DownHookError, LinuxTunnel } from '#server/utils/linuxTunnel';
-import { setTunnelMtu } from '#server/utils/tunnelMtu';
 
-let pending: Promise<unknown> = Promise.resolve();
-type ApplyMode = 'sync' | 'start' | 'restart' | 'rebuild';
-type HostState = {
-  tunnel: LinuxTunnel;
+type Host = {
+  manager?: Manager;
   activeNetwork?: ReturnType<typeof stagedSettings>;
-  defaultTables: DefaultRouteTables;
-  mtu?: number | null;
-  awaitingValidSettings?: boolean;
-  retry?: ApplyMode;
-  pendingHookMarker?: boolean;
-  needsMarkerRead?: boolean;
-  recoveringPostUp?: string;
-  failedStart?: ReturnType<typeof hookFailure>;
+  retry?: 'start' | 'sync' | 'repair';
+  failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
+  timer?: ReturnType<typeof setTimeout>;
 };
-const hostStates = new WeakMap<DatabaseStore, HostState>();
+const hosts = new WeakMap<DatabaseStore, Host>();
+let pending: Promise<unknown> = Promise.resolve();
 
 function stagedSettings({ port, device, ipv4Cidr, ipv6Cidr }: InterfaceType) {
   return { port, device, ipv4Cidr, ipv6Cidr };
 }
 
 export function runningSettings(saved: InterfaceType) {
-  return { ...saved, ...hostStates.get(getDatabase())?.activeNetwork };
+  return { ...saved, ...hosts.get(getDatabase())?.activeNetwork };
 }
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
@@ -74,15 +43,22 @@ export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
   );
 }
 
-export function restartRequired(saved: InterfaceType) {
-  const state = hostStates.get(getDatabase());
-  const active = state?.activeNetwork;
-  return (
-    !!state?.failedStart ||
-    !!state?.awaitingValidSettings ||
-    (state?.retry !== undefined && state.retry !== 'sync') ||
-    (active !== undefined && !isDeepStrictEqual(active, stagedSettings(saved)))
-  );
+export function interfaceStatus(saved: InterfaceType) {
+  const host = hosts.get(getDatabase());
+  const failure = host?.failure;
+  const restartFailure = failure?.kind === 'sync' ? undefined : failure;
+  return {
+    restartRequired:
+      !!restartFailure ||
+      host?.retry === 'start' ||
+      host?.retry === 'repair' ||
+      (!!host?.activeNetwork &&
+        !isDeepStrictEqual(host.activeNetwork, stagedSettings(saved))),
+    restartReason: restartFailure?.message,
+    routingRestartReason:
+      failure?.kind === 'routing' ? failure.message : undefined,
+    syncReason: failure?.kind === 'sync' ? failure.message : undefined,
+  };
 }
 
 /** Each caller waits for its own update; a failure must not block later updates. */
@@ -92,448 +68,248 @@ function enqueue<T>(operation: () => Promise<T>) {
   return result;
 }
 
-async function cleanFailedStart(
-  tunnel: LinuxTunnel,
-  failure: NonNullable<HostState['failedStart']>
-) {
-  if (!failure.cleanupPending) {
-    return;
+function connection(database: DatabaseStore) {
+  const host: Host = hosts.get(database) ?? {};
+  if (host.manager) {
+    return { host, manager: host.manager };
   }
-  try {
-    try {
-      // The process may have stopped while PostUp had permitted traffic.
-      const running = await tunnel.checkOwnership(failure.name);
-      if (running?.filtering) {
-        await firewall.blockTraffic(failure.name, !running.disableIpv6);
-      }
-    } finally {
-      if (failure.hook === 'PostUp') {
-        await tunnel.stop(failure.name, true);
-      } else {
-        await tunnel.stop(failure.name, false, failure.hook);
-      }
+  clearTimeout(host.timer);
+  const manager = startTunnelManager('tunnel-manager');
+  host.manager = manager;
+  host.retry = 'start';
+  hosts.set(database, host);
+  void manager.exited.then((failure) => {
+    if (hosts.get(database)?.manager !== manager) {
+      return;
     }
-  } catch (cause) {
-    if (cause instanceof DownHookError) {
-      Object.assign(failure, hookFailure(failure.name, cause.hook, cause));
-      throw failure.error;
-    }
-    throw cause;
-  }
-  failure.cleanupPending = false;
-}
-
-function hookFailure(
-  name: string,
-  hook: DownHookFailure | 'PostUp',
-  cause?: unknown
-) {
-  return {
-    name,
-    hook,
-    cleanupPending: true,
-    error: createError({
-      status: 503,
-      statusText: 'VPN interface needs attention',
-      message: `${hook} failed. Check the hook and its effects, then restart the VPN interface from the admin panel.`,
-      cause,
-    }),
-  };
-}
-
-async function handleHookFailure(
-  state: HostState,
-  name: string,
-  hook: DownHookFailure | 'PostUp',
-  cause: unknown
-): Promise<never> {
-  // Keep the failure after deleting the link and its recovery record. The
-  // hook may have already changed external state, even on a cold start.
-  const failure = hookFailure(name, hook, cause);
-  state.failedStart = failure;
-  try {
-    await cleanFailedStart(state.tunnel, failure);
-    delete state.retry;
-  } catch (error) {
-    console.error(`Could not shut down the VPN after ${hook} failed:`, error);
-  }
-  throw failure.error;
-}
-
-/** Revoke access before saving or syncing, even if an unrelated peer fails DNS. */
-async function revokePeers(name: string, clients: ServerPeer[]) {
-  const enabled = new Set(
-    clients.filter((client) => client.enabled).map((client) => client.publicKey)
-  );
-  for (const peer of await wg.dump(name)) {
-    if (!enabled.has(peer.publicKey)) {
-      await wg.removePeer(name, peer.publicKey);
-    }
-  }
-}
-
-async function getHostState(database: DatabaseStore) {
-  let state = hostStates.get(database);
-  if (!state) {
-    state = {
-      tunnel: new LinuxTunnel(),
-      defaultTables: {},
-      needsMarkerRead: true,
+    delete host.manager;
+    delete host.activeNetwork;
+    host.failure = {
+      kind: 'restart',
+      message: failure?.message ?? 'Tunnel manager exited',
     };
-    hostStates.set(database, state);
-  }
-  if (state.needsMarkerRead) {
-    // A read error leaves the panel available. No lifecycle operation may
-    // trust the journal until a subsequent read validates its generation.
-    let marker;
-    try {
-      marker = await readPostUpMarker();
-    } catch (cause) {
-      state.retry ??= 'start';
-      throw cause;
-    }
-    delete state.needsMarkerRead;
-    if (marker?.succeeded) {
-      state.recoveringPostUp = marker.name;
-    } else if (marker) {
-      state.failedStart = hookFailure(
-        marker.name,
-        marker.failedDownHook ?? 'PostUp'
-      );
-    }
-  }
-  return state;
+    host.retry = 'start';
+    console.error(
+      'Tunnel manager exited. Restarting from saved settings.',
+      failure
+    );
+    host.timer = setTimeout(() => {
+      void enqueue(async () => {
+        if (hosts.get(database) === host && !host.manager) {
+          await apply(database);
+        }
+      }).catch((error) => console.error('VPN recovery failed', error));
+    }, 1000);
+    host.timer.unref();
+  });
+  return { host, manager };
 }
 
-async function stopTunnel(state: HostState, name: string) {
-  const recovering = state.recoveringPostUp === name;
-  try {
-    await state.tunnel.stop(name);
-    if (recovering) {
-      await clearPostUpFailure();
-      delete state.recoveringPostUp;
-    }
-  } catch (cause) {
-    if (cause instanceof DownHookError) {
-      delete state.recoveringPostUp;
-      return handleHookFailure(state, name, cause.hook, cause);
-    }
-    if (recovering) {
-      // PreDown may still be pending with stale peers on the surviving link.
-      try {
-        await state.tunnel.suspend(name);
-      } catch (error) {
-        console.error(
-          `Could not suspend ${name} during tunnel recovery:`,
-          error
-        );
-      }
-    }
-    throw cause;
+export function peerStats(name: string) {
+  const manager = hosts.get(getDatabase())?.manager;
+  if (!manager) {
+    throw new Error('Tunnel manager is unavailable');
   }
+  return manager.peerStats(name);
 }
 
-async function clearPendingHookMarker(state: HostState) {
-  if (state.pendingHookMarker) {
-    await clearPostUpFailure();
-    delete state.pendingHookMarker;
-  }
-}
-
-async function apply(mode?: ApplyMode, manualRestart = false) {
-  const database = getDatabase();
-  const state = await getHostState(database);
-  const previousRetry = state.retry;
-  mode ??= state.retry ?? (state.awaitingValidSettings ? 'restart' : 'sync');
-  // Clear only after every host effect succeeds. Maintenance retries failures.
-  state.retry = mode;
-  if (state.recoveringPostUp) {
-    await stopTunnel(state, state.recoveringPostUp);
-  }
-  const { savedNetwork, clients, hooks, defaults } = await database.transaction(
-    async (tx) => ({
-      savedNetwork: await tx.interfaces.get(),
-      clients: await tx.clients.getAll(),
-      hooks: await tx.hooks.get(),
-      defaults: await tx.userConfigs.get(),
-    })
-  );
-  const enableIpv6 = !WG_ENV.DISABLE_IPV6;
-  const defaultTables = defaultRoutePolicy(
-    savedNetwork.routingTable,
-    clients,
-    enableIpv6
-  );
-  const userspaceExited = await state.tunnel.userspaceExited();
-  if (
-    mode === 'sync' &&
-    (userspaceExited || !isDeepStrictEqual(defaultTables, state.defaultTables))
-  ) {
-    mode = 'rebuild';
-    state.retry = mode;
-  }
-  const options = {
-    enableIpv6,
-    amnezia: WG_ENV.WG_EXECUTABLE === 'awg',
+function options(): Parameters<typeof tunnelSettings>[1] {
+  return {
+    enableIpv6: !WG_ENV.DISABLE_IPV6,
+    kind: WG_ENV.WG_KIND,
     uiPort: WG_ENV.PORT,
   };
-  const network =
-    mode === 'sync' || mode === 'rebuild'
-      ? runningSettings(savedNetwork)
-      : { ...savedNetwork };
-  // Older versions accepted IPv4-sized MTUs on dual-stack tunnels.
-  if (enableIpv6 && network.mtu !== null) {
-    network.mtu = Math.max(minimumIpv6Mtu, network.mtu);
-  }
-  async function writeSavedConfig() {
-    const contents = generateServerConfig(
-      {
-        ...savedNetwork,
-        mtu: network.mtu,
-        ipv4Cidr: network.ipv4Cidr,
-        ipv6Cidr: network.ipv6Cidr,
-      },
-      hooks,
-      clients,
-      options
-    );
-    await fs.writeFile(`/etc/wireguard/${savedNetwork.name}.conf`, contents, {
-      mode: 0o600,
-    });
-  }
-  if (state.failedStart) {
-    await cleanFailedStart(state.tunnel, state.failedStart);
-    if (!manualRestart) {
-      await writeSavedConfig();
-      delete state.retry;
-      throw state.failedStart.error;
-    }
-    await clearPostUpFailure();
-    delete state.failedStart;
-  }
-  if (mode !== 'sync') {
-    // Older releases accepted fractional MTUs and invalid routing table IDs.
-    // Leave the saved values available for repair in the admin panel.
-    if (
-      !MtuSchema.safeParse(savedNetwork.mtu).success ||
-      !RoutingTableSchema.safeParse(savedNetwork.routingTable).success
-    ) {
-      if (!state.awaitingValidSettings) {
-        await stopTunnel(state, savedNetwork.name);
-        state.awaitingValidSettings = true;
-      }
-      delete state.retry;
-      const message =
-        'The VPN interface is down. Correct the saved MTU or routing table in the admin panel.';
-      if (mode === 'start') {
-        console.error(message);
-        return;
-      }
-      throw createError({ status: 422, message });
-    }
-    delete state.awaitingValidSettings;
-  }
-  if (
-    mode === 'start' &&
-    network.firewallEnabled &&
-    !(await firewall.isAvailable(enableIpv6))
-  ) {
-    const tools = enableIpv6 ? 'iptables/ip6tables' : 'iptables';
-    throw new Error(
-      `Per-Client Firewall is enabled but ${tools} is not available. Refusing to start the VPN. Please install ${tools} to use this feature.`
-    );
-  }
-  const running = await state.tunnel.checkOwnership(savedNetwork.name);
-  let priorityError;
-  if (mode !== 'sync' && state.activeNetwork && running && !userspaceExited) {
-    try {
-      await checkDefaultPriorities(running, defaultTables);
-    } catch (error) {
-      // Keep peers, revocations and filtering current on the old interface
-      // while maintenance waits for the occupied priorities to be released.
-      priorityError = error;
-      mode = 'sync';
-      Object.assign(network, state.activeNetwork);
-    }
-  }
-  if (
-    mode === 'sync' ||
-    (running && mode !== 'start' && !manualRestart && !userspaceExited)
-  ) {
-    // Revoke disabled or deleted peers even if the following teardown fails.
-    await state.tunnel.guardTraffic(network, enableIpv6);
-    await revokePeers(network.name, clients);
-  }
-  if (mode !== 'sync' && network.firewallEnabled) {
-    const gateways = clients.filter((client) => client.enabled);
-    if (manualRestart && running) {
-      // A rejected preflight leaves the live tunnel and any prior retry alone.
-      state.retry = previousRetry;
-    }
-    await checkRoutedReplySupport(routedReplyFamilies(gateways, enableIpv6));
-    state.retry = mode;
-  }
-  const syncSites = () => state.tunnel.sites.sync(network, clients, enableIpv6);
-  const rebuildFirewall = () =>
-    firewall.rebuildRules(network, clients, defaults, enableIpv6);
-
-  let siteError;
-  let mtuError;
-  let postUp = '';
-  if (mode === 'sync') {
-    try {
-      await writeSavedConfig();
-      await wg.sync(network, clients, enableIpv6);
-    } catch (error) {
-      if (network.firewallEnabled) {
-        const verified = peersWithVerifiedSources(
-          clients,
-          await wg.dump(network.name),
-          enableIpv6
-        );
-        if (verified.length) {
-          await firewall.rebuildRules(network, verified, defaults, enableIpv6);
-        }
-      }
-      throw error;
-    }
-    try {
-      if (state.mtu !== undefined && state.mtu !== network.mtu) {
-        await setTunnelMtu(network.name, network.mtu);
-      }
-      state.mtu = network.mtu;
-    } catch (error) {
-      // Reconcile routes and reopen filtered traffic before retrying the MTU.
-      mtuError = error;
-    }
-    if (!priorityError) {
-      siteError = await syncSites();
-    }
-  } else {
-    assertSubnetCapacity(network, clients.length);
-    if (running?.filtering && manualRestart) {
-      await firewall.blockTraffic(network.name, !running.disableIpv6);
-    }
-    await stopTunnel(state, network.name);
-    await clearPendingHookMarker(state);
-    await database.transaction((tx) => renumberClients(tx, clients, network));
-    state.activeNetwork = stagedSettings(network);
-    await writeSavedConfig();
-
-    postUp = expandHook(hooks.postUp, network, options.uiPort);
-    state.tunnel = new LinuxTunnel();
-    try {
-      // An unconfigured link cannot carry peer traffic. Bind its identity and
-      // filtering claim before installing the guard or handing it to PreUp.
-      await state.tunnel.create(network);
-      await state.tunnel.guardTraffic(network, enableIpv6);
-      if (hooks.preUp) {
-        await wg.runHook(
-          network.name,
-          network.routingTable,
-          expandHook(hooks.preUp, network, options.uiPort)
-        );
-      }
-      await wg.sync(network, clients, enableIpv6);
-      const policyError = await state.tunnel.configureLink(
-        network,
-        enableIpv6,
-        defaultTables
-      );
-      if (policyError) {
-        state.retry = 'rebuild';
-        throw policyError;
-      }
-      state.mtu = network.mtu;
-      state.defaultTables = defaultTables;
-      siteError = await syncSites();
-      if (postUp) {
-        await writeHookMarker(network.name);
-        if (network.firewallEnabled) {
-          try {
-            await rebuildFirewall();
-          } catch (error) {
-            // PostUp has not started and the rebuild guards are still active.
-            await clearPostUpFailure();
-            throw error;
-          }
-        }
-      }
-    } catch (error) {
-      await state.tunnel.stop(network.name, true);
-      throw error;
-    }
-    if (postUp) {
-      try {
-        await wg.runHook(network.name, network.routingTable, postUp);
-      } catch (cause) {
-        return handleHookFailure(state, network.name, 'PostUp', cause);
-      }
-    }
-    // PostUp has returned successfully. From here, retry against the live link.
-    state.retry = 'sync';
-    state.pendingHookMarker = !!postUp;
-    state.tunnel.armDownHooks(network, hooks);
-  }
-  let recoveryError: unknown = await state.tunnel.persistDownHooks();
-  if (!recoveryError) {
-    try {
-      await clearPendingHookMarker(state);
-    } catch (error) {
-      recoveryError = error;
-    }
-  }
-  if (postUp) {
-    // Hooks may reload firewall rules or change individual site routes.
-    await state.tunnel.guardTraffic(network, enableIpv6);
-    siteError = await syncSites();
-  }
-  await rebuildFirewall();
-  if (!network.firewallEnabled) {
-    await state.tunnel.recordFiltering(false);
-  }
-  const error = recoveryError ?? priorityError ?? siteError ?? mtuError;
-  if (error) {
-    throw error;
-  }
-  delete state.retry;
 }
 
 async function requiredReplyFamilies(tx: Repositories) {
-  const network = await tx.interfaces.get();
-  const gateways = network.firewallEnabled
-    ? await tx.clients.getEnabledSiteGateways()
-    : [];
-  return routedReplyFamilies(gateways, !WG_ENV.DISABLE_IPV6);
+  const families = new Set<string>();
+  if ((await tx.interfaces.get()).firewallEnabled) {
+    for (const gateway of await tx.clients.getEnabledSiteGateways()) {
+      for (const prefix of gateway.serverAllowedIps) {
+        const ipv6 = prefix.includes(':');
+        const address = ipv6 ? gateway.ipv6Address : gateway.ipv4Address;
+        if (
+          address &&
+          !(ipv6 && WG_ENV.DISABLE_IPV6) &&
+          normalizePrefix(prefix) !== normalizePrefix(address)
+        ) {
+          families.add(ipv6 ? 'IPv6' : 'IPv4');
+        }
+      }
+    }
+  }
+  return families;
+}
+
+async function checkReplies(
+  manager: Manager,
+  name: string,
+  families: Set<string>
+) {
+  if (!families.size) {
+    return;
+  }
+  try {
+    await manager.check(name, { replyFamilies: [...families] });
+  } catch (cause) {
+    if (cause instanceof Error && 'status' in cause) {
+      throw cause;
+    }
+    throw createError({ status: 422, message: String(cause), cause });
+  }
+}
+
+async function startSavedTunnel(
+  database: DatabaseStore,
+  host: Host,
+  manager: Manager,
+  manual: boolean
+) {
+  const network = await database.interfaces.get();
+  const families = await database.transaction(requiredReplyFamilies);
+  let checkedEndpoints:
+    Awaited<ReturnType<Manager['prepareRestart']>> | undefined;
+  host.retry = 'start';
+  if (host.activeNetwork) {
+    // Go needs the committed peers even when a restart prerequisite fails.
+    const saved = await database.transaction((tx) => readSettings(tx));
+    checkedEndpoints = await manager.prepareRestart(
+      tunnelSettings(saved, options()),
+      [...families]
+    );
+  }
+  try {
+    await manager.recover(network.name, manual);
+  } catch (error) {
+    if (error instanceof Error && 'status' in error && error.status === 503) {
+      // Go has torn down this generation and recorded a hook inspection hold.
+      delete host.activeNetwork;
+      host.retry = 'repair';
+      const saved = await database.transaction((tx) => readSettings(tx));
+      await manager
+        .saveHeldConfig(tunnelSettings(saved, options()))
+        .catch((cause) =>
+          console.error('Could not export held VPN settings', cause)
+        );
+    }
+    throw error;
+  }
+  const wasRunning = !!host.activeNetwork;
+  delete host.activeNetwork;
+  if (
+    !MtuSchema.safeParse(network.mtu).success ||
+    !RoutingTableSchema.safeParse(network.routingTable).success
+  ) {
+    host.retry = 'repair';
+    throw createError({
+      status: 422,
+      message: 'Correct the saved MTU or routing table in the admin panel.',
+    });
+  }
+  if (!wasRunning) {
+    await checkReplies(manager, network.name, families);
+  }
+  const next = await database.transaction((tx) => readSettings(tx, true));
+  const link = await manager.startTunnel({
+    ...tunnelSettings(next, options()),
+    checkedEndpoints,
+  });
+  host.activeNetwork = stagedSettings(next.network);
+  return link.pendingRoutes;
+}
+
+async function apply(database: DatabaseStore, restart = false, manual = false) {
+  const { host, manager } = connection(database);
+  const startup = restart || !host.activeNetwork || host.retry === 'start';
+  let pendingRoutes: string | undefined;
+  try {
+    if (startup) {
+      pendingRoutes = await startSavedTunnel(database, host, manager, manual);
+    } else {
+      host.retry = 'sync';
+      const saved = await database.transaction((tx) => readSettings(tx));
+      await manager.applyTunnel(tunnelSettings(saved, options()));
+    }
+  } catch (error) {
+    const routing =
+      error instanceof Error &&
+      'routingRestart' in error &&
+      error.routingRestart === true;
+    host.failure = {
+      kind: routing ? 'routing' : startup ? 'restart' : 'sync',
+      message: error instanceof Error ? error.message : String(error),
+    };
+    throw error;
+  }
+  if (pendingRoutes) {
+    host.failure = { kind: 'sync', message: pendingRoutes };
+    host.retry = 'sync';
+    throw createError({ status: 409, message: pendingRoutes });
+  }
+  delete host.failure;
+  delete host.retry;
 }
 
 export const unchanged = Symbol('unchanged');
 
-/** Validate new host requirements before committing, then apply the saved state. */
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: ApplyMode
+  mode?: 'restart'
 ) {
   return enqueue(async () => {
-    const result = await getDatabase().transaction(async (tx) => {
+    const database = getDatabase();
+    const result = await database.transaction(async (tx) => {
       const before = await requiredReplyFamilies(tx);
       const value = await change(tx);
-      const after = await requiredReplyFamilies(tx);
-      // Revoking a peer or disabling filtering must still work if the host changes.
-      const added = after.difference(before);
+      const added = (await requiredReplyFamilies(tx)).difference(before);
       if (added.size) {
-        const tunnel =
-          hostStates.get(getDatabase())?.tunnel ?? new LinuxTunnel();
-        await tunnel.checkOwnership((await tx.interfaces.get()).name);
-        await checkRoutedReplySupport(added);
+        await checkReplies(
+          connection(database).manager,
+          (await tx.interfaces.get()).name,
+          added
+        );
       }
       return value;
     });
-    if (result !== unchanged || hostStates.get(getDatabase())?.retry) {
-      await apply(mode);
+    if (result !== unchanged || hosts.get(database)?.retry) {
+      await apply(database, mode === 'restart');
     }
     return result;
   });
+}
+
+export async function checkInterfaceAmnezia(
+  tx: Repositories,
+  network: InterfaceType
+) {
+  if (WG_ENV.WG_KIND === 'amneziawg') {
+    await connection(getDatabase()).manager.check(network.name, {
+      device: { amnezia: amneziaSettings(network) },
+      mtu: network.mtu,
+      clients: await tx.clients.getEnabledEndpoints(),
+    });
+  }
+}
+
+export async function checkFirewall() {
+  const database = getDatabase();
+  const { name } = await database.interfaces.get();
+  try {
+    await connection(database).manager.check(name, {
+      filterTables: true,
+      disableIpv6: WG_ENV.DISABLE_IPV6,
+    });
+  } catch (cause) {
+    if (cause instanceof Error && 'status' in cause) {
+      throw cause;
+    }
+    const tools = WG_ENV.DISABLE_IPV6 ? 'iptables' : 'iptables and ip6tables';
+    throw createError({
+      status: 400,
+      statusText: `Per-Client Firewall requires ${tools} to be installed on the host system.`,
+      cause,
+    });
+  }
 }
 
 export function maintain() {
@@ -561,19 +337,21 @@ export function maintain() {
       }
       return expired.length > 0;
     });
-    const state = hostStates.get(database);
-    if (changed || state?.retry || (await state?.tunnel.userspaceExited())) {
-      await apply();
+    const retry = hosts.get(database)?.retry;
+    if (changed || retry === 'sync' || retry === 'start') {
+      await apply(database);
     }
   });
 }
+
 export function restart() {
-  return enqueue(() => apply('restart', true));
+  return enqueue(() => apply(getDatabase(), true, true));
 }
 
 export function start() {
   return enqueue(async () => {
-    const { interfaces } = getDatabase();
+    const database = getDatabase();
+    const { interfaces } = database;
     let network = await interfaces.get();
     if (
       network.privateKey === '---default---' &&
@@ -596,26 +374,10 @@ export function start() {
       });
     }
     try {
-      await apply('start');
+      await apply(database, true);
     } catch (error) {
-      const state = hostStates.get(getDatabase());
-      if (state?.failedStart) {
-        // Keep the database and admin panel available for hook repair.
-        console.error('VPN startup is waiting for an explicit restart:', error);
-      } else if (
-        state?.needsMarkerRead ||
-        state?.recoveringPostUp ||
-        state?.retry === 'sync' ||
-        state?.retry === 'rebuild'
-      ) {
-        // Maintenance resumes pending teardown or configuration.
-        console.error(
-          'Could not finish applying the VPN configuration at startup:',
-          error
-        );
-      } else {
-        throw error;
-      }
+      // Keep the admin panel available for a saved configuration or hook repair.
+      console.error('Could not start the VPN from saved settings', error);
     }
   });
 }
@@ -623,23 +385,9 @@ export function start() {
 export function stop() {
   return enqueue(async () => {
     const database = getDatabase();
-    const network = await database.interfaces.get();
-    const state = hostStates.get(database);
-    if (!state) {
-      return;
-    }
-    if (state.needsMarkerRead) {
-      await getHostState(database);
-    }
-    if (state.recoveringPostUp) {
-      await stopTunnel(state, state.recoveringPostUp);
-    }
-    if (state.failedStart) {
-      await cleanFailedStart(state.tunnel, state.failedStart);
-    } else {
-      await stopTunnel(state, network.name);
-      await clearPendingHookMarker(state);
-    }
-    hostStates.delete(database);
+    const host = hosts.get(database);
+    hosts.delete(database);
+    clearTimeout(host?.timer);
+    await host?.manager?.close();
   });
 }
