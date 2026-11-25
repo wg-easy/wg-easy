@@ -4,6 +4,7 @@
     :id="id"
     :model-value="formattedDate"
     :name="id"
+    :disabled="disabled"
     type="datetime-local"
     max="9999-12-31T23:59"
     @update:model-value="updateDate"
@@ -11,7 +12,12 @@
 </template>
 
 <script lang="ts" setup>
-defineProps<{ id: string; label: string; description?: string }>();
+defineProps<{
+  id: string;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}>();
 
 const data = defineModel<string | null>();
 const mounted = useMounted();

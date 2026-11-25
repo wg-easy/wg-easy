@@ -1,0 +1,205 @@
+package network
+
+import (
+	"errors"
+	"io"
+	"net/netip"
+	"slices"
+
+	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+	"golang.org/x/sys/unix"
+)
+
+const rtaNextHopID = 30 // Linux RTA_NH_ID, absent from x/sys/unix.
+
+// The high-level netlink.Route omits source selectors and unknown attributes.
+// Read the original attributes so a source-specific route cannot cover a peer
+// and an operator's replacement cannot be mistaken for one we installed.
+// The endpoint policy check also needs to see conditional routes that might
+// return a learned peer's traffic to the main table.
+func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.AddData(&nl.RtMsg{Family: t.family()})
+	req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(t.id)))
+
+	live := make(routeSnapshot)
+	var parseErr error
+	err := req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
+		parseErr = live.record(data, t, index, forEndpointPolicy)
+		return parseErr == nil
+	})
+	if errors.Is(err, unix.ENOENT) {
+		return routeSnapshot{}, nil // A table is created with its first route.
+	}
+	return live, errors.Join(err, parseErr)
+}
+
+func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpointPolicy bool) error {
+	if len(data) < unix.SizeofRtMsg {
+		return io.ErrUnexpectedEOF
+	}
+	msg := nl.DeserializeRtMsg(data)
+	conditional := msg.Src_len != 0 || msg.Tos != 0
+	if msg.Family != t.family() || (!forEndpointPolicy && conditional) || msg.Flags&unix.RTM_F_CLONED != 0 {
+		return nil
+	}
+	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
+	if err != nil {
+		return err
+	}
+	dst := t.defaultPrefix().Addr()
+	table := uint32(msg.Table)
+	var index int
+	var multipath []byte
+	route := liveRoute{
+		direct:  msg.Type == unix.RTN_UNICAST,
+		uplink:  msg.Type == unix.RTN_UNICAST && !conditional,
+		managed: msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
+	}
+	for _, attr := range attrs {
+		value := attr.Value
+		switch attr.Attr.Type {
+		case unix.RTA_TABLE, unix.RTA_OIF, unix.RTA_PRIORITY, rtaNextHopID:
+			if len(value) != 4 {
+				return io.ErrUnexpectedEOF
+			}
+		}
+		switch attr.Attr.Type {
+		case unix.RTA_DST:
+			addr, ok := netip.AddrFromSlice(value)
+			if !ok || addr.BitLen() != dst.BitLen() {
+				return errors.New("invalid route destination")
+			}
+			dst = addr
+		case unix.RTA_TABLE:
+			table = nl.NativeEndian().Uint32(value)
+		case unix.RTA_OIF:
+			index = int(nl.NativeEndian().Uint32(value))
+		case unix.RTA_PRIORITY:
+			route.metric = nl.NativeEndian().Uint32(value)
+		case unix.RTA_PREF:
+			route.managed = route.managed && len(value) == 1 && value[0] == 0
+		case unix.RTA_CACHEINFO:
+			// IPv6 can report cache counters even for a permanent route.
+			route.managed = route.managed && len(value) >= 12 && nl.NativeEndian().Uint32(value[8:12]) == 0
+		case unix.RTA_MULTIPATH, rtaNextHopID, unix.RTA_ENCAP:
+			switch attr.Attr.Type {
+			case unix.RTA_MULTIPATH:
+				multipath = value
+			case rtaNextHopID:
+				route.nextHopID = nl.NativeEndian().Uint32(value)
+			}
+			if forEndpointPolicy {
+				route.uplink = false // The policy proof requires an unambiguous uplink.
+			}
+			fallthrough
+		case unix.RTA_GATEWAY, unix.RTA_VIA:
+			route.direct = false
+		default:
+			route.managed = false
+		}
+	}
+	if table != t.id {
+		return nil
+	}
+	prefix := netip.PrefixFrom(dst, int(msg.Dst_len))
+	if !prefix.IsValid() {
+		return errors.New("invalid route prefix length")
+	}
+	route.removedWithLink = index == linkIndex && index != 0
+	route.direct = route.direct && route.removedWithLink
+	if prefix.Bits() == 0 && len(multipath) > 0 {
+		// IPv4 flushes an inline multipath route when any of its devices is
+		// unregistered. IPv6 routes and nexthop groups keep surviving paths.
+		anyHop := msg.Family == unix.AF_INET && route.nextHopID == 0
+		route.removedWithLink, err = multipathRemoved(multipath, linkIndex, anyHop)
+		if err != nil {
+			return err
+		}
+	}
+	if index != 0 || len(multipath) > 0 {
+		route.nextHopID = 0 // The dump already contains the nexthop devices.
+	}
+	route.uplink = route.uplink && index != 0 && index != linkIndex
+	route.managed = route.managed && route.direct && route.metric == t.metric()
+	s[prefix] = append(s[prefix], route)
+	return nil
+}
+
+func multipathRemoved(data []byte, index int, anyHop bool) (bool, error) {
+	var usesOld, usesOther bool
+	for len(data) > 0 {
+		if len(data) < unix.SizeofRtNexthop {
+			return false, io.ErrUnexpectedEOF
+		}
+		hop := nl.DeserializeRtNexthop(data)
+		size := (int(hop.RtNexthop.Len) + 3) &^ 3
+		if hop.RtNexthop.Len < unix.SizeofRtNexthop || size > len(data) {
+			return false, io.ErrUnexpectedEOF
+		}
+		if int(hop.Ifindex) == index && index != 0 {
+			usesOld = true
+		} else {
+			usesOther = true
+		}
+		data = data[size:]
+	}
+	return usesOld && (anyHop || !usesOther), nil
+}
+
+// With nexthop_compat_mode disabled, the route carries only its nexthop ID.
+// A group is removed along with the link only if it loses every member.
+func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETNEXTHOP, unix.NLM_F_DUMP)
+	req.AddRawData(make([]byte, unix.SizeofNhmsg))
+	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWNEXTHOP)
+	if err != nil {
+		return nil, err
+	}
+	removed := make(map[uint32]bool)
+	groups := make(map[uint32][]uint32)
+	for _, message := range messages {
+		if len(message) < unix.SizeofNhmsg {
+			return nil, io.ErrUnexpectedEOF
+		}
+		attrs, err := nl.ParseRouteAttr(message[unix.SizeofNhmsg:])
+		if err != nil {
+			return nil, err
+		}
+		var id, device uint32
+		var members []uint32
+		for _, attr := range attrs {
+			switch attr.Attr.Type {
+			case unix.NHA_ID, unix.NHA_OIF:
+				if len(attr.Value) != 4 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				value := nl.NativeEndian().Uint32(attr.Value)
+				if attr.Attr.Type == unix.NHA_ID {
+					id = value
+				} else {
+					device = value
+				}
+			case unix.NHA_GROUP:
+				data := attr.Value
+				if len(data)%unix.SizeofNexthopGrp != 0 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				for len(data) > 0 {
+					members = append(members, nl.NativeEndian().Uint32(data))
+					data = data[unix.SizeofNexthopGrp:]
+				}
+			}
+		}
+		if len(members) > 0 {
+			groups[id] = members
+		} else if device != 0 && device == uint32(index) {
+			removed[id] = true
+		}
+	}
+	for group, members := range groups {
+		removed[group] = !slices.ContainsFunc(members, func(id uint32) bool { return !removed[id] })
+	}
+	return removed, nil
+}

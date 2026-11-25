@@ -45,6 +45,4 @@ We are always happy to welcome new contributors. For guidelines and entrypoints 
 
 ### Migration
 
-If you are migrating from an older version of `wg-easy`, please read the [_Migration_ chapter][docs-migration].
-
-[docs-migration]: ./advanced/migrate/from-14-to-15.md
+Choose the [upgrade guide for your version](./advanced/migrate/index.md).

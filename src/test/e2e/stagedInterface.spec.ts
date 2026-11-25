@@ -48,8 +48,10 @@ test('stages the listener and uplink until restart and replaces their hook-insta
   expect(await download(witness)).toContain(
     'Endpoint = vpn.example.test:51820'
   );
-  expect(await app.read('/etc/wireguard/wg0.conf')).toContain(
-    'ListenPort = 51830'
+  const exported = await app.read('/etc/wireguard/wg0.conf');
+  expect(exported).toContain('ListenPort = 51830');
+  expect(exported).toContain(
+    'PreDown = iptables -D INPUT -i lo -p udp --dport 51830 -m comment --comment cutover-new -j ACCEPT'
   );
 
   await post(iface + '/restart');

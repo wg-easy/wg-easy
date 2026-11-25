@@ -32,6 +32,7 @@
             <FormDateField
               id="expiresAt"
               v-model="data.expiresAt"
+              :disabled="!canEditAccess"
               :description="$t('clients.fields.expiresAt.description')"
               :label="$t('clients.fields.expiresAt.label')"
             />
@@ -62,18 +63,31 @@
             <FormTextField
               id="ipv4Address"
               v-model="data.ipv4Address"
+              :disabled="!canEditAccess"
               label="IPv4"
             />
             <FormTextField
               id="ipv6Address"
               v-model="data.ipv6Address"
+              :disabled="!canEditAccess"
               label="IPv6"
             />
             <FormInfoField
               id="endpoint"
-              :data="data.endpoint ?? $t('clients.status.notConnected')"
+              :data="
+                data.statsAvailable
+                  ? (data.endpoint ?? $t('clients.status.notConnected'))
+                  : $t('clients.status.unavailable')
+              "
               :label="$t('clients.fields.endpoint.label')"
               :description="$t('clients.fields.endpoint.description')"
+            />
+            <FormNullTextField
+              v-if="canEditAccess"
+              id="serverEndpoint"
+              v-model="data.serverEndpoint"
+              :label="$t('clients.fields.serverEndpoint.label')"
+              :description="$t('clients.fields.serverEndpoint.description')"
             />
           </FormGroup>
           <FormGroup>
@@ -82,7 +96,11 @@
             >
               {{ $t('wireguard.fields.allowedIps') }}
             </FormHeading>
-            <FormNullArrayField v-model="data.allowedIps" name="allowedIps" />
+            <FormNullArrayField
+              v-model="data.allowedIps"
+              name="allowedIps"
+              :disabled="!canEditAccess && !data.firewallIps?.length"
+            />
           </FormGroup>
           <FormGroup>
             <FormHeading
@@ -92,6 +110,7 @@
             </FormHeading>
             <FormArrayField
               v-model="data.serverAllowedIps"
+              :disabled="!canEditAccess"
               name="serverAllowedIps"
             />
           </FormGroup>
@@ -101,7 +120,11 @@
             >
               {{ $t('clients.fields.firewallIps.label') }}
             </FormHeading>
-            <FormNullArrayField v-model="data.firewallIps" name="firewallIps" />
+            <FormNullArrayField
+              v-model="data.firewallIps"
+              name="firewallIps"
+              :disabled="!canEditAccess"
+            />
           </FormGroup>
           <FormGroup>
             <FormHeading :description="$t('clients.fields.dns.description')">
@@ -303,6 +326,10 @@ import { CircleArrowLeftIcon } from '@lucide/vue';
 import { $fetch } from '#imports';
 
 const globalStore = useGlobalStore();
+const authStore = useAuthStore();
+const canEditAccess = computed(
+  () => authStore.userData && hasPermissions(authStore.userData, 'admin', 'any')
+);
 
 const route = useRoute();
 const id = Number(route.params.id);
@@ -319,6 +346,7 @@ async function refreshKeys() {
     data.value.hasPrivateKey = _data.value.hasPrivateKey;
     data.value.hasPreSharedKey = _data.value.hasPreSharedKey;
     data.value.endpoint = _data.value.endpoint;
+    data.value.statsAvailable = _data.value.statsAvailable;
   }
 }
 

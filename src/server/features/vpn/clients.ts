@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
@@ -217,8 +219,24 @@ export async function update(
   data: UpdateClientType
 ) {
   await commit(async (tx) => {
-    await clientForUpdate(tx, actor, clientId);
-    // TODO: Require admin approval for changes to serverAllowedIps because they affect host routing.
+    const client = await clientForUpdate(tx, actor, clientId);
+    // Full forms also send unchanged settings. Compare with the current row
+    // inside the transaction so an owner cannot revert a newer admin policy.
+    const accessFields = [
+      'firewallIps',
+      'serverAllowedIps',
+      'serverEndpoint',
+      'ipv4Address',
+      'ipv6Address',
+      'expiresAt',
+    ] as const;
+    if (
+      accessFields.some((key) => !isDeepStrictEqual(client[key], data[key])) ||
+      (!client.firewallIps?.length &&
+        !isDeepStrictEqual(client.allowedIps, data.allowedIps))
+    ) {
+      authorize(actor, 'admin', 'any');
+    }
     assertClientEnabled(data.enabled, data.expiresAt);
     const addresses = assertClientAddresses(
       data,

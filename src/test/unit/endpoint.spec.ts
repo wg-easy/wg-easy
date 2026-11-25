@@ -34,6 +34,9 @@ describe('client server endpoint validation', () => {
     '203.0.113.10:51820',
     'vpn.example.com:51820',
     '[2001:db8::1]:51820',
+    '[fe80::2%3]:51820',
+    '[fe80::2%eth0.100]:51820',
+    '[fe80::2%br-lan]:51820',
   ])(
     'accepts an optional IPv4, hostname, or bracketed IPv6 endpoint: %s',
     (endpoint) => {
@@ -47,6 +50,10 @@ describe('client server endpoint validation', () => {
       'vpn.example.com',
       'vpn.example.com:udp',
       '2001:db8::1:51820',
+      '[fe80::2%]:51820',
+      '[fe80::2%eth0%extra]:51820',
+      '[fe80::2%bad zone]:51820',
+      '[192.0.2.1%eth0]:51820',
     ]) {
       expect(schema.safeParse(endpoint).success, endpoint).toBe(false);
     }

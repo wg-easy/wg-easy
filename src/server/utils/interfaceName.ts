@@ -13,7 +13,12 @@ export function parseInterfaceName(value: string | undefined): string {
     return DEFAULT_INTERFACE_NAME;
   }
 
-  if (!INTERFACE_NAME_REGEX.test(value)) {
+  if (value.endsWith('+')) {
+    throw new Error(
+      'WG_INTERFACE cannot end in + because iptables treats it as a wildcard. Choose a different interface name.'
+    );
+  }
+  if (!INTERFACE_NAME_REGEX.test(value) || value === '.' || value === '..') {
     throw new Error(`Invalid interface name: ${value}`);
   }
 

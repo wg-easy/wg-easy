@@ -24,7 +24,9 @@ function sampleTraffic(
   updateCharts: boolean
 ) {
   const current =
-    previousTotal === undefined ? 0 : (total ?? 0) - (previousTotal ?? 0);
+    total === null || previousTotal === undefined
+      ? 0
+      : total - (previousTotal ?? 0);
   if (!updateCharts) {
     return { current, series: previousSeries };
   }
@@ -44,17 +46,18 @@ export function toLocalClients(
   );
   return clients.map((client) => {
     const previous = previousById.get(client.id);
+    const baseline = previous?.statsAvailable === false ? undefined : previous;
     const rx = sampleTraffic(
       'Rx',
       client.transferRx,
-      previous?.transferRx,
+      baseline?.transferRx,
       previous?.transferRxSeries,
       updateCharts
     );
     const tx = sampleTraffic(
       'Tx',
       client.transferTx,
-      previous?.transferTx,
+      baseline?.transferTx,
       previous?.transferTxSeries,
       updateCharts
     );

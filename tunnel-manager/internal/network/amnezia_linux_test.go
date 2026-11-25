@@ -1,0 +1,411 @@
+package network_test
+
+import (
+	"crypto/rand"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/Jipok/wgctrl-go"
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+func amneziaVersion(client *wgctrl.Client, device *wgtypes.Device) wgtypes.AmneziaVersion {
+	if device.Type == wgtypes.Userspace && device.AmneziaVersion == wgtypes.AWG20 {
+		// A zero range leaves no version marker. Accepting it distinguishes
+		// a 3.0 daemon from a 2.0 daemon without changing live settings.
+		if err := client.ConfigureDevice(device.Name, wgtypes.Config{RekeyTimeout: &wgtypes.UintRange{}}); err == nil {
+			return wgtypes.AWG30
+		}
+	}
+	return device.AmneziaVersion
+}
+
+func requireAmneziaS4(t *testing.T, m *network.Manager, name string) {
+	t.Helper()
+	device, err := vpn.OpenDevice(m, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, device)
+	if device.AmneziaVersion < wgtypes.AWG20 {
+		t.Skip("S4 requires AmneziaWG 2.0")
+	}
+}
+
+func TestAmneziaCapabilityPreflight(t *testing.T) {
+	enterNetworkNamespace(t)
+	manager := testManager(t, t.TempDir())
+	name := "wga" + rand.Text()[:10]
+	s := testStartup(t)
+	// Custom headers and padding must survive a capability check on an
+	// older daemon, even when the proposal would reset those fields.
+	s.Device.Amnezia = amneziaTrafficSettings(wgtypes.AWG15, wgtypes.Key{})
+	link, err := manager.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := wgctrl.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, client)
+	before, err := client.Device(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := amneziaVersion(client, before)
+	for _, tc := range []struct {
+		settings vpn.AmneziaSettings
+		minimum  wgtypes.AmneziaVersion
+	}{
+		{vpn.AmneziaSettings{RekeyTimeout: new("5-7")}, wgtypes.AWG30},
+		{vpn.AmneziaSettings{RandomTrailers: new(true)}, wgtypes.AWG31},
+	} {
+		s.Device.Amnezia = &tc.settings
+		for _, input := range []network.Startup{{Device: s.Device}, s} {
+			err := manager.Check(name, false, nil, input)
+			if version >= tc.minimum && err != nil || version < tc.minimum && !errors.Is(err, vpn.ErrAmneziaSettings) {
+				t.Fatalf("backend %v, minimum %v: preflight returned %v", version, tc.minimum, err)
+			}
+		}
+		if version < tc.minimum {
+			if err := manager.ApplySettings(name, s); err == nil {
+				t.Fatalf("backend %v applied settings requiring %v", version, tc.minimum)
+			}
+		}
+		after, err := client.Device(name)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("capability check changed the serving device: %v", err)
+		}
+		if current, err := manager.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up {
+			t.Fatalf("capability check disrupted the serving generation: %+v (%v)", current, err)
+		}
+	}
+}
+
+func TestClearSavedAmneziaSettings(t *testing.T) {
+	enterNetworkNamespace(t)
+	manager := testManager(t, t.TempDir())
+	name := "wga" + rand.Text()[:10]
+	s := testStartup(t)
+	link, err := manager.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := wgctrl.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, client)
+	read := func() *wgtypes.Device {
+		t.Helper()
+		d, err := client.Device(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	fresh := read()
+	s.Device.Amnezia = &vpn.AmneziaSettings{H1: new("10-20"), H2: new("20-30")}
+	if err := manager.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "H1 and H2 overlap") {
+		t.Fatalf("restart preflight accepted overlapping saved headers: %v", err)
+	}
+	if current, err := manager.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up {
+		t.Fatalf("rejected headers disrupted the running tunnel: %+v (%v)", current, err)
+	}
+	s.Device.Amnezia = &vpn.AmneziaSettings{I3: new("<b 0x1>")}
+	for _, input := range []network.Startup{s, {Device: s.Device}} {
+		if err := manager.Check(name, false, nil, input); err == nil || !strings.Contains(err.Error(), "I3") {
+			t.Fatalf("preflight accepted invalid I3: %v", err)
+		}
+	}
+	if current, err := manager.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up {
+		t.Fatalf("rejected packet disrupted the running tunnel: %+v (%v)", current, err)
+	}
+	version := amneziaVersion(client, fresh)
+	t.Logf("backend %v, AmneziaWG version %v", fresh.Type, version)
+	key := wgtypes.Key{1}
+	s.Device.Amnezia = amneziaTrafficSettings(version, key)
+	if version >= wgtypes.AWG20 {
+		s.Device.Amnezia.I2, s.Device.Amnezia.I3 = s.Device.Amnezia.I1, s.Device.Amnezia.I1
+		s.Device.Amnezia.I4, s.Device.Amnezia.I5 = s.Device.Amnezia.I1, s.Device.Amnezia.I1
+	}
+	if version >= wgtypes.AWG31 {
+		s.Device.Amnezia.DisableCookies = new(true)
+	}
+	if err := manager.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	custom := read()
+	if custom.H1 == fresh.H1 || custom.Jc == fresh.Jc || (version >= wgtypes.AWG30 && custom.HeaderProtectionKey == nil) {
+		t.Fatal("custom AmneziaWG settings did not reach the interface")
+	}
+	maxSize, padding := s.Device.Amnezia.Jmax, s.Device.Amnezia.S1
+	s.Device.Amnezia.Jmax, s.Device.Amnezia.S1 = nil, new(*padding+1)
+	if err := manager.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "Jmin exceeds Jmax") {
+		t.Fatalf("clearing the maximum with a positive minimum returned %v", err)
+	}
+	if got := read(); got.S1 != custom.S1 || got.Jmax != custom.Jmax {
+		t.Fatal("the rejected snapshot changed live packet settings")
+	}
+	s.Device.Amnezia.Jmax, s.Device.Amnezia.S1 = maxSize, padding
+	// Legacy kernels can clear junk and padding without disturbing the
+	// custom headers. Check those resets before testing a full clear.
+	if fresh.Type == wgtypes.LinuxKernel && version < wgtypes.AWG30 {
+		s.Device.Amnezia.Jc, s.Device.Amnezia.Jmin, s.Device.Amnezia.Jmax = nil, nil, nil
+		s.Device.Amnezia.S1, s.Device.Amnezia.S2 = nil, nil
+		s.Device.Amnezia.S3, s.Device.Amnezia.S4 = nil, nil
+		if err := manager.ApplySettings(name, s); err != nil {
+			t.Fatal(err)
+		}
+		partial := read()
+		after, err := manager.Status(name)
+		if err != nil || after == nil || after.Index != link.Index || partial.H1 != custom.H1 ||
+			partial.Jc != 0 || partial.Jmin != 0 || partial.Jmax != 0 ||
+			partial.S1 != 0 || partial.S2 != 0 || partial.S3 != 0 || partial.S4 != 0 {
+			t.Fatalf("legacy kernel failed to clear junk and padding live: %v", err)
+		}
+	}
+	s.Device.Amnezia = &vpn.AmneziaSettings{}
+	s.Device.ListenPort++ // An automatic reset must preserve the staged-port contract.
+	if err := manager.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	if got.ListenPort != fresh.ListenPort || got.H1 != fresh.H1 || got.H2 != fresh.H2 || got.H3 != fresh.H3 || got.H4 != fresh.H4 ||
+		got.S1 != fresh.S1 || got.S2 != fresh.S2 || got.S3 != fresh.S3 || got.S4 != fresh.S4 ||
+		got.Jc != fresh.Jc || got.Jmin != fresh.Jmin || got.Jmax != fresh.Jmax || got.I1 != fresh.I1 ||
+		got.I2 != fresh.I2 || got.I3 != fresh.I3 || got.I4 != fresh.I4 || got.I5 != fresh.I5 ||
+		got.RandomTrailers != fresh.RandomTrailers || got.DisableCookies != fresh.DisableCookies || got.HeaderProtectionKey != nil {
+		t.Fatal("cleared packet settings differ from fresh device defaults")
+	}
+	for _, r := range []*wgtypes.UintRange{got.ContentPaddingAddition, got.RekeyTimeout, got.RekeyAfterTime,
+		got.KeepaliveTimeout, got.RejectAfterTime, got.MaxHandshakeAttempts} {
+		if r != nil && !r.IsZero() {
+			t.Fatal("cleared timing range differs from the fresh device default")
+		}
+	}
+	after, err := manager.Status(name)
+	if err != nil || after == nil {
+		t.Fatalf("missing active interface after clearing AmneziaWG settings: %v", err)
+	}
+	wantRestart := (fresh.Type == wgtypes.LinuxKernel && (version == wgtypes.AWG15 || version >= wgtypes.AWG30)) ||
+		(fresh.Type == wgtypes.Userspace && version == wgtypes.AWG20)
+	if (link.Index != after.Index) != wantRestart {
+		t.Fatalf("device replaced = %v, want %v", link.Index != after.Index, wantRestart)
+	}
+}
+
+func TestAmneziaAutomaticMTU(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:1::1/64", "dev", "wan", "nodad")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	const name = "wg-amnezia-mtu"
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key)
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	check := func(want int) {
+		t.Helper()
+		if err := m.ApplySettings(name, s); err != nil {
+			t.Fatal(err)
+		}
+		if link, err := m.Status(name); err != nil || link == nil || link.MTU != want {
+			t.Fatalf("link = %+v (%v), want MTU %d", link, err, want)
+		}
+	}
+	check(1376)
+	secondKey := testKey(t)
+	second := testClients(secondKey)[0]
+	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd00::3"
+	s.Clients = append(s.Clients, second)
+	check(1356) // Incoming peer may use IPv6. Known IPv4 endpoint is unchanged.
+	s.Clients[1].ServerEndpoint = s.Clients[0].ServerEndpoint
+	check(1376) // Both peers now use the same known IPv4 path.
+	s.Device.Amnezia.S4 = new(160)
+	check(1280)
+	// Check a passive peer on restart (its learned IPv4 address will be lost),
+	// a peer without an underlay route, and a known IPv6 path on the same WAN.
+	s.Clients[1].ServerEndpoint = nil
+	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
+		t.Fatalf("restart with an unknown path: %v", err)
+	}
+	for _, endpoint := range []string{"[2001:db8:2::2]:51820", "[2001:db8:1::2]:51820"} {
+		s.Clients[1].ServerEndpoint = new(endpoint)
+		if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
+			t.Fatalf("expected IPv6 MTU constraint for %s: %v", endpoint, err)
+		}
+	}
+	s.Device.Amnezia.S4 = nil
+	check(1420)
+}
+
+func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wide", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wide", "mtu", "1500", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wide")
+	runCommand(t, "ip", "link", "add", "narrow", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "narrow", "mtu", "1400", "up")
+	runCommand(t, "ip", "addr", "add", "198.51.100.1/24", "dev", "narrow")
+	m := testManager(t, t.TempDir())
+	const name = "wg-awg-check"
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	key := testKey(t)
+	s.Clients = testClients(key)
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+	link, err := m.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected := func(err error, padding, mtu int) {
+		t.Helper()
+		if !errors.Is(err, network.ErrAutomaticMTU) || !strings.Contains(err.Error(), "below the IPv6 minimum") {
+			t.Fatalf("expected an MTU rejection, got %v", err)
+		}
+		current, err := m.Status(name)
+		if err != nil || current == nil || !current.Up || current.Index != link.Index || current.MTU != mtu {
+			t.Fatalf("rejected update disturbed serving link: %+v (%v)", current, err)
+		}
+		d, err := vpn.OpenDevice(m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestResource(t, d)
+		if d.S4 != padding || len(d.Peers) != 1 || d.Peers[0].Endpoint.String() != "192.0.2.2:51820" {
+			t.Fatalf("rejected update changed padding or endpoint: S4=%d", d.S4)
+		}
+	}
+
+	// The admin save runs before SQLite publishes this setting to clients.
+	saveCheck := func() error {
+		return m.Check(name, false, nil, network.Startup{Device: s.Device, MTU: s.MTU, Clients: s.Clients})
+	}
+	s.Device.Amnezia.S4 = new(200)
+	assertRejected(saveCheck(), 64, 1376)
+	s.MTU = 1280
+	if err := saveCheck(); err != nil {
+		t.Fatalf("explicit MTU rejected by padding save: %v", err)
+	}
+	s.MTU = 0
+
+	// Clearing the saved endpoint keeps the live one. Startup loses that learned
+	// path and must reserve IPv6 outer headers for the unknown next endpoint.
+	s.Clients[0].ServerEndpoint = nil
+	s.Device.Amnezia.S4 = new(145)
+	deviceOnly := network.Startup{Device: s.Device}
+	if err := m.Check(name, false, nil, deviceOnly); err != nil {
+		t.Fatalf("device-only save dropped the live IPv4 path: %v", err)
+	}
+	deviceOnly.Clients = []network.ClientSettings{}
+	assertRejected(m.Check(name, false, nil, deviceOnly), 64, 1376)
+	if err := saveCheck(); err != nil {
+		t.Fatalf("padding save dropped the learned IPv4 path: %v", err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(m.Check(name, false, nil, s), 145, 1295)
+
+	// The old path can carry S4=120. The proposed replacement endpoint cannot.
+	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
+	s.Device.Amnezia.S4 = new(120)
+	assertRejected(saveCheck(), 145, 1295)
+	assertRejected(m.ApplySettings(name, s), 145, 1295)
+	// A staged port keeps the live socket on the wide path. Explicit restart
+	// would move the socket to the narrow path and must leave this link up.
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+	s.Device.ListenPort = 51830
+	runCommand(t, "ip", "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51830", "table", "600")
+	runCommand(t, "ip", "route", "add", "default", "dev", "narrow", "table", "600")
+	if err := saveCheck(); err != nil {
+		t.Fatalf("padding save used the staged port: %v", err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	assertRejected(m.Check(name, false, nil, s), 120, 1320)
+
+	// A blocked restart can still apply feasible padding to the serving tunnel.
+	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "602")
+	s.Device.Amnezia.S4 = new(100)
+	if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrPriorities) {
+		t.Fatalf("expected occupied routing priority, got %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || current.MTU != 1340 {
+		t.Fatalf("blocked restart left an incorrect MTU: %+v (%v)", current, err)
+	}
+	runCommand(t, "ip", "-6", "rule", "del", "pref", "32765")
+
+	// An automatic default would allocate a marked socket over the narrow
+	// path, even though the current unmarked endpoint still uses wide.
+	s.Device.ListenPort = 51820
+	runCommand(t, "ip", "rule", "add", "pref", "101", "fwmark", "0/1", "table", "601")
+	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wide", "table", "601")
+	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "narrow")
+	assertRejected(m.ApplySettings(name, s), 100, 1340)
+}
+
+func TestAmneziaSignaturePreflight(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	name := "wga" + rand.Text()[:10]
+	s := testStartup(t)
+	s.Device.Amnezia = amneziaTrafficSettings(wgtypes.AWG15, wgtypes.Key{})
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !control.Userspace {
+		t.Skip("compares userspace daemon grammars")
+	}
+	client, err := wgctrl.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, client)
+	for _, spec := range []string{"<r 8>", "<c>", "<rc 8>", "<dz 2>"} {
+		s.Device.Amnezia.I1 = &spec
+		saveErr := m.Check(name, false, nil, network.Startup{Device: s.Device})
+		restartErr := m.Check(name, false, nil, s)
+		// Ask the actual daemon after both checks have finished.
+		writeErr := client.ConfigureDevice(name, wgtypes.Config{I1: &spec})
+		canSave := writeErr == nil && (control.PacketSyntax != vpn.PacketSyntaxUnknown || spec == "<r 8>")
+		if canSave {
+			if saveErr != nil || restartErr != nil {
+				t.Fatalf("%q: save %v, restart %v, daemon %v", spec, saveErr, restartErr, writeErr)
+			}
+		} else if !errors.Is(saveErr, vpn.ErrPacketDescription) || !errors.Is(restartErr, vpn.ErrPacketDescription) {
+			t.Fatalf("%q: expected signature rejection, got save %v, restart %v, daemon %v", spec, saveErr, restartErr, writeErr)
+		}
+		if writeErr == nil {
+			if err := m.Check(name, false, nil, s); err != nil {
+				t.Fatalf("keeping the existing signature %q: %v", spec, err)
+			}
+		}
+	}
+}

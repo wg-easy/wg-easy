@@ -10,6 +10,7 @@ import {
   MtuSchema,
   PersistentKeepaliveSchema,
   PortSchema,
+  checkJunkSizes,
   safeStringRefine,
   t,
 } from '#shared/contracts/validation';
@@ -24,22 +25,26 @@ export const UserConfigSetupSchema = z.object({
   port: PortSchema,
 });
 
-export const UserConfigUpdateSchema = z.object({
-  port: PortSchema,
-  defaultMtu: MtuSchema,
-  defaultPersistentKeepalive: PersistentKeepaliveSchema,
-  defaultGeneratePreSharedKey: z.boolean(),
-  defaultDns: DnsSchema,
-  defaultAllowedIps: AllowedIpsSchema,
-  defaultJC: JcSchema,
-  defaultJMin: JminSchema,
-  defaultJMax: JmaxSchema,
-  defaultI1: ISchema,
-  defaultI2: ISchema,
-  defaultI3: ISchema,
-  defaultI4: ISchema,
-  defaultI5: ISchema,
-  host: host,
-});
+export const UserConfigUpdateSchema = z
+  .object({
+    port: PortSchema,
+    defaultMtu: MtuSchema,
+    defaultPersistentKeepalive: PersistentKeepaliveSchema,
+    defaultGeneratePreSharedKey: z.boolean(),
+    defaultDns: DnsSchema,
+    defaultAllowedIps: AllowedIpsSchema,
+    defaultJC: JcSchema,
+    defaultJMin: JminSchema,
+    defaultJMax: JmaxSchema,
+    defaultI1: ISchema,
+    defaultI2: ISchema,
+    defaultI3: ISchema,
+    defaultI4: ISchema,
+    defaultI5: ISchema,
+    host: host,
+  })
+  .superRefine(({ defaultJMin, defaultJMax }, ctx) =>
+    checkJunkSizes(defaultJMin, defaultJMax, ctx, 'defaultJMax')
+  );
 
 export type UserConfigUpdateType = z.infer<typeof UserConfigUpdateSchema>;

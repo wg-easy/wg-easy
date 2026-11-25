@@ -12,18 +12,19 @@ import {
   ClientUpdateSchema,
 } from '#shared/contracts/client';
 import listClients from '#server/api/client/index.get';
+import getClient from '#server/api/client/[clientId]/index.get';
 import { clientSortFields } from '#shared/utils/clientList';
 
-const { getCurrentUser, dump } = vi.hoisted(() => ({
+const { getCurrentUser, peerStats } = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
-  dump: vi.fn(),
+  peerStats: vi.fn(),
 }));
 
 vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
-vi.mock('#server/utils/wgHelper', () => ({ wg: { dump } }));
+vi.mock('#server/features/vpn/lifecycle', () => ({ peerStats }));
 vi.mock('#server/utils/config', () => ({
   OLD_ENV: {},
-  WG_ENV: { WG_EXECUTABLE: 'wg', WG_INTERFACE: 'wg0', PORT: '51821' },
+  WG_ENV: { WG_KIND: 'wireguard', WG_INTERFACE: 'wg0', PORT: '51821' },
 }));
 vi.mock('#server/http/translation', () => ({
   useRequestTranslation: () => (key: string) => key,
@@ -39,7 +40,7 @@ function request(query = '') {
 beforeEach(() => {
   vi.resetAllMocks();
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
-  dump.mockResolvedValue([]);
+  peerStats.mockResolvedValue([]);
 });
 
 async function seedClients() {
@@ -93,7 +94,7 @@ describe('paginated client API', () => {
 
   test('returns the requested page with live status matched to each client', async () => {
     const handshake = new Date('2026-10-26T10:00:00Z');
-    dump.mockResolvedValue([
+    peerStats.mockResolvedValue([
       {
         publicKey: 'public-26',
         latestHandshakeAt: handshake,
@@ -119,6 +120,37 @@ describe('paginated client API', () => {
       transferTx: null,
     });
     expect((await request('?page=3')).clients).toHaveLength(10);
+  });
+
+  test('keeps stored clients and settings available when live statistics fail', async () => {
+    peerStats.mockRejectedValue(new Error('Interface unavailable'));
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    const page = await request();
+    expect(page.total).toBe(35);
+    expect(page.clients[0]).toMatchObject({
+      id: 1,
+      statsAvailable: false,
+      latestHandshakeAt: null,
+      transferRx: null,
+    });
+    for (const status of ['online', 'offline']) {
+      await expect(request(`?status=${status}`)).rejects.toThrow(
+        'Interface unavailable'
+      );
+    }
+    const event = requestEvent('http://localhost/api/client/1');
+    event.context.params = { clientId: '1' };
+    expect(await getClient(event)).toMatchObject({
+      id: 1,
+      name: 'Client 001',
+      statsAvailable: false,
+    });
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    expect((await request()).total).toBe(60);
+    expect(await getClient(event)).toMatchObject({
+      id: 1,
+      statsAvailable: false,
+    });
   });
 
   test('applies ownership to both rows and counts before pagination', async () => {
@@ -234,7 +266,7 @@ describe('paginated client API', () => {
 
   test('filters online and offline clients using live handshakes and excludes disabled peers', async () => {
     const now = Date.now();
-    dump.mockResolvedValue([
+    peerStats.mockResolvedValue([
       { publicKey: 'public-1', latestHandshakeAt: new Date(now - 1000) },
       { publicKey: 'public-26', latestHandshakeAt: new Date(now - 1000) },
       { publicKey: 'public-27', latestHandshakeAt: new Date(now - 600_000) },
@@ -256,7 +288,7 @@ describe('paginated client API', () => {
     expect(offline.clients.map(({ id }) => id)).toEqual(
       expect.arrayContaining([27, 28])
     );
-    dump.mockResolvedValue([]);
+    peerStats.mockResolvedValue([]);
     expect((await request('?status=online')).total).toBe(0);
     expect((await request('?status=offline')).total).toBe(34);
   });

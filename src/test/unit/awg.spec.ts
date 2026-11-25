@@ -1,6 +1,14 @@
 import { describe, expect, test } from 'vitest';
 
-import { InterfaceUpdateSchema } from '#shared/contracts/interface';
+import { vpnFixture } from '../helpers/vpn';
+
+import { ClientUpdateSchema } from '#shared/contracts/client';
+import {
+  DualStackInterfaceUpdateSchema,
+  InterfaceUpdateSchema,
+} from '#shared/contracts/interface';
+import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import {
   AwgRangeSchema,
   HSchema,
@@ -106,6 +114,59 @@ describe('InterfaceUpdateSchema', () => {
     expect(() => InterfaceUpdateSchema.parse(base)).not.toThrow();
   });
 
+  test.each(['jC', 'jMin', 'jMax', 's1', 's2', 's3', 's4'])(
+    'requires whole nonnegative numbers for %s',
+    (field) => {
+      for (const value of [12.5, -1]) {
+        const result = InterfaceUpdateSchema.safeParse({
+          ...base,
+          [field]: value,
+        });
+        expect(result.error?.issues.map((issue) => issue.path)).toContainEqual([
+          field,
+        ]);
+      }
+    }
+  );
+
+  test('compares both junk size bounds using zero for blank fields', () => {
+    for (const jMax of [null, 0, 9]) {
+      const result = InterfaceUpdateSchema.safeParse({
+        ...base,
+        jMin: 10,
+        jMax,
+      });
+      expect(result.error?.issues.map((issue) => issue.path)).toEqual([
+        ['jMax'],
+      ]);
+    }
+    for (const [jMin, jMax] of [
+      [null, null],
+      [null, 10],
+      [10, 10],
+    ]) {
+      expect(
+        InterfaceUpdateSchema.safeParse({ ...base, jMin, jMax }).success
+      ).toBe(true);
+    }
+  });
+
+  test('checks inclusive header ranges before saving either interface schema', () => {
+    for (const schema of [
+      InterfaceUpdateSchema,
+      DualStackInterfaceUpdateSchema,
+    ]) {
+      const saved = { ...base, h1: '10-20', h3: '30-40' };
+      for (const h4 of [' 20 - 25 ', '9-11', '35', '25-45']) {
+        const result = schema.safeParse({ ...saved, h4 });
+        expect(result.error?.issues.map((issue) => issue.path)).toEqual([
+          ['h4'],
+        ]);
+      }
+      expect(schema.safeParse({ ...saved, h4: '21-29' }).success).toBe(true);
+    }
+  });
+
   test('requires S1-S4 to be at least 12 when a key is set', () => {
     const result = InterfaceUpdateSchema.safeParse({
       ...base,
@@ -129,4 +190,67 @@ describe('InterfaceUpdateSchema', () => {
       })
     ).not.toThrow();
   });
+
+  test('rejects an explicit zero key even with sufficient padding', () => {
+    const result = InterfaceUpdateSchema.safeParse({
+      ...base,
+      headerProtectionKey: zeroWireGuardKey,
+      s3: 12,
+      s4: 12,
+    });
+    expect(result.error?.issues.map((issue) => issue.path)).toEqual([
+      ['headerProtectionKey'],
+    ]);
+  });
+});
+
+test('validates junk sizes in client profiles and new client defaults', async () => {
+  const { store } = await vpnFixture();
+  const client = await store.clients.get(1);
+  const defaults = {
+    ...(await store.userConfigs.get()),
+    host: 'vpn.example.com',
+  };
+  const invalidClient = ClientUpdateSchema.safeParse({
+    ...client,
+    jMin: 1,
+    jMax: null,
+  });
+  const invalidDefaults = UserConfigUpdateSchema.safeParse({
+    ...defaults,
+    defaultJMin: 1,
+    defaultJMax: null,
+  });
+  expect(invalidClient.error?.issues.map((issue) => issue.path)).toEqual([
+    ['jMax'],
+  ]);
+  expect(invalidDefaults.error?.issues.map((issue) => issue.path)).toEqual([
+    ['defaultJMax'],
+  ]);
+});
+
+test('validates packet descriptions for the interface, client and client defaults', () => {
+  for (const schema of [
+    InterfaceUpdateSchema.shape.i3,
+    DualStackInterfaceUpdateSchema.shape.i3,
+    ClientUpdateSchema.shape.i3,
+    UserConfigUpdateSchema.shape.defaultI3,
+  ]) {
+    for (const spec of [null, '', '<b 0x01><r 2><t>', '<c>', '<ds><dz 2>']) {
+      expect(schema.safeParse(spec).success, String(spec)).toBe(true);
+    }
+    for (const spec of [
+      'plain text',
+      '<>',
+      '<b 0x1>',
+      '<c extra>',
+      '<wt 100 extra>',
+      '<b xx>',
+      '<unknown>',
+      '<r 65535><t>',
+      '<r 1',
+    ]) {
+      expect(schema.safeParse(spec).success, spec).toBe(false);
+    }
+  }
 });

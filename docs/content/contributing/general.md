@@ -9,7 +9,7 @@ Run `pnpm lint` from `src` before submitting changes.
 
 ## Tests
 
-From the repository root, install dependencies and run the unit tests:
+Use the Node.js version specified in `.node-version`. From the repository root, install dependencies and run the application unit tests.
 
 ```sh
 cd src
@@ -29,7 +29,7 @@ pnpm test:e2e
 The tests build the app and clean up their containers and data afterward.
 To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
-Add tests for meaningful behavior and regressions. CI runs both suites on pull requests.
+Run `go -C tunnel-manager test ./...` from the repository root. The Linux network tests need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isolated VPN interfaces. CI runs these tests on pull requests.
 
 ## Documentation
 

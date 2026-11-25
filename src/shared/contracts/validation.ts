@@ -47,13 +47,28 @@ export const Ipv6MtuSchema = MtuSchema.refine(
   { message: t('validation.ipv6Mtu') }
 );
 
-export const JcSchema = z.number().min(1).max(128).nullable();
+export const JcSchema = z.int().min(1).max(128).nullable();
 
-export const JminSchema = z.number().max(1279).nullable();
+export const JminSchema = z.int().min(0).max(1279).nullable();
 
-export const JmaxSchema = z.number().max(1280).nullable();
+export const JmaxSchema = z.int().min(0).max(1280).nullable();
 
-export const SSchema = z.number().max(1132).nullable();
+export const SSchema = z.int().min(0).max(1132).nullable();
+
+export function checkJunkSizes(
+  min: number | null,
+  max: number | null,
+  ctx: z.RefinementCtx,
+  maxField = 'jMax'
+) {
+  if ((min ?? 0) > (max ?? 0)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: [maxField],
+      message: t('validation.junkSizeBounds'),
+    });
+  }
+}
 
 const RANGE_REGEX = /^(\d+)(?:-(\d+))?$/;
 
@@ -118,6 +133,32 @@ const H_MAX = 2 ** 31 - 1;
 /** H1-H4 packet header types, parsed as a uint32 range */
 export const HSchema = rangeSchema(H_MIN, H_MAX);
 
+export function checkHeaderRanges(
+  headers: (string | null)[],
+  ctx: z.RefinementCtx
+) {
+  const ranges = headers.map((header, i) =>
+    parseRange(header ?? String(i + 1))
+  );
+  for (const [i, range] of ranges.entries()) {
+    if (
+      range &&
+      ranges
+        .slice(0, i)
+        .some(
+          (other) =>
+            other && range.lower <= other.upper && other.lower <= range.upper
+        )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [`h${i + 1}`],
+        message: t('validation.interface.headerOverlap'),
+      });
+    }
+  }
+}
+
 /**
  * AmneziaWG 3.0+ parameters that are parsed as a uint16 range:
  * ContentPaddingAddition, RekeyAfterTime, RekeyTimeout, RejectAfterTime,
@@ -139,10 +180,77 @@ export const KeySchema = z
   )
   .nullable();
 
+// Client profiles can target either AmneziaWG implementation. The manager
+// also checks server signatures against the running backend before a save.
+function validPacketDescription(spec: string) {
+  if (spec === '') {
+    return true;
+  }
+  if (!spec.includes('<') || new TextEncoder().encode(spec).length > 65530) {
+    return false;
+  }
+  let size = 0;
+  for (const part of spec.split('<').slice(1)) {
+    const end = part.indexOf('>');
+    if (end < 0) {
+      return false;
+    }
+    const parts = part.slice(0, end).trim().split(/\s+/);
+    const [tag, arg = ''] = parts;
+    switch (tag) {
+      case 'b': {
+        const hex = arg.replace(/^0x/, '');
+        if (hex.length % 2 || !/^[0-9a-f]+$/i.test(hex)) {
+          return false;
+        }
+        size += hex.length / 2;
+        break;
+      }
+      case 'c':
+        if (parts.length !== 1) {
+          return false;
+        }
+        size += 4;
+        break;
+      case 't':
+        size += 4;
+        break;
+      case 'd':
+      case 'ds':
+        break;
+      case 'r':
+      case 'rc':
+      case 'rd':
+      case 'dz':
+      case 'wt':
+        if (
+          !/^\+?\d+$/.test(arg) ||
+          (tag === 'wt' && (Number(arg) > 5000 || parts.length !== 2))
+        ) {
+          return false;
+        }
+        if (tag !== 'wt') {
+          size += Number(arg);
+        }
+        break;
+      default:
+        return false;
+    }
+    if (size > 65535) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const ISchema = z
   .string()
   .pipe(safeStringRefine)
   .pipe(controlStringRefine)
+  .refine(
+    validPacketDescription,
+    t('validation.messages.validPacketDescription')
+  )
   .nullable();
 
 export const PortSchema = z
@@ -160,7 +268,7 @@ export const RoutingTableSchema = z
   );
 
 export const PersistentKeepaliveSchema = z
-  .number({ message: t('validation.persistentKeepalive') })
+  .int({ message: t('validation.persistentKeepalive') })
   .min(0, t('validation.persistentKeepalive'))
   .max(65535, t('validation.persistentKeepalive'));
 
@@ -183,7 +291,15 @@ export const EndpointSchema = AddressSchema.refine(
       return false;
     }
     if (host.startsWith('[')) {
-      return isIPv6(host.slice(1, -1));
+      const literal = host.slice(1, -1);
+      const separator = literal.indexOf('%');
+      if (separator === -1) {
+        return isIPv6(literal);
+      }
+      const zone = literal.slice(separator + 1);
+      return (
+        isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
+      );
     }
     if (isIPv4(host)) {
       return true;

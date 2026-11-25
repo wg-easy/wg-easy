@@ -1,22 +1,33 @@
 import { authorize, authorizeClient, type Actor } from './policies';
+import { peerStats } from './lifecycle';
 
-import { wg } from '#server/utils/wgHelper';
 import { getDatabase } from '#db';
 import type { ClientQueryType } from '#shared/contracts/client';
 import { mergeClientStatuses } from '#server/utils/clientStatus';
 import { roles } from '#shared/utils/permissions';
 import { isPeerConnected } from '#shared/utils/time';
 
-async function dump() {
-  return wg.dump((await getDatabase().interfaces.get()).name);
+async function readPeerStats(required = false) {
+  const { name } = await getDatabase().interfaces.get();
+  try {
+    return await peerStats(name);
+  } catch (error) {
+    // Administrators still need the stored settings to repair a failed start.
+    if (required) {
+      throw error;
+    }
+    return null;
+  }
 }
 
 export async function list(actor: Actor, query: ClientQueryType) {
   authorize(actor, 'clients', 'custom');
-  const peers = await dump();
+  const filterByHandshake =
+    query.status === 'online' || query.status === 'offline';
+  const peers = await readPeerStats(filterByHandshake);
   const timestamp = Date.now();
   const onlineKeys =
-    query.status === 'online' || query.status === 'offline'
+    filterByHandshake && peers
       ? peers
           .filter((peer) => isPeerConnected(peer, timestamp))
           .map((peer) => peer.publicKey)
@@ -39,8 +50,11 @@ export async function get(actor: Actor, id: number) {
     'view',
     await getDatabase().clients.getPublic(id)
   );
-  const peer = (await dump()).find(
-    (peer) => peer.publicKey === client.publicKey
-  );
-  return { ...client, endpoint: peer?.endpoint };
+  const peers = await readPeerStats();
+  const peer = peers?.find((peer) => peer.publicKey === client.publicKey);
+  return {
+    ...client,
+    endpoint: peer?.endpoint,
+    statsAvailable: peers !== null,
+  };
 }

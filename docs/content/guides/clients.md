@@ -88,21 +88,11 @@ Client addresses must be within the interface's configured CIDRs and must not us
 
 The destination IPs and networks routed through the VPN by the client's configuration. Leave the list empty to use **Admin Panel → Config → Allowed IPs**. Adding entries overrides that global list for this client.
 
-This will not prevent the user from modifying it locally and accessing IP ranges that they should not be able to access.
-
-Use the Firewall Allowed IPs feature to prevent access to IP ranges that the user should not be able to access.
+Clients can change these routes on their own devices. To restrict access on the server, use **Firewall Allowed IPs**.
 
 ### Firewall Allowed IPs
 
-/// note | Attention
-
-This field only appears when **Per-Client Firewall** is enabled in the Admin Panel → Interface settings.
-
-///
-
-Server-side firewall rules that restrict which destinations the client can access, regardless of their local configuration.
-
-Unlike "Allowed IPs" which only controls routing on the client side, these rules are enforced by the server using iptables/ip6tables and cannot be bypassed by the client.
+Enable **Per-Client Firewall** under **Admin Panel → Interface** to show this field. Its rules control which destinations the client can reach even if the client edits its local routes.
 
 **Supported Formats:**
 
@@ -149,7 +139,9 @@ Enter each comma-separated value below as a separate row in the form.
 
 ### Server Allowed IPs
 
-Additional IPs and networks the server routes to this client, such as a LAN behind the client. The client's own VPN addresses are included automatically. Adding the first or withdrawing the last enabled gateway for `0.0.0.0/0` or `::/0` automatically restarts the server interface when wg-easy manages routes. This also applies when a gateway is enabled, disabled, deleted, or expires. See the [routed setup guide](../examples/tutorials/routed.md) for an example.
+Enter networks the server can reach through this client, such as a LAN behind it. wg-easy includes each enabled client's own VPN addresses automatically. If several clients list the same network, the last one in the server configuration receives traffic for it. Each client's assigned VPN address still belongs to that client.
+
+If wg-easy manages routes, adding the first or removing the last gateway for `0.0.0.0/0` or `::/0` briefly disconnects all clients. Disabling or expiring the last gateway has the same effect. [Server routing settings](./admin.md#routing-through-a-client)
 
 ### DNS
 
@@ -158,7 +150,7 @@ The DNS servers included in the client's configuration. Leave the list empty to 
 ### Advanced
 
 - **MTU**: The maximum transmission unit for the client. Leave empty to use automatic MTU detection.
-- **Persistent Keepalive**: The interval in seconds for sending keepalive packets to the server. Set to `0` to disable keepalives.
+- **Persistent Keepalive**: Enter the interval in whole seconds (0–65535). Use `0` to disable keepalives.
 
 ### AmneziaWG
 
