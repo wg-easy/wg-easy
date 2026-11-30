@@ -124,8 +124,8 @@ The default hooks set up forwarding and NAT. Templates can use `{{ipv4Cidr}}`, `
 
 ## Tags
 
-**Tags** lists the tags available for organizing clients. Use **New Tag** to add one with a name and an optional description; names must be unique.
+**Tags** lists the tags available for organizing clients. Use **New Tag** to add one with a name and an optional description. Names must be unique regardless of letter case, so `US` and `us` are the same tag.
 
 Edit a tag to rename it, change its description, or assign it to clients. Checking or unchecking a client in the **Clients** list applies immediately; **Save** only applies the name and description. Deleting a tag removes it from every client.
 
-Tags can also be assigned from each client's page; see [Clients → General](./clients.md#general). The client API accepts `tagId` and `tagName` query parameters to list only clients carrying any of the given tags.
+Tags can also be assigned from each client's page; see [Clients → General](./clients.md#general). The client API accepts `tagId` and `tagName` query parameters to list only clients carrying any of the given tags; `tagName` ignores letter case.

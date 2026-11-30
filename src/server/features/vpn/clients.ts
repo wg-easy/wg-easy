@@ -222,7 +222,16 @@ export async function update(
 ) {
   const { tagIds, ...fields } = data;
   await commit(async (tx) => {
-    await clientForUpdate(tx, actor, clientId);
+    const client = await clientForUpdate(tx, actor, clientId);
+    const current = new Set(client.tags.map((tag) => tag.id));
+    const changesTags =
+      tagIds !== undefined &&
+      (tagIds.length !== current.size || tagIds.some((id) => !current.has(id)));
+    if (changesTags) {
+      // Tags are shared and curated by whoever may manage them, so owning a
+      // client is not enough to change its tags.
+      authorize(actor, 'tags', 'update');
+    }
     // TODO: Require admin approval for changes to serverAllowedIps because they affect host routing.
     assertClientEnabled(fields.enabled, fields.expiresAt);
     const addresses = assertClientAddresses(
@@ -231,7 +240,7 @@ export async function update(
       (await tx.clients.getAll()).filter((client) => client.id !== clientId)
     );
     await tx.clients.update(clientId, { ...fields, ...addresses });
-    if (tagIds) {
+    if (tagIds && changesTags) {
       await tx.tags.setClientTags(clientId, tagIds);
     }
   });

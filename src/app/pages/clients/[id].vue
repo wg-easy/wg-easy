@@ -32,6 +32,7 @@
             <FormTagsField
               id="tags"
               v-model="tagIds"
+              v-model:pending="tagsPending"
               :label="$t('clients.fields.tags.label')"
             />
             <FormSwitchField
@@ -283,7 +284,11 @@
               :label="$t('wireguard.hooks.postDown')"
             />
           </FormGroup>
-          <FormSaveControls class="col-span-full" @revert="revert" />
+          <FormSaveControls
+            class="col-span-full"
+            :disabled="tagsPending"
+            @revert="revert"
+          />
         </FormElement>
         <FormGroup class="mt-6">
           <FormHeading>{{ $t('common.form.actions') }}</FormHeading>
@@ -322,6 +327,7 @@ const { data: _data, refresh } = await useFetch(`/api/client/${id}`, {
 });
 const data = toRef(_data.value);
 const tagIds = ref<number[]>(data.value?.tags.map((tag) => tag.id) ?? []);
+const tagsPending = ref(false);
 
 async function refreshKeys() {
   await refresh();
@@ -351,7 +357,20 @@ const _submit = useSubmit(
 );
 
 function submit() {
-  return _submit({ ...data.value, tagIds: tagIds.value });
+  // A save before an inline tag is created would drop that tag.
+  if (tagsPending.value) {
+    return;
+  }
+  // Leave tags out unless they were edited, so saving other settings cannot
+  // undo assignments made elsewhere since this page loaded.
+  const loaded = new Set(data.value?.tags.map((tag) => tag.id));
+  const tagsChanged =
+    tagIds.value.length !== loaded.size ||
+    tagIds.value.some((tagId) => !loaded.has(tagId));
+  return _submit({
+    ...data.value,
+    tagIds: tagsChanged ? tagIds.value : undefined,
+  });
 }
 
 async function revert() {

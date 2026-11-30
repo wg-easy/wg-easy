@@ -38,3 +38,9 @@ const tagId = z.coerce.number({ message: t('validation.tag.id') });
 export const TagGetSchema = z.object({
   tagId: tagId,
 });
+
+export const TagClientSchema = TagGetSchema.extend({
+  clientId: z.coerce.number({ message: t('validation.client.id') }),
+});
+
+export type TagClientType = z.infer<typeof TagClientSchema>;

@@ -130,12 +130,13 @@ async function toggleClient(client: ApiClient) {
 
   pending.value.add(client.id);
   try {
+    // Change only this assignment so stale client settings are never resent.
+    const url = `/api/tag/${props.tag.id}/client/${client.id}` as const;
     await useSubmit(
       () =>
-        $fetch(`/api/client/${client.id}`, {
-          method: 'post',
-          body: { ...client, tagIds: tags.map((clientTag) => clientTag.id) },
-        }),
+        assigned
+          ? $fetch(url, { method: 'delete' })
+          : $fetch(url, { method: 'put' }),
       {
         noSuccessToast: true,
         revert: async (success) => {

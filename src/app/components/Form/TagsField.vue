@@ -5,7 +5,7 @@
       <li v-for="tagId in data" :key="tagId" class="max-w-full">
         <BaseTag>
           {{ tagName(tagId) }}
-          <template #action>
+          <template v-if="canAssignTags" #action>
             <button
               type="button"
               class="-mr-1 grid size-4 shrink-0 place-items-center rounded-full hover:bg-accent/20"
@@ -18,8 +18,9 @@
         </BaseTag>
       </li>
     </ul>
+    <span v-else-if="!canAssignTags" class="text-sm text-subtle">—</span>
 
-    <PopoverRoot v-model:open="open">
+    <PopoverRoot v-if="canAssignTags" v-model:open="open">
       <PopoverTrigger
         :id="id"
         class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-xs font-medium text-muted transition-colors hover:bg-surface-hover hover:text-foreground"
@@ -95,6 +96,9 @@ import { $fetch } from '#imports';
 defineProps<{ id: string; label: string }>();
 
 const data = defineModel<number[]>({ default: () => [] });
+// True while an inline tag is being created; parents block saving until the
+// new tag has been added to the model.
+const pending = defineModel<boolean>('pending', { default: false });
 
 const tagsStore = useTagsStore();
 const authStore = useAuthStore();
@@ -106,6 +110,11 @@ const search = ref('');
 const canCreateTags = computed(
   () =>
     !!authStore.userData && hasPermissions(authStore.userData, 'tags', 'create')
+);
+// The server only lets users who may manage tags change assignments.
+const canAssignTags = computed(
+  () =>
+    !!authStore.userData && hasPermissions(authStore.userData, 'tags', 'update')
 );
 
 function tagName(id: number) {
@@ -165,12 +174,22 @@ const _createAndAssignTag = useSubmit(
   }
 );
 
-function createAndAssignTag() {
+async function createAndAssignTag() {
   const name = search.value.trim();
-  if (!name || !canCreateTags.value || !showCreateOption.value) {
+  if (
+    pending.value ||
+    !name ||
+    !canCreateTags.value ||
+    !showCreateOption.value
+  ) {
     return;
   }
 
-  return _createAndAssignTag({ name, description: null });
+  pending.value = true;
+  try {
+    await _createAndAssignTag({ name, description: null });
+  } finally {
+    pending.value = false;
+  }
 }
 </script>

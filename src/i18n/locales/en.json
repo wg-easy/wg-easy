@@ -349,6 +349,12 @@
           "expired": "Expired"
         }
       },
+      "tag": {
+        "label": "Tag",
+        "options": {
+          "all": "Any tag"
+        }
+      },
       "clear": "Clear filters"
     }
   },

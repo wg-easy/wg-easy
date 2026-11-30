@@ -17,8 +17,9 @@ Each client card shows its name, VPN address, connection status, last handshake,
 - **Search clients** matches names, IPv4 addresses, and IPv6 addresses across the whole list.
 - **Status** filters by enabled, disabled, online, or offline clients.
 - **Expiry** filters by **Never expires**, **Expires in 7 days**, or **Expired**. The seven-day filter includes future expirations within the next seven days.
+- **Tag** shows only clients with the selected tag. It appears once at least one tag exists.
 - **Sort by** orders clients by name, creation time, IPv4 address, or expiration in either direction. Clients without an expiration appear last when sorting by expiry.
-- **Clear filters** resets the search, status, and expiry filters.
+- **Clear filters** resets the search, status, expiry, and tag filters.
 
 Use **Previous** and **Next** below the list to move between pages. **Per page** offers 10, 25, 50, or 100 clients; the default is 25. Changing a search, filter, sort order, or page size returns to the first page. The count reflects the clients matching your search and filters.
 
@@ -69,7 +70,7 @@ List fields use one entry per row. Use **Add**, the remove button, and the up/do
 
 - **Name**: The name of the client.
 - **Description**: An optional note shown below the client's name in the list.
-- **Tags**: Assign one or more tags to help organize and filter clients. Pick from existing tags, or create a new one on the spot if you have permission to manage tags. Tags themselves are created, edited, and deleted from [Admin Panel → Tags](./admin.md#tags).
+- **Tags**: Assign one or more tags to help organize and filter clients. Pick from existing tags, or create a new one on the spot. Only users who can manage tags can change a client's tags; others see them read-only. Tags themselves are created, edited, and deleted from [Admin Panel → Tags](./admin.md#tags).
 - **Enabled**: Whether the client can connect to the VPN.
 - **Expires At**: The date and time the client will be disabled, shown and entered in your local timezone. Leave empty for permanent access. Existing date-only values remain supported and keep their original midnight-UTC expiration.
 

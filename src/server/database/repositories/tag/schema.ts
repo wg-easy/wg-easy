@@ -1,20 +1,34 @@
 import { sql, relations } from 'drizzle-orm';
-import { int, sqliteTable, text, primaryKey } from 'drizzle-orm/sqlite-core';
+import {
+  index,
+  int,
+  primaryKey,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from 'drizzle-orm/sqlite-core';
 
 import { client } from '../client/schema';
 
-export const tag = sqliteTable('tags_table', {
-  id: int().primaryKey({ autoIncrement: true }),
-  name: text().notNull().unique(),
-  description: text(),
-  createdAt: text('created_at')
-    .notNull()
-    .default(sql`(CURRENT_TIMESTAMP)`),
-  updatedAt: text('updated_at')
-    .notNull()
-    .default(sql`(CURRENT_TIMESTAMP)`)
-    .$onUpdate(() => sql`(CURRENT_TIMESTAMP)`),
-});
+export const tag = sqliteTable(
+  'tags_table',
+  {
+    id: int().primaryKey({ autoIncrement: true }),
+    name: text().notNull(),
+    description: text(),
+    createdAt: text('created_at')
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    updatedAt: text('updated_at')
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`)
+      .$onUpdate(() => sql`(CURRENT_TIMESTAMP)`),
+  },
+  // "US" and "us" are the same tag. SQLite lower() folds ASCII letters only.
+  (table) => [
+    uniqueIndex('tags_table_name_unique').on(sql`lower(${table.name})`),
+  ]
+);
 
 export const clientTag = sqliteTable(
   'client_tags_table',
@@ -32,7 +46,11 @@ export const clientTag = sqliteTable(
         onUpdate: 'cascade',
       }),
   },
-  (table) => [primaryKey({ columns: [table.clientId, table.tagId] })]
+  (table) => [
+    primaryKey({ columns: [table.clientId, table.tagId] }),
+    // Serves tag filters and the cascade when a tag is deleted.
+    index('client_tags_table_tag_id_idx').on(table.tagId),
+  ]
 );
 
 export const tagRelations = relations(tag, ({ many }) => ({

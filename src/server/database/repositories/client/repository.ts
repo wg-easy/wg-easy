@@ -41,7 +41,13 @@ function tagFilter(
 ): SQL | undefined {
   const matches = [
     tagId?.length ? inArray(clientTag.tagId, tagId) : undefined,
-    tagName?.length ? inArray(tag.name, tagName) : undefined,
+    // Names match regardless of ASCII letter case, like tag uniqueness.
+    tagName?.length
+      ? inArray(
+          sql`lower(${tag.name})`,
+          tagName.map((name) => sql`lower(${name})`)
+        )
+      : undefined,
   ].filter((match) => match !== undefined);
 
   if (matches.length === 0) {

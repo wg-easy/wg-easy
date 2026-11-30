@@ -21,6 +21,7 @@
         <FormTagsField
           id="tags"
           v-model="tagIds"
+          v-model:pending="tagsPending"
           :label="$t('clients.fields.tags.label')"
         />
         <FormDateField
@@ -62,7 +63,10 @@
         </BaseSecondaryButton>
       </DialogClose>
       <DialogClose as-child>
-        <BasePrimaryButton :disabled="!name.trim()" @click="createClient">
+        <BasePrimaryButton
+          :disabled="!name.trim() || tagsPending"
+          @click="createClient"
+        >
           {{ $t('clients.create.action') }}
         </BasePrimaryButton>
       </DialogClose>
@@ -78,6 +82,7 @@ import { $fetch } from '#imports';
 const name = ref<string>('');
 const description = ref<string | null>(null);
 const tagIds = ref<number[]>([]);
+const tagsPending = ref(false);
 const publicKey = ref('');
 const expiresAt = ref<string | null>(null);
 const clientsStore = useClientsStore();
@@ -99,6 +104,9 @@ function resetOnOpen(open: boolean) {
 }
 
 function createClient() {
+  if (tagsPending.value) {
+    return;
+  }
   return _createClient({
     name: name.value,
     description: description.value,

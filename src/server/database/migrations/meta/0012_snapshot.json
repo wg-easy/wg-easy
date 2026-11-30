@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "eefdff90-c40b-40b5-a641-e1556bfe2c05",
+  "id": "8a6f4d48-5ba9-4946-b6af-238908f1096d",
   "prevId": "5bb4bee6-4f8f-4683-aacd-b4e8408f683d",
   "tables": {
     "clients_table": {
@@ -881,7 +881,15 @@
           "autoincrement": false
         }
       },
-      "indexes": {},
+      "indexes": {
+        "client_tags_table_tag_id_idx": {
+          "name": "client_tags_table_tag_id_idx",
+          "columns": [
+            "tag_id"
+          ],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {
         "client_tags_table_client_id_clients_table_id_fk": {
           "name": "client_tags_table_client_id_clients_table_id_fk",
@@ -967,7 +975,7 @@
         "tags_table_name_unique": {
           "name": "tags_table_name_unique",
           "columns": [
-            "name"
+            "lower(\"name\")"
           ],
           "isUnique": true
         }
@@ -1268,6 +1276,14 @@
     "columns": {}
   },
   "internal": {
-    "indexes": {}
+    "indexes": {
+      "tags_table_name_unique": {
+        "columns": {
+          "lower(\"name\")": {
+            "isExpression": true
+          }
+        }
+      }
+    }
   }
 }
