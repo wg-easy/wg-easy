@@ -2,11 +2,12 @@ import { createError } from 'nuxt/server';
 
 import { importLegacyConfiguration } from './import';
 
-import { changeCidr } from '#server/features/vpn/interface';
+import { changeCidr } from '#server/features/vpn/subnets';
 import { commit } from '#server/features/vpn/lifecycle';
 import { getDatabase } from '#db';
 import type { SetupStepType } from '#shared/contracts/general';
 import { createPasswordUser } from '#server/features/identity/accounts';
+import { assertPasswordEnabled } from '#server/features/identity';
 import { getIpInformation } from '#server/utils/ip';
 
 export type SetupAction = 2 | 4 | 'migrate';
@@ -35,6 +36,7 @@ export async function assertStep(action: SetupAction) {
 export function createAdministrator(username: string, password: string) {
   return getDatabase().transaction(async (tx) => {
     checkStep(await tx.general.getSetupStep(), 2);
+    assertPasswordEnabled();
     await createPasswordUser(tx.users, username, password);
     await tx.general.update({ setupStep: 3 });
   });
@@ -46,7 +48,7 @@ export function configureEndpoint(host: string, port: number) {
     await tx.userConfigs.update({ host, port });
     await tx.interfaces.update({ port });
     await tx.general.update({ setupStep: 0 });
-  });
+  }, 'restart');
 }
 
 export function importConfiguration(file: string) {

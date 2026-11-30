@@ -1,5 +1,6 @@
 import {
   eq,
+  ne,
   sql,
   or,
   like,
@@ -57,6 +58,10 @@ function tagFilter(
   );
 }
 
+const hasPrivateKey = sql<number>`${client.privateKey} IS NOT NULL`.as(
+  'has_private_key'
+);
+
 function withTimestamps<T extends { createdAt: string; updatedAt: string }>(
   row: T
 ) {
@@ -66,6 +71,12 @@ function withTimestamps<T extends { createdAt: string; updatedAt: string }>(
     createdAt: new Date(createdAt),
     updatedAt: new Date(updatedAt),
   };
+}
+
+function publicListRow<
+  T extends { createdAt: string; updatedAt: string; hasPrivateKey: number },
+>({ hasPrivateKey, ...row }: T) {
+  return { ...withTimestamps(row), hasPrivateKey: Boolean(hasPrivateKey) };
 }
 
 function clientFilter(
@@ -126,6 +137,20 @@ export class ClientRepository {
     return result.map(withTimestamps);
   }
 
+  count() {
+    return this.db.$count(client);
+  }
+
+  getEnabledSiteGateways() {
+    return this.db.query.client.findMany({
+      columns: { ipv4Address: true, ipv6Address: true, serverAllowedIps: true },
+      where: and(
+        eq(client.enabled, true),
+        sql`json_array_length(${client.serverAllowedIps}) > 0`
+      ),
+    });
+  }
+
   /**
    * Returns all clients without sensitive data
    */
@@ -133,10 +158,11 @@ export class ClientRepository {
     const result = await this.db.query.client.findMany({
       with: { oneTimeLink: true },
       columns: publicColumns,
+      extras: { hasPrivateKey },
       orderBy: (t, { asc }) => asc(t.name),
     });
 
-    return result.map(withTimestamps);
+    return result.map(publicListRow);
   }
 
   /**
@@ -162,6 +188,7 @@ export class ClientRepository {
         where,
         with: { oneTimeLink: true, ...withTags },
         columns: publicColumns,
+        extras: { hasPrivateKey },
         orderBy: (t, { asc, desc }) => {
           const order = query.sort === 'desc' ? desc : asc;
           if (query.sortBy === 'createdAt') {
@@ -191,7 +218,7 @@ export class ClientRepository {
       });
 
       return {
-        clients: result.map((row) => withTimestamps(flattenTags(row))),
+        clients: result.map((row) => publicListRow(flattenTags(row))),
         total,
         page,
         pageSize: query.pageSize,
@@ -215,6 +242,7 @@ export class ClientRepository {
       columns: publicColumns,
       with: withTags,
       extras: {
+        hasPrivateKey,
         hasPreSharedKey: sql<number>`${client.preSharedKey} IS NOT NULL`.as(
           'has_pre_shared_key'
         ),
@@ -226,6 +254,7 @@ export class ClientRepository {
 
     return {
       ...flattenTags(result),
+      hasPrivateKey: Boolean(result.hasPrivateKey),
       hasPreSharedKey: Boolean(result.hasPreSharedKey),
     };
   }
@@ -233,8 +262,24 @@ export class ClientRepository {
   async insert(data: typeof client.$inferInsert) {
     return this.db
       .insert(client)
-      .values(data)
+      .values({ ...data, privateKey: data.privateKey || null })
       .returning({ clientId: client.id });
+  }
+
+  async hasPublicKey(
+    interfaceId: string,
+    publicKey: string,
+    exceptId?: number
+  ) {
+    const count = await this.db.$count(
+      client,
+      and(
+        eq(client.interfaceId, interfaceId),
+        eq(client.publicKey, publicKey),
+        exceptId === undefined ? undefined : ne(client.id, exceptId)
+      )
+    );
+    return count > 0;
   }
 
   async findByIds(ids: number[]) {

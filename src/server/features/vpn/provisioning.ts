@@ -1,30 +1,48 @@
+import { randomInt } from 'node:crypto';
+
 import { createError } from 'nuxt/server';
-import CRC32 from 'crc-32';
 
 import { authorizeClient, isExpired, type Actor } from './policies';
 import { generateClientConfig } from './configuration';
 
 import { WG_ENV } from '#server/utils/config';
 import { getDatabase } from '#db';
+import type { ClientType } from '#db/repositories/client/types';
 import type { Repositories } from '#db/store';
 
-function filename(name: string, id: number) {
+const tokenAlphabet =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+function cleanName(name: string, disallowed: RegExp) {
   const clean = name
-    .replace(/[^a-zA-Z0-9_=+.-]/g, '-')
+    .replace(disallowed, '-')
     .replace(/(-{2,}|-$)/g, '-')
-    .replace(/-$/, '')
-    .substring(0, 32);
-  return `${clean || id}.conf`;
+    .replace(/-$/, '');
+  // Slice by code point so multi-unit characters are never split.
+  return Array.from(clean).slice(0, 32).join('');
 }
 
-async function configuration(
-  tx: Repositories,
-  client: NonNullable<Awaited<ReturnType<Repositories['clients']['get']>>>
-) {
+export function filenames(name: string, id: number, template: boolean) {
+  const suffix = `${template ? '.template' : ''}.conf`;
+  // Kept ASCII-only and unchanged: it is the `filename` fallback and stays
+  // usable as a wg-quick interface name.
+  const ascii = cleanName(name, /[^a-zA-Z0-9_=+.-]/g);
+  const unicode = cleanName(name.normalize('NFC'), /[^\p{L}\p{M}\p{N}_=+.-]/gu);
+  return {
+    filename: `${ascii || id}${suffix}`,
+    // Only set when it differs, so ASCII names keep the exact same header.
+    unicodeFilename:
+      unicode && unicode !== ascii ? `${unicode}${suffix}` : undefined,
+  };
+}
+
+async function configuration(tx: Repositories, client: ClientType) {
   const network = await tx.interfaces.get();
   const defaults = await tx.userConfigs.get();
+  const isTemplate = !client.privateKey;
   return {
-    filename: filename(client.name, client.id),
+    ...filenames(client.name, client.id, isTemplate),
+    isTemplate,
     contents: generateClientConfig(network, defaults, client, {
       enableIpv6: !WG_ENV.DISABLE_IPV6,
       amnezia: WG_ENV.WG_EXECUTABLE === 'awg',
@@ -46,9 +64,10 @@ export function download(actor: Actor, clientId: number) {
 export function generateOneTimeLink(actor: Actor, clientId: number) {
   return getDatabase().transaction(async (tx) => {
     authorizeClient(actor, 'update', await tx.clients.getPublic(clientId));
-    // Short for manual entry; the sharing guide documents the guessing risk.
-    const key = `${clientId}-${Math.floor(Math.random() * 1000)}`;
-    const token = Math.abs(CRC32.str(key)).toString(16);
+    const token = Array.from(
+      { length: 8 },
+      () => tokenAlphabet[randomInt(tokenAlphabet.length)]
+    ).join('');
     await tx.oneTimeLinks.save(
       clientId,
       token,

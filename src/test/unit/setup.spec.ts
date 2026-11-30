@@ -1,17 +1,16 @@
-import fs from 'node:fs/promises';
-
-import { describe, expect, test, vi, onTestFinished } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { databaseFixture } from '../helpers/database';
 import { resetCryptoMocks } from '../helpers/crypto';
+import { legacyBackup } from '../helpers/legacyBackup';
+import { mockVpnHost } from '../helpers/vpn';
 
 import * as setup from '#server/features/setup';
 import { getIpInformation } from '#server/utils/ip';
 import { roles } from '#shared/utils/permissions';
-import { wg } from '#server/utils/wgHelper';
-import { firewall } from '#server/utils/firewall';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { maintain } from '#server/features/vpn/lifecycle';
-vi.mock('#server/utils/config', () => ({ WG_ENV: {} }));
+import { generateClientConfig } from '#server/features/vpn/configuration';
 vi.mock('#server/utils/ip', async (original) => ({
   ...(await original<typeof import('#server/utils/ip')>()),
   getIpInformation: vi.fn(),
@@ -20,12 +19,7 @@ vi.mock('#server/utils/ip', async (original) => ({
 async function fixture() {
   const database = await databaseFixture();
   resetCryptoMocks();
-  const writeConfiguration = vi.spyOn(fs, 'writeFile').mockResolvedValue();
-  vi.spyOn(wg, 'dump').mockResolvedValue([]);
-  const sync = vi.spyOn(wg, 'sync').mockResolvedValue('');
-  const restart = vi.spyOn(wg, 'restart').mockResolvedValue('');
-  vi.spyOn(firewall, 'rebuildRules').mockResolvedValue();
-  onTestFinished(() => vi.restoreAllMocks());
+  const { writeConfiguration, commands } = mockVpnHost();
   const ipInformation = vi
     .mocked(getIpInformation)
     .mockReset()
@@ -34,8 +28,8 @@ async function fixture() {
     ...database,
     ipInformation,
     writeConfiguration,
-    sync,
-    restart,
+    sync: commands.sync,
+    up: commands.up,
   };
 }
 
@@ -64,10 +58,30 @@ describe('setup', () => {
     expect(writeConfiguration.mock.lastCall?.[1]).toContain(
       'ListenPort = 51900'
     );
-    expect(sync).toHaveBeenCalledExactlyOnceWith('wg0');
+    expect(sync).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ name: 'wg0' }),
+      expect.any(Array),
+      true
+    );
     await expect(
       setup.configureEndpoint('changed', 51901)
     ).rejects.toMatchObject({ status: 400 });
+  });
+
+  test('retains a completed setup and retries the selected listener after a host failure', async () => {
+    const { up, sync } = await fixture();
+    await setup.createAdministrator('admin', 'a-long-password');
+    up.mockRejectedValueOnce(new Error('Tunnel unavailable'));
+    await expect(
+      setup.configureEndpoint('vpn.example.com', 51830)
+    ).rejects.toThrow('Tunnel unavailable');
+    expect(await setup.status()).toEqual({ done: true, step: 0 });
+    await maintain();
+    expect(sync).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ port: 51830 }),
+      [],
+      true
+    );
   });
 
   test('rolls back account creation when the setup transition cannot be saved', async () => {
@@ -172,27 +186,7 @@ describe('setup', () => {
       "CREATE TRIGGER fail_completion BEFORE UPDATE OF setup_step ON general_table BEGIN SELECT RAISE(ABORT, 'completion failure'); END"
     );
     await expect(
-      setup.importConfiguration(
-        JSON.stringify({
-          server: {
-            privateKey: 'imported-private',
-            publicKey: 'imported-public',
-            address: '10.9.0.1',
-          },
-          clients: {
-            peer: {
-              name: 'Imported',
-              address: '10.9.0.2',
-              privateKey: 'peer-private',
-              publicKey: 'peer-public',
-              preSharedKey: '',
-              createdAt: '2026-01-01',
-              updatedAt: '2026-01-01',
-              enabled: true,
-            },
-          },
-        })
-      )
+      setup.importConfiguration(JSON.stringify(legacyBackup))
     ).rejects.toMatchObject({
       cause: expect.objectContaining({
         message: expect.stringContaining('completion failure'),
@@ -216,32 +210,78 @@ describe('setup', () => {
     expect(ipInformation).toHaveBeenCalledWith('wg0');
   });
 
+  const {
+    server,
+    clients: { peer },
+  } = legacyBackup;
+  test.each([
+    ['a malformed key', { publicKey: 'invalid' }, 'publicKey'],
+    ['an all-zero private key', { privateKey: zeroWireGuardKey }, 'privateKey'],
+    ['a mismatched key pair', { privateKey: peer.privateKey }, 'publicKey'],
+    ['the server key', { publicKey: server.publicKey }, 'publicKey'],
+    ['a repeated peer key', { publicKey: peer.publicKey }, 'publicKey'],
+    ['the gateway address', { address: server.address }, 'address'],
+    ['a repeated address', { address: peer.address }, 'address'],
+    ['a multiline name', { name: 'two\nlines' }, 'name'],
+  ] as const)(
+    'rejects %s on a disabled peer and rolls back the import',
+    async (_, fields, field) => {
+      const { store, writeConfiguration } = await fixture();
+      await setup.createAdministrator('admin', 'a-long-password');
+      const second = {
+        ...peer,
+        enabled: false,
+        address: '10.9.0.2',
+        privateKey: null,
+        publicKey: Buffer.alloc(32, 7).toString('base64'),
+        ...fields,
+      };
+      await expect(
+        setup.importConfiguration(
+          JSON.stringify({ server, clients: { peer, second } })
+        )
+      ).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining(`clients.1.${field}`),
+      });
+      expect(await store.clients.getAll()).toEqual([]);
+      expect((await setup.status()).step).toBe(3);
+      expect(writeConfiguration).not.toHaveBeenCalled();
+    }
+  );
+
+  test('rejects reserved client IDs instead of silently dropping a peer', async () => {
+    await fixture();
+    await setup.createAdministrator('admin', 'a-long-password');
+    const clients = { ['__proto__']: peer };
+    await expect(
+      setup.importConfiguration(JSON.stringify({ server, clients }))
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  test.each(['', null, zeroWireGuardKey])(
+    'imports a public-key-only peer with a disabled preshared key (%s)',
+    async (preSharedKey) => {
+      const { store } = await fixture();
+      await setup.createAdministrator('admin', 'a-long-password');
+      const clients = {
+        peer: { ...peer, privateKey: undefined, preSharedKey },
+      };
+      await setup.importConfiguration(JSON.stringify({ server, clients }));
+      expect(await store.clients.getAll()).toMatchObject([
+        { publicKey: peer.publicKey, privateKey: null, preSharedKey: null },
+      ]);
+    }
+  );
+
   test.each([false, true])(
     'preserves imported keys, client addresses, and the gateway (retry=%s)',
     async (failRestart) => {
-      const { store, writeConfiguration, restart, sync } = await fixture();
+      const { store, writeConfiguration, up, sync } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
-      const file = JSON.stringify({
-        server: {
-          privateKey: 'imported-private',
-          publicKey: 'imported-public',
-          address: '10.9.0.15',
-        },
-        clients: {
-          peer: {
-            name: 'Imported',
-            address: '10.9.0.1',
-            privateKey: 'peer-private',
-            publicKey: 'peer-public',
-            preSharedKey: null,
-            createdAt: '2026-01-01',
-            updatedAt: '2026-01-01',
-            enabled: true,
-          },
-        },
-      });
+      const file = JSON.stringify(legacyBackup);
       if (failRestart) {
-        restart.mockRejectedValueOnce(new Error('Restart failed'));
+        up.mockRejectedValueOnce(new Error('Restart failed'));
         await expect(setup.importConfiguration(file)).rejects.toThrow(
           'Restart failed'
         );
@@ -250,22 +290,46 @@ describe('setup', () => {
       } else {
         await setup.importConfiguration(file);
       }
-      expect(restart).toHaveBeenCalledTimes(failRestart ? 2 : 1);
-      expect(sync).toHaveBeenCalledExactlyOnceWith('wg0');
+      expect(up).toHaveBeenCalledTimes(failRestart ? 2 : 1);
+      expect(sync).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ name: 'wg0' }),
+        expect.any(Array),
+        true
+      );
       expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        'PrivateKey = imported-private'
+        `PrivateKey = ${server.privateKey}`
       );
       expect(writeConfiguration.mock.lastCall?.[1]).toContain(
         'Address = 10.9.0.15/24'
       );
       expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        'PublicKey = peer-public'
+        `PublicKey = ${peer.publicKey}`
       );
       expect((await store.interfaces.get()).ipv4Cidr).toBe('10.9.0.15/24');
       expect(await store.clients.getAll()).toMatchObject([
-        { ipv4Address: '10.9.0.1' },
+        { ipv4Address: '10.9.0.1', preSharedKey: peer.preSharedKey },
       ]);
       expect(await setup.status()).toEqual({ step: 0, done: true });
     }
   );
+
+  test('leaves imported clients on the global DNS and allowed IPs', async () => {
+    const { store } = await fixture();
+    await setup.createAdministrator('admin', 'a-long-password');
+    await setup.importConfiguration(JSON.stringify(legacyBackup));
+    const [client] = await store.clients.getAll();
+    expect(client).toMatchObject({ dns: null, allowedIps: null });
+
+    await store.userConfigs.update({
+      defaultDns: ['9.9.9.9'],
+      defaultAllowedIps: ['10.0.0.0/8'],
+    });
+    const config = generateClientConfig(
+      await store.interfaces.get(),
+      await store.userConfigs.get(),
+      client!
+    );
+    expect(config).toContain('DNS = 9.9.9.9');
+    expect(config).toContain('AllowedIPs = 10.0.0.0/8');
+  });
 });

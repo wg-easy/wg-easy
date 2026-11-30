@@ -26,15 +26,13 @@ To automatically register users that log in with an OAuth provider, set the foll
 | --------------------- | -------- | ------- | ------------------------ |
 | `OAUTH_AUTO_REGISTER` | :x:      | `false` | Enable auto-registration |
 
-When enabled:
+Auto-registration starts after setup is complete. With `OAUTH_AUTO_REGISTER=true`, signing in with a new email address creates an account.
 
-- If a user logs in with an email address that is not yet registered, a new account will be created for them.
-
-- If a user logs in with an email address that is already registered, their account will be linked to the OAuth provider (if not already linked), regardless of the value of `OAUTH_AUTO_REGISTER`.
+Users with a linked OAuth account can sign in during setup. If a verified email address matches an existing account without a linked provider, wg-easy links that account regardless of the value of `OAUTH_AUTO_REGISTER`.
 
 /// warning | Security
 
-Users will be created with Admin Permissions, as the permissions system is not yet implemented. Only enable this if you trust all users that can log in with the OAuth provider.
+Every account created through OAuth auto-registration has the administrator role. Only enable this if you trust all users who can sign in through the provider to administer wg-easy.
 
 Use [Allowed Domains](#allowed-domains) to restrict which users can log in.
 
@@ -85,26 +83,28 @@ If your provider does not support multiple redirect URIs (e.g. GitHub) but allow
 
 ### Provider Configuration
 
+For each provider, supply the client ID and choose one source for the client secret. To use a mounted secret file, set the provider's `_FILE` variable to its path inside the container. See [Docker and Podman secrets](./optional-config.md#docker-and-podman-secrets) for a Compose example.
+
 #### Google
 
-| Env                          | Required           | Description          |
-| ---------------------------- | ------------------ | -------------------- |
-| `OAUTH_GOOGLE_CLIENT_ID`     | :white_check_mark: | Google Client ID     |
-| `OAUTH_GOOGLE_CLIENT_SECRET` | :white_check_mark: | Google Client Secret |
+| Env                                                               | Required           | Description                              |
+| ----------------------------------------------------------------- | ------------------ | ---------------------------------------- |
+| `OAUTH_GOOGLE_CLIENT_ID`                                          | :white_check_mark: | Google Client ID                         |
+| `OAUTH_GOOGLE_CLIENT_SECRET` or `OAUTH_GOOGLE_CLIENT_SECRET_FILE` | :white_check_mark: | Google client secret or path to its file |
 
 <h5>Setup</h5>
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
 2. Create an OAuth 2.0 Client ID (Web application)
 3. Add Authorized redirect URI: See [Redirect URIs](#redirect-uris)
-4. Copy the Client ID and Client Secret to the environment variables
+4. Set `OAUTH_GOOGLE_CLIENT_ID` and supply the client secret using one of the two variables above.
 
 #### GitHub
 
-| Env                          | Required           | Description          |
-| ---------------------------- | ------------------ | -------------------- |
-| `OAUTH_GITHUB_CLIENT_ID`     | :white_check_mark: | GitHub Client ID     |
-| `OAUTH_GITHUB_CLIENT_SECRET` | :white_check_mark: | GitHub Client Secret |
+| Env                                                               | Required           | Description                              |
+| ----------------------------------------------------------------- | ------------------ | ---------------------------------------- |
+| `OAUTH_GITHUB_CLIENT_ID`                                          | :white_check_mark: | GitHub Client ID                         |
+| `OAUTH_GITHUB_CLIENT_SECRET` or `OAUTH_GITHUB_CLIENT_SECRET_FILE` | :white_check_mark: | GitHub client secret or path to its file |
 
 <h5>Setup</h5>
 
@@ -112,7 +112,7 @@ If your provider does not support multiple redirect URIs (e.g. GitHub) but allow
 2. Create a new OAuth App
 3. Add Authorization callback URL: See [Redirect URIs](#redirect-uris)
 4. Create a new client secret
-5. Copy the Client ID and Client Secret to the environment variables
+5. Set `OAUTH_GITHUB_CLIENT_ID` and supply the client secret using one of the two variables above.
 
 #### Generic OIDC
 
@@ -126,12 +126,12 @@ The provider needs to support:
 
 The provider needs to be available with HTTPS and have a valid certificate.
 
-| Env                        | Required           | Default | Example                    | Description        |
-| -------------------------- | ------------------ | ------- | -------------------------- | ------------------ |
-| `OAUTH_OIDC_SERVER`        | :white_check_mark: | -       | `https://auth.example.com` | OIDC Server        |
-| `OAUTH_OIDC_CLIENT_ID`     | :white_check_mark: | -       | -                          | OIDC Client ID     |
-| `OAUTH_OIDC_CLIENT_SECRET` | :white_check_mark: | -       | -                          | OIDC Client Secret |
-| `OAUTH_OIDC_NAME`          | :x:                | OIDC    | `Authelia`                 | Provider Name      |
+| Env                                                           | Required           | Default | Example                    | Description                            |
+| ------------------------------------------------------------- | ------------------ | ------- | -------------------------- | -------------------------------------- |
+| `OAUTH_OIDC_SERVER`                                           | :white_check_mark: | -       | `https://auth.example.com` | OIDC Server                            |
+| `OAUTH_OIDC_CLIENT_ID`                                        | :white_check_mark: | -       | -                          | OIDC Client ID                         |
+| `OAUTH_OIDC_CLIENT_SECRET` or `OAUTH_OIDC_CLIENT_SECRET_FILE` | :white_check_mark: | -       | -                          | OIDC client secret or path to its file |
+| `OAUTH_OIDC_NAME`                                             | :x:                | OIDC    | `Authelia`                 | Provider Name                          |
 
 ##### Authelia Setup
 
@@ -180,13 +180,11 @@ To disable password-based authentication and only allow login via OAuth provider
 | ----------------------- | -------- | ------- | ------------------------------- |
 | `DISABLE_PASSWORD_AUTH` | :x:      | `false` | Disable password authentication |
 
-When enabled:
-
-- Users will not be able to log in with a password
+For interactive setup, leave `DISABLE_PASSWORD_AUTH` unset or set it to `false` so you can create the first administrator and sign in. If it is already `true`, change it to `false` and recreate the container with the updated setting before beginning setup.
 
 /// warning | Access Recovery
 
-Before disabling password authentication, ensure that at least one OAuth provider is configured and that you have successfully linked an administrator account.
+After setup, link your administrator account to an OAuth provider and verify that you can sign in with it in a separate browser session. Then set `DISABLE_PASSWORD_AUTH=true` and recreate the container with the updated setting.
 
 If no login method is available, you will not be able to log in to the application and will need to reset the configuration to regain access.
 

@@ -1,5 +1,9 @@
 import { normalizeCidr, parseCidr } from 'cidr-tools';
 
+import type { DefaultRouteTables } from './linuxRouting';
+
+import { parseRoutingTableId } from '#shared/utils/routingTable';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { formatEndpoint } from '#server/utils/endpoint';
 import { getGatewayAddress } from '#server/utils/ip';
 import type { ClientType } from '#db/repositories/client/types';
@@ -12,48 +16,112 @@ type Options = {
   amnezia?: boolean;
   uiPort?: string;
 };
+export type ServerPeer = Omit<ClientType, 'createdAt' | 'updatedAt'>;
+type RouteClient = Pick<ClientType, 'enabled' | 'serverAllowedIps'>;
 
 /** The complete server file, including enabled peers and its final newline. */
 export function generateServerConfig(
   network: InterfaceType,
   hooks: HooksType,
-  clients: Omit<ClientType, 'createdAt' | 'updatedAt'>[],
+  clients: ServerPeer[],
   options: Options = {}
 ) {
   return [
     generateServerInterface(network, hooks, options),
-    ...clients
-      .filter((client) => client.enabled)
-      .map((client) => generateServerPeer(client, options)),
+    ...generateServerPeers(clients, options),
     '',
   ].join('\n\n');
 }
 
-// WireGuard uses an all-zero key to explicitly clear the active peer's preshared key.
-const unsetPreSharedKey = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
-
-function generateServerPeer(
-  client: Omit<ClientType, 'createdAt' | 'updatedAt'>,
-  options: Options = {}
+/** Only fields understood by wg/awg syncconf belong in the tunnel configuration. */
+export function generateTunnelConfig(
+  network: InterfaceType,
+  clients: ServerPeer[],
+  fwmark: string,
+  options: Options
 ) {
-  const { enableIpv6 = true } = options;
+  const fields = [
+    '[Interface]',
+    `PrivateKey = ${network.privateKey}`,
+    `ListenPort = ${network.port}`,
+    `FwMark = ${fwmark}`,
+    ...(options.amnezia ? buildAwgLines(network) : []),
+  ];
+  return [fields.join('\n'), ...generateServerPeers(clients, options), ''].join(
+    '\n\n'
+  );
+}
 
-  const allowedIps = [
+/** Select one default routing table for each enabled address family. */
+export function defaultRoutePolicy(
+  setting: string,
+  clients: RouteClient[],
+  enableIpv6: boolean
+) {
+  const routes: DefaultRouteTables = {};
+  const table = setting === 'auto' ? 'auto' : parseRoutingTableId(setting);
+  if (table !== undefined) {
+    for (const client of clients.filter((client) => client.enabled)) {
+      for (const prefix of serverAllowedIps(client, enableIpv6)) {
+        if (/\/0+$/.test(prefix)) {
+          routes[prefix.includes(':') ? 'ipv6' : 'ipv4'] = table || 254;
+        }
+      }
+    }
+  }
+  return routes;
+}
+
+function serverAllowedIps(
+  client: Pick<ClientType, 'serverAllowedIps'>,
+  enableIpv6: boolean
+) {
+  return (client.serverAllowedIps ?? []).filter(
+    (prefix) => enableIpv6 || !prefix.includes(':')
+  );
+}
+
+function generateServerPeers(clients: ServerPeer[], options: Options) {
+  return clients
+    .filter((client) => client.enabled)
+    .map((client) => generateServerPeer(client, options));
+}
+
+export function peerAllowedIps(
+  client: Pick<ServerPeer, 'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'>,
+  enableIpv6: boolean
+) {
+  return [
     `${client.ipv4Address}/32`,
     ...(enableIpv6 ? [`${client.ipv6Address}/128`] : []),
-    ...(client.serverAllowedIps ?? []),
+    ...serverAllowedIps(client, enableIpv6),
   ];
+}
 
-  const extraLines = [];
+function generateServerPeer(client: ServerPeer, options: Options = {}) {
+  const allowedIps = peerAllowedIps(client, options.enableIpv6 ?? true);
+
+  const lines = [
+    `# Client: ${client.name} (${client.id})`,
+    '[Peer]',
+    `PublicKey = ${client.publicKey}`,
+    // An all-zero key clears any preshared key on the active peer.
+    `PresharedKey = ${client.preSharedKey ?? zeroWireGuardKey}`,
+    `AllowedIPs = ${allowedIps.join(', ')}`,
+  ];
   if (client.serverEndpoint) {
-    extraLines.push(`Endpoint = ${client.serverEndpoint}`);
+    lines.push(`Endpoint = ${client.serverEndpoint}`);
   }
+  return lines.join('\n');
+}
 
-  return `# Client: ${client.name} (${client.id})
-[Peer]
-PublicKey = ${client.publicKey}
-PresharedKey = ${client.preSharedKey ?? unsetPreSharedKey}
-AllowedIPs = ${allowedIps.join(', ')}${extraLines.length ? `\n${extraLines.join('\n')}` : ''}`;
+export function tunnelAddresses(network: InterfaceType, enableIpv6: boolean) {
+  return [network.ipv4Cidr, ...(enableIpv6 ? [network.ipv6Cidr] : [])].map(
+    (value) => {
+      const cidr = parseCidr(value);
+      return `${getGatewayAddress(cidr)}/${cidr.prefix}`;
+    }
+  );
 }
 
 function generateServerInterface(
@@ -63,16 +131,11 @@ function generateServerInterface(
 ) {
   const { enableIpv6 = true } = options;
 
-  const cidr4 = parseCidr(wgInterface.ipv4Cidr);
-  const cidr6 = parseCidr(wgInterface.ipv6Cidr);
-  const ipv4Addr = getGatewayAddress(cidr4);
-  const ipv6Addr = getGatewayAddress(cidr6);
-
-  const address =
-    `${ipv4Addr}/${cidr4.prefix}` +
-    (enableIpv6 ? `, ${ipv6Addr}/${cidr6.prefix}` : '');
+  const address = tunnelAddresses(wgInterface, enableIpv6).join(', ');
 
   const extraLines = options.amnezia ? buildAwgLines(wgInterface) : [];
+  const configHook = (text: string) =>
+    removeNewlines(expandHook(text, wgInterface, options.uiPort ?? '51821'));
 
   return `# Note: Do not edit this file directly.
 # Your changes will be overwritten!
@@ -84,10 +147,10 @@ Address = ${address}
 ListenPort = ${wgInterface.port}
 ${wgInterface.mtu !== null ? `MTU = ${wgInterface.mtu}\n` : ''}Table = ${wgInterface.routingTable}
 ${extraLines.length ? `${extraLines.join('\n')}\n` : ''}
-PreUp = ${iptablesTemplate(hooks.preUp, wgInterface, options.uiPort ?? '51821')}
-PostUp = ${iptablesTemplate(hooks.postUp, wgInterface, options.uiPort ?? '51821')}
-PreDown = ${iptablesTemplate(hooks.preDown, wgInterface, options.uiPort ?? '51821')}
-PostDown = ${iptablesTemplate(hooks.postDown, wgInterface, options.uiPort ?? '51821')}`;
+PreUp = ${configHook(hooks.preUp)}
+PostUp = ${configHook(hooks.postUp)}
+PreDown = ${configHook(hooks.preDown)}
+PostDown = ${configHook(hooks.postDown)}`;
 }
 
 export function generateClientConfig(
@@ -120,8 +183,12 @@ export function generateClientConfig(
     (v) => v !== null
   );
 
+  const privateKeyLine = client.privateKey
+    ? `PrivateKey = ${client.privateKey}`
+    : '# Configuration template: on the device, uncomment the next line and enter its private key.\n# PrivateKey = <device private key>';
+
   return `[Interface]
-PrivateKey = ${client.privateKey}
+${privateKeyLine}
 Address = ${address}
 ${extraLines.length ? `${extraLines.join('\n')}\n` : ''}
 [Peer]
@@ -173,7 +240,7 @@ function removeNewlines(text: string) {
   return text.replace(/\r\n|\r|\n/g, ' ');
 }
 
-function iptablesTemplate(
+export function expandHook(
   text: string,
   network: InterfaceType,
   uiPort: string
@@ -186,8 +253,7 @@ function iptablesTemplate(
     port: network.port.toString(),
     uiPort,
   };
-  return removeNewlines(text).replace(
-    /\{\{(\w+)\}\}/g,
-    (match, key: string) => values[key] ?? match
-  );
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/\{\{(\w+)\}\}/g, (match, key: string) => values[key] ?? match);
 }

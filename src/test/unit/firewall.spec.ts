@@ -14,6 +14,7 @@ const client = {
   name: 'Laptop',
   ipv4Address: '10.8.0.2',
   ipv6Address: 'fd00::2',
+  serverAllowedIps: [],
   allowedIps: null,
   firewallIps: null,
   enabled: true,
@@ -24,6 +25,53 @@ beforeEach(() => {
 });
 
 describe('firewall chains', () => {
+  test.each([false, true])(
+    'limits forwarded site replies to enabled routes and address families (IPv6 %s)',
+    async (enableIpv6) => {
+      const { store } = await databaseFixture();
+      const network = {
+        ...(await store.interfaces.get()),
+        name: 'wg1',
+        ipv4Cidr: '10.8.0.1/24',
+        ipv6Cidr: 'fd00::1/64',
+        firewallEnabled: true,
+      };
+      const gateway = {
+        ...client,
+        serverAllowedIps: ['192.0.2.9/24', '2001:db8:1::/64', '10.8.0.2/32'],
+      };
+      await firewall.rebuildRules(
+        network,
+        [
+          gateway,
+          { ...client, enabled: false, serverAllowedIps: ['198.51.100.0/24'] },
+        ],
+        await store.userConfigs.get(),
+        enableIpv6
+      );
+
+      const rules = execMock.mock.calls.map(([command]) => command);
+      for (const [tool, site, pool] of [
+        ['iptables', '192.0.2.0/24', '10.8.0.0/24'],
+        ['ip6tables', '2001:db8:1::/64', 'fd00::/64'],
+      ] as const) {
+        const replies = rules.filter(
+          (rule) => rule.startsWith(tool + ' ') && rule.includes('--ctdir')
+        );
+        if (tool === 'ip6tables' && !enableIpv6) {
+          expect(replies).toEqual([]);
+          continue;
+        }
+        expect(replies).toEqual([
+          `${tool} -w 2 -A WG_CLIENTS_wg1 -o wg1 -s ${site} -d ${pool} -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT`,
+        ]);
+        expect(rules.indexOf(replies[0]!)).toBeLessThan(
+          rules.indexOf(`${tool} -w 2 -A WG_CLIENTS_wg1 -j DROP`)
+        );
+      }
+    }
+  );
+
   test.each(['new', 'existing'])(
     '%s filtering stays protected throughout a failed rebuild and its retry',
     async (state) => {
@@ -53,7 +101,9 @@ describe('firewall chains', () => {
       };
       let fail = true;
       execMock.mockImplementation(async (command) => {
-        const [family, action, chain] = command.split(' ');
+        const [family, wait, seconds, action, chain] = command.split(' ');
+        expect(wait).toBe('-w');
+        expect(seconds).toBe('2');
         const entries = rules.get(`${family}:${chain}`);
         if (action === '-S' && entries) {
           return [
@@ -73,7 +123,7 @@ describe('firewall chains', () => {
         }
         if (action === '-D' && entries) {
           expect(complete.size).toBe(2);
-          const rule = command.split(' ').slice(3).join(' ');
+          const rule = command.split(' ').slice(5).join(' ');
           const index = entries.indexOf(rule);
           expect(index).toBeGreaterThanOrEqual(0);
           entries.splice(index, 1);
@@ -116,13 +166,15 @@ describe('firewall chains', () => {
     await firewall.removeFiltering('wg1', false);
 
     expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('iptables -N WG_CLIENTS_wg1')
+      expect.stringContaining('iptables -w 2 -N WG_CLIENTS_wg1')
     );
     expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('iptables -D FORWARD -i wg1 -j WG_CLIENTS_wg1')
+      expect.stringContaining(
+        'iptables -w 2 -D FORWARD -i wg1 -j WG_CLIENTS_wg1'
+      )
     );
     expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('iptables -X WG_CLIENTS_wg1')
+      expect.stringContaining('iptables -w 2 -X WG_CLIENTS_wg1')
     );
     expect(execMock).not.toHaveBeenCalledWith(
       expect.stringMatching(/(?:-F|-X) WG_CLIENTS\s/)
@@ -131,10 +183,12 @@ describe('firewall chains', () => {
       expect.stringContaining('ip6tables')
     );
     expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('iptables -C INPUT -i wg1 -j WG_CLIENTS_wg1')
+      expect.stringContaining(
+        'iptables -w 2 -I INPUT 1 -i wg1 -j WG_CLIENTS_wg1'
+      )
     );
     expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('iptables -D INPUT -i wg1 -j WG_CLIENTS_wg1')
+      expect.stringContaining('iptables -w 2 -D INPUT -i wg1 -j WG_CLIENTS_wg1')
     );
   });
 
@@ -150,12 +204,12 @@ describe('firewall chains', () => {
       for (const parent of ['INPUT', 'FORWARD']) {
         expect(execMock).toHaveBeenCalledWith(
           expect.stringContaining(
-            `${family} -D ${parent} -i wg0 -j WG_CLIENTS_wg0`
+            `${family} -w 2 -D ${parent} -i wg0 -j WG_CLIENTS_wg0`
           )
         );
         expect(execMock).toHaveBeenCalledWith(
           expect.stringContaining(
-            `${family} -D ${parent} -i wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
+            `${family} -w 2 -D ${parent} -i wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
           )
         );
       }
@@ -273,7 +327,7 @@ describe('firewall entries', () => {
       expect(execMock.mock.calls.map(([command]) => command)).toEqual(
         protocols.map(
           (protocol) =>
-            `${command} -A WG_CLIENTS_wg0 -s ${source} -d ${destination}${protocol} -m comment --comment "client 1: Laptop" -j ACCEPT`
+            `${command} -w 2 -A WG_CLIENTS_wg0 -s ${source} -d ${destination}${protocol} -m comment --comment "client 1: Laptop" -j ACCEPT`
         )
       );
     }

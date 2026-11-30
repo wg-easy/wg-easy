@@ -1,40 +1,73 @@
+import type { InterfaceType } from '#db/repositories/interface/types';
+import {
+  generateTunnelConfig,
+  type ServerPeer,
+} from '#server/features/vpn/configuration';
 import { exec } from '#server/utils/cmd';
 import { WG_ENV } from '#server/utils/config';
+import { parseInterfaceName } from '#server/utils/interfaceName';
 
 const wgExecutable = WG_ENV.WG_EXECUTABLE;
 
 export const wg = {
-  generatePrivateKey: () => {
-    return exec(`${wgExecutable} genkey`);
-  },
-
-  getPublicKey: (privateKey: string) => {
-    return exec(`echo ${privateKey} | ${wgExecutable} pubkey`, {
-      log: `echo ***hidden*** | ${wgExecutable} pubkey`,
-    });
+  async generateKeyPair() {
+    const privateKey = await exec(`${wgExecutable} genkey`);
+    const publicKey = await exec(
+      `echo ${privateKey} | ${wgExecutable} pubkey`,
+      {
+        log: `echo ***hidden*** | ${wgExecutable} pubkey`,
+      }
+    );
+    return { privateKey, publicKey };
   },
 
   generatePreSharedKey: () => {
     return exec(`${wgExecutable} genpsk`);
   },
 
-  up: (infName: string) => {
-    return exec(`${wgExecutable}-quick up ${infName}`);
-  },
-
-  down: (infName: string) => {
-    return exec(`${wgExecutable}-quick down ${infName}`);
-  },
-
-  restart: (infName: string) => {
+  runHook: (
+    infName: string,
+    table: string,
+    hook: string,
+    disableIpv6?: boolean
+  ) => {
+    const name = parseInterfaceName(infName);
     return exec(
-      `${wgExecutable}-quick down ${infName}; ${wgExecutable}-quick up ${infName}`
+      `set -eo pipefail
+shopt -s extglob
+cmd() { echo "[#] $*" >&2; "$@"; }
+${hook.replaceAll('%i', name)}`,
+      {
+        log: false,
+        env: {
+          ...process.env,
+          ...(disableIpv6 === undefined
+            ? {}
+            : { DISABLE_IPV6: String(disableIpv6) }),
+          LC_ALL: 'C',
+          INTERFACE: name,
+          CONFIG_FILE: `/etc/wireguard/${name}.conf`,
+          TABLE: table,
+        },
+      }
     );
   },
 
-  sync: (infName: string) => {
+  async sync(
+    network: InterfaceType,
+    clients: ServerPeer[],
+    enableIpv6: boolean
+  ) {
+    const name = parseInterfaceName(network.name);
+    const fwmark = await exec(`${wgExecutable} show ${name} fwmark`);
+    const input = generateTunnelConfig(network, clients, fwmark, {
+      enableIpv6,
+      amnezia: wgExecutable === 'awg',
+    });
+    // Node uses a socket for child stdin. Give syncconf a pipe it can reopen.
     return exec(
-      `${wgExecutable} syncconf ${infName} <(${wgExecutable}-quick strip ${infName})`
+      `set -o pipefail; cat | ${wgExecutable} syncconf ${name} /dev/stdin`,
+      { input }
     );
   },
 

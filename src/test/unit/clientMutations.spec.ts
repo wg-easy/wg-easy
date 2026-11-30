@@ -6,6 +6,8 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
 
+import * as recovery from '#server/features/vpn/tunnelRecord';
+import { LinuxTunnel } from '#server/utils/linuxTunnel';
 import * as schema from '#db/schema';
 import { ClientRepository } from '#db/repositories/client/repository';
 import bulkAction from '#server/api/client/bulk.post';
@@ -56,6 +58,10 @@ function clientEvent(clientId = 1, body?: unknown) {
 
 beforeEach(async () => {
   vi.resetAllMocks();
+  vi.spyOn(recovery, 'readPostUpMarker').mockResolvedValue(undefined);
+  vi.spyOn(LinuxTunnel.prototype, 'checkOwnership').mockResolvedValue(
+    undefined
+  );
   writeFile.mockResolvedValue();
   exec.mockImplementation(async (command: string) => {
     if (command === 'wg genkey') {
@@ -121,7 +127,10 @@ describe.each([
     expect(writeFile).toHaveBeenCalledOnce();
     const config = String(writeFile.mock.calls[0]?.[1]);
     expect(config.includes('PublicKey = public-1')).toBe(action === 'enable');
-    expect(exec).toHaveBeenCalledWith('wg syncconf wg0 <(wg-quick strip wg0)');
+    expect(exec).toHaveBeenCalledWith(
+      expect.stringContaining('wg syncconf wg0 '),
+      expect.objectContaining({ input: expect.any(String) })
+    );
   });
 
   test('rejects another owner before changing or synchronizing anything', async () => {
@@ -189,7 +198,8 @@ describe('client mutation sequencing', () => {
     try {
       await vi.waitFor(() =>
         expect(exec).toHaveBeenCalledWith(
-          'wg syncconf wg0 <(wg-quick strip wg0)'
+          expect.stringContaining('wg syncconf wg0 '),
+          expect.objectContaining({ input: expect.any(String) })
         )
       );
       expect((await clients.get(1))?.enabled).toBe(false);
@@ -213,7 +223,8 @@ describe('client mutation sequencing', () => {
     await expect(disableClient(clientEvent())).rejects.toThrow('Disk full');
     expect((await clients.get(1))?.enabled).toBe(false);
     expect(exec).not.toHaveBeenCalledWith(
-      'wg syncconf wg0 <(wg-quick strip wg0)'
+      expect.stringContaining('wg syncconf wg0 '),
+      expect.objectContaining({ input: expect.any(String) })
     );
   });
 
@@ -229,7 +240,10 @@ describe('client mutation sequencing', () => {
     );
     expect((await clients.get(1))?.enabled).toBe(false);
     expect(writeFile).toHaveBeenCalledOnce();
-    expect(exec).toHaveBeenCalledWith('wg syncconf wg0 <(wg-quick strip wg0)');
+    expect(exec).toHaveBeenCalledWith(
+      expect.stringContaining('wg syncconf wg0 '),
+      expect.objectContaining({ input: expect.any(String) })
+    );
   });
 });
 
@@ -442,7 +456,8 @@ describe('bulk client API', () => {
             .sort()
         );
         expect(exec).toHaveBeenCalledWith(
-          'wg syncconf wg0 <(wg-quick strip wg0)'
+          expect.stringContaining('wg syncconf wg0 '),
+          expect.objectContaining({ input: expect.any(String) })
         );
 
         if (action !== 'delete') {

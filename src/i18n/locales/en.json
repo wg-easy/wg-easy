@@ -119,6 +119,7 @@
     "welcomeDescription": "You have found the easiest way to install and manage WireGuard on any Linux host",
     "existingSetup": "Do you have an existing setup?",
     "createAdminDescription": "Please first enter an admin username and a strong secure password. This information will be used to log in to your administration panel.",
+    "enablePasswordSignIn": "To create the first administrator and sign in, set DISABLE_PASSWORD_AUTH=false and recreate the container with the updated setting. After setup, you can disable password sign-in again once you have linked and tested your administrator’s OAuth login.",
     "setupConfigDescription": "Please enter the host and port information. This will be used for the client configuration when setting up WireGuard on their devices.",
     "setupMigrationDescription": "Please provide the backup file if you want to migrate your data from your previous wg-easy version to your new setup.",
     "upload": "Upload",
@@ -148,6 +149,7 @@
       "clearSearch": "Clear search"
     },
     "create": {
+      "publicKeyHint": "Enter the device's public key or leave empty to generate a key pair.",
       "action": "Create Client",
       "success": "Client created",
       "title": "New Client"
@@ -171,7 +173,7 @@
       },
       "serverAllowedIps": {
         "label": "Server Allowed IPs",
-        "description": "Which IPs the server will route to the client"
+        "description": "Which IPs the server routes to this client. Adding or removing a managed default route restarts the interface for all clients."
       },
       "allowedIps": {
         "description": "Which IPs will be routed through the VPN (overrides global config)"
@@ -232,11 +234,26 @@
         "rotateKeyPair": {
           "label": "Rotate Key Pair",
           "description": "Generate a new key pair for {name}?"
+        },
+        "replacePublicKey": {
+          "label": "Replace Public Key",
+          "description": "Replace the public key for {name}? The old key will lose access."
+        },
+        "useDeviceKey": {
+          "label": "Use Device Key",
+          "description": "Remove the private key for {name} from wg-easy? Keep the current public key to stay connected. Downloads will be templates and existing one-time links will expire."
+        },
+        "useManagedKey": {
+          "label": "Manage Key in wg-easy",
+          "description": "Generate a new key pair for {name}? Install the new configuration to reconnect. Existing one-time links will expire."
         }
       },
       "updated": "Keys updated"
     },
     "configuration": {
+      "template": "Configuration template",
+      "viewTemplate": "View configuration template",
+      "downloadTemplate": "Download configuration template",
       "oneTimeLink": "Generate short one time link",
       "noPrivateKey": "This client has no known private key. Cannot create Configuration.",
       "showQrCode": "Show QR Code",
@@ -396,7 +413,7 @@
       },
       "routingTable": {
         "label": "Routing Table",
-        "description": "Routing table for WireGuard routes. Set to auto, off, or a table number."
+        "description": "Routing table for WireGuard routes. Set to auto, off, or a table number. Changing the table for a managed default route restarts the interface for all clients."
       },
       "mtu": {
         "description": "MTU WireGuard will use. Leave empty for automatic detection"
@@ -410,6 +427,7 @@
         "description": "Restart the WireGuard interface"
       },
       "restartWarn": "Are you sure to restart the interface? This will disconnect all clients.",
+      "restartRequired": "Restart required",
       "restartSuccess": "Interface restarted",
       "firewall": "Traffic Filtering",
       "firewallEnabled": {
@@ -574,6 +592,7 @@
     },
     "client": {
       "id": "Client ID",
+      "publicKey": "Enter a valid, nonzero 32-byte WireGuard public key in base64.",
       "name": "Name",
       "description": "Description",
       "tagIds": "Tags",
@@ -614,7 +633,7 @@
       "cidr": "CIDR",
       "device": "Device",
       "cidrValid": "CIDR must be valid",
-      "routingTable": "Routing table must be auto, off, or a table number",
+      "routingTable": "Use auto, off, or a routing table ID from 0 to 4294967295. A leading zero makes the ID octal.",
       "headerProtectionJunkSize": "Junk sizes S1-S4 must be at least 12 when a Header Protection Key is set"
     },
     "otl": "One Time link",
@@ -624,6 +643,8 @@
     "hook": "Hook",
     "enabled": "Enabled",
     "mtu": "MTU",
+    "mtuInteger": "MTU must be a whole number",
+    "ipv6Mtu": "MTU must be at least 1280 when IPv6 is enabled",
     "port": "Port",
     "portInteger": "Port must be a whole number",
     "persistentKeepalive": "Persistent Keepalive",
