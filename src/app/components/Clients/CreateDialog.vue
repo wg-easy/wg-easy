@@ -99,6 +99,9 @@ function resetOnOpen(open: boolean) {
   name.value = '';
   description.value = null;
   tagIds.value = [];
+  // A tag still being created when the dialog closed can never clear this:
+  // Vue drops updates from the unmounted field.
+  tagsPending.value = false;
   publicKey.value = '';
   expiresAt.value = null;
 }

@@ -1,6 +1,10 @@
 <template>
   <FormActions>
-    <BaseSecondaryButton type="button" @click="$emit('revert')">
+    <BaseSecondaryButton
+      type="button"
+      :disabled="disabled"
+      @click="$emit('revert')"
+    >
       {{ $t('common.actions.revert') }}
     </BaseSecondaryButton>
     <BasePrimaryButton type="submit" :disabled="disabled">
