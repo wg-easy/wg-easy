@@ -63,9 +63,9 @@ func command(ctx context.Context, binary, input string, args ...string) (string,
 		// CommandContext reports the signal as an ExitError when it kills a
 		// running command. Keep a completed xtables rejection distinguishable.
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == -1 && ctx.Err() != nil {
-			return "", errors.Join(commandErr, ctx.Err())
+			return string(out), errors.Join(commandErr, ctx.Err())
 		}
-		return "", commandErr
+		return string(out), commandErr
 	}
 	return string(out), nil
 }
@@ -300,9 +300,15 @@ func Apply(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) 
 			batch.rule("-A", chain, rule...)
 		}
 		batch.removeJumps(t, listing)
-		insertJump := append([]string{"2"}, t.jump()...)
 		for _, parent := range parents {
-			batch.rule("-I", parent, insertJump...)
+			// Another interface may have inserted rules above our guard. Place
+			// the jump and its guard together at the head of the chain.
+			guard := t.guard()
+			for range countRule(listing.rules[parent], guard) {
+				batch.rule("-D", parent, guard...)
+			}
+			batch.rule("-I", parent, t.jump()...)
+			batch.rule("-I", parent, guard...)
 		}
 		if err := batch.commit(ctx, t); err != nil {
 			return err
@@ -339,6 +345,11 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 		if !t.ownsChain(listing, id) {
 			if id == 0 && listing.declared[t.chain()] {
 				return fmt.Errorf("inspect and remove the legacy %s chain %s before retrying cleanup: the old journal cannot verify its owner", t.binary(), t.chain())
+			}
+			for _, parent := range parents {
+				if countRule(listing.rules[parent], t.jump()) > 0 {
+					return fmt.Errorf("inspect the %s jump from %s to %s before retrying cleanup: chain ownership cannot be verified", t.binary(), parent, t.chain())
+				}
 			}
 			continue
 		}

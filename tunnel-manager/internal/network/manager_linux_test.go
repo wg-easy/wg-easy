@@ -200,6 +200,7 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		t.Fatal("new tunnel accepted an iptables wildcard")
 	}
 	// Assemble a ready journal from an older installation with a literal link.
+	var tag string
 	withTestJournal(t, dir, func(journal *state.HookJournal) {
 		link := &netlink.GenericLink{Name: old, LinkType: "wireguard"}
 		if err := netlink.LinkAdd(link); err != nil {
@@ -225,12 +226,49 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		if err := journal.Save(record, state.HookReady); err != nil {
 			t.Fatal(err)
 		}
+		tag = "wg-easy-go-" + record.Owner + "-" + old
 	})
+	if err := m.Recover("wg+new", false); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("recovered an unmarked link using a legacy record: %v", err)
+	}
+	runCommand(t, "ip", "link", "property", "add", "dev", old, "altname", tag)
 	if err := m.Recover("wg+new", false); err != nil {
 		t.Fatalf("could not recover old link under new name: %v", err)
 	}
 	if _, err := netlink.LinkByName(old); err == nil {
 		t.Fatal("legacy link survived recovery")
+	}
+}
+
+func TestRecoverReusedVPNIndex(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-reused"
+	s := testStartup(t)
+	s.Hooks.PreDown = `touch "${CONFIG_FILE}.ran-down"`
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "del", name)
+	replacement := &netlink.GenericLink{Name: name, Index: original.Index, LinkType: "wireguard"}
+	if err := netlink.LinkAdd(replacement); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := netlink.LinkDel(replacement); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("recovered a different generation: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, name+".conf.ran-down")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ran the old generation's hook: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || got.Index != original.Index || got.Owned {
+		t.Fatalf("replacement was disturbed: %+v (%v)", got, err)
 	}
 }
 

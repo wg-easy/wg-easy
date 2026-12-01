@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -176,6 +177,68 @@ func TestFilteredPeerUpdates(t *testing.T) {
 		if err != nil || strings.Contains(string(out), name) {
 			t.Fatalf("incomplete %s cleanup: %s (%v)", tool, out, err)
 		}
+	}
+}
+
+func TestFilterGuardStaysAheadOfJumpUntilBothFamiliesAreReady(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-filter"
+	ctx := t.Context()
+	if err := firewall.Guard(ctx, name, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, parent := range []string{"INPUT", "FORWARD"} {
+		runCommand(t, "iptables", "-I", parent, "-i", "other0", "-j", "RETURN")
+	}
+	cfg := firewall.Config{IPv4CIDR: "10.8.0.1/24"}
+	if err := firewall.Apply(ctx, name, true, 1, &cfg); err == nil || !strings.Contains(err.Error(), "address pool") {
+		t.Fatalf("expected the incomplete IPv6 configuration to fail: %v", err)
+	}
+	for _, parent := range []string{"INPUT", "FORWARD"} {
+		lines := strings.Split(runCommand(t, "iptables", "-S", parent), "\n")
+		want := []string{
+			"-A " + parent + " -i wg-filter -m comment --comment \"wg-easy rebuild wg-filter\" -j DROP",
+			"-A " + parent + " -i wg-filter -j WG_CLIENTS_wg-filter",
+			"-A " + parent + " -i other0 -j RETURN",
+		}
+		if !slices.Equal(lines[1:], want) {
+			t.Errorf("%s after the IPv4 transaction = %q, want %q", parent, lines, want)
+		}
+	}
+	cfg.IPv6CIDR = "fd08::1/64"
+	if err := firewall.Apply(ctx, name, true, 1, &cfg); err != nil || !firewall.Matches(ctx, name, true, 1, &cfg) {
+		t.Fatalf("retry failed to publish both families: %v", err)
+	}
+}
+
+func TestFilterCleanupRequiresOwnershipOfAttachedChain(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, chain, owner = "wg-filter", "WG_CLIENTS_wg-filter", "WG_OWNER_0000000000000001"
+	ctx := t.Context()
+	cfg := firewall.Config{IPv4CIDR: "10.8.0.1/24"}
+	if err := firewall.Guard(ctx, name, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := firewall.Apply(ctx, name, false, 1, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := firewall.Guard(ctx, name, false); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "iptables", "-D", owner, "-j", chain)
+	before := runCommand(t, "iptables", "-S")
+	if err := firewall.Remove(ctx, name, false, 1); err == nil || !strings.Contains(err.Error(), "ownership") {
+		t.Fatalf("expected an ownership error for the attached chain: %v", err)
+	}
+	if after := runCommand(t, "iptables", "-S"); after != before {
+		t.Errorf("cleanup changed an unverified filter: %s", after)
+	}
+	runCommand(t, "iptables", "-A", owner, "-j", chain)
+	if err := firewall.Remove(ctx, name, false, 1); err != nil {
+		t.Fatal("retry after restoring ownership:", err)
+	}
+	if got := runCommand(t, "iptables", "-S"); strings.Contains(got, name) || strings.Contains(got, owner) {
+		t.Errorf("filter survived cleanup: %s", got)
 	}
 }
 

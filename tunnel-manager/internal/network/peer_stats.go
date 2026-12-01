@@ -29,7 +29,7 @@ func (m *Manager) deviceStats(name string) (*vpn.DeviceStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	if owner == nil || owner.Index != device.link.Index || owner.Name != name {
+	if owner == nil || owner.Index != device.link.Index || owner.Name != name || owner.group != device.link.group {
 		return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 	}
 	stats, err := device.control().Stats(name)

@@ -87,7 +87,7 @@ func (m *Manager) stop(name string, manual bool) error {
 		return m.journalFailure(name, err)
 	}
 	if record == nil {
-		if err := m.stopLink(name, owner); err != nil {
+		if err := m.stopLink(name, owner, nil); err != nil {
 			return err
 		}
 		if err := recoverLegacyStagedLink(owner, name); err != nil {
@@ -121,9 +121,9 @@ func (m *Manager) stop(name string, manual bool) error {
 		return err
 	}
 	if link != nil {
-		m.trackLink(name, link.Index)
+		m.trackLink(name, link)
 	}
-	if err := m.stopLink(name, owner); err != nil {
+	if err := m.stopLink(name, owner, record); err != nil {
 		return err
 	}
 	if sameNamespace {
@@ -151,7 +151,7 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
-	if link != nil && (!link.Owned || link.Index != record.Index) {
+	if link != nil && (!link.Owned || link.Index != record.Index || !link.hasRecordMarker(record)) {
 		return nil, false, fmt.Errorf("%s: %w", name, ErrForeignLink)
 	}
 	namespace, err := networkNamespace()
@@ -161,6 +161,15 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 	sameNamespace := namespace == record.Namespace
 	if link != nil && !sameNamespace {
 		return nil, false, fmt.Errorf("hook record for %s belongs to another network namespace", name)
+	}
+	if link == nil && sameNamespace {
+		byIndex, err := lookupIndex(record.Index)
+		if err != nil {
+			return nil, false, err
+		}
+		if byIndex != nil && (record.LinkGroup == 0 || byIndex.hasRecordMarker(record)) {
+			return nil, false, fmt.Errorf("recorded interface %s is still present as %s: %w", name, byIndex.Name, ErrForeignLink)
+		}
 	}
 	return link, sameNamespace, nil
 }

@@ -60,6 +60,20 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.
 		ip := base.As4()
 		binary.BigEndian.PutUint32(ip[:], binary.BigEndian.Uint32(ip[:])|(^uint32(0)>>gateway.Bits()))
 		prefixes[netip.PrefixFrom(netip.AddrFrom4(ip), hostBits)] = true
+		if slices.ContainsFunc(covered, func(ep netip.AddrPort) bool { return ep.Addr() == base }) {
+			// Linux 5.14 made the lowest address usable as unicast.
+			var kernel unix.Utsname
+			if err := unix.Uname(&kernel); err != nil {
+				return nil, err
+			}
+			var major, minor int
+			if _, err := fmt.Sscanf(unix.ByteSliceToString(kernel.Release[:]), "%d.%d", &major, &minor); err != nil {
+				return nil, fmt.Errorf("read kernel release for IPv4 broadcast routes: %w", err)
+			}
+			if major < 5 || (major == 5 && minor < 14) {
+				prefixes[netip.PrefixFrom(base, hostBits)] = true
+			}
+		}
 	}
 	if addr.Is6() && gateway.Bits() < 127 && slices.ContainsFunc(covered, func(ep netip.AddrPort) bool { return ep.Addr().WithZone("") == base }) {
 		// A replacement interface inherits the namespace default.
@@ -93,7 +107,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) 
 			return err
 		}
 		local := routeTable{unix.RT_TABLE_LOCAL, pool.Addr().Is6()}
-		if blocked := routeSnapshot(nil).endpointConflicts(index, localRoutes, covered, local); len(blocked) != 0 {
+		if blocked := routeSnapshot(nil).endpointConflicts(index, localRoutes, covered, local, 0); len(blocked) != 0 {
 			return fmt.Errorf("address pool %s would install a %w to peer endpoint %s in the local table", pool, ErrRouteConflict, sortedPrefixes(blocked)[0].Addr())
 		}
 		// Linux omits the IPv4 connected route for a host address or when
@@ -102,11 +116,18 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) 
 			continue
 		}
 		table := routeTable{unix.RT_TABLE_MAIN, pool.Addr().Is6()}
-		live, err := table.read(index, false)
+		live, err := table.read(index, true)
 		if err != nil {
 			return err
 		}
-		blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table)
+		for prefix, entries := range live {
+			live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool { return r.removedWithLink })
+		}
+		var metric uint32
+		if table.ipv6 {
+			metric = 256 // Linux IP6_RT_PRIO_ADDRCONF.
+		}
+		blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, metric)
 		if endpoint, ok := blocked[pool]; ok {
 			return fmt.Errorf("address pool %s would install a %w to peer endpoint %s", pool, ErrRouteConflict, endpoint)
 		}

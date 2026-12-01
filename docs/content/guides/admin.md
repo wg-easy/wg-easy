@@ -84,7 +84,7 @@ Server hooks run commands when the VPN starts or stops. The default hooks allow 
 - **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. A route to a client's network may still be waiting for a conflict to clear.
 - **PreDown** runs before shutdown. **PostDown** runs afterward.
 
-Each hook runs in a fresh Bash shell. wg-easy joins lines with spaces, so use `&&` between commands that should run in sequence. A `#` comment can hide the rest of the joined line. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
+Each hook runs in a fresh Bash shell and preserves line breaks between commands. In the exported `.conf` file, each hook occupies one line and line breaks become spaces. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
 
 Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, `echo office#lan` prints `office#lan`. Running the exported configuration with the bundled `awg-quick` truncates a hook at the first `#`, even inside a word or quotes. To start a comment in both, put a space before an unquoted `#`.
 
@@ -106,3 +106,5 @@ Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$
 If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`.
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
+
+If recovery reports that the interface is not the expected VPN tunnel, inspect the link with `ip -d link show dev <interface>`. wg-easy assigns a new interface group ID to each tunnel it starts. An older recovery record can identify a surviving link by its wg-easy alternate name. If an older link has neither marker, first verify its ownership and retire it manually. If another service owns the name, move that service to its intended interface before retrying **Restart Interface**.

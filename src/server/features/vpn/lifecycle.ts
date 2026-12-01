@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 
 import { isExpired } from './policies';
+import { renumberClients } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
   readSettings,
@@ -176,9 +177,14 @@ async function checkReplies(
   }
 }
 
-async function settingsForHost(saved: Saved, host: Host, manager: Manager) {
+async function settingsForHost(
+  saved: Saved,
+  host: Host,
+  manager: Manager,
+  now?: number
+) {
   try {
-    return tunnelSettings(saved, options());
+    return tunnelSettings(saved, options(), now);
   } catch (error) {
     if (host.activeNetwork && host.servingInterface) {
       let access;
@@ -224,15 +230,19 @@ async function startSavedTunnel(
   const families = await database.transaction(requiredReplyFamilies);
   let checkedEndpoints:
     Awaited<ReturnType<Manager['prepareRestart']>> | undefined;
-  host.retry = 'start';
+  // Use one membership snapshot across teardown, even if a hook takes long
+  // enough for a peer to expire. Maintenance reconciles subsequent expirations.
+  const checkedAt = host.activeNetwork ? Date.now() : undefined;
+  let saved: Saved | undefined;
   if (host.activeNetwork) {
     // Go needs the committed peers even when a restart prerequisite fails.
-    const saved = await database.transaction((tx) => readSettings(tx));
+    saved = await database.transaction((tx) => readSettings(tx));
     checkedEndpoints = await manager.prepareRestart(
-      await settingsForHost(saved, host, manager),
+      await settingsForHost(saved, host, manager, checkedAt),
       [...families]
     );
   }
+  host.retry = 'start';
   try {
     await manager.recover(network.name, manual);
   } catch (error) {
@@ -262,10 +272,12 @@ async function startSavedTunnel(
     });
   }
   const { next, settings } = await database.transaction(async (tx) => {
-    const next = await readSettings(tx, true);
+    const next = saved ?? (await readSettings(tx));
+    assertSubnetCapacity(next.network, next.clients.length);
+    await renumberClients(tx, next.clients, next.network);
     let settings;
     try {
-      settings = tunnelSettings(next, options());
+      settings = tunnelSettings(next, options(), checkedAt);
     } catch (error) {
       host.retry = 'repair';
       throw error;

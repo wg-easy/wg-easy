@@ -249,8 +249,7 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(savedHook).toContain('echo ready');
       expect(await readAttempts()).toBe('run');
       await post(restartUrl);
-      // The trailing comment also covers the next saved line.
-      expect(await readAttempts()).toBe('run\noffice#lan hq #1');
+      expect(await readAttempts()).toBe('run\noffice#lan hq #1\nready');
       expect(await app.execServer([backend, 'show', 'interfaces'])).toBe('wg0');
 
       const iface = '/api/admin/interface';

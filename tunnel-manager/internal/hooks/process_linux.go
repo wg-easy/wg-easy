@@ -85,13 +85,14 @@ func supervise(script string) error {
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set child subreaper: %w", err)
 	}
-	var pidfd int
 	sh := exec.Command("bash", "-c", script)
-	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, PidFD: &pidfd}
+	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := sh.Start(); err != nil {
 		return fmt.Errorf("start bash: %w", err)
 	}
-	if pidfd >= 0 {
+	// Opening the descriptor is optional. The unreaped child still owns its PID.
+	pidfd, err := unix.PidfdOpen(sh.Process.Pid, 0)
+	if err == nil {
 		defer func() {
 			if err := unix.Close(pidfd); err != nil {
 				slog.Warn("close hook process descriptor", "error", err)
@@ -99,18 +100,9 @@ func supervise(script string) error {
 		}()
 	}
 
-	// Keep the leader unreaped during the poll so its process group ID cannot
-	// be recycled between an exit notification and the cancellation signal.
-	fds := []unix.PollFd{{Fd: 0, Events: unix.POLLIN}, {Fd: int32(pidfd), Events: unix.POLLIN}}
-	for pidfd >= 0 {
-		_, err := unix.Poll(fds, -1)
-		if err == unix.EINTR {
-			continue
-		}
-		if err == nil && fds[0].Revents == 0 {
-			return sh.Wait()
-		}
-		break
+	waitErr := waitForShell(0, sh.Process.Pid, pidfd)
+	if waitErr == nil {
+		return sh.Wait()
 	}
 
 	group := -sh.Process.Pid
@@ -127,5 +119,41 @@ func supervise(script string) error {
 			return fmt.Errorf("wait for hook process group: %w", err)
 		}
 	}
-	return errors.Join(killErr, shellErr, context.Canceled)
+	return errors.Join(killErr, shellErr, waitErr)
+}
+
+// Keep the leader unreaped until the caller chooses whether to kill its group.
+// On kernels without pidfds, poll the lifetime pipe and inspect the child with
+// waitid(WNOWAIT). Reaping it here would allow the group ID to be recycled.
+func waitForShell(lifetime, pid, pidfd int) error {
+	fds := []unix.PollFd{{Fd: int32(lifetime), Events: unix.POLLIN}, {Fd: int32(pidfd), Events: unix.POLLIN}}
+	timeout := -1
+	if pidfd < 0 {
+		timeout = 50 // milliseconds
+	}
+	for {
+		if _, err := unix.Poll(fds, timeout); err == unix.EINTR {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("poll hook lifetime: %w", err)
+		}
+		if fds[0].Revents != 0 {
+			return context.Canceled
+		}
+		if pidfd >= 0 {
+			if fds[1].Revents&unix.POLLIN != 0 {
+				return nil
+			}
+			return fmt.Errorf("unexpected hook descriptor events: %d", fds[1].Revents)
+		}
+		var status unix.Siginfo
+		if err := unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err == unix.EINTR {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("check hook process: %w", err)
+		}
+		if status.Signo != 0 {
+			return nil
+		}
+	}
 }

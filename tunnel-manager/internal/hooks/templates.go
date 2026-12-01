@@ -30,9 +30,7 @@ func (v Variables) Expand(commands Commands) Commands {
 		"{{port}}", strconv.Itoa(int(v.Port)), "{{uiPort}}", v.UIPort,
 		"{{mtu}}", configuredMTU(v.MTU),
 	)
-	expand := func(template string) string {
-		return replacer.Replace(lineBreaks.Replace(template))
-	}
+	expand := replacer.Replace
 	return Commands{
 		PreUp:    expand(commands.PreUp),
 		PostUp:   expand(commands.PostUp),

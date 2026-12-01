@@ -56,7 +56,11 @@ func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]strin
 	default:
 		return nil, fmt.Errorf("unknown gateway firewall rule %q", r.Kind)
 	}
-	args := append([]string{"-t", table, action, chain}, match...)
+	args := []string{"-t", table, action, chain}
+	if action == "-S" {
+		return args, nil
+	}
+	args = append(args, match...)
 	args = append(args, "-m", "comment", "--comment", g.Tag, "-j")
 	return append(args, target...), nil
 }

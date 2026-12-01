@@ -34,6 +34,7 @@ type HookRecord struct {
 	Name      string            `json:"name"`
 	Owner     string            `json:"owner"`
 	Index     int               `json:"index"`
+	LinkGroup uint32            `json:"linkGroup,omitempty"`
 	Namespace string            `json:"namespace"`
 	Filtering bool              `json:"filtering,omitempty"`
 	FilterID  uint64            `json:"filterId,omitempty,string"`
