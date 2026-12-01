@@ -84,8 +84,12 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 	if version < wgtypes.AWG15 {
 		return false, errors.New("unsupported AmneziaWG netlink version")
 	}
-	if version < wgtypes.AWG20 && (s.S3 != nil || s.S4 != nil) {
-		return false, errors.New("S3 and S4 require AmneziaWG 2.0 or newer")
+	if version < wgtypes.AWG20 {
+		if effective(s.S3, 0) != 0 || effective(s.S4, 0) != 0 {
+			return false, errors.New("S3 and S4 require AmneziaWG 2.0 or newer")
+		}
+		// Older exports omitted these fields when their saved value was zero.
+		s.S3, s.S4 = nil, nil
 	}
 	if version < wgtypes.AWG31 && (s.RandomTrailers != nil || s.DisableCookies != nil) {
 		return false, errors.New("RandomTrailers and DisableCookies require AmneziaWG 3.1 or newer")

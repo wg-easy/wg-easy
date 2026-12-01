@@ -81,6 +81,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	record := &state.HookRecord{
 		Name:      name,
 		Index:     m.active[name].index,
+		LinkGroup: m.active[name].group,
 		Namespace: namespace,
 		Env: hooks.Environment{
 			Table:       s.RoutingTable,

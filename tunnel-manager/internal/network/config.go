@@ -36,7 +36,7 @@ type tunnelConfig struct {
 	addresses  []netip.Prefix
 	config     string
 	hookConfig string // Running configuration when the public export contains staged fields.
-	downConfig string // Teardown configuration when the recorded hook has a different MTU.
+	downConfig string // Teardown configuration with the recorded hook's table and MTU.
 }
 
 // NetworkSettings are the saved values for the next explicit start.
@@ -61,11 +61,11 @@ func (s tunnelConfig) preUpFile() hookConfigFile {
 }
 
 func (m *Manager) prepareUpdate(name string, saved tunnelConfig) (tunnelConfig, error) {
-	var downMTU *int
+	var downEnv *hooks.Environment
 	if r := m.tunnels[name].record; r.HasDownHooks() {
-		downMTU = &r.Env.MTU
+		downEnv = &r.Env
 	}
-	return saved.forGeneration(name, m.configured[name], downMTU)
+	return saved.forGeneration(name, m.configured[name], downEnv)
 }
 
 func (s Startup) startConfig(name string) (tunnelConfig, error) {
@@ -92,7 +92,7 @@ func (m *Manager) writeStartupConfig(journal *state.HookJournal, name string, s 
 	return dir, m.owner.WriteConfig(name, s.config)
 }
 
-func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downMTU *int) (tunnelConfig, error) {
+func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downEnv *hooks.Environment) (tunnelConfig, error) {
 	saved := s.Network
 	active, port := saved, s.Device.ListenPort
 	if running.network != nil {
@@ -138,9 +138,10 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downM
 	if staged {
 		s.hookConfig = s.renderConfig()
 	}
-	if downMTU != nil && *downMTU != s.MTU {
+	if downEnv != nil && (downEnv.MTU != s.MTU || downEnv.Table != s.RoutingTable) {
 		down := s
-		down.MTU, values.MTU = *downMTU, *downMTU
+		down.MTU, values.MTU = downEnv.MTU, downEnv.MTU
+		down.RoutingTable, values.Table = downEnv.Table, downEnv.Table
 		down.Hooks = values.Expand(templates)
 		s.downConfig = down.renderConfig()
 	}

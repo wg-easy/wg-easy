@@ -2,7 +2,7 @@
 // AmneziaWG packet tags. A signature must fit one grammar from start to finish.
 export type PacketFormat = 'kernel' | 'modern' | 'legacy15' | 'legacy20';
 
-function acceptsPacket(spec: string, format: PacketFormat, saved: boolean) {
+function acceptsPacket(spec: string, format: PacketFormat) {
   const kernel = format === 'kernel';
   const legacy = format === 'legacy15' || format === 'legacy20';
   let size = 0;
@@ -29,13 +29,10 @@ function acceptsPacket(spec: string, format: PacketFormat, saved: boolean) {
     }
     switch (tag) {
       case 'b': {
-        const hex =
-          legacy && saved ? arg.replace(/^0x/i, '') : arg.replace(/^0x/, '');
+        const hex = legacy ? arg.replace(/^0x/i, '') : arg.replace(/^0x/, '');
         if (
           ((kernel || legacy) && hex === arg) ||
-          (legacy && saved
-            ? !/^[a-f\d]*$/i.test(hex)
-            : !/^(?:[a-f\d]{2})+$/i.test(hex))
+          (legacy ? !/^[a-f\d]*$/i.test(hex) : !/^(?:[a-f\d]{2})+$/i.test(hex))
         ) {
           return false;
         }
@@ -96,7 +93,7 @@ function acceptsPacket(spec: string, format: PacketFormat, saved: boolean) {
   return true;
 }
 
-export function packetFormats(spec: string, saved = false): PacketFormat[] {
+export function packetFormats(spec: string): PacketFormat[] {
   if (
     !spec.includes('<') ||
     /[\r\n]/.test(spec) ||
@@ -106,6 +103,6 @@ export function packetFormats(spec: string, saved = false): PacketFormat[] {
     return [];
   }
   return (['kernel', 'modern', 'legacy15', 'legacy20'] as const).filter(
-    (format) => acceptsPacket(spec, format, saved)
+    (format) => acceptsPacket(spec, format)
   );
 }

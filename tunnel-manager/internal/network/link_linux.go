@@ -27,18 +27,35 @@ func lookup(name string) (*Status, error) {
 	if err != nil || link == nil {
 		return nil, err
 	}
+	return linkStatus(link), nil
+}
+
+func lookupIndex(index int) (*Status, error) {
+	link, err := netlink.LinkByIndex(index)
+	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return linkStatus(link), nil
+}
+
+func linkStatus(link netlink.Link) *Status {
 	attrs := link.Attrs()
 	kind := link.Type()
 	if _, physical := link.(*netlink.Device); physical {
 		kind = "" // No IFLA_INFO_KIND on a plain device.
 	}
 	return &Status{
-		Name:  attrs.Name,
-		Kind:  kind,
-		Index: attrs.Index,
-		MTU:   attrs.MTU,
-		Up:    attrs.Flags&net.FlagUp != 0,
-	}, nil
+		Name:     attrs.Name,
+		Kind:     kind,
+		Index:    attrs.Index,
+		MTU:      attrs.MTU,
+		Up:       attrs.Flags&net.FlagUp != 0,
+		group:    attrs.Group,
+		altNames: attrs.AltNames,
+	}
 }
 
 // Older managers could crash between creating a kernel link under this private
@@ -70,9 +87,9 @@ func recoverSockets(name, control string) error {
 	return nil
 }
 
-func create(name, kind, control string, crashes chan<- error) (*supervisor.Process, error) {
+func create(name, kind, control string, group uint32, crashes chan<- error) (*supervisor.Process, error) {
 	attrs := netlink.NewLinkAttrs()
-	attrs.Name = name
+	attrs.Name, attrs.Group = name, group
 	link := &netlink.GenericLink{LinkAttrs: attrs, LinkType: kind}
 	if err := netlink.LinkAdd(link); !errors.Is(err, unix.EOPNOTSUPP) {
 		if errors.Is(err, unix.EEXIST) {
@@ -94,6 +111,9 @@ func create(name, kind, control string, crashes chan<- error) (*supervisor.Proce
 			slog.Warn("close manager TUN descriptor", "interface", name, "error", err)
 		}
 	}()
+	if err := netlink.LinkSetGroup(tun, int(group)); err != nil {
+		return nil, err
+	}
 	return supervisor.Start(name, kind, control, tun.Fds[0], crashes)
 }
 

@@ -22,7 +22,7 @@ To trace a dashboard change, start where the app sends the settings, then follow
 
 ## Custom deployments
 
-Mount the whole `/etc/wireguard` folder with write access. It holds the server configuration and the records wg-easy uses to recover after a crash. [How recovery works](../docs/adr/0003-tear-down-the-tunnel-after-a-process-crash.md)
+Mount the whole `/etc/wireguard` folder with write access. It holds the server configuration and the records wg-easy uses to recover after a crash. [How to recover after a failed or interrupted hook](../docs/content/guides/admin.md#if-a-hook-fails)
 
 wg-easy manages the VPN interface selected by `WG_INTERFACE` (default `wg0`). On startup it tears down any existing VPN tunnel with that name before applying the saved configuration. Use a distinct name for each tunnel sharing a network namespace.
 

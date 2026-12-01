@@ -69,7 +69,8 @@ describe('setup', () => {
     ).rejects.toThrow('Tunnel unavailable');
     expect(await setup.status()).toEqual({ done: true, step: 0 });
     await maintain();
-    expect(up.mock.lastCall?.[0]).toMatchObject({
+    expect(up).toHaveBeenCalledTimes(2);
+    expect(up.mock.calls[1]?.[0]).toMatchObject({
       device: { listenPort: 51830 },
       clients: [],
     });

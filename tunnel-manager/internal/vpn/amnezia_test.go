@@ -20,6 +20,8 @@ func TestAmneziaChanges(t *testing.T) {
 		{"plain WireGuard", wgtypes.AWGNone, AmneziaSettings{Jc: new(4)}, "require an amneziawg interface"},
 		{"legacy header range", wgtypes.AWG15, AmneziaSettings{H1: new("10-12")}, "2.0"},
 		{"legacy custom packet", wgtypes.AWG15, AmneziaSettings{I5: new("<b 0x01>")}, "2.0"},
+		{"legacy cookie padding", wgtypes.AWG15, AmneziaSettings{S3: new(1)}, "2.0"},
+		{"legacy transport padding", wgtypes.AWG15, AmneziaSettings{S4: new(1)}, "2.0"},
 		{"unsupported timing", wgtypes.AWG20, AmneziaSettings{RekeyTimeout: new("5")}, "3.0"},
 		{"unsupported toggle", wgtypes.AWG30, AmneziaSettings{RandomTrailers: new(false)}, "3.1"},
 		{"range overflow", wgtypes.AWG31, AmneziaSettings{RekeyTimeout: new("65535-65536")}, "invalid RekeyTimeout"},
@@ -41,6 +43,10 @@ func TestLegacyHandshakePadding(t *testing.T) {
 		Type: wgtypes.LinuxKernel, IsAmnezia: true, AmneziaVersion: wgtypes.AWG15,
 		S1: 10, S2: 60,
 	}}
+	var cfg wgtypes.Config
+	if _, err := (AmneziaSettings{S3: new(0), S4: new(0)}).savedChanges(&cfg, d.Device, PacketSyntaxUnknown); err != nil || cfg.S3 != nil || cfg.S4 != nil {
+		t.Fatalf("zero S3 and S4 on a legacy kernel should be omitted: %v", err)
+	}
 	// On save, omitted S1 resets to zero, giving both messages a length of 148.
 	saved := AmneziaSettings{S2: new(56)}
 	if err := d.CheckSavedAmnezia(saved); !errors.Is(err, ErrAmneziaSettings) || !strings.Contains(err.Error(), "148 bytes") {

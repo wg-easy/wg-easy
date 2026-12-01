@@ -237,13 +237,21 @@ test('validates packet descriptions for the interface, client and client default
     ClientUpdateSchema.shape.i3,
     UserConfigUpdateSchema.shape.defaultI3,
   ]) {
-    for (const spec of [null, '', '<b 0x01><r 2><t>', '<c>', '<ds><dz 2>']) {
+    for (const spec of [
+      null,
+      '',
+      '<b 0x01><r 2><t>',
+      '<b 0x1>',
+      '<b 0Xabc>',
+      '<c>',
+      '<ds><dz 2>',
+    ]) {
       expect(schema.safeParse(spec).success, String(spec)).toBe(true);
     }
     for (const spec of [
       'plain text',
       '<>',
-      '<b 0x1>',
+      '<b 0x1z>',
       '<c extra>',
       '<wt 100 extra>',
       '<b xx>',
@@ -271,6 +279,6 @@ test.each([
 ] as const)(
   'identifies drivers supporting the saved signature %s',
   (spec, formats) => {
-    expect(packetFormats(spec, true)).toEqual(formats);
+    expect(packetFormats(spec)).toEqual(formats);
   }
 );

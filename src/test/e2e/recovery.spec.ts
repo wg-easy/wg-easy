@@ -405,7 +405,7 @@ for (const [evidence, reason] of [
         'index',
         index,
         'type',
-        'dummy',
+        evidence === 'stale record' ? 'wireguard' : 'dummy',
       ]);
       await app.execServer(['ip', 'link', 'set', 'wg0', 'up']);
       if (evidence === 'missing record') {
