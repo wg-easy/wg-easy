@@ -1,5 +1,6 @@
 import { expect, test, vi } from 'vitest';
 
+import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 import { resetCryptoMocks } from '../helpers/crypto';
 import { requestEvent } from '../helpers/request';
@@ -35,7 +36,7 @@ test('uses the same counts and peer status for both monitoring formats', async (
     ipv6Address: 'fd00::3',
   });
   const peer = {
-    publicKey: 'public',
+    publicKey: testKey(31),
     endpoint: '192.0.2.1:50000',
     latestHandshakeAt: new Date(now - 30_000),
     transferRx: 12,
@@ -53,7 +54,7 @@ test('uses the same counts and peer status for both monitoring formats', async (
     wireguard_connected_peers: 1,
   });
   expect(
-    json.clients.find((client) => client.publicKey === 'public')
+    json.clients.find((client) => client.publicKey === testKey(31))
   ).toMatchObject({
     transferRx: 12,
     transferTx: 34,

@@ -65,17 +65,6 @@ func ValidatePeers(peers []Peer) error {
 	return err
 }
 
-// ValidateWireGuard checks the device and peer settings before a running
-// interface is taken down. AmneziaWG options are checked against the backend.
-func (s *DeviceSettings) ValidateWireGuard(peers []Peer) error {
-	desired, err := desiredPeers(peers, fullPeerConfig)
-	if err != nil {
-		return err
-	}
-	_, _, err = s.validate(desired)
-	return err
-}
-
 func desiredPeers(peers []Peer, scope peerScope) (*desiredPeerSet, error) {
 	if peers == nil {
 		return nil, errors.New("peers must be an array")

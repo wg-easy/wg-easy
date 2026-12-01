@@ -1,10 +1,14 @@
-import { amneziaSettings } from './configuration';
+import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
 import { isExpired } from './policies';
 import { renumberClients } from './subnets';
 
 import type { Repositories } from '#db/store';
 import { assertSubnetCapacity } from '#server/utils/ip';
-import { minimumIpv6Mtu, MtuSchema } from '#shared/contracts/validation';
+import {
+  AllowedIpEntrySchema,
+  EndpointSchema,
+  minimumIpv6Mtu,
+} from '#shared/contracts/validation';
 
 export async function readSettings(tx: Repositories, renumber = false) {
   const network = await tx.interfaces.get();
@@ -19,7 +23,7 @@ export async function readSettings(tx: Repositories, renumber = false) {
   return { network, clients, defaultAllowedIps, hooks: await tx.hooks.get() };
 }
 
-type Saved = Awaited<ReturnType<typeof readSettings>>;
+export type Saved = Awaited<ReturnType<typeof readSettings>>;
 
 export function tunnelSettings(
   saved: Saved,
@@ -34,8 +38,9 @@ export function tunnelSettings(
   const clients = saved.clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)
   );
+  validateTunnelSettings(saved, clients);
   const { kind, enableIpv6, uiPort } = options;
-  const savedMtu = MtuSchema.parse(network.mtu);
+  const savedMtu = network.mtu;
   const mtu =
     enableIpv6 && savedMtu !== null
       ? Math.max(minimumIpv6Mtu, savedMtu)
@@ -52,7 +57,7 @@ export function tunnelSettings(
     device: {
       privateKey: network.privateKey,
       listenPort: network.port,
-      amnezia: kind === 'amneziawg' ? amneziaSettings(network) : undefined,
+      amnezia: kind === 'amneziawg' ? serverAmnezia(network) : undefined,
     },
     clients: clients.map((client) => ({
       id: client.id,
@@ -78,5 +83,49 @@ export function tunnelSettings(
       preDown: hooks.preDown,
       postDown: hooks.postDown,
     },
+  };
+}
+
+// Old rows can contain a broken endpoint or site. Preserve their text in the
+// exported file while sending only usable prefixes to access reconciliation.
+export function peerAccessSettings(
+  saved: Saved,
+  options: Parameters<typeof tunnelSettings>[1]
+) {
+  const exportFields: Record<
+    number,
+    { endpoint?: string; invalidSites?: string[] }
+  > = {};
+  const now = Date.now();
+  const clients = saved.clients
+    .filter((client) => client.enabled && !isExpired(client.expiresAt, now))
+    .map((client) => {
+      const validSites: string[] = [];
+      const invalidSites: string[] = [];
+      for (const site of client.serverAllowedIps) {
+        if (AllowedIpEntrySchema.safeParse(site).success) {
+          validSites.push(site);
+        } else if (typeof site === 'string') {
+          invalidSites.push(site);
+        }
+      }
+      const invalidEndpoint =
+        client.serverEndpoint !== null &&
+        !EndpointSchema.safeParse(client.serverEndpoint).success;
+      if (invalidEndpoint || invalidSites.length) {
+        exportFields[client.id] = {
+          endpoint: invalidEndpoint ? client.serverEndpoint! : undefined,
+          invalidSites,
+        };
+      }
+      return {
+        ...client,
+        serverAllowedIps: validSites,
+        serverEndpoint: invalidEndpoint ? null : client.serverEndpoint,
+      };
+    });
+  return {
+    settings: tunnelSettings({ ...saved, clients }, options),
+    exportFields,
   };
 }

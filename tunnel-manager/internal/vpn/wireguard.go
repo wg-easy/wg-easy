@@ -31,9 +31,6 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	}
 	d, err := OpenDevice(manager, name)
 	if err != nil {
-		if validationErr := ValidatePeers(peers); validationErr != nil {
-			return false, validationErr
-		}
 		return false, err
 	}
 	defer d.Release()

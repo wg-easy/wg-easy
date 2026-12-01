@@ -822,32 +822,23 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	invalidMTU := s
-	invalidMTU.MTU = 9001
-	if _, err := m.PrepareRestart(name, nil, invalidMTU); err == nil || !strings.Contains(err.Error(), "MTU") {
-		t.Fatalf("restart preflight accepted MTU %d: %v", invalidMTU.MTU, err)
-	}
-	if current, err := m.Status(name); err != nil || current == nil || !current.Up || current.Index != link.Index {
-		t.Fatalf("invalid MTU disturbed the running tunnel: %+v (%v)", current, err)
-	}
-	// Restart preflight must revoke the deleted peer even with routing off,
-	// when the route planner never visits the malformed site.
-	invalid := s
-	invalid.Clients = slices.Clone(s.Clients[1:])
-	invalid.Clients[0].ServerAllowedIPs = []string{"invalid-site"}
+	// The application rejected a site. Only its text belongs in the export.
+	access := s
+	access.Clients = slices.Clone(s.Clients[1:])
+	rejected := map[int]network.PeerExport{access.Clients[0].ID: {InvalidSites: []string{"invalid-site"}}}
 	for _, table := range []string{"auto", "off"} {
 		if err := m.ApplySettings(name, s); err != nil {
 			t.Fatal(err)
 		}
-		invalid.RoutingTable = table
-		if _, err := m.PrepareRestart(name, nil, invalid); err == nil || !strings.Contains(err.Error(), "invalid allowed IP") {
-			t.Fatalf("restart with table %s: expected the saved peer validation error: %v", table, err)
+		access.RoutingTable = table
+		if err := m.ReconcileAccess(name, access, rejected); err != nil {
+			t.Fatalf("reconciling access with table %s: %v", table, err)
 		}
-		if got := runCommand(t, "wg", "show", name, "peers"); got != invalid.Clients[0].PublicKey {
+		if got := runCommand(t, "wg", "show", name, "peers"); got != access.Clients[0].PublicKey {
 			t.Fatalf("malformed site blocked revocation with table %s: %s", table, got)
 		}
 		file, err := os.ReadFile(filepath.Join(dir, name+".conf"))
-		if err != nil || strings.Contains(string(file), s.Clients[0].PublicKey) || !strings.Contains(string(file), invalid.Clients[0].PublicKey) {
+		if err != nil || strings.Contains(string(file), s.Clients[0].PublicKey) || !strings.Contains(string(file), access.Clients[0].PublicKey) || !bytes.Contains(file, []byte("invalid-site")) {
 			t.Fatalf("restart with table %s did not export the saved peer list: %v", table, err)
 		}
 	}

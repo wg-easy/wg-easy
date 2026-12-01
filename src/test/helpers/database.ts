@@ -5,6 +5,8 @@ import { drizzle } from 'drizzle-orm/libsql';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { onTestFinished } from 'vitest';
 
+import { testKey, testKeyPair } from './wireguardKeys';
+
 import * as schema from '#db/schema';
 import { createStore } from '#db/store';
 import { setDatabase } from '#db';
@@ -23,6 +25,7 @@ export async function databaseFixture() {
   await connection.migrate(migrations);
   await connection.execute('PRAGMA foreign_keys = ON');
   const store = createStore(db, 'wg0');
+  await store.interfaces.update(testKeyPair(90));
   setDatabase(store);
   return { db, connection, store };
 }
@@ -45,7 +48,7 @@ export async function vpnDatabaseFixture() {
     ipv4Address: '10.8.0.2',
     ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:2',
     privateKey: 'private',
-    publicKey: 'public',
+    publicKey: testKey(31),
     serverAllowedIps: [],
     persistentKeepalive: 0,
     enabled: true,
