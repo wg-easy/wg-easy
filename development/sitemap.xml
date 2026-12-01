@@ -1,96 +1,99 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
       <url>
-        <loc>https://wg-easy.github.io/development/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/api/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/api/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/config/amnezia/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/config/amnezia/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/config/experimental-config/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/config/experimental-config/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/config/external-authentication/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/config/external-authentication/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/config/optional-config/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/config/optional-config/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/config/unattended-setup/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/config/unattended-setup/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/metrics/prometheus/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/metrics/prometheus/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/migrate/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/migrate/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/advanced/migrate/from-14-to-15/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/migrate/from-14-to-15/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/contributing/general/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/advanced/migrate/from-15.5-to-15.6/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/contributing/issues-and-pull-requests/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/contributing/general/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/contributing/translation/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/contributing/issues-and-pull-requests/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/adguard/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/contributing/translation/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/auto-updates/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/adguard/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/basic-installation/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/auto-updates/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/caddy/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/basic-installation/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/docker-run/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/caddy/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/dockerless/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/docker-run/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/podman-nft/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/dockerless/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/reverse-proxyless/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/podman-nft/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/routed/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/reverse-proxyless/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/examples/tutorials/traefik/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/routed/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/faq/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/examples/tutorials/traefik/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/getting-started/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/faq/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/2fa/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/getting-started/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/account/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/2fa/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/admin/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/account/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/cli/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/admin/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/clients/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/cli/</loc>
       </url>
       <url>
-        <loc>https://wg-easy.github.io/development/guides/setup/</loc>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/clients/</loc>
+      </url>
+      <url>
+        <loc>https://wg-easy.github.io/wg-easy/development/guides/setup/</loc>
       </url>
 </urlset>

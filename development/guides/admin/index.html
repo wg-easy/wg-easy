@@ -1,4 +1,6 @@
 
+
+
 <!doctype html>
 <html lang="en" class="no-js">
   <head>
@@ -12,7 +14,8 @@
         <meta name="author" content="WireGuard Easy">
       
       
-        <link rel="canonical" href="https://wg-easy.github.io/development/guides/admin/">
+        <link rel="canonical" href="https://wg-easy.github.io/wg-easy/development/guides/admin/">
+      
       
       
       
@@ -26,7 +29,7 @@
       
       
       <link rel="icon" href="../../assets/logo/favicon.png">
-      <meta name="generator" content="zensical-0.0.72">
+      <meta name="generator" content="zensical-0.1.4">
     
     
       
@@ -37,12 +40,13 @@
       
         
       
-      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.4ab2de0c.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/modern/main.5cb9f1ba.min.css">
       
         
           
         
         <link rel="stylesheet" href="../../assets/stylesheets/modern/palette.b60ce83d.min.css">
+      
       
       
 
@@ -948,6 +952,33 @@
 
                 
               
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../advanced/migrate/from-15.5-to-15.6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Upgrade from 15.5 to 15.6
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
             </ul>
           </nav>
         
@@ -1737,6 +1768,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#change-the-vpn-address-range" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Change the VPN address range
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#routing-through-a-client" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Routing through a client
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-a-change-needs-attention" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        When a change needs attention
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#per-client-firewall" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1760,6 +1824,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Hooks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#if-a-hook-fails" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        If a hook fails
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1971,6 +2052,39 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#change-the-vpn-address-range" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Change the VPN address range
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#routing-through-a-client" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Routing through a client
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-a-change-needs-attention" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        When a change needs attention
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#per-client-firewall" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1994,6 +2108,23 @@
       </span>
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Hooks">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#if-a-hook-fails" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        If a hook fails
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2069,7 +2200,10 @@
   
     <a href="https://github.com/wg-easy/wg-easy/edit/master/docs/content/guides/admin.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
       
-      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-file-pen" viewBox="0 0 24 24"><path d="M12.659 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v9.34"/><path d="M14 2v5a1 1 0 0 0 1 1h5M10.378 12.622a1 1 0 0 1 3 3.003L8.36 20.637a2 2 0 0 1-.854.506l-2.867.837a.5.5 0 0 1-.62-.62l.836-2.869a2 2 0 0 1 .506-.853z"/></svg>
+      <span aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-file-pen" viewBox="0 0 24 24"><path d="M12.659 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v9.34"/><path d="M14 2v5a1 1 0 0 0 1 1h5M10.378 12.622a1 1 0 0 1 3 3.003L8.36 20.637a2 2 0 0 1-.854.506l-2.867.837a.5.5 0 0 1-.62-.62l.836-2.869a2 2 0 0 1 .506-.853z"/></svg>
+      </span>
+      <span class="md-visually-hidden">Edit this page</span>
     </a>
   
   
@@ -2078,7 +2212,10 @@
     
     <a href="https://github.com/wg-easy/wg-easy/raw/master/docs/content/guides/admin.md" title="View source of this page" class="md-content__button md-icon">
       
-      <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-file-code-2" viewBox="0 0 24 24"><path d="M4 12.15V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2h-3.35"/><path d="M14 2v5a1 1 0 0 0 1 1h5M5 16l-3 3 3 3M9 22l3-3-3-3"/></svg>
+      <span aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-file-code-2" viewBox="0 0 24 24"><path d="M4 12.15V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2h-3.35"/><path d="M14 2v5a1 1 0 0 0 1 1h5M5 16l-3 3 3 3M9 22l3-3-3-3"/></svg>
+      </span>
+      <span class="md-visually-hidden">View source of this page</span>
     </a>
   
 
@@ -2109,57 +2246,83 @@
 <ul>
 <li><strong>Generate Preshared Keys</strong>: Enabled by default. Disable it to create clients without a preshared key. Existing keys remain unchanged; individual clients still support adding, rotating, or removing a preshared key.</li>
 <li><strong>MTU</strong>: The maximum transmission unit written to the client configuration. Leave empty for automatic detection.</li>
-<li><strong>Persistent Keepalive</strong>: The keepalive interval in seconds. Set to <code>0</code> to disable keepalives.</li>
+<li><strong>Persistent Keepalive</strong> accepts a whole number of seconds from 0 to 65535. Set it to <code>0</code> to disable keepalives.</li>
 </ul>
 <p>When AmneziaWG is active, <strong>Config</strong> also provides default obfuscation parameters for new clients. See <a href="../../advanced/config/amnezia/">AmneziaWG</a> for details.</p>
 <h2 id="interface-settings">Interface Settings<a class="headerlink" href="#interface-settings" title="Permanent link">&para;</a></h2>
-<p><strong>Interface</strong> controls the server's VPN interface:</p>
 <ul>
-<li><strong>MTU</strong>: The server interface's maximum transmission unit. Leave empty for automatic detection.</li>
-<li><strong>Port</strong>: The UDP port on which WireGuard listens. Changing this does not change the public port under <strong>Config</strong>.</li>
-<li><strong>Device</strong>: The network device used by the default forwarding/NAT hooks, such as <code>eth0</code>.</li>
-<li><strong>Routing Table</strong>: <code>auto</code>, <code>off</code>, or a routing table number.</li>
-<li><strong>AmneziaWG Obfuscation Parameters</strong>: Server-side AmneziaWG settings, shown when AmneziaWG is active.</li>
+<li><strong>Port</strong> is the UDP port on which the server listens. After saving a change, select <strong>Restart Interface</strong> to use the new port. Set the public port that clients connect to under <strong>Config</strong>.</li>
+<li><strong>Device</strong> is the network interface used by the default forwarding rules, such as <code>eth0</code>.</li>
+<li><strong>MTU</strong> sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save.</li>
+<li><strong>Routing Table</strong> controls where wg-easy installs routes. Choose <code>auto</code> for automatic routing, <code>off</code> to manage routes yourself, or enter a routing table ID.</li>
+<li><strong>AmneziaWG Obfuscation Parameters</strong> appear when AmneziaWG is active. <a href="../../advanced/config/amnezia/">AmneziaWG settings and client compatibility</a></li>
 </ul>
-<p><strong>Change CIDR</strong> updates the VPN address ranges, preserves client addresses that remain usable, and reassigns addresses that fall outside the new pool or become reserved. Distribute updated configurations to clients whose addresses changed. <strong>Restart Interface</strong> brings the interface down and back up, disconnecting all clients. Restart after changes to settings applied by <code>wg-quick</code>, such as interface addresses, MTU, routing table, or hooks.</p>
-<p>The address in the CIDR selects the server's gateway address. A network address keeps the first host as the gateway, preserving existing setups: <code>10.8.0.0/24</code> uses <code>10.8.0.1</code>. To choose another gateway, enter it directly, for example <code>10.8.0.15/24</code>. Clients then use available addresses from <code>10.8.0.1</code> through <code>10.8.0.254</code>, excluding <code>10.8.0.15</code>. The same rule applies to IPv6 and unattended setup CIDRs. The network and last address remain reserved for both address families.</p>
+<h3 id="change-the-vpn-address-range">Change the VPN address range<a class="headerlink" href="#change-the-vpn-address-range" title="Permanent link">&para;</a></h3>
+<p>Use <strong>Change CIDR</strong> to save a new address range. For example, <code>10.8.0.0/24</code> gives the server the address <code>10.8.0.1</code>. To use a different server address in that range, enter it directly, such as <code>10.8.0.15/24</code>. The same rule applies to IPv6. An IPv4 <code>/32</code> or IPv6 <code>/128</code> pool assigns its only address to the server. Choose a larger pool to add clients.</p>
+<p>Select <strong>Restart Interface</strong> to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.</p>
+<h3 id="routing-through-a-client">Routing through a client<a class="headerlink" href="#routing-through-a-client" title="Permanent link">&para;</a></h3>
+<p>Add a network to the client's <strong>Server Allowed IPs</strong> to reach it through that client. Changes to ordinary network routes take effect live. Adding, removing or moving a default route (<code>0.0.0.0/0</code> or <code>::/0</code>) restarts the tunnel and briefly disconnects clients. <a href=".././clients/#server-allowed-ips">Server Allowed IPs</a></p>
+<p>If you use <code>auto</code> with a default route and custom Linux routing rules, check the two priorities immediately before the unconditional main table lookup for that address family. For example, if <code>from all lookup main</code> has priority <code>32766</code>, wg-easy needs <code>32764</code> and <code>32765</code> free to start the tunnel. Higher-priority rules can send matching traffic outside the VPN. <strong>Admin Panel → Interface</strong> shows the affected rule if there is a conflict.</p>
+<p>Inside the wg-easy container, run <code>ip -4 rule show</code> or <code>ip -6 rule show</code>. In the tunnel's <code>not ... fwmark ... lookup ...</code> rule, the value after <code>lookup</code> identifies the VPN routing table. For example, if a <code>PreUp</code> hook sets the firewall mark to 600 and table 600 already contains routes, wg-easy keeps the mark and chooses a free table. To check the actual path, run <code>ip route get 203.0.113.1</code> with the destination you want to test.</p>
+<h3 id="when-a-change-needs-attention">When a change needs attention<a class="headerlink" href="#when-a-change-needs-attention" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Restart required</strong> means a saved setting needs a restart or the last restart failed. Check the reason shown before selecting <strong>Restart Interface</strong>. For a failed hook, follow the <a href="#if-a-hook-fails">hook recovery steps</a>.</li>
+<li><strong>Retrying saved changes</strong> means wg-easy will try the update again automatically. If the message names a conflicting route or an unreachable peer, check the rule or address it identifies.</li>
+</ul>
 <h3 id="per-client-firewall">Per-Client Firewall<a class="headerlink" href="#per-client-firewall" title="Permanent link">&para;</a></h3>
-<p>Enable server-side firewall filtering to enforce network access restrictions per client.</p>
-<p>When enabled, each client can have custom "Firewall Allowed IPs" configured that restrict which destinations they can access through the VPN. These restrictions are enforced by the server using iptables/ip6tables and cannot be bypassed by the client.</p>
+<p>To limit which destinations a client can reach, turn on <strong>Enable Per-Client Firewall</strong> under <strong>Interface → Traffic Filtering</strong> and save. Edit the client's <strong>Firewall Allowed IPs</strong> to allow specific addresses, networks or ports. These rules also cover services on the VPN server itself. <a href=".././clients/#firewall-allowed-ips">Firewall examples and defaults</a></p>
 <div class="admonition warning">
-<p class="admonition-title">Experimental Feature</p>
-<p>This feature is currently experimental. While functional, it should be thoroughly tested in your environment before relying on it for production security requirements. Always verify that firewall rules are working as expected using test traffic or by manually inspecting the rules.</p>
+<p class="admonition-title">Experimental feature</p>
+<p>Test access from a client after changing its rules. If wg-easy cannot safely apply the rules, it blocks traffic while it retries.</p>
 </div>
-<p><strong>Requirements:</strong></p>
-<ul>
-<li>The host kernel must provide the firewall support required by <code>iptables</code>, either built in or through loaded kernel modules</li>
-<li>IPv6 firewall support is also required when IPv6 is enabled (default)</li>
-</ul>
-<p><strong>Enable this feature if you want to:</strong></p>
-<ul>
-<li>Restrict certain clients to only access specific servers or networks</li>
-<li>Prevent clients from accessing the internet while allowing LAN access</li>
-<li>Enforce port-based restrictions (e.g., only allow HTTP/HTTPS)</li>
-<li>Separate routing configuration from security enforcement</li>
-</ul>
-<p><strong>How it works:</strong></p>
-<ol>
-<li>Turn on <strong>Enable Per-Client Firewall</strong> in <strong>Admin Panel → Interface → Traffic Filtering</strong> and select <strong>Save</strong></li>
-<li>Edit any client to see the new "Firewall Allowed IPs" field</li>
-<li>Specify allowed destinations (IPs, subnets, ports) for that client</li>
-<li>Server enforces these rules automatically</li>
-</ol>
-<p>See <a href=".././clients/#firewall-allowed-ips">Clients → Firewall Allowed IPs</a> for detailed configuration syntax and examples.</p>
-<p>Filtering covers forwarded traffic and traffic addressed to the VPN server itself. Traffic may pause briefly while rules are rebuilt. If a rebuild fails, blocking rules remain in place until a successful retry or until filtering is explicitly disabled.</p>
+<p>The host must support <code>iptables</code> and, when IPv6 is enabled, <code>ip6tables</code>. Custom images also need the matching <code>iptables-restore</code> and <code>ip6tables-restore</code> tools for the address families in use.</p>
 <h2 id="hooks">Hooks<a class="headerlink" href="#hooks" title="Permanent link">&para;</a></h2>
-<p><strong>Hooks</strong> configures commands run on the server when the VPN interface starts or stops:</p>
+<p>Server hooks run commands when the VPN starts or stops. The default hooks allow clients to reach networks beyond the server. Hooks configured on a client's page run on that device.</p>
 <ul>
-<li><strong>PreUp</strong>: Before the interface starts.</li>
-<li><strong>PostUp</strong>: After the interface starts.</li>
-<li><strong>PreDown</strong>: Before the interface stops.</li>
-<li><strong>PostDown</strong>: After the interface stops.</li>
+<li><strong>PreUp</strong> runs before startup. <strong>PostUp</strong> runs after wg-easy sets up the interface, default routes and any per-client firewall rules. A route to a client's network may still be waiting for a conflict to clear.</li>
+<li><strong>PreDown</strong> runs before shutdown. <strong>PostDown</strong> runs afterward.</li>
 </ul>
-<p>The default hooks set up forwarding and NAT. Templates can use <code>{{ipv4Cidr}}</code>, <code>{{ipv6Cidr}}</code>, <code>{{device}}</code>, <code>{{interface}}</code>, <code>{{port}}</code>, and <code>{{uiPort}}</code>, which are replaced with the current server settings. CIDR placeholders use the network address, so <code>10.8.0.15/24</code> becomes <code>10.8.0.0/24</code> in hooks. Saved hooks run at the corresponding interface lifecycle event. Hooks on an individual client's page instead run on that client device.</p>
+<p>Each hook runs in a fresh Bash shell. wg-easy joins lines with spaces, so use <code>&amp;&amp;</code> between commands that should run in sequence. A <code>#</code> comment can hide the rest of the joined line. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.</p>
+<p>Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, <code>echo office#lan</code> prints <code>office#lan</code>. Running the exported configuration with the bundled <code>awg-quick</code> truncates a hook at the first <code>#</code>, even inside a word or quotes. To start a comment in both, put a space before an unquoted <code>#</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Server hook placeholder</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>{{interface}}</code></td>
+<td>VPN interface name</td>
+</tr>
+<tr>
+<td><code>{{table}}</code></td>
+<td>Routing table from <strong>Interface</strong> (<code>auto</code>, <code>off</code>, or a numeric ID)</td>
+</tr>
+<tr>
+<td><code>{{mtu}}</code></td>
+<td>Configured server MTU in bytes, or an empty string for automatic detection</td>
+</tr>
+<tr>
+<td><code>{{device}}</code></td>
+<td>Uplink device used for forwarding</td>
+</tr>
+<tr>
+<td><code>{{ipv4Cidr}}</code>, <code>{{ipv6Cidr}}</code></td>
+<td>VPN subnets in CIDR notation. For example, <code>10.8.0.15/24</code> expands to <code>10.8.0.0/24</code>.</td>
+</tr>
+<tr>
+<td><code>{{port}}</code>, <code>{{uiPort}}</code></td>
+<td>VPN listen port and web UI port, respectively</td>
+</tr>
+</tbody>
+</table>
+<p>wg-easy saves shutdown hooks when the tunnel starts. If you edit one while the tunnel is running, the next shutdown uses the original command and routing table.</p>
+<p>Existing <code>wg-quick</code> hooks can still use <code>%i</code>, <code>$INTERFACE</code>, <code>$TABLE</code>, <code>$MTU</code>, <code>$CONFIG_FILE</code>, <code>cmd</code>, <code>get_fwmark</code> and Bash extended globs. For new hooks, use the placeholders above. To read the active firewall mark, run <code>wg show {{interface}} fwmark</code> or <code>awg show {{interface}} fwmark</code> for AmneziaWG.</p>
+<h3 id="if-a-hook-fails">If a hook fails<a class="headerlink" href="#if-a-hook-fails" title="Permanent link">&para;</a></h3>
+<p>If <code>PreDown</code> exits with an error, wg-easy records the failure, removes the interface and runs any configured <code>PostDown</code>. Write <code>PostDown</code> so it can also run after a partially completed <code>PreDown</code>.</p>
+<p>The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under <strong>Interface</strong>, undo any partial changes it made, and correct the command under <strong>Hooks</strong>. Then select <strong>Restart Interface</strong>. If the error mentions the configuration volume, check that wg-easy can write to the whole <code>/etc/wireguard</code> folder before retrying.</p>
 
 
 
@@ -2234,10 +2397,11 @@
       
         
         
-      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["navigation.instant","navigation.tabs","navigation.expand","navigation.path","navigation.top","content.action.edit","content.action.view","content.code.copy","content.code.annotate"],"redirect":null,"search":"../../assets/javascripts/workers/search.c47bb847.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
+      <script id="__config" type="application/json">{"annotate":null,"base":"../..","features":["navigation.instant","navigation.tabs","navigation.expand","navigation.path","navigation.top","content.action.edit","content.action.view","content.code.copy","content.code.annotate"],"redirect":null,"search":"../../assets/javascripts/workers/search.719e0d91.min.js","tags":null,"translations":{"clipboard.copied":"Copied to clipboard","clipboard.copy":"Copy to clipboard","clipboard.error":"Could not copy to clipboard","search.result.more.one":"1 more on this page","search.result.more.other":"# more on this page","search.result.none":"No matching documents","search.result.one":"1 matching document","search.result.other":"# matching documents","search.result.placeholder":"Type to start searching","search.result.term.missing":"Missing","select.version":"Select version"},"version":{"provider":"mike"}}</script>
     
     
-      <script src="../../assets/javascripts/bundle.10ee5ab6.min.js"></script>
+      <script src="../../assets/javascripts/bundle.ef37db6d.min.js"></script>
+      
       
     
   </body>
