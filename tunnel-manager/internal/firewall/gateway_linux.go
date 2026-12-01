@@ -5,24 +5,35 @@ import (
 	"errors"
 	"os/exec"
 	"slices"
+	"strings"
 )
 
-func (g *GatewayFilter) run(ctx context.Context, name string, r GatewayRule, action string) error {
+func (g *GatewayFilter) run(ctx context.Context, name string, r GatewayRule, action string) (string, error) {
 	args, err := r.args(name, g, action)
 	if err != nil {
-		return err
+		return "", err
 	}
 	t := table{ipv6: r.IPv6}
-	_, err = t.run(ctx, args...)
-	return err
+	return t.run(ctx, args...)
 }
 
 func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule) (bool, error) {
-	err := g.run(ctx, name, r, "-C")
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
+	out, err := g.run(ctx, name, r, "-C")
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
+		return err == nil, err
+	}
+	missing := (table{ipv6: r.IPv6}).binary() + ": Bad rule (does a matching rule exist in that chain?)."
+	if slices.Contains(strings.Split(out, "\n"), missing) {
 		return false, nil
 	}
-	return err == nil, err
+	// Legacy xtables can also report a missing target on the first check.
+	// A fresh listing without this generation's tag confirms absence even
+	// then. If the tag remains, keep the cleanup obligation for a retry.
+	listing, listErr := g.run(ctx, name, r, "-S")
+	if listErr != nil || strings.Contains(listing, g.Tag) {
+		return false, errors.Join(err, listErr)
+	}
+	return false, nil
 }
 
 func (g *GatewayFilter) Install(ctx context.Context, name string, filters []GatewayRule, save func() error) error {
@@ -42,7 +53,7 @@ func (g *GatewayFilter) Install(ctx context.Context, name string, filters []Gate
 		return err
 	}
 	for _, r := range filters {
-		if err := g.run(ctx, name, r, "-I"); err != nil {
+		if _, err := g.run(ctx, name, r, "-I"); err != nil {
 			return err
 		}
 	}
@@ -57,7 +68,7 @@ func (g *GatewayFilter) Remove(name string) error {
 			return err
 		}
 		if exists {
-			if err := g.run(ctx, name, r, "-D"); err != nil {
+			if _, err := g.run(ctx, name, r, "-D"); err != nil {
 				return err
 			}
 		}

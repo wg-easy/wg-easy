@@ -93,7 +93,7 @@ export function serverAmnezia(network: InterfaceType) {
   for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
     const value = settings[field];
     if (value) {
-      formats[field] = packetFormats(value, true);
+      formats[field] = packetFormats(value);
       if (!formats[field].length) {
         throw invalid(`Invalid saved AmneziaWG packet description: ${field}`);
       }

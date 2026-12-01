@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -30,11 +32,14 @@ type Status struct {
 	Up            bool   `json:"up"`
 	Owned         bool   `json:"owned"`
 	PendingRoutes error  `json:"-"`
+	group         uint32
+	altNames      []string
 }
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
 	index  int
+	group  uint32
 	routes routeState
 }
 
@@ -81,7 +86,8 @@ func socketID(owner, name string) string {
 	return fmt.Sprintf("wgt%x", hash[:6])
 }
 
-// Status recognizes VPN tunnels by their configured primary name and backend.
+// Status checks the generation of a tracked link. Before recovery, a VPN
+// backend on the configured primary name can also be inspected.
 func (m *Manager) Status(name string) (*Status, error) {
 	if !validName(name) {
 		return nil, errInvalidName
@@ -95,13 +101,13 @@ func (m *Manager) status(name string) (*Status, error) {
 	if err != nil || current == nil {
 		return nil, err
 	}
-	if current.Name != name {
+	active, tracked := m.active[name]
+	if current.Name != name || (tracked && (active.group != current.group || (active.index != 0 && active.index != current.Index))) {
 		return current, nil
 	}
 	if current.Kind == "tuntap" {
 		daemon := m.tunnels[name].daemon
-		index := m.active[name].index
-		if daemon != nil && (index == 0 || current.Index == index) {
+		if daemon != nil {
 			current.Kind = daemon.Kind
 		} else {
 			kind, err := vpn.UserspaceKind(name)
@@ -122,7 +128,7 @@ func (m *Manager) activeLink(name string) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	if link == nil || !link.Owned || m.active[name].index != link.Index || !m.owner.Held() {
+	if link == nil || !link.Owned || m.active[name].index == 0 || !m.owner.Held() {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	return link, nil
@@ -170,12 +176,12 @@ func (m *Manager) raise(name string) error {
 }
 
 // Recovery may find the same link after a failed stop. Keep its known routes.
-func (m *Manager) trackLink(name string, index int) {
+func (m *Manager) trackLink(name string, current *Status) {
 	link := m.active[name]
 	if link.routes == nil {
 		link.routes = make(routeState)
 	}
-	link.index = index
+	link.index, link.group = current.Index, current.group
 	m.active[name] = link
 }
 
@@ -216,25 +222,36 @@ func (m *Manager) createDown(name, kind string) error {
 	if err := recoverSockets(name, control); err != nil {
 		return err
 	}
-	process, err := create(name, kind, control, m.crashes)
+	// Linux sets the group during kernel link creation. A fresh group also
+	// distinguishes a replacement when its VPN kind, name and index match.
+	group := max(1, rand.Uint32())
+	process, err := create(name, kind, control, group, m.crashes)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", name, err)
 	}
 	m.tunnels[name] = tunnelRuntime{daemon: process}
-	m.active[name] = managedLink{}
+	m.active[name] = managedLink{group: group}
 	current, err = m.status(name)
 	if err == nil && (current == nil || !current.Owned || current.Kind != kind) {
 		err = fmt.Errorf("interface %s changed during startup", name)
 	}
 	if err != nil {
-		return errors.Join(err, m.stopLink(name, owner))
+		return errors.Join(err, m.stopLink(name, owner, nil))
 	}
-	m.trackLink(name, current.Index)
+	m.trackLink(name, current)
 	m.peerDevices.Store(name, &peerDevice{*current, process})
 	return nil
 }
 
-func (m *Manager) stopLink(name, owner string) error {
+func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
+	if record.LinkGroup != 0 {
+		return link.group == record.LinkGroup
+	}
+	// Older managers put the volume's ownership tag in an alternate name.
+	return slices.Contains(link.altNames, "wg-easy-go-"+record.Owner+"-"+record.Name)
+}
+
+func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	m.peerDevices.Delete(name)
 	if tunnel := m.tunnels[name]; tunnel.daemon != nil {
 		if err := tunnel.daemon.Stop(); err != nil {
@@ -243,13 +260,18 @@ func (m *Manager) stopLink(name, owner string) error {
 		tunnel.daemon = nil
 		m.tunnels[name] = tunnel
 	}
-	current, err := m.status(name)
+	var current *Status
+	var err error
+	if record != nil {
+		current, _, err = m.linkForTeardown(record)
+	} else {
+		current, err = m.status(name)
+	}
 	if err != nil {
 		return err
 	}
 	if current != nil {
-		index := m.active[name].index
-		if !current.Owned || (index != 0 && current.Index != index) {
+		if !current.Owned {
 			return fmt.Errorf("%s: %w", name, ErrForeignLink)
 		}
 		if err := remove(current.Index); err != nil {

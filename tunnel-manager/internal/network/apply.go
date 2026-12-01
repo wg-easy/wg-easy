@@ -37,7 +37,11 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 		return err
 	}
 	defer j.Release()
-	if routes == nil || s.RoutingTable != r.Env.Table || routes.defaults != m.configured[name].defaults {
+	runningTable, err := parseRoutingTable(r.Env.Table)
+	if err != nil {
+		return err
+	}
+	if routes == nil || routes.table != runningTable || routes.defaults != m.configured[name].defaults {
 		if err := j.PreserveDownConfig(name); err != nil {
 			return err
 		}

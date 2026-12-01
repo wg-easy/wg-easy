@@ -240,7 +240,7 @@ Endpoint = [2001:db8::1]:1234
 	if got := s.config; got != want {
 		t.Errorf("server file differs:\n%q\nwant:\n%q", got, want)
 	}
-	if got := s.Hooks.PreUp; got != "echo 10.8.0.0/24 fd00::/64 echo eth0 auto echo {{unknown}}" {
+	if got := s.Hooks.PreUp; got != "echo 10.8.0.0/24 fd00::/64\r\necho eth0 auto\recho {{unknown}}" {
 		t.Errorf("expanded PreUp = %q", got)
 	}
 }

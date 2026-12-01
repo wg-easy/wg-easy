@@ -1,22 +1,16 @@
 import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
 import { isExpired } from './policies';
-import { renumberClients } from './subnets';
 
 import type { Repositories } from '#db/store';
-import { assertSubnetCapacity } from '#server/utils/ip';
 import {
   AllowedIpEntrySchema,
   EndpointSchema,
   minimumIpv6Mtu,
 } from '#shared/contracts/validation';
 
-export async function readSettings(tx: Repositories, renumber = false) {
+export async function readSettings(tx: Repositories) {
   const network = await tx.interfaces.get();
   const clients = await tx.clients.getAll();
-  if (renumber) {
-    assertSubnetCapacity(network, clients.length);
-    await renumberClients(tx, clients, network);
-  }
   const defaultAllowedIps = network.firewallEnabled
     ? (await tx.userConfigs.get()).defaultAllowedIps
     : [];
@@ -31,10 +25,10 @@ export function tunnelSettings(
     kind: 'wireguard' | 'amneziawg';
     enableIpv6: boolean;
     uiPort: string;
-  }
+  },
+  now = Date.now()
 ) {
   const { network, hooks } = saved;
-  const now = Date.now();
   const clients = saved.clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)
   );
