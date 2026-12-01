@@ -128,7 +128,7 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, automat
 	}
 	var conflicts []error
 	if t.id == unix.RT_TABLE_MAIN && len(wanted) != 0 && len(paths.endpoints) != 0 {
-		if blocked := live.endpointConflicts(index, wanted, paths, t); len(blocked) != 0 {
+		if blocked := live.endpointConflicts(index, wanted, paths, t, t.metric()); len(blocked) != 0 {
 			wanted = maps.Clone(wanted)
 			for _, prefix := range sortedPrefixes(blocked) {
 				delete(wanted, prefix)
@@ -245,7 +245,7 @@ type routeSnapshot map[netip.Prefix][]liveRoute
 // A main-table prefix can capture the encrypted transport unless a more-specific
 // uplink route or an earlier policy lookup protects the endpoint. Recheck
 // previously owned sites too, since the endpoint may have roamed.
-func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable) map[netip.Prefix]netip.Addr {
+func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable, proposedMetric uint32) map[netip.Prefix]netip.Addr {
 	earlyTables := sync.OnceValue(func() map[uint32]bool { return policy.TablesBefore(table.ipv6, table.id) })
 	tables := make(map[uint32]routeSnapshot)
 	usesEarlierUplink := func(endpoint netip.AddrPort) bool {
@@ -280,6 +280,12 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 		policyChecked := false
 		for bits := addr.BitLen(); bits >= 0; bits-- {
 			prefix := netip.PrefixFrom(addr, bits).Masked()
+			entries := s[prefix]
+			_, metric := preferred(entries)
+			uplink := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool { return r.metric == metric && !r.uplink })
+			if uplink && metric < proposedMetric {
+				break // The uplink wins even if the new route has this exact prefix.
+			}
 			if wanted[prefix] {
 				if !policyChecked && usesEarlierUplink(endpoint) {
 					break
@@ -290,12 +296,8 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 					blocked[prefix] = addr
 				}
 			}
-			entries := s[prefix]
-			if len(entries) != 0 {
-				_, metric := preferred(entries)
-				if !slices.ContainsFunc(entries, func(r liveRoute) bool { return r.metric == metric && !r.uplink }) {
-					break
-				}
+			if uplink {
+				break
 			}
 		}
 	}
@@ -341,10 +343,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	if len(paths.endpoints) == 0 {
 		return nil
 	}
-	if r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != "" {
-		// Arbitrary hooks can change the replacement mark or host rules.
-		paths.listenPort = 0
-	}
+	paths = paths.beforeRestart(r, s)
 	if err := checkPoolRoutes(r.Index, s.addresses, paths); err != nil {
 		return err
 	}
@@ -359,7 +358,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 		if err != nil {
 			return err
 		}
-		blocked := live.endpointConflicts(r.Index, p.entries[table], paths, table)
+		blocked := live.endpointConflicts(r.Index, p.entries[table], paths, table, table.metric())
 		if len(blocked) != 0 {
 			prefix := sortedPrefixes(blocked)[0]
 			return fmt.Errorf("restart would forget learned peer endpoint %s and install a %w for %s. Set the peer's server endpoint or add a more-specific uplink route", blocked[prefix], ErrRouteConflict, prefix)

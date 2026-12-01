@@ -703,7 +703,7 @@ func TestEquivalentDefaultTablesKeepServingGeneration(t *testing.T) {
 	t.Setenv("WG_TEST_HOOK_LOG", log)
 	m := testManager(t, dir)
 	s.Hooks.PostUp = `echo "up {{table}}" >> "$WG_TEST_HOOK_LOG"`
-	s.Hooks.PostDown = `grep '^Table = ' "$CONFIG_FILE" >> "$WG_TEST_HOOK_LOG"; echo "down {{table}}" >> "$WG_TEST_HOOK_LOG"`
+	s.Hooks.PostDown = `grep -E '^(Table|PublicKey) = ' "$CONFIG_FILE" >> "$WG_TEST_HOOK_LOG"; echo "down {{table}}" >> "$WG_TEST_HOOK_LOG"`
 	key := testKey(t)
 	s.Clients = testClients(key, "0.0.0.0/0", "::/0")
 	link, err := m.StartTunnel(name, "wireguard", s)
@@ -711,6 +711,11 @@ func TestEquivalentDefaultTablesKeepServingGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.RoutingTable = "0144"
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	next := testKey(t)
+	s.Clients = testClients(next, "0.0.0.0/0", "::/0")
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
@@ -723,8 +728,8 @@ func TestEquivalentDefaultTablesKeepServingGeneration(t *testing.T) {
 	if err := m.Stop(name); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "cat", log); got != "up 100\nTable = 100\ndown 100" {
-		t.Fatal("hooks lost the original table spelling:", got)
+	if got := runCommand(t, "cat", log); got != "up 100\nTable = 100\nPublicKey = "+next.PublicKey().String()+"\ndown 100" {
+		t.Fatal("down hook did not receive the running table and peer:", got)
 	}
 }
 

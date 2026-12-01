@@ -157,7 +157,7 @@ test('probes newly required reply families before committing, and permits revoca
   expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
 });
 
-test('sends revocations with the restart probe while a routed reply family is unavailable', async () => {
+test('a rejected manual restart leaves the serving subnet in place until the next explicit restart', async () => {
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
   await store.clients.insert({
@@ -172,22 +172,51 @@ test('sends revocations with the restart probe while a routed reply family is un
     enabled: true,
   });
   await lifecycle.start();
-  manager.prepareRestart.mockRejectedValue(new Error('IPv4 probe unavailable'));
+  await lifecycle.stageCidrs({
+    ipv4Cidr: '10.9.0.1/24',
+    ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
+  });
+  manager.prepareRestart.mockRejectedValueOnce(
+    new Error('IPv4 probe unavailable')
+  );
   await expect(lifecycle.restart()).rejects.toThrow('IPv4 probe unavailable');
-  await expect(
-    lifecycle.commit((tx) => tx.clients.update(1, { enabled: false }))
-  ).rejects.toThrow('IPv4 probe unavailable');
-  await expect(lifecycle.maintain()).rejects.toThrow('IPv4 probe unavailable');
-  for (const [settings, families] of manager.prepareRestart.mock.calls.slice(
-    1
-  )) {
-    expect(settings.clients.map((peer) => peer.publicKey)).toEqual([
-      testKey(32),
-    ]);
-    expect(families).toEqual(['IPv4']);
-  }
-  expect(manager.prepareRestart).toHaveBeenCalledTimes(3);
+  expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual(['IPv4']);
+  await store.clients.update(1, { expiresAt: new Date(0).toISOString() });
+  await lifecycle.maintain();
+  expect(manager.prepareRestart).toHaveBeenCalledOnce();
   expect(manager.recover).toHaveBeenCalledOnce();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(
+    manager.applyTunnel.mock.lastCall?.[0].clients.map((peer) => peer.publicKey)
+  ).toEqual([testKey(32)]);
+  expect((await store.clients.get(2))?.ipv4Address).toBe('10.8.0.3');
+  await lifecycle.restart();
+  expect(manager.startTunnel).toHaveBeenCalledTimes(2);
+  expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
+    network: { ipv4Cidr: '10.9.0.1/24' },
+    clients: [{ publicKey: testKey(32), ipv4Address: '10.9.0.3' }],
+  });
+});
+
+test('starts with the preflighted peers when an endpoint expires during teardown', async () => {
+  const { store, manager } = await vpnFixture();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  await store.clients.update(1, {
+    serverEndpoint: '192.0.2.1:51820',
+    expiresAt: new Date(now + 60000).toISOString(),
+  });
+  await lifecycle.start();
+  manager.recover.mockImplementationOnce(async () => {
+    clock.mockReturnValue(now + 61000);
+    return true;
+  });
+  await lifecycle.restart();
+  const checked = manager.prepareRestart.mock.lastCall?.[0].clients;
+  expect(checked).toHaveLength(1);
+  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(checked);
+  await lifecycle.maintain();
+  expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
 });
 
 test('rolls back invalid settings before any host preflight or apply', async () => {

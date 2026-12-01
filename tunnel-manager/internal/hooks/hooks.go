@@ -24,8 +24,6 @@ type Environment struct {
 	DisableIPv6 bool   `json:"disableIpv6"`
 }
 
-var lineBreaks = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
-
 func (e Environment) Run(ctx context.Context, phase, command, name, configDir string, journal *os.File) error {
 	if command == "" {
 		return nil
@@ -45,14 +43,14 @@ get_fwmark() {
 	printf -v "$1" '%d' "$fwmark"
 }
 `
-	// Bash receives one configuration line, including for journaled down hooks.
-	line := strings.ReplaceAll(lineBreaks.Replace(command), "%i", name)
+	// Bash uses LF for command boundaries, including for hooks saved by a Windows client.
+	script := strings.NewReplacer("\r\n", "\n", "\r", "\n", "%i", name).Replace(command)
 	env := append(os.Environ(), "LC_ALL=C", "INTERFACE="+name, "TABLE="+e.Table, "MTU="+configuredMTU(e.MTU), "CONFIG_FILE="+filepath.Join(configDir, name+".conf"))
 	if phase == "PreDown" || phase == "PostDown" {
 		env = append(env, "DISABLE_IPV6="+strconv.FormatBool(e.DisableIPv6))
 	}
 	// A custom command may print credentials. Keep its output out of IPC and logs.
-	if err := runHook(ctx, preamble+line, env, journal); err != nil {
+	if err := runHook(ctx, preamble+script, env, journal); err != nil {
 		return fmt.Errorf("%s for %s: %w", phase, name, err)
 	}
 	return nil

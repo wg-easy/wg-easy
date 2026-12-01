@@ -50,8 +50,9 @@ func TestDestinations(t *testing.T) {
 }
 
 func TestClientRules(t *testing.T) {
+	longName := strings.Repeat("x", 300)
 	cfg := Config{IPv4CIDR: "10.8.0.1/24", DefaultAllowedIPs: []string{"203.0.113.1"}, Clients: []Client{
-		{ID: 1, Name: "a!b", IPv4Address: "10.8.0.2", AllowedIPs: []string{"10.0.0.1"}, FirewallIPs: []string{"192.0.2.1:80/tcp", "[fd00::1]:80"}},
+		{ID: 1, Name: "a!b" + longName, IPv4Address: "10.8.0.2", AllowedIPs: []string{"10.0.0.1"}, FirewallIPs: []string{"192.0.2.1:80/tcp", "[fd00::1]:80"}},
 		{ID: 2, IPv4Address: "10.8.0.3", FirewallIPs: []string{}, AllowedIPs: []string{"10.0.0.1"}, SitePrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("10.8.0.3/32")}},
 		{ID: 3, IPv4Address: "10.8.0.4"},
 		{ID: 4, IPv4Address: "10.8.0.5", AllowedIPs: []string{}},
@@ -65,7 +66,7 @@ func TestClientRules(t *testing.T) {
 		got = append(got, strings.Join(r, " "))
 	}
 	want := []string{
-		"-s 10.8.0.2/32 -d 192.0.2.1/32 -p tcp -m tcp --dport 80 -m comment --comment client 1: ab -j ACCEPT",
+		"-s 10.8.0.2/32 -d 192.0.2.1/32 -p tcp -m tcp --dport 80 -m comment --comment " + ("client 1: ab" + longName)[:255] + " -j ACCEPT",
 		"-s 10.8.0.3/32 -d 10.0.0.1/32 -m comment --comment client 2:  -j ACCEPT",
 		"-s 192.0.2.0/24 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT",
 		"-s 10.8.0.4/32 -d 203.0.113.1/32 -m comment --comment client 3:  -j ACCEPT",

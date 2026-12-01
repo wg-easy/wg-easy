@@ -7,6 +7,7 @@ import (
 
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
@@ -105,14 +106,24 @@ func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
 
 // A replacement link starts without learned endpoints. Resolve and check the
 // saved addresses before teardown, using the proposed socket mark and port.
-func (m *Manager) checkRestartEndpoints(name string, s tunnelConfig, mark uint32) error {
+func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mark uint32) error {
+	name := r.Name
 	endpoints, err := vpn.ProposedEndpoints(m.lifetime(name), s.peers, nil, nil)
 	if err != nil {
 		return err
 	}
 	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
-	if err := checkPoolRoutes(m.active[name].index, s.addresses, paths); err != nil {
+	if err := checkPoolRoutes(r.Index, s.addresses, paths.beforeRestart(r, s)); err != nil {
 		return err
 	}
 	return s.checkPadding(name, paths, len(s.peers), nil)
+}
+
+func (paths routeEndpoints) beforeRestart(r *state.HookRecord, s tunnelConfig) routeEndpoints {
+	if r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != "" {
+		// Hooks can remove policy rules or change the socket mark. Only an
+		// independent uplink route can protect an endpoint across teardown.
+		paths.listenPort = 0
+	}
+	return paths
 }

@@ -176,7 +176,7 @@ func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *rout
 	if err := routes.checkLearnedRoutes(r, s, mark, live.Peers); err != nil {
 		return err
 	}
-	return m.checkRestartEndpoints(r.Name, s, mark)
+	return m.checkRestartEndpoints(r, s, mark)
 }
 
 func probeListenPort(name string, port uint16) error {

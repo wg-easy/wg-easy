@@ -64,10 +64,10 @@ for (const backend of ['wg', 'awg'] as const) {
       await post(url, { ...client, jC: 3, serverAllowedIps: [site] });
       const phases = '/tmp/tunnel-phases';
       const hooks = {
-        preUp: `ip link show\r\ndev %i && echo PreUp >> ${phases}`,
-        postUp: `${backend} show %i peers | grep -Fx '${client.publicKey}'; ip address show dev %i | grep '10.8.0.1/24'; ip route del\n${site} dev %i; echo PostUp >> ${phases}`,
-        preDown: `ip link show\rdev %i && echo PreDown >> ${phases}`,
-        postDown: `test ! -e /sys/class/net/%i && echo\nPostDown >> ${phases}`,
+        preUp: `ip link show dev %i\r\necho PreUp >> ${phases}`,
+        postUp: `${backend} show %i peers | grep -Fx '${client.publicKey}'\nip address show dev %i | grep '10.8.0.1/24'\nip route del ${site} dev %i\necho PostUp >> ${phases}`,
+        preDown: `ip link show dev %i\recho PreDown >> ${phases}`,
+        postDown: `test ! -e /sys/class/net/%i\necho PostDown >> ${phases}`,
       };
       await post('/api/admin/hooks', hooks);
       await post('/api/admin/interface/restart');
@@ -96,10 +96,10 @@ for (const backend of ['wg', 'awg'] as const) {
         'Address = 10.8.0.1/24',
         'ListenPort = 51820',
         'Table = auto',
-        `PreUp = ${hooks.preUp.replace('\r\n', ' ')}`,
-        `PostUp = ${hooks.postUp.replace('\n', ' ')}`,
-        `PreDown = ${hooks.preDown.replace('\r', ' ')}`,
-        `PostDown = ${hooks.postDown.replace('\n', ' ')}`,
+        ...Object.entries(hooks).map(
+          ([phase, script]) =>
+            `${phase[0]!.toUpperCase()}${phase.slice(1)} = ${script.replace(/\r\n|[\r\n]/g, ' ')}`
+        ),
         '[Peer]',
         `PublicKey = ${client.publicKey}`,
         `AllowedIPs = ${client.ipv4Address}/32, ${site}`,

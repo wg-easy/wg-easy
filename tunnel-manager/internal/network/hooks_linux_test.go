@@ -126,7 +126,7 @@ func TestConfiguredHookOrder(t *testing.T) {
 [[ $(wg show %i public-key) == "(none)" ]];
 cmd echo pre >> "$CONFIG_FILE.log"`,
 		PostUp:   `[[ $(wg show %i public-key) != "(none)" ]]; wg set %i fwmark 0xca6c; get_fwmark mark; [[ $mark == 51820 ]]; echo up >> "$CONFIG_FILE.log"`,
-		PreDown:  "[[ $DISABLE_IPV6 == true && $MTU == 1400 ]]; get_fwmark mark; [[ $mark == 51820 ]]; echo\r\ndown >> \"$CONFIG_FILE.log\"",
+		PreDown:  "[[ $DISABLE_IPV6 == true && $MTU == 1400 ]]; get_fwmark mark; [[ $mark == 51820 ]] # verify the original mark\r\necho down >> \"$CONFIG_FILE.log\"",
 		PostDown: `if get_fwmark mark; then exit 1; fi; echo removed >> "$CONFIG_FILE.log"`,
 	}
 	link, err := m.StartTunnel(name, "wireguard", s)

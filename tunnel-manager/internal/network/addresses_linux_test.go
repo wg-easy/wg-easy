@@ -192,6 +192,20 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 			s.Clients[0].ServerEndpoint = nil // The serving peer retains its learned endpoint.
 			checkConflict(m.Check(name, false, nil, s))
 			s.Clients[0].ServerEndpoint = &endpoint
+			if tc.family == "-6" {
+				for _, metric := range []string{"100", "256", "300"} {
+					runCommand(t, "ip", "-6", "route", "add", tc.pool, "dev", "wan", "metric", metric)
+					err := m.Check(name, false, nil, s)
+					if metric == "100" {
+						if err != nil {
+							t.Fatalf("lower metric uplink for %s: %v", tc.pool, err)
+						}
+					} else {
+						checkConflict(err)
+					}
+					runCommand(t, "ip", "-6", "route", "del", tc.pool, "dev", "wan", "metric", metric)
+				}
+			}
 			if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
 				t.Fatalf("restart preflight disturbed the running tunnel: %+v, %v", got, err)
 			}
@@ -226,6 +240,38 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 				t.Fatalf("failed startup left an unusable tunnel: %+v (%v)", got, err)
 			}
 		})
+	}
+}
+
+func TestRestartPoolWithHookManagedRule(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-rule"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "table", "100")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("198.51.100.99:51821")
+	s.Hooks.PostUp = "ip rule add pref 100 ipproto udp dport 51821 table 100"
+	s.Hooks.PostDown = "ip rule del pref 100 ipproto udp dport 51821 table 100"
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := *s.Network
+	saved.IPv4CIDR = "198.51.100.0/24"
+	s.Network = &saved
+	s.Hooks.PostUp, s.Hooks.PostDown = "", ""
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("restart relied on a rule that PostDown removes: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("rejected restart disturbed the serving link: %+v (%v)", got, err)
+	}
+	runCommand(t, "ip", "route", "add", "198.51.100.99/32", "dev", "wan")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("independent uplink route: %v", err)
 	}
 }
 
@@ -329,6 +375,11 @@ func TestPoolLocalRoutes(t *testing.T) {
 			runCommand(t, "ip", family, "route", "add", host, "dev", "wan")
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
+			}
+			if tc.pool == "198.51.100.0/24" && tc.ip == "198.51.100.0" {
+				// Observe the kernel's behavior on the current /24 before
+				// asking the manager to predict it for the replacement.
+				tc.captured = strings.Contains(runCommand(t, "ip", "-4", "route", "show", "table", "local", "exact", "10.8.0.0/32", "dev", name), "broadcast")
 			}
 			s.Network = &saved
 			check := func(err error) {
