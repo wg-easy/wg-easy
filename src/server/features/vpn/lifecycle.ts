@@ -2,16 +2,27 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { createError } from 'nuxt/server';
 
-import { amneziaSettings } from './configuration';
 import { isExpired } from './policies';
 import { startTunnelManager, type Manager } from './tunnelManager';
-import { readSettings, tunnelSettings } from './tunnelSettings';
+import {
+  readSettings,
+  tunnelSettings,
+  peerAccessSettings,
+  type Saved,
+} from './tunnelSettings';
 
 import { getDatabase } from '#db';
 import type { DatabaseStore, Repositories } from '#db/store';
 import type { InterfaceType } from '#db/repositories/interface/types';
-import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
-import { MtuSchema, RoutingTableSchema } from '#shared/contracts/validation';
+import {
+  InterfaceCidrUpdateSchema,
+  type InterfaceCidrUpdateType,
+} from '#shared/contracts/interface';
+import {
+  AllowedIpEntrySchema,
+  MtuSchema,
+  RoutingTableSchema,
+} from '#shared/contracts/validation';
 import { assertSubnetCapacity, normalizePrefix } from '#server/utils/ip';
 import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
@@ -19,6 +30,7 @@ import { WG_ENV } from '#server/utils/config';
 type Host = {
   manager?: Manager;
   activeNetwork?: ReturnType<typeof stagedSettings>;
+  servingInterface?: Pick<Saved, 'network' | 'hooks'>;
   retry?: 'start' | 'sync' | 'repair';
   failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
   timer?: ReturnType<typeof setTimeout>;
@@ -37,6 +49,7 @@ export function runningSettings(saved: InterfaceType) {
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
   return enqueue(() =>
     getDatabase().transaction(async (tx) => {
+      InterfaceCidrUpdateSchema.parse(cidrs);
       assertSubnetCapacity(cidrs, await tx.clients.count());
       await tx.interfaces.update(cidrs);
     })
@@ -126,10 +139,14 @@ async function requiredReplyFamilies(tx: Repositories) {
   if ((await tx.interfaces.get()).firewallEnabled) {
     for (const gateway of await tx.clients.getEnabledSiteGateways()) {
       for (const prefix of gateway.serverAllowedIps) {
+        // A corrupt saved site grants no route. It must not block a revocation.
+        if (!AllowedIpEntrySchema.safeParse(prefix).success) {
+          continue;
+        }
         const ipv6 = prefix.includes(':');
         const address = ipv6 ? gateway.ipv6Address : gateway.ipv4Address;
         if (
-          address &&
+          AllowedIpEntrySchema.safeParse(address).success &&
           !(ipv6 && WG_ENV.DISABLE_IPV6) &&
           normalizePrefix(prefix) !== normalizePrefix(address)
         ) {
@@ -159,6 +176,44 @@ async function checkReplies(
   }
 }
 
+async function settingsForHost(saved: Saved, host: Host, manager: Manager) {
+  try {
+    return tunnelSettings(saved, options());
+  } catch (error) {
+    if (host.activeNetwork && host.servingInterface) {
+      let access;
+      try {
+        access = peerAccessSettings(
+          {
+            ...saved,
+            ...host.servingInterface,
+            network: {
+              ...host.servingInterface.network,
+              firewallEnabled: saved.network.firewallEnabled,
+            },
+          },
+          options()
+        );
+      } catch {
+        // Ambiguous keys or an unreadable access policy cannot grant traffic.
+        access = {
+          settings: tunnelSettings(
+            {
+              ...host.servingInterface,
+              clients: [],
+              defaultAllowedIps: [],
+            },
+            options()
+          ),
+          exportFields: {},
+        };
+      }
+      await manager.reconcileAccess(access);
+    }
+    throw error;
+  }
+}
+
 async function startSavedTunnel(
   database: DatabaseStore,
   host: Host,
@@ -174,7 +229,7 @@ async function startSavedTunnel(
     // Go needs the committed peers even when a restart prerequisite fails.
     const saved = await database.transaction((tx) => readSettings(tx));
     checkedEndpoints = await manager.prepareRestart(
-      tunnelSettings(saved, options()),
+      await settingsForHost(saved, host, manager),
       [...families]
     );
   }
@@ -186,11 +241,11 @@ async function startSavedTunnel(
       delete host.activeNetwork;
       host.retry = 'repair';
       const saved = await database.transaction((tx) => readSettings(tx));
-      await manager
-        .saveHeldConfig(tunnelSettings(saved, options()))
-        .catch((cause) =>
-          console.error('Could not export held VPN settings', cause)
-        );
+      try {
+        await manager.saveHeldConfig(tunnelSettings(saved, options()));
+      } catch (cause) {
+        console.error('Could not export held VPN settings', cause);
+      }
     }
     throw error;
   }
@@ -206,19 +261,37 @@ async function startSavedTunnel(
       message: 'Correct the saved MTU or routing table in the admin panel.',
     });
   }
-  if (!wasRunning) {
-    await checkReplies(manager, network.name, families);
-  }
-  const next = await database.transaction((tx) => readSettings(tx, true));
+  const { next, settings } = await database.transaction(async (tx) => {
+    const next = await readSettings(tx, true);
+    let settings;
+    try {
+      settings = tunnelSettings(next, options());
+    } catch (error) {
+      host.retry = 'repair';
+      throw error;
+    }
+    if (!wasRunning) {
+      await checkReplies(manager, network.name, families);
+    }
+    return { next, settings };
+  });
   const link = await manager.startTunnel({
-    ...tunnelSettings(next, options()),
+    ...settings,
     checkedEndpoints,
   });
+  host.servingInterface = { network: next.network, hooks: next.hooks };
   host.activeNetwork = stagedSettings(next.network);
   return link.pendingRoutes;
 }
 
-async function apply(database: DatabaseStore, restart = false, manual = false) {
+async function apply(
+  database: DatabaseStore,
+  {
+    restart = false,
+    manual = false,
+    committed,
+  }: { restart?: boolean; manual?: boolean; committed?: Saved } = {}
+) {
   const { host, manager } = connection(database);
   const startup = restart || !host.activeNetwork || host.retry === 'start';
   let pendingRoutes: string | undefined;
@@ -227,8 +300,10 @@ async function apply(database: DatabaseStore, restart = false, manual = false) {
       pendingRoutes = await startSavedTunnel(database, host, manager, manual);
     } else {
       host.retry = 'sync';
-      const saved = await database.transaction((tx) => readSettings(tx));
-      await manager.applyTunnel(tunnelSettings(saved, options()));
+      const saved =
+        committed ?? (await database.transaction((tx) => readSettings(tx)));
+      await manager.applyTunnel(await settingsForHost(saved, host, manager));
+      host.servingInterface = { network: saved.network, hooks: saved.hooks };
     }
   } catch (error) {
     const routing =
@@ -254,13 +329,25 @@ export const unchanged = Symbol('unchanged');
 
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'restart'
+  mode?: 'interface' | 'restart' | 'revoke'
 ) {
   return enqueue(async () => {
     const database = getDatabase();
+    let committed: Saved | undefined;
     const result = await database.transaction(async (tx) => {
+      // Removing access must succeed even if a different saved row needs repair.
+      if (mode === 'revoke') {
+        return change(tx);
+      }
       const before = await requiredReplyFamilies(tx);
       const value = await change(tx);
+      if (value !== unchanged) {
+        committed = await readSettings(tx);
+        const settings = tunnelSettings(committed, options());
+        if (mode === 'interface') {
+          await checkInterface(database, settings);
+        }
+      }
       const added = (await requiredReplyFamilies(tx)).difference(before);
       if (added.size) {
         await checkReplies(
@@ -272,28 +359,30 @@ export function commit<T>(
       return value;
     });
     if (result !== unchanged || hosts.get(database)?.retry) {
-      await apply(database, mode === 'restart');
+      await apply(database, { restart: mode === 'restart', committed });
     }
     return result;
   });
 }
 
-export async function checkInterfaceAmnezia(
-  tx: Repositories,
-  network: InterfaceType
+async function checkInterface(
+  database: DatabaseStore,
+  settings: ReturnType<typeof tunnelSettings>
 ) {
-  if (WG_ENV.WG_KIND === 'amneziawg') {
-    await connection(getDatabase()).manager.check(network.name, {
-      device: { amnezia: amneziaSettings(network) },
-      mtu: network.mtu,
-      clients: await tx.clients.getEnabledEndpoints(),
+  const { name, device, clients, mtu } = settings;
+  if (device.amnezia) {
+    await connection(database).manager.check(name, {
+      device: { amnezia: device.amnezia },
+      mtu,
+      clients: clients.map(({ publicKey, serverEndpoint }) => ({
+        publicKey,
+        serverEndpoint,
+      })),
     });
   }
-}
-
-export async function checkFirewall() {
-  const database = getDatabase();
-  const { name } = await database.interfaces.get();
+  if (!settings.firewall.enabled) {
+    return;
+  }
   try {
     await connection(database).manager.check(name, {
       filterTables: true,
@@ -345,7 +434,7 @@ export function maintain() {
 }
 
 export function restart() {
-  return enqueue(() => apply(getDatabase(), true, true));
+  return enqueue(() => apply(getDatabase(), { restart: true, manual: true }));
 }
 
 export function start() {
@@ -374,7 +463,7 @@ export function start() {
       });
     }
     try {
-      await apply(database, true);
+      await apply(database, { restart: true });
     } catch (error) {
       // Keep the admin panel available for a saved configuration or hook repair.
       console.error('Could not start the VPN from saved settings', error);

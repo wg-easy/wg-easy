@@ -38,6 +38,23 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 	return errors.Join(cause, err)
 }
 
+// ReconcileAccess enforces revocations when the application rejects saved
+// settings. It never applies a device configuration or starts a new generation.
+func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
+	if m.tunnels[name].record == nil {
+		return errors.New("tunnel is not running")
+	}
+	saved, err := input.configWithExport(rejected)
+	if err != nil {
+		return err
+	}
+	s, err := m.prepareUpdate(name, saved)
+	if err != nil {
+		return err
+	}
+	return m.rejectSettings(name, s, nil)
+}
+
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {

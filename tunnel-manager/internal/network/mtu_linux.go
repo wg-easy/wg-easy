@@ -75,7 +75,7 @@ func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous 
 	if err != nil {
 		return nil, err
 	}
-	if err := m.setLinkMTU(name, mtu); err != nil {
+	if err := m.SetMTU(name, mtu); err != nil {
 		return nil, err
 	}
 	return inputs, nil

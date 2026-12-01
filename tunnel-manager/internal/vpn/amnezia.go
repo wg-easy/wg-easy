@@ -12,6 +12,7 @@ import (
 // AmneziaSettings uses the field names and range notation of an AWG configuration.
 // A nil field leaves the kernel default in place on a newly started device.
 type AmneziaSettings struct {
+	PacketFormats          map[string][]string `json:"packetFormats,omitempty"`
 	Jc, Jmin, Jmax         *int
 	S1, S2, S3, S4         *int
 	H1, H2, H3, H4         *string
@@ -30,7 +31,7 @@ type AmneziaSettings struct {
 var ErrAmneziaSettings = errors.New("invalid AmneziaWG settings")
 var errPlainWireGuard = errors.New("AmneziaWG settings require an amneziawg interface")
 
-// CheckSavedAmnezia validates the same complete snapshot as ApplySaved before
+// CheckSavedAmnezia checks the running driver’s capabilities before
 // a database commit or teardown. An unidentified daemon can retain signatures
 // that it already reports in its running configuration.
 func (d *Device) CheckSavedAmnezia(s AmneziaSettings) error {
@@ -89,9 +90,6 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 	if version < wgtypes.AWG31 && (s.RandomTrailers != nil || s.DisableCookies != nil) {
 		return false, errors.New("RandomTrailers and DisableCookies require AmneziaWG 3.1 or newer")
 	}
-	if err := s.checkSavedHeaders(); err != nil {
-		return false, err
-	}
 	restart := s.fillDefaults(live)
 	if cfg != nil {
 		if err := s.checkPackets(live, syntax, !restart); err != nil {
@@ -116,12 +114,6 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 		key, err := wgtypes.ParseKey(*s.HeaderProtectionKey)
 		if err != nil {
 			return false, errors.New("invalid AmneziaWG header protection key")
-		}
-		if key == (wgtypes.Key{}) {
-			return false, errors.New("saved AmneziaWG header protection key must be nonzero")
-		}
-		if min(effective(s.S1, 0), effective(s.S2, 0), effective(s.S3, 0), effective(s.S4, 0)) < 12 {
-			return false, errors.New("header protection requires S1 through S4 to be at least 12")
 		}
 		if live.HeaderProtectionKey == nil || *live.HeaderProtectionKey != key {
 			cfg.HeaderProtectionKey = (*[32]byte)(&key)
@@ -251,34 +243,12 @@ func (s AmneziaSettings) headerRanges(ranges [4]wgtypes.UintRange) ([4]wgtypes.U
 		}
 		ranges[i] = r
 	}
-	for i, r := range ranges {
-		for j := i + 1; j < len(ranges); j++ {
-			other := ranges[j]
-			if (headers[i] != nil || headers[j] != nil) && r.Lo <= other.Hi && other.Lo <= r.Hi {
-				return ranges, fmt.Errorf("header ranges H%d and H%d overlap", i+1, j+1)
-			}
-		}
-	}
 	return ranges, nil
-}
-
-// Check the headers a fresh device would use on restart.
-func (s AmneziaSettings) checkSavedHeaders() error {
-	var defaults [4]wgtypes.UintRange
-	for i := range defaults {
-		v := uint32(i + 1)
-		defaults[i] = wgtypes.UintRange{Lo: v, Hi: v}
-	}
-	_, err := s.headerRanges(defaults)
-	return err
 }
 
 func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Device) error {
 	count, minSize, maxSize := *s.Jc, *s.Jmin, *s.Jmax
 	legacy := live.AmneziaVersion == wgtypes.AWG15
-	if minSize > maxSize {
-		return errors.New("invalid junk packet sizes: Jmin exceeds Jmax")
-	}
 	// Version 1 widens an equal pair of bounds by one when junk is enabled.
 	jmax := s.Jmax
 	if legacy && count > 0 && minSize == maxSize {
@@ -286,24 +256,20 @@ func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Devic
 		jmax = &maxSize
 	}
 	numbers := []struct {
-		name      string
-		want      *int
-		live, max int
-		dst       **int
+		want *int
+		live int
+		dst  **int
 	}{
-		{"Jc", s.Jc, live.Jc, 128, &cfg.Jc},
-		{"Jmin", s.Jmin, live.Jmin, 1279, &cfg.Jmin},
-		{"Jmax", jmax, live.Jmax, 1280, &cfg.Jmax},
-		{"S1", s.S1, live.S1, 1132, &cfg.S1},
-		{"S2", s.S2, live.S2, 1132, &cfg.S2},
-		{"S3", s.S3, live.S3, 1132, &cfg.S3},
-		{"S4", s.S4, live.S4, 1132, &cfg.S4},
+		{s.Jc, live.Jc, &cfg.Jc},
+		{s.Jmin, live.Jmin, &cfg.Jmin},
+		{jmax, live.Jmax, &cfg.Jmax},
+		{s.S1, live.S1, &cfg.S1},
+		{s.S2, live.S2, &cfg.S2},
+		{s.S3, live.S3, &cfg.S3},
+		{s.S4, live.S4, &cfg.S4},
 	}
 	packetChanged := cfg.I1 != nil || cfg.I2 != nil || cfg.I3 != nil || cfg.I4 != nil || cfg.I5 != nil
 	for _, field := range numbers {
-		if field.want != nil && (*field.want < 0 || *field.want > field.max) {
-			return fmt.Errorf("%s must be between 0 and %d", field.name, field.max)
-		}
 		*field.dst = changed(field.want, field.live)
 		packetChanged = packetChanged || *field.dst != nil
 	}

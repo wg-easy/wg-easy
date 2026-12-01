@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { testKeyPair } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as vpn from '#server/features/vpn/lifecycle';
@@ -290,10 +291,7 @@ describe('CIDR changes', () => {
     const { store, keys } = await vpnFixture();
     await store.clients.update(1, { ipv4Address: '10.8.0.200' });
     const id = await clients.create(admin, { name: 'Second', expiresAt: null });
-    keys.generateKeyPair.mockResolvedValueOnce({
-      privateKey: 'third-private',
-      publicKey: 'third-public',
-    });
+    keys.generateKeyPair.mockResolvedValueOnce(testKeyPair(95));
     const third = await clients.create(admin, {
       name: 'Third',
       expiresAt: null,

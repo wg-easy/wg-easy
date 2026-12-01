@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { keyPair } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import { roles } from '#shared/utils/permissions';
@@ -61,9 +62,6 @@ describe('VPN operations', () => {
 
         await vpn.start();
         expect(manager.startTunnel.mock.lastCall?.[0].clients).toHaveLength(
-          expired ? 0 : 1
-        );
-        expect(await store.clients.getEnabledEndpoints()).toHaveLength(
           expired ? 0 : 1
         );
         expect(
@@ -204,11 +202,15 @@ describe('VPN operations', () => {
 
   test('initializes keys and AWG parameters before starting the runtime', async () => {
     const { manager, store } = await vpnFixture();
-    await store.interfaces.update({ h1: '0' });
+    await store.interfaces.update({
+      h1: '0',
+      privateKey: '---default---',
+      publicKey: '---default---',
+    });
     await vpn.start();
     expect(await store.interfaces.get()).toMatchObject({
-      privateKey: 'new-private-key',
-      publicKey: 'new-public-key',
+      privateKey: keyPair.privateKey,
+      publicKey: keyPair.publicKey,
     });
     const initialized = await store.interfaces.get();
     expect(
@@ -216,7 +218,7 @@ describe('VPN operations', () => {
         .size
     ).toBe(4);
     expect(manager.startTunnel.mock.lastCall?.[0].device.privateKey).toBe(
-      'new-private-key'
+      keyPair.privateKey
     );
     await vpn.stop();
     expect(manager.close).toHaveBeenCalledOnce();

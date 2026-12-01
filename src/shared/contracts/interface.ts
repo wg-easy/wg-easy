@@ -1,5 +1,6 @@
 import z from 'zod';
 import isCidr from 'is-cidr';
+import { parseIp } from 'ip-bigint';
 
 import {
   AwgRangeSchema,
@@ -30,7 +31,7 @@ const device = z
 const cidr4 = z
   .string({ message: t('validation.interface.cidr') })
   .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v4(value), {
+  .refine((value) => isCidr.v4(value) && value !== '0.0.0.0/32', {
     message: t('validation.interface.cidrValid'),
   })
   .pipe(safeStringRefine);
@@ -38,9 +39,15 @@ const cidr4 = z
 const cidr6 = z
   .string({ message: t('validation.interface.cidr') })
   .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v6(value), {
-    message: t('validation.interface.cidrValid'),
-  })
+  .refine(
+    (value) =>
+      !value.includes('%') &&
+      isCidr.v6(value) &&
+      (!value.endsWith('/128') || parseIp(value.slice(0, -4)).number !== 0n),
+    {
+      message: t('validation.interface.cidrValid'),
+    }
+  )
   .pipe(safeStringRefine);
 
 /**

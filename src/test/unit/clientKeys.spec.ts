@@ -5,6 +5,8 @@ import { mockTunnelManager } from '../helpers/tunnelManager';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
 import {
+  testKey,
+  presharedKey,
   keyPair,
   mockWireGuardKeys,
   expectNoKeyGeneration,
@@ -86,8 +88,8 @@ beforeEach(async () => {
       ipv4Address: `10.8.0.${id + 1}`,
       ipv6Address: `fdcc:ad94:bacf:61a4::cafe:${id + 1}`,
       privateKey: `private-key-${id}`,
-      publicKey: `public-key-${id}`,
-      preSharedKey: `preshared-key-${id}`,
+      publicKey: testKey(30 + id),
+      preSharedKey: testKey(40 + id),
       serverAllowedIps: [],
       persistentKeepalive: 0,
       enabled: true,
@@ -155,7 +157,7 @@ describe('device-held private keys', () => {
       expect(await clients.get(clientId)).toMatchObject({
         privateKey: null,
         publicKey: firstKey,
-        preSharedKey: generate ? 'new-preshared-key' : null,
+        preSharedKey: generate ? presharedKey : null,
       });
       const page = await clients.getPage({ page: 1, pageSize: 25 });
       expect(
@@ -166,9 +168,9 @@ describe('device-held private keys', () => {
       expect(download.filename).toBe('Router.template.conf');
       expect(download.contents).toContain('# PrivateKey =');
       expect(download.contents).not.toMatch(/^PrivateKey =/m);
-      expect(
-        download.contents.includes('PresharedKey = new-preshared-key')
-      ).toBe(generate);
+      expect(download.contents.includes(`PresharedKey = ${presharedKey}`)).toBe(
+        generate
+      );
       expect(
         manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
       ).toContain(firstKey);
@@ -184,8 +186,8 @@ describe('device-held private keys', () => {
   test('a blank public key selects automatic key generation', async () => {
     const { clientId } = await register('  ');
     expect(await clients.get(clientId)).toMatchObject({
-      privateKey: 'new-private-key',
-      publicKey: 'new-public-key',
+      privateKey: keyPair.privateKey,
+      publicKey: keyPair.publicKey,
     });
   });
 
@@ -213,7 +215,7 @@ describe('device-held private keys', () => {
     await expect(rotateKeyPair(event(String(clientId)))).rejects.toMatchObject({
       status: 409,
     });
-    await expect(replace(1, 'public-key-1', firstKey)).rejects.toMatchObject({
+    await expect(replace(1, testKey(31), firstKey)).rejects.toMatchObject({
       status: 409,
     });
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
@@ -296,8 +298,8 @@ describe('converting client keys', () => {
       await Promise.all([useManaged(), useManaged()]);
       expect(await clients.get(1)).toEqual({
         ...before,
-        privateKey: 'new-private-key',
-        publicKey: 'new-public-key',
+        privateKey: keyPair.privateKey,
+        publicKey: keyPair.publicKey,
         updatedAt: expect.any(String),
       });
       await expect(
@@ -455,9 +457,9 @@ describe('client key actions', () => {
         }
       );
       expect(await clients.get(clientId)).toMatchObject({
-        privateKey: 'new-private-key',
-        publicKey: 'new-public-key',
-        preSharedKey: defaultGeneratePreSharedKey ? 'new-preshared-key' : null,
+        privateKey: keyPair.privateKey,
+        publicKey: keyPair.publicKey,
+        preSharedKey: defaultGeneratePreSharedKey ? presharedKey : null,
       });
       expect(await clients.getPublic(clientId)).toMatchObject({
         hasPreSharedKey: defaultGeneratePreSharedKey,
@@ -470,8 +472,8 @@ describe('client key actions', () => {
     const other = await clients.get(2);
     expect(await clients.getPublic(1)).toMatchObject({ hasPreSharedKey: true });
     const original = await configurations();
-    expect(original.client).toContain('PresharedKey = preshared-key-1\n');
-    expect(original.peer?.preSharedKey).toBe('preshared-key-1');
+    expect(original.client).toContain(`PresharedKey = ${testKey(41)}\n`);
+    expect(original.peer?.preSharedKey).toBe(testKey(41));
 
     expect(await removePreSharedKey(event())).toEqual({ success: true });
     expect(await clients.get(1)).toEqual({
@@ -499,33 +501,33 @@ describe('client key actions', () => {
     expect(await rotateKeyPair(event())).toEqual({ success: true });
     expect(await clients.get(1)).toEqual({
       ...before,
-      privateKey: 'new-private-key',
-      publicKey: 'new-public-key',
+      privateKey: keyPair.privateKey,
+      publicKey: keyPair.publicKey,
       updatedAt: expect.any(String),
     });
     expect(await clients.get(2)).toEqual(other);
     expect(manager.applyTunnel).toHaveBeenCalledOnce();
     expect(
       manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
-    ).toContain('new-public-key');
+    ).toContain(keyPair.publicKey);
     expect(
       manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
-    ).not.toContain('public-key-1');
+    ).not.toContain(testKey(31));
     expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
 
     const publicClient = await clients.getPublic(1);
     expect(publicClient).toMatchObject({
-      publicKey: 'new-public-key',
+      publicKey: keyPair.publicKey,
       hasPreSharedKey: true,
     });
     expect(publicClient).not.toHaveProperty('privateKey');
     expect(publicClient).not.toHaveProperty('preSharedKey');
     const updated = await configurations();
-    expect(updated.client).toContain('\nPrivateKey = new-private-key\n');
-    expect(updated.peer?.publicKey).toBe('new-public-key');
+    expect(updated.client).toContain(`\nPrivateKey = ${keyPair.privateKey}\n`);
+    expect(updated.peer?.publicKey).toBe(keyPair.publicKey);
   });
 
-  test.each([null, 'preshared-key-1'])(
+  test.each([null, testKey(41)])(
     'generates a preshared key when the previous key is %s',
     async (preSharedKey) => {
       await db
@@ -538,7 +540,7 @@ describe('client key actions', () => {
       expect(await rotatePreSharedKey(event())).toEqual({ success: true });
       expect(await clients.get(1)).toEqual({
         ...before,
-        preSharedKey: 'new-preshared-key',
+        preSharedKey: presharedKey,
         updatedAt: expect.any(String),
       });
       expect(await clients.get(2)).toEqual(other);
@@ -548,8 +550,8 @@ describe('client key actions', () => {
       expect(publicClient).toMatchObject({ hasPreSharedKey: true });
       expect(publicClient).not.toHaveProperty('preSharedKey');
       const updated = await configurations();
-      expect(updated.client).toContain('\nPresharedKey = new-preshared-key\n');
-      expect(updated.peer?.preSharedKey).toBe('new-preshared-key');
+      expect(updated.client).toContain(`\nPresharedKey = ${presharedKey}\n`);
+      expect(updated.peer?.preSharedKey).toBe(presharedKey);
     }
   );
 
@@ -595,8 +597,8 @@ describe('client key actions', () => {
     );
     expect(await clients.get(1)).toMatchObject({
       name: 'Renamed',
-      privateKey: 'new-private-key',
-      publicKey: 'new-public-key',
+      privateKey: keyPair.privateKey,
+      publicKey: keyPair.publicKey,
       preSharedKey: null,
     });
   });

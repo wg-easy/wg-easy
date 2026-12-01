@@ -369,6 +369,7 @@ func amneziaTrafficSettings(version wgtypes.AmneziaVersion, key wgtypes.Key) *vp
 	}
 	if version >= wgtypes.AWG20 {
 		s.H1, s.H4 = new("100-110"), new("400-410")
+		s.PacketFormats = map[string][]string{"I1": {"kernel", "modern", "legacy15", "legacy20"}}
 		s.S3, s.S4, s.I1 = new(32), new(20), new("<b 0x0102>")
 	}
 	if version >= wgtypes.AWG30 {

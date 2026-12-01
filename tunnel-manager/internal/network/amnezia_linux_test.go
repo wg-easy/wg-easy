@@ -111,13 +111,6 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 		return d
 	}
 	fresh := read()
-	s.Device.Amnezia = &vpn.AmneziaSettings{H1: new("10-20"), H2: new("20-30")}
-	if err := manager.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "H1 and H2 overlap") {
-		t.Fatalf("restart preflight accepted overlapping saved headers: %v", err)
-	}
-	if current, err := manager.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up {
-		t.Fatalf("rejected headers disrupted the running tunnel: %+v (%v)", current, err)
-	}
 	s.Device.Amnezia = &vpn.AmneziaSettings{I3: new("<b 0x1>")}
 	for _, input := range []network.Startup{s, {Device: s.Device}} {
 		if err := manager.Check(name, false, nil, input); err == nil || !strings.Contains(err.Error(), "I3") {
@@ -134,6 +127,9 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	if version >= wgtypes.AWG20 {
 		s.Device.Amnezia.I2, s.Device.Amnezia.I3 = s.Device.Amnezia.I1, s.Device.Amnezia.I1
 		s.Device.Amnezia.I4, s.Device.Amnezia.I5 = s.Device.Amnezia.I1, s.Device.Amnezia.I1
+		for _, field := range []string{"I2", "I3", "I4", "I5"} {
+			s.Device.Amnezia.PacketFormats[field] = s.Device.Amnezia.PacketFormats["I1"]
+		}
 	}
 	if version >= wgtypes.AWG31 {
 		s.Device.Amnezia.DisableCookies = new(true)
@@ -145,15 +141,6 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	if custom.H1 == fresh.H1 || custom.Jc == fresh.Jc || (version >= wgtypes.AWG30 && custom.HeaderProtectionKey == nil) {
 		t.Fatal("custom AmneziaWG settings did not reach the interface")
 	}
-	maxSize, padding := s.Device.Amnezia.Jmax, s.Device.Amnezia.S1
-	s.Device.Amnezia.Jmax, s.Device.Amnezia.S1 = nil, new(*padding+1)
-	if err := manager.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "Jmin exceeds Jmax") {
-		t.Fatalf("clearing the maximum with a positive minimum returned %v", err)
-	}
-	if got := read(); got.S1 != custom.S1 || got.Jmax != custom.Jmax {
-		t.Fatal("the rejected snapshot changed live packet settings")
-	}
-	s.Device.Amnezia.Jmax, s.Device.Amnezia.S1 = maxSize, padding
 	// Legacy kernels can clear junk and padding without disturbing the
 	// custom headers. Check those resets before testing a full clear.
 	if fresh.Type == wgtypes.LinuxKernel && version < wgtypes.AWG30 {
@@ -390,6 +377,10 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 	defer closeTestResource(t, client)
 	for _, spec := range []string{"<r 8>", "<c>", "<rc 8>", "<dz 2>"} {
 		s.Device.Amnezia.I1 = &spec
+		s.Device.Amnezia.PacketFormats = map[string][]string{"I1": map[string][]string{
+			"<r 8>": {"modern", "legacy15", "legacy20", "kernel"},
+			"<c>":   {"kernel", "legacy15", "legacy20"}, "<rc 8>": {"modern", "kernel", "legacy20"}, "<dz 2>": {"modern"},
+		}[spec]}
 		saveErr := m.Check(name, false, nil, network.Startup{Device: s.Device})
 		restartErr := m.Check(name, false, nil, s)
 		// Ask the actual daemon after both checks have finished.

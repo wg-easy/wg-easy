@@ -218,33 +218,38 @@ export async function update(
   clientId: number,
   data: UpdateClientType
 ) {
-  await commit(async (tx) => {
-    const client = await clientForUpdate(tx, actor, clientId);
-    // Full forms also send unchanged settings. Compare with the current row
-    // inside the transaction so an owner cannot revert a newer admin policy.
-    const accessFields = [
-      'firewallIps',
-      'serverAllowedIps',
-      'serverEndpoint',
-      'ipv4Address',
-      'ipv6Address',
-      'expiresAt',
-    ] as const;
-    if (
-      accessFields.some((key) => !isDeepStrictEqual(client[key], data[key])) ||
-      (!client.firewallIps?.length &&
-        !isDeepStrictEqual(client.allowedIps, data.allowedIps))
-    ) {
-      authorize(actor, 'admin', 'any');
-    }
-    assertClientEnabled(data.enabled, data.expiresAt);
-    const addresses = assertClientAddresses(
-      data,
-      runningSettings(await tx.interfaces.get()),
-      (await tx.clients.getAll()).filter((client) => client.id !== clientId)
-    );
-    await tx.clients.update(clientId, { ...data, ...addresses });
-  });
+  await commit(
+    async (tx) => {
+      const client = await clientForUpdate(tx, actor, clientId);
+      // Full forms also send unchanged settings. Compare with the current row
+      // inside the transaction so an owner cannot revert a newer admin policy.
+      const accessFields = [
+        'firewallIps',
+        'serverAllowedIps',
+        'serverEndpoint',
+        'ipv4Address',
+        'ipv6Address',
+        'expiresAt',
+      ] as const;
+      if (
+        accessFields.some(
+          (key) => !isDeepStrictEqual(client[key], data[key])
+        ) ||
+        (!client.firewallIps?.length &&
+          !isDeepStrictEqual(client.allowedIps, data.allowedIps))
+      ) {
+        authorize(actor, 'admin', 'any');
+      }
+      assertClientEnabled(data.enabled, data.expiresAt);
+      const addresses = assertClientAddresses(
+        data,
+        runningSettings(await tx.interfaces.get()),
+        (await tx.clients.getAll()).filter((client) => client.id !== clientId)
+      );
+      await tx.clients.update(clientId, { ...data, ...addresses });
+    },
+    data.enabled ? undefined : 'revoke'
+  );
 }
 
 export async function apply(
@@ -280,42 +285,45 @@ export function bulk(actor: Actor, data: ClientBulkType) {
 }
 
 function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
-  return commit(async (tx) => {
-    const clients = await tx.clients.findByIds(data.clientIds);
-    const permission = data.action === 'delete' ? 'delete' : 'update';
-    if (single) {
-      authorizeClient(actor, permission, clients[0]);
-    } else {
-      for (const client of clients) {
-        authorize(actor, 'clients', permission, client);
+  return commit(
+    async (tx) => {
+      const clients = await tx.clients.findByIds(data.clientIds);
+      const permission = data.action === 'delete' ? 'delete' : 'update';
+      if (single) {
+        authorizeClient(actor, permission, clients[0]);
+      } else {
+        for (const client of clients) {
+          authorize(actor, 'clients', permission, client);
+        }
       }
-    }
-    if (clients.length !== data.clientIds.length) {
-      throw createError({
-        status: 404,
-        message:
-          'Some selected clients no longer exist. Refresh and try again.',
-      });
-    }
-    const now = Date.now();
-    if (
-      data.action === 'enable' &&
-      clients.some((client) => isExpired(client.expiresAt, now))
-    ) {
-      const message = single
-        ? 'Client is expired. Please update the expiration date first.'
-        : 'Some selected clients are expired. Update their expiration dates before enabling them.';
-      throw createError({
-        status: 422,
-        message,
-        statusText: single ? message : undefined,
-      });
-    }
-    if (data.action === 'delete') {
-      await tx.clients.deleteMany(data.clientIds);
-    } else {
-      await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
-    }
-    return clients.length;
-  });
+      if (clients.length !== data.clientIds.length) {
+        throw createError({
+          status: 404,
+          message:
+            'Some selected clients no longer exist. Refresh and try again.',
+        });
+      }
+      const now = Date.now();
+      if (
+        data.action === 'enable' &&
+        clients.some((client) => isExpired(client.expiresAt, now))
+      ) {
+        const message = single
+          ? 'Client is expired. Please update the expiration date first.'
+          : 'Some selected clients are expired. Update their expiration dates before enabling them.';
+        throw createError({
+          status: 422,
+          message,
+          statusText: single ? message : undefined,
+        });
+      }
+      if (data.action === 'delete') {
+        await tx.clients.deleteMany(data.clientIds);
+      } else {
+        await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
+      }
+      return clients.length;
+    },
+    data.action === 'enable' ? undefined : 'revoke'
+  );
 }

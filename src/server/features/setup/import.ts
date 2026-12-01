@@ -1,5 +1,3 @@
-import { createPrivateKey, createPublicKey } from 'node:crypto';
-
 import { parseCidr } from 'cidr-tools';
 import { createError } from 'nuxt/server';
 import { z } from 'zod';
@@ -14,6 +12,7 @@ import {
 } from '#server/utils/ip';
 import { KeySchema } from '#shared/contracts/validation';
 import { ClientUpdateSchema } from '#shared/contracts/client';
+import { wgPublicKey } from '#server/utils/wgHelper';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 
 const nonzero = (key: string | null) => key !== zeroWireGuardKey;
@@ -85,15 +84,7 @@ function checkKeys(
   usedPublicKeys: Set<string>
 ) {
   if (keys.privateKey !== null) {
-    const privateKey = createPrivateKey({
-      key: Buffer.from(keys.privateKey, 'base64'),
-      format: 'raw-private',
-      asymmetricKeyType: 'x25519',
-    });
-    const publicKey = createPublicKey(privateKey).export({
-      format: 'raw-public',
-    });
-    if (publicKey.toString('base64') !== keys.publicKey) {
+    if (wgPublicKey(keys.privateKey) !== keys.publicKey) {
       throw invalidBackup(`Key pair mismatch at ${field}`);
     }
   }

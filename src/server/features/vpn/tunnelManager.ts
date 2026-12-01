@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { createError } from 'nuxt/server';
 import { z } from 'zod';
 
-import type { tunnelSettings } from './tunnelSettings';
+import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
 
 type Settings = ReturnType<typeof tunnelSettings>;
 export type Manager = ReturnType<typeof startTunnelManager>;
@@ -169,6 +169,16 @@ export function startTunnelManager(executable: string) {
     },
     applyTunnel(settings: Settings) {
       return call('tunnel.apply', settings, z.literal(true));
+    },
+    reconcileAccess({
+      settings,
+      exportFields,
+    }: ReturnType<typeof peerAccessSettings>) {
+      return call(
+        'tunnel.reconcileAccess',
+        { ...settings, exportFields },
+        z.literal(true)
+      );
     },
     saveHeldConfig(settings: Settings) {
       return call('tunnel.saveHeldConfig', settings, z.literal(true));
