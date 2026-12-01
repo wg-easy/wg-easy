@@ -1,8 +1,24 @@
-import { generateKeyPair, randomBytes } from 'node:crypto';
+import {
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPair,
+  randomBytes,
+} from 'node:crypto';
 import { promisify } from 'node:util';
 
 const keyPair = promisify(generateKeyPair);
 const randomKey = promisify(randomBytes);
+
+export function wgPublicKey(privateKey: string) {
+  const key = createPrivateKey({
+    key: Buffer.from(privateKey, 'base64'),
+    format: 'raw-private',
+    asymmetricKeyType: 'x25519',
+  });
+  return createPublicKey(key)
+    .export({ format: 'raw-public' })
+    .toString('base64');
+}
 
 export const wg = {
   async generateKeyPair() {

@@ -112,13 +112,6 @@ export class ClientRepository {
     return this.db.$count(client);
   }
 
-  getEnabledEndpoints() {
-    return this.db.query.client.findMany({
-      columns: { publicKey: true, serverEndpoint: true },
-      where: activePeer(),
-    });
-  }
-
   getEnabledSiteGateways() {
     return this.db.query.client.findMany({
       columns: { ipv4Address: true, ipv6Address: true, serverAllowedIps: true },

@@ -161,9 +161,7 @@ export const WG_INITIAL_ENV = {
   IPV6_CIDR: process.env.INIT_IPV6_CIDR,
   ALLOWED_IPS: process.env.INIT_ALLOWED_IPS?.split(',').map((x) => x.trim()),
   HOST: process.env.INIT_HOST,
-  PORT: process.env.INIT_PORT
-    ? Number.parseInt(process.env.INIT_PORT, 10)
-    : undefined,
+  PORT: process.env.INIT_PORT ? Number(process.env.INIT_PORT) : undefined,
 };
 
 function readSecret(name: string): string | undefined {

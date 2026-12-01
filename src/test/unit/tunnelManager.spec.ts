@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { expect, onTestFinished, test, vi } from 'vitest';
 
+import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
@@ -46,10 +47,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 test('recovers before applying the latest saved subnet and hooks after a manager crash', async () => {
   const { store } = await vpnFixture();
   const checkedEndpoints = {
-    public: { endpoint: 'branch.example:51820', address: '192.0.2.8:51820' },
+    [testKey(31)]: {
+      endpoint: 'branch.example:51820',
+      address: '192.0.2.8:51820',
+    },
   };
   await store.clients.update(1, {
-    serverEndpoint: checkedEndpoints.public.endpoint,
+    serverEndpoint: checkedEndpoints[testKey(31)]!.endpoint,
   });
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
   const executable = join(dir, 'manager.mjs');
@@ -129,7 +133,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   ]);
   expect(replacement[2].params).toMatchObject({
     checkedEndpoints,
-    clients: [{ serverEndpoint: checkedEndpoints.public.endpoint }],
+    clients: [{ serverEndpoint: checkedEndpoints[testKey(31)]!.endpoint }],
   });
 });
 
@@ -160,7 +164,7 @@ test('sends revocations with the restart probe while a routed reply family is un
     userId: 1,
     interfaceId: 'wg0',
     name: 'Remaining site',
-    publicKey: 'site',
+    publicKey: testKey(32),
     ipv4Address: '10.8.0.3',
     ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
     serverAllowedIps: ['192.0.2.0/24'],
@@ -177,9 +181,85 @@ test('sends revocations with the restart probe while a routed reply family is un
   for (const [settings, families] of manager.prepareRestart.mock.calls.slice(
     1
   )) {
-    expect(settings.clients.map((peer) => peer.publicKey)).toEqual(['site']);
+    expect(settings.clients.map((peer) => peer.publicKey)).toEqual([
+      testKey(32),
+    ]);
     expect(families).toEqual(['IPv4']);
   }
   expect(manager.prepareRestart).toHaveBeenCalledTimes(3);
   expect(manager.recover).toHaveBeenCalledOnce();
+});
+
+test('rolls back invalid settings before any host preflight or apply', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  for (const value of [
+    { serverEndpoint: 'missing-port' },
+    { serverAllowedIps: ['fe80::1%eth0'] },
+    { firewallIps: ['[::1:443'] },
+    { preSharedKey: 'secret-material' },
+    { publicKey: (await store.interfaces.get()).publicKey },
+  ]) {
+    await expect(
+      lifecycle.commit((tx) => tx.clients.update(1, value))
+    ).rejects.toMatchObject({ status: 422 });
+  }
+  expect(await store.clients.get(1)).toMatchObject({
+    serverEndpoint: null,
+    serverAllowedIps: [],
+    firewallIps: null,
+    preSharedKey: null,
+    publicKey: testKey(31),
+  });
+  expect(manager.check).not.toHaveBeenCalled();
+  expect(manager.applyTunnel).not.toHaveBeenCalled();
+  expect(manager.reconcileAccess).not.toHaveBeenCalled();
+});
+
+test('rejects a corrupt saved peer before restart and sends only valid access settings for a revocation', async () => {
+  const { store, manager } = await vpnFixture();
+  const client = (await store.clients.get(1))!;
+  await store.clients.insert({
+    ...client,
+    id: 2,
+    ipv4Address: '10.8.0.3',
+    ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    publicKey: testKey(32),
+  });
+  await lifecycle.start();
+  await store.clients.update(1, {
+    serverEndpoint: 'broken',
+    serverAllowedIps: ['bad', '192.0.2.0/24'],
+  });
+  await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
+  await expect(
+    lifecycle.commit((tx) => tx.clients.setEnabled([2], false), 'revoke')
+  ).rejects.toMatchObject({ status: 422 });
+  expect(manager.reconcileAccess.mock.lastCall?.[0]).toMatchObject({
+    settings: {
+      clients: [
+        { id: 1, serverEndpoint: null, serverAllowedIps: ['192.0.2.0/24'] },
+      ],
+    },
+    exportFields: { 1: { endpoint: 'broken', invalidSites: ['bad'] } },
+  });
+  expect(manager.prepareRestart).not.toHaveBeenCalled();
+  expect(manager.applyTunnel).not.toHaveBeenCalled();
+  expect(manager.recover).toHaveBeenCalledOnce();
+  expect((await store.clients.get(2))?.enabled).toBe(false);
+});
+
+test('keeps invalid saved peer keys out of a cold start until repaired', async () => {
+  const { store, manager } = await vpnFixture();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await store.clients.update(1, { preSharedKey: 'secret-material' });
+  await lifecycle.start();
+  await lifecycle.maintain();
+  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(manager.recover).toHaveBeenCalledOnce();
+  expect(log.mock.calls.flat().map(String).join(' ')).not.toContain(
+    'secret-material'
+  );
+  await lifecycle.commit((tx) => tx.clients.update(1, { preSharedKey: null }));
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
 });

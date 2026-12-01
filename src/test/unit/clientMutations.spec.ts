@@ -5,6 +5,8 @@ import { mockTunnelManager } from '../helpers/tunnelManager';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
 import {
+  keyPair,
+  testKey,
   mockWireGuardKeys,
   expectNoKeyGeneration,
 } from '../helpers/wireguardKeys';
@@ -82,7 +84,7 @@ beforeEach(async () => {
       ipv4Address: `10.8.0.${id + 1}`,
       ipv6Address: `fd00::${id}`,
       privateKey: `private-${id}`,
-      publicKey: `public-${id}`,
+      publicKey: testKey(30 + id),
       serverAllowedIps: [],
       persistentKeepalive: 0,
       enabled: true,
@@ -114,7 +116,7 @@ describe.each([
     expect((await clients.get(2))?.enabled).toBe(true);
     expect(manager.applyTunnel).toHaveBeenCalledOnce();
     const peers = manager.applyTunnel.mock.lastCall?.[0].clients;
-    expect(peers?.some((p) => p.publicKey === 'public-1')).toBe(
+    expect(peers?.some((p) => p.publicKey === testKey(31))).toBe(
       action === 'enable'
     );
     expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
@@ -257,9 +259,9 @@ describe('client creation and settings', () => {
       clientEvent(1, { name: 'New client', expiresAt: null })
     );
     expect(response).toEqual({ success: true, clientId: 4 });
-    expect((await clients.get(4))?.publicKey).toBe('new-public-key');
+    expect((await clients.get(4))?.publicKey).toBe(keyPair.publicKey);
     expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(
-      expect.objectContaining({ publicKey: 'new-public-key' })
+      expect.objectContaining({ publicKey: keyPair.publicKey })
     );
     expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
@@ -289,7 +291,7 @@ describe('client creation and settings', () => {
     });
     expect(await clients.get(1)).toMatchObject({
       name: 'Renamed',
-      publicKey: 'public-1',
+      publicKey: testKey(31),
       privateKey: 'private-1',
     });
     expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(

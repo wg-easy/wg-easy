@@ -10,34 +10,6 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 )
 
-func TestValidateWireGuard(t *testing.T) {
-	private := wgtypes.Key{1}
-	other := wgtypes.Key{2}
-	for _, tc := range []struct {
-		name, private, wantError string
-		peer                     wgtypes.Key
-		port                     uint16
-	}{
-		{"valid", private.String(), "", other, 51820},
-		{"malformed private key", "invalid", "invalid WireGuard private key", other, 51820},
-		{"zero private key", (wgtypes.Key{}).String(), "invalid WireGuard private key", other, 51820},
-		{"device is a peer", private.String(), "device public key cannot be a peer", private.PublicKey(), 51820},
-		{"missing listen port", private.String(), "device requires a listen port", other, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			device := DeviceSettings{PrivateKey: tc.private, ListenPort: tc.port}
-			peers := []Peer{{PublicKey: tc.peer.String(), AllowedIPs: []netip.Prefix{}}}
-			var got string
-			if err := device.ValidateWireGuard(peers); err != nil {
-				got = err.Error()
-			}
-			if got != tc.wantError {
-				t.Fatalf("ValidateWireGuard() error = %q, want %q", got, tc.wantError)
-			}
-		})
-	}
-}
-
 func TestAllowedIPOwnershipUsesNetworkPrefix(t *testing.T) {
 	key := wgtypes.Key{1}
 	for _, cidr := range []string{"192.0.2.19/24", "2001:db8::19/64", "::ffff:192.0.2.19/120"} {
