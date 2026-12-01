@@ -155,9 +155,6 @@ func (m *Manager) checkAmnezia(name string, s *vpn.AmneziaSettings) error {
 }
 
 func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *routePlan) error {
-	if err := s.Device.ValidateWireGuard(s.peers); err != nil {
-		return err
-	}
 	live, err := m.deviceStats(r.Name)
 	if err != nil {
 		return err

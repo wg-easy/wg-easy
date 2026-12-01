@@ -1,5 +1,6 @@
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
+import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as settings from '#server/features/vpn/interface';
@@ -52,7 +53,7 @@ describe('interface settings', () => {
       expect(manager.check).toHaveBeenCalledWith(before.name, {
         device: { amnezia: expect.objectContaining(fields) },
         mtu: data.mtu,
-        clients: [{ publicKey: 'public', serverEndpoint: null }],
+        clients: [{ publicKey: testKey(31), serverEndpoint: null }],
       });
       expect(await store.interfaces.get()).toEqual(before);
       expect(await download(admin, 1)).toEqual(profile);
@@ -381,4 +382,30 @@ describe('interface settings', () => {
       );
     }
   });
+});
+
+test('checks saved AmneziaWG fields before asking the driver about capabilities', async () => {
+  const { store, manager } = await settingsFixture();
+  const kind = WG_ENV.WG_KIND;
+  WG_ENV.WG_KIND = 'amneziawg';
+  onTestFinished(() => {
+    WG_ENV.WG_KIND = kind;
+  });
+  const network = await store.interfaces.get();
+  for (const change of [
+    { h2: network.h1 },
+    { jMin: 30, jMax: 3 },
+    { i1: '<c><dz 2>' },
+  ]) {
+    await expect(
+      settings.update(admin, { ...network, ...change })
+    ).rejects.toMatchObject({ status: 422 });
+  }
+  expect(manager.check).not.toHaveBeenCalled();
+  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(await store.interfaces.get()).toEqual(network);
+  await settings.update(admin, { ...network, i1: '<c>' });
+  expect(
+    manager.check.mock.calls[0]?.[1].device?.amnezia?.packetFormats
+  ).toEqual({ I1: ['kernel', 'legacy15', 'legacy20'] });
 });

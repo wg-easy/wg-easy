@@ -19,20 +19,12 @@ func (m *Manager) lifetime(name string) context.Context {
 }
 
 func (s tunnelConfig) routePlan() (*routePlan, error) {
-	if s.MTU != 0 {
-		if err := validateExplicitMTU(s.MTU); err != nil {
-			return nil, err
-		}
-	}
 	table, err := parseRoutingTable(s.RoutingTable)
 	var routes *routePlan
 	if err == nil {
 		routes, err = s.desiredRoutes(table, nil, nil)
 	}
 	if err != nil {
-		if peerErr := vpn.ValidatePeers(s.peers); peerErr != nil {
-			return nil, peerErr
-		}
 		return nil, err
 	}
 	if s.DisableIPv6 && routes.defaults.automatic().IPv6 {

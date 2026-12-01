@@ -149,22 +149,8 @@ func (d peerDevice) control() vpn.Control {
 	return vpn.Control{Name: d.link.Name, Kind: d.link.Kind}
 }
 
-func validateExplicitMTU(mtu int) error {
-	if mtu < 1024 || mtu > 9000 {
-		return errors.New("MTU must be between 1024 and 9000")
-	}
-	return nil
-}
-
-// SetMTU applies an explicit MTU to a link started by this manager.
+// SetMTU applies the selected MTU to the owned link.
 func (m *Manager) SetMTU(name string, mtu int) error {
-	if err := validateExplicitMTU(mtu); err != nil {
-		return err
-	}
-	return m.setLinkMTU(name, mtu)
-}
-
-func (m *Manager) setLinkMTU(name string, mtu int) error {
 	link, err := m.activeLink(name)
 	if err != nil {
 		return err

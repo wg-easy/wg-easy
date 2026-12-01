@@ -1,6 +1,4 @@
 import {
-  checkFirewall,
-  checkInterfaceAmnezia,
   commit,
   restart as restartVpn,
   interfaceStatus,
@@ -28,16 +26,7 @@ export async function get(actor: Actor) {
 
 export async function update(actor: Actor, data: InterfaceUpdateType) {
   authorize(actor, 'admin', 'any');
-  if (data.firewallEnabled) {
-    await checkFirewall();
-  }
-  await commit(async (tx) => {
-    await checkInterfaceAmnezia(tx, {
-      ...(await tx.interfaces.get()),
-      ...data,
-    });
-    return tx.interfaces.update(data);
-  });
+  await commit((tx) => tx.interfaces.update(data), 'interface');
 }
 
 export async function updateCidr(actor: Actor, data: InterfaceCidrUpdateType) {

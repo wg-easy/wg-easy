@@ -24,9 +24,10 @@ type request struct {
 		Name string `json:"name"`
 		Kind string `json:"kind"`
 		network.Startup
-		FilterTables  bool     `json:"filterTables"`
-		ReplyFamilies []string `json:"replyFamilies"`
-		ManualRestart bool     `json:"manualRestart"`
+		ExportFields  map[int]network.PeerExport `json:"exportFields"`
+		FilterTables  bool                       `json:"filterTables"`
+		ReplyFamilies []string                   `json:"replyFamilies"`
+		ManualRestart bool                       `json:"manualRestart"`
 	} `json:"params"`
 }
 
@@ -73,6 +74,8 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 		return reply, nil
 	case "tunnel.apply":
 		return true, manager.ApplySettings(p.Name, p.Startup)
+	case "tunnel.reconcileAccess":
+		return true, manager.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
 	case "tunnel.check":
 		return true, manager.Check(p.Name, p.FilterTables, p.ReplyFamilies, p.Startup)
 	case "tunnel.prepareRestart":

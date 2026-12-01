@@ -1,15 +1,22 @@
 import { expect, vi } from 'vitest';
 
-import { wg } from '#server/utils/wgHelper';
+import { wg, wgPublicKey } from '#server/utils/wgHelper';
 
-export const keyPair = {
-  privateKey: 'new-private-key',
-  publicKey: 'new-public-key',
-};
+export function testKey(seed: number) {
+  return Buffer.alloc(32, seed).toString('base64');
+}
+
+export function testKeyPair(seed: number) {
+  const privateKey = testKey(seed);
+  return { privateKey, publicKey: wgPublicKey(privateKey) };
+}
+
+export const keyPair = testKeyPair(93);
+export const presharedKey = testKey(94);
 
 export function mockWireGuardKeys() {
   vi.spyOn(wg, 'generateKeyPair').mockResolvedValue(keyPair);
-  vi.spyOn(wg, 'generatePreSharedKey').mockResolvedValue('new-preshared-key');
+  vi.spyOn(wg, 'generatePreSharedKey').mockResolvedValue(presharedKey);
   return vi.mocked(wg);
 }
 

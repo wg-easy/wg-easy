@@ -8,6 +8,7 @@ import {
   InterfaceUpdateSchema,
 } from '#shared/contracts/interface';
 import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
+import { packetFormats } from '#shared/utils/packetDescription';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import {
   AwgRangeSchema,
@@ -254,3 +255,22 @@ test('validates packet descriptions for the interface, client and client default
     }
   }
 });
+
+test.each([
+  ['<b 0x0102><r 4><t>', ['kernel', 'modern', 'legacy15', 'legacy20']],
+  ['<c>', ['kernel', 'legacy15', 'legacy20']],
+  ['<c><wt 100>', ['legacy15']],
+  ['<b 0x1>', ['legacy15', 'legacy20']],
+  ['<rc 8><rd 2>', ['kernel', 'modern', 'legacy20']],
+  ['<d><ds><dz 2>', ['modern']],
+  ['<r 2 extra>', ['modern']],
+  ['<r 65535><t>', []],
+  ['<c><dz 2>', []],
+  ['<t><t>', ['kernel', 'modern']],
+  ['<r 1001>', ['kernel', 'modern']],
+] as const)(
+  'identifies drivers supporting the saved signature %s',
+  (spec, formats) => {
+    expect(packetFormats(spec, true)).toEqual(formats);
+  }
+);

@@ -8,6 +8,9 @@ export function mockTunnelManager() {
     exited: new Promise<Error | undefined>(() => {}),
     peerStats: vi.fn<Manager['peerStats']>().mockResolvedValue([]),
     ping: vi.fn<Manager['ping']>().mockResolvedValue('pong'),
+    reconcileAccess: vi
+      .fn<Manager['reconcileAccess']>()
+      .mockResolvedValue(true),
     saveHeldConfig: vi.fn<Manager['saveHeldConfig']>().mockResolvedValue(true),
     recover: vi.fn<Manager['recover']>().mockResolvedValue(true),
     startTunnel: vi.fn<Manager['startTunnel']>().mockResolvedValue({

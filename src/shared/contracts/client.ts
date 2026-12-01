@@ -54,7 +54,7 @@ const address6 = z
   .min(1, { message: t('validation.client.address6') })
   .pipe(safeStringRefine)
   .pipe(controlStringRefine)
-  .refine((v) => isIPv6(v));
+  .refine((v) => !v.includes('%') && isIPv6(v));
 
 const serverAllowedIps = z.array(AllowedIpEntrySchema, {
   message: t('validation.client.serverAllowedIps'),

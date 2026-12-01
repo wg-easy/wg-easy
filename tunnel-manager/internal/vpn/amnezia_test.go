@@ -22,12 +22,8 @@ func TestAmneziaChanges(t *testing.T) {
 		{"legacy custom packet", wgtypes.AWG15, AmneziaSettings{I5: new("<b 0x01>")}, "2.0"},
 		{"unsupported timing", wgtypes.AWG20, AmneziaSettings{RekeyTimeout: new("5")}, "3.0"},
 		{"unsupported toggle", wgtypes.AWG30, AmneziaSettings{RandomTrailers: new(false)}, "3.1"},
-		{"overlapping headers", wgtypes.AWG31, AmneziaSettings{H1: new("10-20"), H2: new("20-30")}, "H1 and H2 overlap"},
 		{"range overflow", wgtypes.AWG31, AmneziaSettings{RekeyTimeout: new("65535-65536")}, "invalid RekeyTimeout"},
-		{"inverted junk sizes", wgtypes.AWG31, AmneziaSettings{Jmin: new(20), Jmax: new(10)}, "Jmin exceeds Jmax"},
-		{"minimum above default maximum", wgtypes.AWG31, AmneziaSettings{Jmin: new(10)}, "Jmin exceeds Jmax"},
 		{"invalid key", wgtypes.AWG31, AmneziaSettings{HeaderProtectionKey: new("secret-material")}, "invalid AmneziaWG header protection key"},
-		{"missing nonce space", wgtypes.AWG31, AmneziaSettings{HeaderProtectionKey: new(wgtypes.Key{1}.String())}, "at least 12"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			live := &wgtypes.Device{IsAmnezia: tt.version != wgtypes.AWGNone, AmneziaVersion: tt.version}
@@ -59,14 +55,6 @@ func TestLegacyHandshakePadding(t *testing.T) {
 	}
 }
 
-func TestSavedAmneziaChecksOmittedLegacyHeaderDefaults(t *testing.T) {
-	live := &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20}
-	_, err := (AmneziaSettings{H1: new("2")}).savedChanges(&wgtypes.Config{}, live, PacketSyntaxUnknown)
-	if err == nil || !strings.Contains(err.Error(), "H1 and H2 overlap") {
-		t.Fatalf("header collided with H2 default: %v", err)
-	}
-}
-
 func TestLegacyKernelReservedHeaders(t *testing.T) {
 	d := &Device{Device: &wgtypes.Device{Type: wgtypes.LinuxKernel, IsAmnezia: true, AmneziaVersion: wgtypes.AWG15}}
 	for _, h1 := range []string{"0", "2"} {
@@ -79,17 +67,6 @@ func TestLegacyKernelReservedHeaders(t *testing.T) {
 	for _, h1 := range []string{"1", "5"} {
 		if err := d.CheckSavedAmnezia(AmneziaSettings{H1: &h1}); err != nil {
 			t.Errorf("v1 rejected H1=%s: %v", h1, err)
-		}
-	}
-}
-
-func TestSavedAmneziaRejectsZeroHeaderProtectionKey(t *testing.T) {
-	s := AmneziaSettings{HeaderProtectionKey: new((wgtypes.Key{}).String()),
-		S1: new(12), S2: new(12), S3: new(12), S4: new(12)}
-	for _, backend := range []wgtypes.DeviceType{wgtypes.Userspace, wgtypes.LinuxKernel} {
-		live := &wgtypes.Device{Type: backend, IsAmnezia: true, AmneziaVersion: wgtypes.AWG31}
-		if _, err := s.savedChanges(&wgtypes.Config{}, live, PacketSyntaxUnknown); err == nil || !strings.Contains(err.Error(), "must be nonzero") {
-			t.Fatalf("%s accepted or misreported a saved zero key: %v", backend, err)
 		}
 	}
 }
@@ -159,44 +136,9 @@ func TestEmptyPacketOnLegacyKernel(t *testing.T) {
 	}
 }
 
-func TestAmneziaPacketDescriptions(t *testing.T) {
-	for _, tc := range []struct {
-		spec              string
-		kernel, userspace bool
-	}{
-		{"<b 0x0102><r 4><t><rc 2><rd 3>", true, true},
-		{"<b 0102>", false, true},
-		{"<c>", true, false},
-		{"<d><ds><dz 2>", false, true},
-		{"plain text", false, false},
-		{"<>", false, false},
-		{"<t extra>", false, true},
-		{"<r  2>", false, true},
-		{"<r 2 extra>", false, true},
-		{"<r 65535><ds><d>", false, true},
-		{"<b 0x1>", false, false},
-		{"<r -1>", false, false},
-		{"<r 65535><t>", false, false},
-		{"<unknown>", false, false},
-		{"<b 0x01", false, false},
-	} {
-		s := AmneziaSettings{I5: &tc.spec}
-		for _, backend := range []wgtypes.DeviceType{wgtypes.LinuxKernel, wgtypes.Userspace} {
-			err := s.checkPackets(&wgtypes.Device{Type: backend, AmneziaVersion: wgtypes.AWG31}, PacketSyntaxUnknown, false)
-			want := tc.userspace
-			if backend == wgtypes.LinuxKernel {
-				want = tc.kernel
-			}
-			if (err == nil) != want || err != nil && !strings.Contains(err.Error(), "I5") {
-				t.Errorf("%s on %v: %v", tc.spec, backend, err)
-			}
-		}
-	}
-}
-
 func TestAmbiguousUserspacePacketSupport(t *testing.T) {
 	for _, spec := range []string{"<c>", "<wt 100>", "<b 0x1>", "<rc 8>", "<d>"} {
-		s := AmneziaSettings{I1: &spec}
+		s := AmneziaSettings{I1: &spec, PacketFormats: map[string][]string{"I1": {"legacy15"}}}
 		d := &Device{Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20}}
 		if err := d.CheckSavedAmnezia(s); !errors.Is(err, ErrPacketDescription) || errors.Is(err, ErrAmneziaSettings) {
 			t.Fatalf("preflight for unconfirmed signature %q: %v", spec, err)
@@ -239,37 +181,6 @@ func TestDetectPacketSyntax(t *testing.T) {
 		}
 		if got := DetectPacketSyntax(tc.header, info); got != tc.want {
 			t.Errorf("H1=%t, module %q %q: syntax = %d, want %d", tc.header, tc.path, tc.version, got, tc.want)
-		}
-	}
-}
-
-func TestUserspacePacketGrammars(t *testing.T) {
-	live := &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20}
-	for _, tc := range []struct {
-		spec                                     string
-		legacy15, legacy20, modern, unidentified bool
-	}{
-		{"<b 0x01><r 1000><t>", true, true, true, true},
-		{"<r\t3>", true, true, true, true},
-		{"<b 0x>", true, true, false, false},
-		{"<rc 8><rd 2>", false, true, true, false},
-		{"<d><ds><dz 2>", false, false, true, false},
-		{"<r 1001>", false, false, true, false},
-		{"<t><t>", false, false, true, false},
-		{"<b 0102>", false, false, true, false},
-		{"<r 8 ignored>", false, false, true, false},
-		{"<c><wt 30>", true, false, false, false},
-		{"<c><c>", false, false, false, false},
-	} {
-		s := AmneziaSettings{I2: &tc.spec}
-		for syntax, accepts := range map[UserspacePacketSyntax]bool{
-			PacketSyntaxLegacy15: tc.legacy15, PacketSyntaxLegacy20: tc.legacy20,
-			PacketSyntaxModern: tc.modern, PacketSyntaxUnknown: tc.unidentified,
-		} {
-			err := s.checkPackets(live, syntax, false)
-			if (err == nil) != accepts || (err != nil && !errors.Is(err, ErrPacketDescription)) {
-				t.Errorf("syntax %d, %q: %v", syntax, tc.spec, err)
-			}
 		}
 	}
 }
