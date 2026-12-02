@@ -427,31 +427,55 @@ export function commit<T>(
     }
     if (result !== unchanged || hosts.get(database)?.retry) {
       if (mode === 'revoke') {
-        let accessApplied = false;
-        try {
-          await apply(database, {
-            onAccessApplied: () => {
-              accessApplied = true;
-            },
-          });
-        } catch (cause) {
-          // Recovery removed the old tunnel, or Go acknowledged the reduced
-          // peer set. The interface status still reports the separate failure.
-          if (!accessApplied) {
-            throw createError({
-              status: 503,
-              message: `Change saved. Live access removal is pending. ${cause instanceof Error ? cause.message : String(cause)}`,
-              data: { committed: true, result },
-              cause,
-            });
-          }
-        }
+        await applyRevocation(database, result);
       } else {
         await apply(database, { restart: mode === 'restart', committed });
       }
     }
     return result;
   });
+}
+
+async function applyRevocation<T>(database: DatabaseStore, result: T) {
+  let accessApplied = false;
+  try {
+    await apply(database, {
+      onAccessApplied: () => {
+        accessApplied = true;
+      },
+    });
+  } catch (cause) {
+    // Recovery removed the old tunnel, or Go acknowledged the reduced peer set.
+    if (accessApplied) {
+      return;
+    }
+    const host = hosts.get(database);
+    if (host?.activeNetwork && host.servingInterface && host.manager) {
+      // A route or endpoint error can follow a successful peer removal.
+      // The manager checks the serving generation when reading its peers.
+      try {
+        const allowed = new Set(
+          activeClients(await database.clients.getAll(), Date.now()).map(
+            (peer) => peer.publicKey
+          )
+        );
+        const live = await host.manager.peerStats(
+          host.servingInterface.network.name
+        );
+        if (live.every((peer) => allowed.has(peer.publicKey))) {
+          return;
+        }
+      } catch {
+        // A failed dump leaves live access unconfirmed.
+      }
+    }
+    throw createError({
+      status: 503,
+      message: `Change saved. Live access removal is pending. ${cause instanceof Error ? cause.message : String(cause)}`,
+      data: { committed: true, result },
+      cause,
+    });
+  }
 }
 
 async function checkInterface(
