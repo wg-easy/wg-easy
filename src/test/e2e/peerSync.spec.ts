@@ -50,15 +50,14 @@ for (const backend of ['wg', 'awg'] as const) {
   });
 }
 
-for (const [field, invalid, message, status] of [
-  ['server_endpoint', 'missing-port', 'invalid endpoint', 422],
+for (const [field, invalid, message] of [
+  ['server_endpoint', 'missing-port', 'invalid endpoint'],
   [
     'server_allowed_ips',
     JSON.stringify(['invalid-prefix']),
     'invalid allowed IP',
-    422,
   ],
-  ['server_endpoint', 'unresolvable.invalid:51820', 'resolve endpoint', 500],
+  ['server_endpoint', 'unresolvable.invalid:51820', 'resolve endpoint'],
 ] as const) {
   test(`revokes a peer and updates the export after a peer error (${message})`, async ({
     request,
@@ -86,7 +85,8 @@ for (const [field, invalid, message, status] of [
       String(saved.id),
     ]);
     const result = await request.post(revoke + '/disable', { headers });
-    expect(result.status()).toBe(status);
+    expect(await result.json()).toMatchObject({ success: true });
+    expect(result.ok()).toBe(true);
     expect((await json(revoke)).enabled).toBe(false);
     expect(await app.peers()).not.toContain((await json(revoke)).publicKey);
     expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
@@ -107,9 +107,7 @@ for (const [field, invalid, message, status] of [
         .filter((line) => line.startsWith('Endpoint = '));
       expect(endpoints).toEqual([`Endpoint = ${invalid}`]);
     }
-    expect((await result.json()).message).toContain(
-      status === 422 ? `client ${saved.id} has an ${message}` : message
-    );
+    expect((await json('/api/admin/interface')).syncReason).toContain(message);
 
     await post(broken, saved);
     expect((await app.peers()).sort()).toEqual(expectedKeys);
@@ -189,11 +187,12 @@ test('disable, deletion and expiry revoke running peers despite a failing endpoi
   ).not.toContain('10.8.0.2/32');
   expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
   expect(await app.pingFromClient('10.8.0.1', 4)).toBe(true);
-  expect((await request.post(disable + '/disable', { headers })).status()).toBe(
-    500
+  expect((await request.post(disable + '/disable', { headers })).ok()).toBe(
+    true
   );
   expect(await app.pingFromClient('10.8.0.1', 1)).toBe(false);
-  expect((await request.delete(remove, { headers })).status()).toBe(500);
+  expect((await request.delete(remove, { headers })).ok()).toBe(true);
+  expect((await json(iface)).syncReason).toContain('resolve endpoint');
   expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
   await expect
     .poll(() => app.peers(), { timeout: 75_000, intervals: [1000] })
@@ -237,9 +236,10 @@ test('maintenance retries the latest peer settings while a route conflict is pen
       })
     ).status()
   ).toBe(409);
-  expect((await request.post(revoked + '/disable', { headers })).status()).toBe(
-    409
+  expect((await request.post(revoked + '/disable', { headers })).ok()).toBe(
+    true
   );
+  expect((await json('/api/admin/interface')).syncReason).toContain(conflict);
   await route('del', conflict, 'dev', 'lo');
   await expect
     .poll(() => route('show', 'exact', conflict), {
