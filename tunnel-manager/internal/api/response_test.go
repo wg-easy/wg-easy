@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -21,6 +22,7 @@ func TestErrorResponse(t *testing.T) {
 		restart bool
 	}{
 		{"unclassified", errors.New("device unavailable"), 0, false},
+		{"missing firewall binary", fmt.Errorf("ip6tables-restore: %w", firewall.ErrMissingTool), 400, false},
 		{"wrapped peer error", fmt.Errorf("configure: %w", vpn.PeerConfigError("invalid key")), 422, false},
 		{"DNS failure", &net.DNSError{Err: "lookup failed"}, 500, false},
 		{"held hook", network.ErrHookHold, 503, false},

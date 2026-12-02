@@ -12,6 +12,26 @@ import (
 	"time"
 )
 
+func TestFilterCheckDistinguishesMissingToolsFromCommandFailures(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, binary := range []string{"iptables", "iptables-restore", "ip6tables", "ip6tables-restore"} {
+		err := Check(t.Context(), "wg0", true, 0)
+		if !errors.Is(err, ErrMissingTool) || !strings.Contains(err.Error(), "install "+binary+" ") {
+			t.Fatalf("check without %s: %v", binary, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, binary), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("#!/bin/sh\necho 'lock unavailable' >&2\nexit 4\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(t.Context(), "wg0", true, 0); err == nil || errors.Is(err, ErrMissingTool) || !strings.Contains(err.Error(), "lock unavailable") {
+		t.Fatalf("failed table read: %v", err)
+	}
+}
+
 func TestRemoveHonorsCancellation(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {

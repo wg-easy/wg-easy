@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -40,6 +41,21 @@ func EnterNetworkNamespace(t *testing.T) {
 		}
 		runtime.UnlockOSThread()
 	})
+}
+
+func TestMTUInputsPreservePeerEndpoints(t *testing.T) {
+	a := netip.MustParseAddrPort("192.0.2.1:51820")
+	b := netip.MustParseAddrPort("192.0.2.2:51820")
+	paths := routeEndpoints{endpoints: []netip.AddrPort{b, a, b}}
+	for range 2 {
+		inputs := paths.mtuInputs(3, 10)
+		if !slices.Equal(inputs.endpoints, []netip.AddrPort{a, b}) || inputs.unknownEndpoint {
+			t.Fatalf("unexpected MTU inputs: %+v", inputs)
+		}
+	}
+	if !slices.Equal(paths.endpoints, []netip.AddrPort{b, a, b}) {
+		t.Fatalf("MTU preflight changed the peer endpoints: %v", paths.endpoints)
+	}
 }
 
 func TestResumeTeardownBeforeFirstJournalWrite(t *testing.T) {

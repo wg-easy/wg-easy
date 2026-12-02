@@ -65,12 +65,22 @@ for (const backend of ['wg', 'awg'] as const) {
           endpoint: peer.endpoint,
           latestHandshakeAt: peer.latestHandshakeAt,
         });
+        expect(metrics.clients[0].transferRx).toBeGreaterThanOrEqual(
+          peer.transferRx
+        );
+        expect(metrics.clients[0].transferTx).toBeGreaterThanOrEqual(
+          peer.transferTx
+        );
         const prometheus = await request.get('/metrics/prometheus', {
           failOnStatusCode: true,
         });
-        expect(await prometheus.text()).toMatch(
-          /wireguard_received_bytes\{[^\n]+\} [1-9]\d*/
+        const samples = await prometheus.text();
+        const received = /^wireguard_received_bytes\{[^\n]+\} (\d+)$/m.exec(
+          samples
         );
+        const sent = /^wireguard_sent_bytes\{[^\n]+\} (\d+)$/m.exec(samples);
+        expect(Number(received?.[1])).toBeGreaterThanOrEqual(peer.transferRx);
+        expect(Number(sent?.[1])).toBeGreaterThanOrEqual(peer.transferTx);
       } finally {
         await app.execServer(['touch', '/tmp/release-hook']);
         await restart.then(([result]) => {

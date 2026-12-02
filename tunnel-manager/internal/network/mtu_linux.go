@@ -20,6 +20,7 @@ type mtuInputs struct {
 
 func (paths routeEndpoints) mtuInputs(peerCount, padding int) *mtuInputs {
 	unknown := len(paths.endpoints) < peerCount
+	paths.endpoints = slices.Clone(paths.endpoints)
 	slices.SortFunc(paths.endpoints, netip.AddrPort.Compare)
 	paths.endpoints = slices.Compact(paths.endpoints)
 	return &mtuInputs{routeEndpoints: paths, unknownEndpoint: unknown, transportPadding: padding}

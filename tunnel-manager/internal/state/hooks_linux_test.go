@@ -36,6 +36,29 @@ func TestOwnerRejectsSymlinkedLease(t *testing.T) {
 	}
 }
 
+func TestOwnerWaitsForPreviousNodeTeardown(t *testing.T) {
+	dir := t.TempDir()
+	private := filepath.Join(dir, stateDir)
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(private, "wg-old.json")
+	if err := os.WriteFile(file, []byte(`{"version":1,"name":"wg-old","phase":"deleting"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	o := &Owner{Dir: dir}
+	cleanupCloser(t, o)
+	if _, err := o.Claim(); err == nil || !strings.Contains(err.Error(), "unfinished Node tunnel teardown for wg-old") {
+		t.Fatalf("claim with unfinished Node teardown: %v", err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Claim(); err != nil {
+		t.Fatalf("claim after the previous manager completed teardown: %v", err)
+	}
+}
+
 func TestJournalNamesRefresh(t *testing.T) {
 	dir, err := os.Open(t.TempDir())
 	if err != nil {

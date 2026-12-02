@@ -496,22 +496,10 @@ async function checkInterface(
   if (!settings.firewall.enabled) {
     return;
   }
-  try {
-    await connection(database).manager.check(name, {
-      filterTables: true,
-      disableIpv6: WG_ENV.DISABLE_IPV6,
-    });
-  } catch (cause) {
-    if (cause instanceof Error && 'status' in cause) {
-      throw cause;
-    }
-    const tools = WG_ENV.DISABLE_IPV6 ? 'iptables' : 'iptables and ip6tables';
-    throw createError({
-      status: 400,
-      statusText: `Per-Client Firewall requires ${tools} to be installed on the host system.`,
-      cause,
-    });
-  }
+  await connection(database).manager.check(name, {
+    filterTables: true,
+    disableIpv6: WG_ENV.DISABLE_IPV6,
+  });
 }
 
 export function maintain() {
