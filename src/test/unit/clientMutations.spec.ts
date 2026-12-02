@@ -197,6 +197,7 @@ describe('client mutation sequencing', () => {
 
   test('keeps a committed revocation when Go cannot finish applying it', async () => {
     manager.applyTunnel.mockRejectedValueOnce(new Error('Conflicting route'));
+    manager.peerStats.mockRejectedValueOnce(new Error('Peer dump unavailable'));
     await expect(disableClient(clientEvent())).rejects.toMatchObject({
       status: 503,
       message: expect.stringContaining(
@@ -580,6 +581,15 @@ describe('bulk client API', () => {
 
   test('reports synchronization failures instead of claiming success', async () => {
     manager.applyTunnel.mockRejectedValueOnce(new Error('Sync failed'));
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: testKey(31),
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
     await expect(request('disable', [1, 2])).rejects.toThrow('Sync failed');
     expect((await clients.get(1))?.enabled).toBe(false);
     expect((await clients.get(2))?.enabled).toBe(false);
