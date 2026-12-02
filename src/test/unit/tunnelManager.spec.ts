@@ -261,9 +261,7 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
     serverAllowedIps: ['bad', '192.0.2.0/24'],
   });
   await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
-  await expect(
-    lifecycle.commit((tx) => tx.clients.setEnabled([2], false), 'revoke')
-  ).rejects.toMatchObject({ status: 422 });
+  await lifecycle.commit((tx) => tx.clients.setEnabled([2], false), 'revoke');
   expect(manager.reconcileAccess.mock.lastCall?.[0]).toMatchObject({
     settings: {
       clients: [
@@ -332,6 +330,36 @@ test('saves individual peer repairs while the tunnel is down', async () => {
   );
   expect(manager.startTunnel).toHaveBeenCalledOnce();
 });
+
+test.each(['disable', 'delete'])(
+  'returns a committed %s while another peer prevents startup',
+  async (action) => {
+    const { store, manager } = await vpnFixture();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await store.clients.update(1, { serverEndpoint: 'broken' });
+    await store.clients.insert({
+      ...(await store.clients.get(1))!,
+      id: 2,
+      publicKey: testKey(32),
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    });
+    await lifecycle.start();
+    const count = await lifecycle.commit(async (tx) => {
+      if (action === 'delete') {
+        await tx.clients.deleteMany([2]);
+      } else {
+        await tx.clients.setEnabled([2], false);
+      }
+      return 1;
+    }, 'revoke');
+    expect(count).toBe(1);
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(
+      lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+    ).toContain('client 1 has an invalid endpoint');
+  }
+);
 
 test('a hook hold during a live rebuild waits for an explicit restart', async () => {
   const { store, manager } = await vpnFixture();

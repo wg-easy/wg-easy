@@ -22,6 +22,7 @@ func ValidKind(kind string) bool {
 
 type Control struct {
 	Name         string
+	Index        int
 	Kind         string
 	Userspace    bool
 	PacketSyntax UserspacePacketSyntax

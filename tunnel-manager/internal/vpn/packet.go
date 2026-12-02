@@ -39,7 +39,12 @@ func DetectPacketSyntax(reportsDefaultHeader bool, info *debug.BuildInfo) Usersp
 	return PacketSyntaxUnknown
 }
 
+func (syntax UserspacePacketSyntax) legacy() bool {
+	return syntax == PacketSyntaxLegacy15 || syntax == PacketSyntaxLegacy20
+}
+
 func (s AmneziaSettings) checkPackets(live *wgtypes.Device, syntax UserspacePacketSyntax, applying bool) error {
+	var emptySlot string
 	for _, field := range [...]struct {
 		name string
 		want *string
@@ -49,7 +54,13 @@ func (s AmneziaSettings) checkPackets(live *wgtypes.Device, syntax UserspacePack
 		{"I4", s.I4, live.I4}, {"I5", s.I5, live.I5},
 	} {
 		if field.want == nil || *field.want == "" {
+			if emptySlot == "" {
+				emptySlot = field.name
+			}
 			continue
+		}
+		if emptySlot != "" && live.Type == wgtypes.Userspace && syntax.legacy() {
+			return fmt.Errorf("%s requires %s on this daemon: %w", field.name, emptySlot, ErrPacketDescription)
 		}
 		if live.AmneziaVersion < wgtypes.AWG20 {
 			return fmt.Errorf("%s requires AmneziaWG 2.0 or newer: %w", field.name, ErrPacketDescription)

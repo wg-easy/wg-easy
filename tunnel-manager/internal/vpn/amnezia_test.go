@@ -142,6 +142,51 @@ func TestEmptyPacketOnLegacyKernel(t *testing.T) {
 	}
 }
 
+func TestLegacyDaemonPacketPreflight(t *testing.T) {
+	d := &Device{Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20, I1: "<r 12>", I2: "<r 12>"}}
+	for _, syntax := range []UserspacePacketSyntax{PacketSyntaxLegacy15, PacketSyntaxLegacy20} {
+		d.control.PacketSyntax = syntax
+		for _, s := range []AmneziaSettings{{}, {I1: &d.I1}, {I1: &d.I1, I2: &d.I2}} {
+			if err := d.CheckSavedAmnezia(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.CheckSavedAmnezia(AmneziaSettings{I2: &d.I2}); !errors.Is(err, ErrPacketDescription) {
+			t.Fatalf("accepted a gap in the packet slots: %v", err)
+		}
+		for _, s := range []AmneziaSettings{{S1: new(10), S2: new(66)}, {S3: new(28)}, {S4: new(32)}} {
+			if err := d.CheckSavedAmnezia(s); !errors.Is(err, ErrAmneziaSettings) {
+				t.Fatalf("accepted a duplicate packet length: %v", err)
+			}
+		}
+	}
+}
+
+type timingProbe struct{ err error }
+
+func (p timingProbe) Close() error { return nil }
+func (p timingProbe) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+	if !reflect.DeepEqual(cfg, wgtypes.Config{RekeyTimeout: &wgtypes.UintRange{}}) {
+		return errors.New("expected only the default timing probe")
+	}
+	return p.err
+}
+
+func TestDefaultOnlyDaemonLiveReset(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		probe := timingProbe{}
+		if rejected {
+			probe.err = errUserspaceRejected
+		}
+		d := &Device{client: probe, Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20, Jc: 4}}
+		var cfg wgtypes.Config
+		restart, err := d.savedAmneziaChanges(AmneziaSettings{}, &cfg)
+		if err != nil || restart != rejected || (!restart && (cfg.Jc == nil || *cfg.Jc != 0)) {
+			t.Fatalf("rejected %t: restart %t, Jc %v, error %v", rejected, restart, cfg.Jc, err)
+		}
+	}
+}
+
 func TestAmbiguousUserspacePacketSupport(t *testing.T) {
 	for _, spec := range []string{"<c>", "<wt 100>", "<b 0x1>", "<rc 8>", "<d>"} {
 		s := AmneziaSettings{I1: &spec, PacketFormats: map[string][]string{"I1": {"legacy15"}}}
