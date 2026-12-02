@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -13,7 +14,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const supervisorFlag = "--supervise-hook"
+const (
+	supervisorFlag = "--supervise-hook"
+	journalFD      = 3 // monitor.ExtraFiles[0]
+	lifetimeFD     = 4 // monitor.ExtraFiles[1]
+)
 
 // The supervisor inherits the flock on the private journal directory. Linux
 // releases it after the last copy of that open file description is closed.
@@ -34,7 +39,7 @@ func WaitForHook(journal *os.File) error {
 	return flock(journal, unix.LOCK_UN)
 }
 
-func runHook(ctx context.Context, script string, env []string, journal *os.File) error {
+func runHook(ctx context.Context, script io.Reader, env []string, journal *os.File) error {
 	reader, lifetime, err := os.Pipe()
 	if err != nil {
 		return err
@@ -43,12 +48,12 @@ func runHook(ctx context.Context, script string, env []string, journal *os.File)
 		return errors.Join(err, reader.Close(), lifetime.Close())
 	}
 
-	monitor := exec.CommandContext(ctx, "/proc/self/exe", supervisorFlag, script)
-	monitor.Env, monitor.Stdin = env, reader
+	monitor := exec.CommandContext(ctx, "/proc/self/exe", supervisorFlag)
+	monitor.Env, monitor.Stdin = env, script
 	// Only the supervisor reports diagnostics. The Bash child keeps its output private.
 	monitor.Stderr = os.Stderr
 	monitor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	monitor.ExtraFiles = []*os.File{journal}
+	monitor.ExtraFiles = []*os.File{journal, reader}
 	// Closing the pipe on cancellation has the same effect as manager death.
 	closeLifetime := sync.OnceValue(lifetime.Close)
 	monitor.Cancel = closeLifetime
@@ -62,10 +67,10 @@ func runHook(ctx context.Context, script string, env []string, journal *os.File)
 
 // MaybeRunSupervisor handles the private child invocation before normal startup.
 func MaybeRunSupervisor() {
-	if len(os.Args) != 3 || os.Args[1] != supervisorFlag {
+	if len(os.Args) != 2 || os.Args[1] != supervisorFlag {
 		return
 	}
-	if err := supervise(os.Args[2]); err != nil {
+	if err := supervise(); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			if code := exit.ExitCode(); code > 0 {
 				os.Exit(code)
@@ -78,14 +83,15 @@ func MaybeRunSupervisor() {
 	os.Exit(0)
 }
 
-func supervise(script string) error {
-	// Keep the lock in this supervisor alone. Even a hook that starts a
-	// detached daemon must not pass the journal lease to that daemon.
-	unix.CloseOnExec(3)
+func supervise() error {
+	// A hook or detached daemon must not inherit the journal lease or lifetime pipe.
+	unix.CloseOnExec(journalFD)
+	unix.CloseOnExec(lifetimeFD)
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set child subreaper: %w", err)
 	}
-	sh := exec.Command("bash", "-c", script)
+	sh := exec.Command("bash", "-c", bashHook)
+	sh.Stdin = os.Stdin
 	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := sh.Start(); err != nil {
 		return fmt.Errorf("start bash: %w", err)
@@ -100,7 +106,7 @@ func supervise(script string) error {
 		}()
 	}
 
-	waitErr := waitForShell(0, sh.Process.Pid, pidfd)
+	waitErr := waitForShell(lifetimeFD, sh.Process.Pid, pidfd)
 	if waitErr == nil {
 		return sh.Wait()
 	}
