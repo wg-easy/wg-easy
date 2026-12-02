@@ -170,7 +170,8 @@ func TestNestedSitesKeepTheirRoutes(t *testing.T) {
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.RoutingTable = "auto"
-	s.Clients = testClients(testKey(t), "10.1.2.0/24", "10.1.0.0/16", "2001:db8::/32")
+	s.Clients = testClients(testKey(t), "10.1.2.0/24", "10.1.0.0/16", "2001:db8::/32", "10.8.0.77/32", "10.8.0.78/32")
+	s.Hooks.PostUp = "ip route add 10.8.0.77/32 dev %i"
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +186,10 @@ func TestNestedSitesKeepTheirRoutes(t *testing.T) {
 	// A route learned after startup must not divert traffic for an explicit site.
 	runCommand(t, "ip", "route", "add", "10.1.0.0/20", "dev", "wan")
 	checkPath("10.1.2.7", name)
+	// PostUp owns .77 and the manager installs .78 after the hook.
+	runCommand(t, "ip", "route", "add", "10.8.0.64/26", "dev", "wan")
+	checkPath("10.8.0.77", name)
+	checkPath("10.8.0.78", name)
 
 	// Withdraw the IPv4 site and add an IPv6 site inside an existing tunnel route.
 	s.Clients[0].ServerAllowedIPs = []string{"10.1.0.0/16", "2001:db8::/32", "2001:db8:1::/64"}
@@ -194,6 +199,8 @@ func TestNestedSitesKeepTheirRoutes(t *testing.T) {
 	runCommand(t, "ip", "-6", "route", "add", "2001:db8::/40", "dev", "wan")
 	checkPath("10.1.2.7", "wan")
 	checkPath("2001:db8:1::7", name)
+	checkPath("10.8.0.77", name)
+	checkPath("10.8.0.78", "wan")
 
 	runCommand(t, "ip", "route", "add", "10.2.0.0/16", "dev", name)
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "10.2.2.0/24")
