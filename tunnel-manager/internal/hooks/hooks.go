@@ -24,9 +24,16 @@ type Environment struct {
 	DisableIPv6 bool   `json:"disableIpv6"`
 }
 
+// Read the complete script before executing it, so a broken pipe cannot run a
+// partial hook. Restore the stdin and command string hooks see under bash -c.
+const bashHook = `IFS= read -r -d '' BASH_EXECUTION_STRING && eval "$BASH_EXECUTION_STRING" </dev/null`
+
 func (e Environment) Run(ctx context.Context, phase, command, name, configDir string, journal *os.File) error {
 	if command == "" {
 		return nil
+	}
+	if strings.IndexByte(command, 0) >= 0 {
+		return fmt.Errorf("%s for %s: hook contains a NUL byte", phase, name)
 	}
 	tool := "wg"
 	if e.Amnezia {
@@ -50,7 +57,7 @@ get_fwmark() {
 		env = append(env, "DISABLE_IPV6="+strconv.FormatBool(e.DisableIPv6))
 	}
 	// A custom command may print credentials. Keep its output out of IPC and logs.
-	if err := runHook(ctx, preamble+script, env, journal); err != nil {
+	if err := runHook(ctx, strings.NewReader(preamble+script+"\x00"), env, journal); err != nil {
 		return fmt.Errorf("%s for %s: %w", phase, name, err)
 	}
 	return nil
