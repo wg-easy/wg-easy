@@ -64,6 +64,54 @@ fi`
 	}
 }
 
+func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-postdown"
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Firewall = &firewall.Config{Enabled: new(true)}
+	s.RoutingTable = "100"
+	key := testKey(t)
+	s.Clients = testClients(key, "192.0.2.0/24")
+	log := filepath.Join(dir, "down.log")
+	t.Setenv("WG_TEST_DOWN_LOG", log)
+	s.Hooks.PostDown = `grep '^Table = ' "$CONFIG_FILE" >> "$WG_TEST_DOWN_LOG"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	const chain = "WG_CLIENTS_" + name
+	runCommand(t, "iptables", "-N", "host_filter")
+	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+	s.RoutingTable = "200"
+	s.Clients = testClients(key, "0.0.0.0/0")
+	for range 2 {
+		if err := m.ApplySettings(name, s); err == nil {
+			t.Fatal("foreign firewall reference did not block teardown")
+		}
+		if link, err := m.Status(name); err != nil || link != nil {
+			t.Fatalf("expected the old link to be gone: %+v (%v)", link, err)
+		}
+		if got := runCommand(t, "cat", filepath.Join(dir, name+".conf")); !strings.Contains(got, "Table = 200\n") {
+			t.Fatal("public export did not advance")
+		}
+	}
+	runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "cat", log); got != "Table = 100" {
+		t.Fatal("PostDown read a different generation's table:", got)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "cat", log); got != "Table = 100\nTable = 200" {
+		t.Fatal("replacement PostDown read a different table:", got)
+	}
+}
+
 func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-blocked"
