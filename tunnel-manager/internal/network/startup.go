@@ -101,7 +101,13 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err := m.configureNewLink(name, s); err != nil {
 		return nil, err
 	}
-	pendingRoutes, err := m.startRoutes(routes, record, journal)
+	beforePostUp := *routes
+	if s.Hooks.PostUp != "" {
+		// An existing tunnel route can carry traffic while PostUp installs a
+		// more specific route. Reconcile all explicit sites after the hook.
+		beforePostUp.explicitSites = nil
+	}
+	pendingRoutes, err := m.startRoutes(&beforePostUp, record, journal)
 	if err != nil {
 		return nil, err
 	}
