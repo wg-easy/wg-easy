@@ -32,7 +32,7 @@ var ErrAutomaticMTU = errors.New("automatic MTU")
 // table, port and MTU. Publish their file before replacing the public export.
 func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) error {
 	r := m.tunnels[name].record
-	if !r.HasDownHooks() {
+	if r != nil && !r.HasDownHooks() {
 		return m.owner.WriteConfig(name, s.config)
 	}
 	j, err := m.owner.OpenHookJournal()
@@ -40,6 +40,17 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 		return err
 	}
 	defer j.Release()
+	if r == nil {
+		// The link can be gone while PostDown still waits for firewall cleanup.
+		r, err = j.Read(name)
+		if err != nil {
+			return err
+		}
+		if !r.HasDownHooks() {
+			return m.owner.WriteConfig(name, s.config)
+		}
+		routes = nil
+	}
 	runningTable, err := parseRoutingTable(r.Env.Table)
 	if err != nil {
 		return err
