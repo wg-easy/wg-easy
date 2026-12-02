@@ -38,11 +38,17 @@ jobs:
         run: |
           go test ./...
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/network.test" ./internal/network
-          docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
-            --security-opt apparmor=unconfined \
-            --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-            -v "$RUNNER_TEMP/network.test:/network.test:ro" \
-            wg-easy-e2e:local iptables-backend /network.test -test.v
+          network_test() {
+            local selector=$1
+            shift
+            docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN "$@" \
+              --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+              -v "$RUNNER_TEMP/network.test:/network.test:ro" \
+              wg-easy-e2e:local iptables-backend /network.test -test.v "$selector"
+          }
+          network_test '-test.skip=^TestPoolLocalRoutes$'
+          # Only the forwarding cases need to mount procfs to write a namespace sysctl.
+          network_test '-test.run=^TestPoolLocalRoutes$' --security-opt apparmor=unconfined
       - name: Upload browser traces, screenshots and container logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

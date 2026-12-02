@@ -118,7 +118,13 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 // Check the proposed gateway while the old tunnel is still serving traffic. Startup
 // publishes the new configuration between the old down hooks and the new up hooks.
 func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *routePlan) (*Status, error) {
-	if old := m.tunnels[name].record; old != nil {
+	if m.configured[name].rebuild {
+		// Deleting the link can succeed before its firewall or hook journal
+		// is cleaned up. Finish that generation before creating the next one.
+		if err := m.stop(name, resumeRecordedTeardown); err != nil {
+			return nil, err
+		}
+	} else if old := m.tunnels[name].record; old != nil {
 		if err := m.checkRestart(old, s, routes); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
