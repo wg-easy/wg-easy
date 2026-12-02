@@ -49,6 +49,15 @@ jobs:
           network_test '-test.skip=^TestPoolLocalRoutes$'
           # Only the forwarding cases need to mount procfs to write a namespace sysctl.
           network_test '-test.run=^TestPoolLocalRoutes$' --security-opt apparmor=unconfined
+      - name: Test WireGuard daemon recovery without the kernel driver
+        env:
+          E2E_REQUIRE_WG_USERSPACE: '1'
+        run: |
+          config=/etc/modprobe.d/wg-easy-e2e.conf
+          trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT
+          echo 'install wireguard /bin/false' | sudo tee "$config" >/dev/null
+          sudo modprobe -r wireguard
+          pnpm test:e2e --grep '(^| )wg daemon recovery|refuses a collision with (missing record|unsafe permissions)'
       - name: Upload browser traces, screenshots and container logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

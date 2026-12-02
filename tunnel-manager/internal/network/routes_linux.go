@@ -197,6 +197,21 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 	}
 	var failures []error
 	for _, prefix := range sortedPrefixes(stale) {
+		if t.ipv6 {
+			// IPv6 RTM_DELROUTE does not compare RTAX metrics. Check again
+			// immediately before the delete and relinquish a replaced route.
+			current, err := t.read(index, false)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			live[prefix] = current[prefix]
+			stale[prefix] = slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
+			if stale[prefix] < 0 {
+				delete(owned, prefix)
+				continue
+			}
+		}
 		err := t.changeRoute(unix.RTM_DELROUTE, index, prefix)
 		if errors.Is(err, unix.ESRCH) {
 			current, readErr := t.read(index, false)

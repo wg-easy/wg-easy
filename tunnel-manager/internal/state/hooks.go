@@ -118,25 +118,47 @@ func (j *HookJournal) LegacyHookPending() (bool, error) {
 }
 
 func (j *HookJournal) ClearLegacyHook() error {
-	if err := os.Remove(filepath.Join(j.path, legacyHookMarker)); err != nil {
+	if err := os.Remove(filepath.Join(j.path, legacyHookMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return j.Sync()
 }
 
+func (j *HookJournal) generation(r *HookRecord) string {
+	id := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", j.owner, r.Namespace, r.Name, r.Index, r.LinkGroup))
+	return fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16])
+}
+
+// Only the matching Go journal can finish teardown under a rollback marker.
+func (j *HookJournal) OwnsLegacyHook(r *HookRecord) (bool, error) {
+	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var marker struct{ Name, Generation string }
+	decodeErr := json.NewDecoder(io.LimitReader(file, 4096)).Decode(&marker)
+	err = file.Close()
+	return decodeErr == nil && marker.Name == r.Name && marker.Generation == j.generation(r), err
+}
+
 // Keep the previous Node manager's volume-wide inspection hold on rollback.
 func (j *HookJournal) MarkLegacyHook(r *HookRecord) error {
-	pending, err := j.LegacyHookPending()
-	if err != nil || pending {
+	if pending, err := j.LegacyHookPending(); err != nil {
 		return err
+	} else if pending {
+		if ours, err := j.OwnsLegacyHook(r); err != nil || !ours {
+			return err
+		}
 	}
-	id := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", j.owner, r.Namespace, r.Name, r.Index, r.LinkGroup))
 	marker := struct {
 		Name       string `json:"name"`
 		Generation string `json:"generation"`
 		DownHook   string `json:"failedDownHook,omitempty"`
 	}{
-		Name: r.Name, Generation: fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16]),
+		Name: r.Name, Generation: j.generation(r),
 	}
 	switch r.Failed {
 	case "PreDown", "PostDown", "PreDown and PostDown":
@@ -226,4 +248,22 @@ func (j *HookJournal) Remove(name string) error {
 		return err
 	}
 	return j.Sync()
+}
+
+// Keep the original teardown instructions when an operator retires a record
+// outside its network namespace. A subsequent generation can reuse its name.
+func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
+	archive := "retired-" + j.generation(r)
+	f, err := openPrivate(filepath.Join(j.path, archive), false)
+	if err == nil {
+		return f.Close() // A retry must retain the original instructions.
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err = openPrivate(filepath.Join(j.path, hookPrefix+r.Name), false)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, archive, f)
 }

@@ -8,10 +8,18 @@ for (const backend of ['wg', 'awg'] as const) {
       app,
     }) => {
       test.slow();
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
+      if (backend === 'wg' && process.env.E2E_REQUIRE_WG_USERSPACE) {
+        expect(link).toContain('tun type tun');
+      }
       test.skip(
-        !(
-          await app.execServer(['ip', '-details', 'link', 'show', 'wg0'])
-        ).includes('tun type tun'),
+        !link.includes('tun type tun'),
         'Requires a userspace VPN daemon'
       );
       const client = await create('Connected peer');

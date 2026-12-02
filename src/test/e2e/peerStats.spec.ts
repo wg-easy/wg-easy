@@ -35,21 +35,26 @@ for (const backend of ['wg', 'awg'] as const) {
       await app.connectClient(await download(url));
       await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
 
-      const restart = post('/api/admin/interface/restart');
+      const restart = Promise.allSettled([
+        post('/api/admin/interface/restart'),
+      ]);
       try {
         await expect
           .poll(() =>
             app.shell('test -f /tmp/stats-hook && echo ready || true')
           )
           .toBe('ready');
+        const [baseline] = (await json('/api/client?status=online')).clients;
+        expect(baseline.publicKey).toBe(publicKey);
+        await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
         const list = await request.get('/api/client?status=online', {
           timeout: 5000,
           failOnStatusCode: true,
         });
         const [peer] = (await list.json()).clients;
         expect(peer.publicKey).toBe(publicKey);
-        expect(peer.transferRx).toBeGreaterThan(0);
-        expect(peer.transferTx).toBeGreaterThan(0);
+        expect(peer.transferRx).toBeGreaterThan(baseline.transferRx);
+        expect(peer.transferTx).toBeGreaterThan(baseline.transferTx);
         expect(Date.parse(peer.latestHandshakeAt)).toBeGreaterThan(0);
         expect(peer.endpoint).toBeTruthy();
         expect((await json(url)).endpoint).toBe(peer.endpoint);
@@ -68,7 +73,11 @@ for (const backend of ['wg', 'awg'] as const) {
         );
       } finally {
         await app.execServer(['touch', '/tmp/release-hook']);
-        await restart;
+        await restart.then(([result]) => {
+          if (result.status === 'rejected') {
+            throw result.reason;
+          }
+        });
       }
     });
   });

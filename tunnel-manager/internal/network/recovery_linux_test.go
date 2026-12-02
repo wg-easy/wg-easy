@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
@@ -70,29 +71,88 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	if err := netlink.LinkSetUp(link); err != nil {
 		t.Fatal(err)
 	}
-	prefix := netip.MustParsePrefix("192.0.2.0/24")
-	table := routeTable{id: 100}
-	if err := table.changeRoute(unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
+	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64"} {
+		prefix := netip.MustParsePrefix(cidr)
+		table := routeTable{id: 100, ipv6: prefix.Addr().Is6()}
+		if err := table.changeRoute(unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
+			t.Fatal(err)
+		}
+		live, err := table.read(link.Index, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := iputil.IPNetFromPrefix(prefix)
+		routes, err := netlink.RouteListFiltered(int(table.family()), &netlink.Route{Dst: &dst, Table: 100}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
+		if err != nil || len(routes) != 1 {
+			t.Fatalf("expected one route: %v (%v)", routes, err)
+		}
+		routes[0].MTU = 1400
+		if err := netlink.RouteReplace(&routes[0]); err != nil {
+			t.Fatal(err)
+		}
+		owned := map[netip.Prefix]bool{prefix: true}
+		if failures := table.removeStaleRoutes(link.Index, live, owned, nil); len(failures) != 0 {
+			t.Fatal(failures)
+		}
+		if owned[prefix] || len(live[prefix]) != 1 || live[prefix][0].managed {
+			t.Fatalf("replacement was lost or still claimed: %v, owned %v", live, owned)
+		}
+
+		current, err := table.read(link.Index, false)
+		if err != nil || len(current[prefix]) != 1 || current[prefix][0].managed {
+			t.Fatalf("kernel lost replacement %s: %v (%v)", prefix, current[prefix], err)
+		}
+	}
+}
+
+func TestLinkDownRouteCannotProtectEndpoint(t *testing.T) {
+	EnterNetworkNamespace(t)
+	uplink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "uplink"}, PeerName: "carrier"}
+	if err := netlink.LinkAdd(uplink); err != nil {
 		t.Fatal(err)
 	}
-	live, err := table.read(link.Index, false)
+	if err := netlink.LinkSetUp(uplink); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := netlink.LinkByName("carrier")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dst := iputil.IPNetFromPrefix(prefix)
-	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Dst: &dst, Table: 100}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
-	if err != nil || len(routes) != 1 {
-		t.Fatalf("expected one route: %v (%v)", routes, err)
-	}
-	routes[0].MTU = 1400
-	if err := netlink.RouteReplace(&routes[0]); err != nil {
+	endpoint := netip.MustParseAddrPort("198.51.100.2:51820")
+	site := netip.MustParsePrefix("198.51.100.0/24")
+	dst := iputil.IPNetFromPrefix(netip.PrefixFrom(endpoint.Addr(), 32))
+	if err := netlink.RouteAdd(&netlink.Route{Dst: &dst, LinkIndex: uplink.Index, Scope: netlink.SCOPE_LINK}); err != nil {
 		t.Fatal(err)
 	}
-	owned := map[netip.Prefix]bool{prefix: true}
-	if failures := table.removeStaleRoutes(link.Index, live, owned, nil); len(failures) != 0 {
-		t.Fatal(failures)
-	}
-	if owned[prefix] || len(live[prefix]) != 1 || live[prefix][0].managed {
-		t.Fatalf("replacement was lost or still claimed: %v, owned %v", live, owned)
+	table := routeTable{id: unix.RT_TABLE_MAIN}
+	for _, carrier := range []bool{false, true} {
+		if carrier {
+			if err := netlink.LinkSetUp(peer); err != nil {
+				t.Fatal(err)
+			}
+			// Carrier notifications update IPv4 nexthops asynchronously.
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Dst: &dst}, netlink.RT_FILTER_DST)
+				if err != nil || len(routes) != 1 {
+					t.Fatalf("read endpoint route: %v (%v)", routes, err)
+				}
+				if routes[0].Flags&unix.RTNH_F_LINKDOWN == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("uplink did not acquire carrier")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		live, err := table.read(0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocked := live.endpointConflicts(0, map[netip.Prefix]bool{site: true}, routeEndpoints{endpoints: []netip.AddrPort{endpoint}}, table, 0)
+		if (len(blocked) == 0) != carrier {
+			t.Fatalf("carrier %t: conflicts %v (routes %v)", carrier, blocked, live)
+		}
 	}
 }

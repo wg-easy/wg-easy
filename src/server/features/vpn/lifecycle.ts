@@ -184,7 +184,8 @@ async function settingsForHost(
   saved: Saved,
   host: Host,
   manager: Manager,
-  now?: number
+  now?: number,
+  onAccessApplied?: () => void
 ) {
   try {
     return tunnelSettings(saved, options(), now);
@@ -218,6 +219,7 @@ async function settingsForHost(
         };
       }
       await manager.reconcileAccess(access);
+      onAccessApplied?.();
     }
     throw error;
   }
@@ -227,7 +229,8 @@ async function startSavedTunnel(
   database: DatabaseStore,
   host: Host,
   manager: Manager,
-  manual: boolean
+  manual: boolean,
+  onAccessApplied?: () => void
 ) {
   const network = await database.interfaces.get();
   const families = await database.transaction(requiredReplyFamilies);
@@ -241,12 +244,13 @@ async function startSavedTunnel(
     // Go needs the committed peers even when a restart prerequisite fails.
     saved = await database.transaction((tx) => readSettings(tx));
     checkedEndpoints = await manager.prepareRestart(
-      await settingsForHost(saved, host, manager, checkedAt),
+      await settingsForHost(saved, host, manager, checkedAt, onAccessApplied),
       [...families]
     );
   }
   host.retry = 'start';
   await manager.recover(network.name, manual);
+  onAccessApplied?.();
   const wasRunning = !!host.activeNetwork;
   delete host.activeNetwork;
   if (
@@ -290,19 +294,33 @@ async function apply(
     restart = false,
     manual = false,
     committed,
-  }: { restart?: boolean; manual?: boolean; committed?: Saved } = {}
+    onAccessApplied,
+  }: {
+    restart?: boolean;
+    manual?: boolean;
+    committed?: Saved;
+    onAccessApplied?: () => void;
+  } = {}
 ) {
   const { host, manager } = connection(database);
   const startup = restart || !host.activeNetwork || host.retry === 'start';
   let pendingRoutes: string | undefined;
   try {
     if (startup) {
-      pendingRoutes = await startSavedTunnel(database, host, manager, manual);
+      pendingRoutes = await startSavedTunnel(
+        database,
+        host,
+        manager,
+        manual,
+        onAccessApplied
+      );
     } else {
       host.retry = 'sync';
       const saved =
         committed ?? (await database.transaction((tx) => readSettings(tx)));
-      await manager.applyTunnel(await settingsForHost(saved, host, manager));
+      await manager.applyTunnel(
+        await settingsForHost(saved, host, manager, undefined, onAccessApplied)
+      );
       host.servingInterface = { network: saved.network, hooks: saved.hooks };
     }
   } catch (error) {
@@ -408,7 +426,29 @@ export function commit<T>(
       return result;
     }
     if (result !== unchanged || hosts.get(database)?.retry) {
-      await apply(database, { restart: mode === 'restart', committed });
+      if (mode === 'revoke') {
+        let accessApplied = false;
+        try {
+          await apply(database, {
+            onAccessApplied: () => {
+              accessApplied = true;
+            },
+          });
+        } catch (cause) {
+          // Recovery removed the old tunnel, or Go acknowledged the reduced
+          // peer set. The interface status still reports the separate failure.
+          if (!accessApplied) {
+            throw createError({
+              status: 503,
+              message: `Change saved. Live access removal is pending. ${cause instanceof Error ? cause.message : String(cause)}`,
+              data: { committed: true, result },
+              cause,
+            });
+          }
+        }
+      } else {
+        await apply(database, { restart: mode === 'restart', committed });
+      }
     }
     return result;
   });

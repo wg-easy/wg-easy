@@ -220,11 +220,19 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 	if err := journal.Save(record, state.HookPreUp); err != nil {
 		return 0, err
 	}
-	hookErr := record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
+	if err := journal.MarkLegacyHook(record); err != nil {
+		return 0, err
 	}
-	if err := errors.Join(hookErr, journal.Save(record, state.HookStarting)); err != nil {
+	if err := record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := journal.Save(record, state.HookStarting); err != nil {
+		return 0, err
+	}
+	if err := journal.ClearLegacyHook(); err != nil {
 		return 0, err
 	}
 	if record.Filtering {
@@ -257,10 +265,16 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 	if err := journal.Save(record, state.HookPostUp); err != nil {
 		return 0, err
 	}
+	if err := journal.MarkLegacyHook(record); err != nil {
+		return 0, err
+	}
 	if err := record.Env.Run(m.lifetime(record.Name), string(record.Phase), command, record.Name, configDir, journal.File); err != nil {
 		return 0, err
 	}
-	return mtuBeforeHook, journal.Save(record, state.HookReady)
+	if err := journal.Save(record, state.HookReady); err != nil {
+		return 0, err
+	}
+	return mtuBeforeHook, journal.ClearLegacyHook()
 }
 
 // PostUp can replace the link or reassign a source prefix or preshared key.

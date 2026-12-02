@@ -25,15 +25,24 @@ func (m *Manager) deviceStats(name string) (*vpn.DeviceStats, error) {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	device := generation.(*peerDevice)
-	owner, err := lookup(name)
-	if err != nil {
-		return nil, err
+	checkOwner := func() error {
+		owner, err := lookup(name)
+		if err != nil {
+			return err
+		}
+		if owner == nil || owner.Index != device.link.Index || owner.Name != name || owner.group != device.link.group {
+			return fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		return nil
 	}
-	if owner == nil || owner.Index != device.link.Index || owner.Name != name || owner.group != device.link.group {
-		return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+	if err := checkOwner(); err != nil {
+		return nil, err
 	}
 	stats, err := device.control().Stats(name)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkOwner(); err != nil {
 		return nil, err
 	}
 	if current, _ := m.peerDevices.Load(name); current != generation {
