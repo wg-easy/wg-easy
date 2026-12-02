@@ -248,7 +248,7 @@ export async function update(
       );
       await tx.clients.update(clientId, { ...data, ...addresses });
     },
-    data.enabled ? undefined : 'revoke'
+    data.enabled ? 'peer' : 'revoke'
   );
 }
 

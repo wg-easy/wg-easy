@@ -80,9 +80,6 @@ func (d defaultRoutes) automatic() policy.Families {
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
-	if running != nil {
-		table = cmp.Or(running.table, table)
-	}
 	desired := &routePlan{entries: make(routeState), table: table}
 	if table.id == 0 {
 		return desired, nil
@@ -233,5 +230,10 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 		}
 		paths = deviceEndpoints(device)
 	}
-	return syncRoutes(link.Index, m.active[name].routes, entries, desired.table.automatic, paths)
+	pending, err = syncRoutes(link.Index, m.active[name].routes, entries, desired.table.automatic, paths)
+	if base, ok := m.configured[name]; ok && err == nil {
+		base.table = desired.table
+		m.configured[name] = base
+	}
+	return pending, err
 }

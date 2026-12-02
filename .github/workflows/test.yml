@@ -39,6 +39,7 @@ jobs:
           go test ./...
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/network.test" ./internal/network
           docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+            --security-opt apparmor=unconfined \
             --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
             -v "$RUNNER_TEMP/network.test:/network.test:ro" \
             wg-easy-e2e:local iptables-backend /network.test -test.v

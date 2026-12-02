@@ -780,6 +780,42 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	}
 }
 
+func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, site = "wg-sites", "192.0.2.0/24"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "off"
+	s.Clients = testClients(testKey(t), site)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.RoutingTable = "100"
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "set", "lo", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "lo", "table", "200")
+	s.RoutingTable = "200"
+	s.Clients[0].ServerAllowedIPs = []string{site, "0.0.0.0/0"}
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("expected blocked restart: %v", err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "table", "100", "exact", site); !strings.Contains(got, "dev "+name) {
+		t.Fatal("serving site disappeared:", got)
+	}
+	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); got != "" {
+		t.Fatal("site moved before restart:", got)
+	}
+	runCommand(t, "ip", "route", "del", "default", "dev", "lo", "table", "200")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
+		t.Fatal("replacement site missing:", got)
+	}
+}
+
 func TestNumericIPv6DefaultChecksReplacementMetric(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())

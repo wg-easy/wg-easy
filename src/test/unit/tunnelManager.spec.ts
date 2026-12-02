@@ -292,3 +292,67 @@ test('keeps invalid saved peer keys out of a cold start until repaired', async (
   await lifecycle.commit((tx) => tx.clients.update(1, { preSharedKey: null }));
   expect(manager.startTunnel).toHaveBeenCalledOnce();
 });
+
+test('saves individual peer repairs while the tunnel is down', async () => {
+  const { store, manager } = await vpnFixture();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await store.clients.update(1, { serverEndpoint: 'broken' });
+  await store.clients.insert({
+    ...(await store.clients.get(1))!,
+    id: 2,
+    ipv4Address: '10.8.0.3',
+    ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    publicKey: testKey(32),
+  });
+  await lifecycle.start();
+  await expect(
+    lifecycle.commit(
+      (tx) =>
+        tx.clients.update(1, { serverEndpoint: null, preSharedKey: 'invalid' }),
+      'peer'
+    )
+  ).rejects.toMatchObject({ status: 422 });
+  expect((await store.clients.get(1))?.serverEndpoint).toBe('broken');
+  await lifecycle.commit(
+    (tx) => tx.clients.update(1, { serverEndpoint: null }),
+    'peer'
+  );
+  expect((await store.clients.get(1))?.serverEndpoint).toBeNull();
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      restartRequired: true,
+      restartReason: 'client 2 has an invalid endpoint',
+    }
+  );
+  await lifecycle.maintain();
+  expect(manager.startTunnel).not.toHaveBeenCalled();
+  await lifecycle.commit(
+    (tx) => tx.clients.update(2, { serverEndpoint: null }),
+    'peer'
+  );
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+});
+
+test('a hook hold during a live rebuild waits for an explicit restart', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  manager.applyTunnel.mockRejectedValueOnce(
+    Object.assign(new Error('PostDown failed'), { status: 503 })
+  );
+  await expect(
+    lifecycle.commit((tx) => tx.clients.update(1, { name: 'new name' }))
+  ).rejects.toThrow('PostDown failed');
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      restartRequired: true,
+      restartReason: 'PostDown failed',
+      syncReason: undefined,
+    }
+  );
+  await lifecycle.maintain();
+  expect(manager.applyTunnel).toHaveBeenCalledOnce();
+  expect(manager.saveHeldConfig).toHaveBeenCalledOnce();
+  await lifecycle.restart();
+  expect(manager.recover.mock.lastCall).toEqual(['wg0', true]);
+  expect(manager.startTunnel).toHaveBeenCalledTimes(2);
+});

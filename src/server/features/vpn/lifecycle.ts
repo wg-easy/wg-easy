@@ -6,11 +6,13 @@ import { isExpired } from './policies';
 import { renumberClients } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
+  activeClients,
   readSettings,
   tunnelSettings,
   peerAccessSettings,
   type Saved,
 } from './tunnelSettings';
+import { peerValidationErrors } from './tunnelValidation';
 
 import { getDatabase } from '#db';
 import type { DatabaseStore, Repositories } from '#db/store';
@@ -32,7 +34,7 @@ type Host = {
   manager?: Manager;
   activeNetwork?: ReturnType<typeof stagedSettings>;
   servingInterface?: Pick<Saved, 'network' | 'hooks'>;
-  retry?: 'start' | 'sync' | 'repair';
+  retry?: 'start' | 'sync' | 'repair' | 'held';
   failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -66,6 +68,7 @@ export function interfaceStatus(saved: InterfaceType) {
       !!restartFailure ||
       host?.retry === 'start' ||
       host?.retry === 'repair' ||
+      host?.retry === 'held' ||
       (!!host?.activeNetwork &&
         !isDeepStrictEqual(host.activeNetwork, stagedSettings(saved))),
     restartReason: restartFailure?.message,
@@ -243,22 +246,7 @@ async function startSavedTunnel(
     );
   }
   host.retry = 'start';
-  try {
-    await manager.recover(network.name, manual);
-  } catch (error) {
-    if (error instanceof Error && 'status' in error && error.status === 503) {
-      // Go has torn down this generation and recorded a hook inspection hold.
-      delete host.activeNetwork;
-      host.retry = 'repair';
-      const saved = await database.transaction((tx) => readSettings(tx));
-      try {
-        await manager.saveHeldConfig(tunnelSettings(saved, options()));
-      } catch (cause) {
-        console.error('Could not export held VPN settings', cause);
-      }
-    }
-    throw error;
-  }
+  await manager.recover(network.name, manual);
   const wasRunning = !!host.activeNetwork;
   delete host.activeNetwork;
   if (
@@ -318,12 +306,25 @@ async function apply(
       host.servingInterface = { network: saved.network, hooks: saved.hooks };
     }
   } catch (error) {
+    const held =
+      error instanceof Error && 'status' in error && error.status === 503;
+    if (held) {
+      delete host.activeNetwork;
+      host.retry = 'held';
+      try {
+        const saved =
+          committed ?? (await database.transaction((tx) => readSettings(tx)));
+        await manager.saveHeldConfig(tunnelSettings(saved, options()));
+      } catch (cause) {
+        console.error('Could not export held VPN settings', cause);
+      }
+    }
     const routing =
       error instanceof Error &&
       'routingRestart' in error &&
       error.routingRestart === true;
     host.failure = {
-      kind: routing ? 'routing' : startup ? 'restart' : 'sync',
+      kind: routing && !held ? 'routing' : startup || held ? 'restart' : 'sync',
       message: error instanceof Error ? error.message : String(error),
     };
     throw error;
@@ -337,25 +338,57 @@ async function apply(
   delete host.retry;
 }
 
+function peerProblems(saved: Saved, now: number) {
+  return new Set(
+    peerValidationErrors(
+      saved.network.publicKey,
+      activeClients(saved.clients, now)
+    )
+  );
+}
+
 export const unchanged = Symbol('unchanged');
 
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'interface' | 'restart' | 'revoke'
+  mode?: 'interface' | 'restart' | 'revoke' | 'peer'
 ) {
   return enqueue(async () => {
     const database = getDatabase();
     let committed: Saved | undefined;
+    let remainingProblems: string[] | undefined;
+    const host = hosts.get(database);
     const result = await database.transaction(async (tx) => {
       // Removing access must succeed even if a different saved row needs repair.
       if (mode === 'revoke') {
         return change(tx);
       }
       const before = await requiredReplyFamilies(tx);
+      const now = Date.now();
+      const repairing =
+        mode === 'peer' && host?.retry === 'repair' && !host.activeNetwork;
+      const previousProblems = repairing
+        ? peerProblems(await readSettings(tx), now)
+        : undefined;
       const value = await change(tx);
       if (value !== unchanged) {
         committed = await readSettings(tx);
-        const settings = tunnelSettings(committed, options());
+        if (previousProblems?.size) {
+          const problems = peerProblems(committed, now);
+          if (
+            problems.size &&
+            problems.size < previousProblems.size &&
+            problems.isSubsetOf(previousProblems)
+          ) {
+            remainingProblems = [...problems];
+          }
+        }
+        // A partial repair still validates the interface, hooks and firewall.
+        const settings = tunnelSettings(
+          remainingProblems ? { ...committed, clients: [] } : committed,
+          options(),
+          now
+        );
         if (mode === 'interface') {
           await checkInterface(database, settings);
         }
@@ -370,6 +403,10 @@ export function commit<T>(
       }
       return value;
     });
+    if (host && remainingProblems) {
+      host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
+      return result;
+    }
     if (result !== unchanged || hosts.get(database)?.retry) {
       await apply(database, { restart: mode === 'restart', committed });
     }

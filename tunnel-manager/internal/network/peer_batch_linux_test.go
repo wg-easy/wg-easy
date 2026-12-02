@@ -97,8 +97,12 @@ func TestMappedPeerBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, peer := range peers {
-		if peer.PublicKey.String() == s.Clients[0].PublicKey && (peer.Endpoint == nil || peer.Endpoint.Addr().Zone() != "lo") {
-			t.Fatalf("lost scoped endpoint: %v", peer.Endpoint)
+		if peer.PublicKey.String() == s.Clients[0].PublicKey {
+			if peer.Endpoint == nil || peer.Endpoint.String() != "[fe80::2%lo]:9000" {
+				t.Fatalf("lost scoped endpoint: %v", peer.Endpoint)
+			}
+			return
 		}
 	}
+	t.Fatal("peer statistics omitted the scoped peer")
 }

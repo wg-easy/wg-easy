@@ -16,6 +16,38 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
+func TestAccessFailureCanRebuildOnNextApply(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-access"
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	// Drift in the live device key makes the requested peer impossible to
+	// configure on this unfiltered generation. The next start restores its key.
+	path := filepath.Join(dir, "test-key")
+	if err := os.WriteFile(path, []byte(key.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "wg", "set", name, "private-key", path)
+	if err := m.ReconcileAccess(name, s, nil); err == nil {
+		t.Fatal("expected peer access update to fail")
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("unfiltered link after access failure: %+v (%v)", link, err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal("retry after correcting the settings:", err)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); got != key.PublicKey().String() {
+		t.Fatal("missing peer after rebuild")
+	}
+}
+
 func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-blocked"
