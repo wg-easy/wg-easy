@@ -14,6 +14,6 @@ title: Upgrade from 15.5 to 15.6
 - **Port and MTU changes.** After saving a new VPN port, select **Restart Interface** under **Admin Panel → Interface** to use it. Saving a new server MTU takes effect immediately. With automatic MTU and one known IPv4 WireGuard endpoint on a 1500-byte path, wg-easy selects 1440 bytes. Linux `wg-quick` selected 1420. Set an explicit server MTU if your deployment needs to keep its previous value.
 - **Keepalive settings.** Version 15.6 accepts whole seconds. If a client or its default uses a fraction such as `1.5`, change it to a whole number when editing that setting.
 
-Before rolling back to an older image, inspect and correct any reported hook failure while the 15.6 admin panel is still available. Acknowledge it with **Restart Interface**, verify the tunnel starts, then stop the container cleanly. Older images cannot read the Go manager’s hook inspection record. Switching images while that record is active can run startup hooks again before their previous effects are cleared.
+Before rolling back, inspect and correct any reported hook failure, acknowledge it with **Restart Interface**, and stop the container cleanly. The Go manager also writes a failure marker that the previous Node tunnel manager recognizes. Older releases that use `wg-quick` or `awg-quick` can start hooks on rollback even while a failure is recorded.
 
 For a standard installation, keep your existing volume and client profiles and follow the [usual update steps](../../examples/tutorials/basic-installation.md#update-wg-easy).

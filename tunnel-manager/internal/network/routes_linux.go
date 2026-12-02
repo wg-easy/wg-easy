@@ -75,11 +75,24 @@ func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
 	if metric := t.metric(); metric != 0 {
 		req.AddData(nl.NewRtAttr(unix.RTA_PRIORITY, nl.Uint32Attr(metric)))
 	}
+	if op == unix.RTM_DELROUTE && !t.ipv6 {
+		// IPv4 compares only the metrics supplied in the delete request.
+		// Our newly created direct routes have zero for each metric.
+		metrics := nl.NewRtAttr(unix.RTA_METRICS, nil)
+		for attr := 1; attr <= unix.RTAX_MAX; attr++ {
+			if attr == unix.RTAX_CC_ALGO {
+				metrics.AddRtAttr(attr, []byte{0}) // No congestion control override.
+			} else {
+				metrics.AddRtAttr(attr, nl.Uint32Attr(0))
+			}
+		}
+		req.AddData(metrics)
+	}
 	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
 	return err
 }
 
-func syncRoutes(index int, owned, desired routeState, automatic bool, paths routeEndpoints) (pending, err error) {
+func (p *routePlan) syncRoutes(index int, owned, desired routeState, paths routeEndpoints) (pending, err error) {
 	// Remove routes from abandoned tables before installing in a new one.
 	var conflicts, failures []error
 	for _, table := range owned.sortedTables() {
@@ -87,7 +100,7 @@ func syncRoutes(index int, owned, desired routeState, automatic bool, paths rout
 			continue
 		}
 		installed := owned[table]
-		if _, err := table.sync(index, installed, nil, automatic, routeEndpoints{}); err != nil {
+		if _, err := table.sync(index, installed, nil, p, routeEndpoints{}); err != nil {
 			failures = append(failures, err)
 		}
 		if len(installed) == 0 {
@@ -98,7 +111,7 @@ func syncRoutes(index int, owned, desired routeState, automatic bool, paths rout
 		if owned[table] == nil {
 			owned[table] = make(map[netip.Prefix]bool)
 		}
-		pending, err := table.sync(index, owned[table], desired[table], automatic, paths)
+		pending, err := table.sync(index, owned[table], desired[table], p, paths)
 		if pending != nil {
 			conflicts = append(conflicts, pending)
 		}
@@ -121,7 +134,7 @@ func (e routeInstallConflict) Error() string {
 
 func (routeInstallConflict) Unwrap() error { return ErrRouteConflict }
 
-func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, automatic bool, paths routeEndpoints) (pending, err error) {
+func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
 	live, err := t.read(index, false)
 	if err != nil {
 		return nil, fmt.Errorf("read routing table %d: %w", t.id, err)
@@ -138,12 +151,11 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, automat
 	}
 	failures := t.removeStaleRoutes(index, live, owned, wanted)
 	for _, prefix := range sortedPrefixes(wanted) {
-		match, entries := live.match(prefix, automatic)
+		match, entries := live.match(prefix, plan.table.automatic)
 		viaTunnel, metric := preferred(entries)
-		// Connected and operator-supplied routes can cover an AllowedIP. When
-		// we own the covering route for another AllowedIP, install this prefix
-		// too so a later uplink route between the two cannot divert its traffic.
-		if viaTunnel && (match == prefix || !owned[match]) {
+		// Generated host routes can share the connected pool. Each explicit
+		// site needs its own prefix in case a more specific uplink appears.
+		if viaTunnel && (match == prefix || (!plan.explicitSites[prefix] && !owned[match])) {
 			continue
 		}
 		// A host route can also appear between the snapshot and RouteAdd.
@@ -185,7 +197,20 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 	}
 	var failures []error
 	for _, prefix := range sortedPrefixes(stale) {
-		if err := t.changeRoute(unix.RTM_DELROUTE, index, prefix); err != nil && !errors.Is(err, unix.ESRCH) {
+		err := t.changeRoute(unix.RTM_DELROUTE, index, prefix)
+		if errors.Is(err, unix.ESRCH) {
+			current, readErr := t.read(index, false)
+			if readErr != nil {
+				failures = append(failures, readErr)
+				continue
+			}
+			live[prefix] = current[prefix]
+			if !slices.ContainsFunc(live[prefix], func(r liveRoute) bool { return r.managed }) {
+				delete(owned, prefix)
+				continue
+			}
+		}
+		if err != nil {
 			failures = append(failures, fmt.Errorf("remove %s in table %d: %w", prefix, t.id, err))
 			continue
 		}
