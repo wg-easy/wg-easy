@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +122,31 @@ func (j *HookJournal) ClearLegacyHook() error {
 		return err
 	}
 	return j.Sync()
+}
+
+// Keep the previous Node manager's volume-wide inspection hold on rollback.
+func (j *HookJournal) MarkLegacyHook(r *HookRecord) error {
+	pending, err := j.LegacyHookPending()
+	if err != nil || pending {
+		return err
+	}
+	id := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", j.owner, r.Namespace, r.Name, r.Index, r.LinkGroup))
+	marker := struct {
+		Name       string `json:"name"`
+		Generation string `json:"generation"`
+		DownHook   string `json:"failedDownHook,omitempty"`
+	}{
+		Name: r.Name, Generation: fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16]),
+	}
+	switch r.Failed {
+	case "PreDown", "PostDown", "PreDown and PostDown":
+		marker.DownHook = r.Failed
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, legacyHookMarker, io.NopCloser(bytes.NewReader(data)))
 }
 
 func (j *HookJournal) Names() ([]string, error) {

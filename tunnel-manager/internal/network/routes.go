@@ -58,9 +58,10 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 }
 
 type routePlan struct {
-	entries  routeState
-	table    tableSetting
-	defaults defaultRoutes
+	entries       routeState
+	explicitSites map[netip.Prefix]bool
+	table         tableSetting
+	defaults      defaultRoutes
 }
 
 // Compare the effective defaults across saves while preserving the original
@@ -80,7 +81,7 @@ func (d defaultRoutes) automatic() policy.Families {
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
-	desired := &routePlan{entries: make(routeState), table: table}
+	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites}
 	if table.id == 0 {
 		return desired, nil
 	}
@@ -230,7 +231,7 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 		}
 		paths = deviceEndpoints(device)
 	}
-	pending, err = syncRoutes(link.Index, m.active[name].routes, entries, desired.table.automatic, paths)
+	pending, err = desired.syncRoutes(link.Index, m.active[name].routes, entries, paths)
 	if base, ok := m.configured[name]; ok && err == nil {
 		base.table = desired.table
 		m.configured[name] = base

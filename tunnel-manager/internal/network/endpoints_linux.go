@@ -33,9 +33,11 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 	req.AddData(&nl.RtMsg{RtMsg: msg})
 	req.AddData(nl.NewRtAttr(unix.RTA_DST, ip))
 	req.AddData(nl.NewRtAttr(unix.RTA_MARK, nl.Uint32Attr(uint32(paths.firewallMark))))
-	req.AddData(nl.NewRtAttr(unix.RTA_IP_PROTO, []byte{unix.IPPROTO_UDP}))
-	req.AddData(nl.NewRtAttr(unix.RTA_SPORT, binary.BigEndian.AppendUint16(nil, uint16(paths.listenPort))))
-	req.AddData(nl.NewRtAttr(unix.RTA_DPORT, binary.BigEndian.AppendUint16(nil, endpoint.Port())))
+	if paths.listenPort != 0 {
+		req.AddData(nl.NewRtAttr(unix.RTA_IP_PROTO, []byte{unix.IPPROTO_UDP}))
+		req.AddData(nl.NewRtAttr(unix.RTA_SPORT, binary.BigEndian.AppendUint16(nil, uint16(paths.listenPort))))
+		req.AddData(nl.NewRtAttr(unix.RTA_DPORT, binary.BigEndian.AppendUint16(nil, endpoint.Port())))
+	}
 	if zone := endpoint.Addr().Zone(); zone != "" {
 		scope, err := iputil.ZoneIndex(zone)
 		if err != nil {
@@ -113,8 +115,14 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mar
 		return err
 	}
 	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
-	if err := checkPoolRoutes(r.Index, s.addresses, paths.beforeRestart(r, s)); err != nil {
+	afterHooks := paths.beforeRestart(r, s)
+	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks); err != nil {
 		return err
+	}
+	if afterHooks.listenPort != paths.listenPort {
+		if err := s.checkPadding(name, afterHooks, len(s.peers), nil); err != nil {
+			return err
+		}
 	}
 	return s.checkPadding(name, paths, len(s.peers), nil)
 }
@@ -124,6 +132,7 @@ func (paths routeEndpoints) beforeRestart(r *state.HookRecord, s tunnelConfig) r
 		// Hooks can remove policy rules or change the socket mark. Only an
 		// independent uplink route can protect an endpoint across teardown.
 		paths.listenPort = 0
+		paths.firewallMark = 0
 	}
 	return paths
 }

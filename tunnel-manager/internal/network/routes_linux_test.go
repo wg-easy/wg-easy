@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -17,27 +15,7 @@ import (
 
 func enterNetworkNamespace(t *testing.T) {
 	t.Helper()
-	runtime.LockOSThread()
-	original, err := os.Open("/proc/thread-self/ns/net")
-	if err != nil {
-		runtime.UnlockOSThread()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { closeTestResource(t, original) })
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		runtime.UnlockOSThread()
-		if errors.Is(err, unix.EPERM) {
-			t.Skip("creating the test network namespace requires CAP_SYS_ADMIN")
-		}
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := unix.Setns(int(original.Fd()), unix.CLONE_NEWNET); err != nil {
-			// Exiting the test goroutine discards its locked thread.
-			t.Fatalf("restore network namespace: %v", err)
-		}
-		runtime.UnlockOSThread()
-	})
+	network.EnterNetworkNamespace(t)
 }
 
 func TestRouteReconciliation(t *testing.T) {
@@ -216,6 +194,14 @@ func TestNestedSitesKeepTheirRoutes(t *testing.T) {
 	runCommand(t, "ip", "-6", "route", "add", "2001:db8::/40", "dev", "wan")
 	checkPath("10.1.2.7", "wan")
 	checkPath("2001:db8:1::7", name)
+
+	runCommand(t, "ip", "route", "add", "10.2.0.0/16", "dev", name)
+	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "10.2.2.0/24")
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "add", "10.2.0.0/20", "dev", "wan")
+	checkPath("10.2.2.7", name)
 }
 
 func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {

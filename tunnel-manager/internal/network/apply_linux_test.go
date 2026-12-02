@@ -87,13 +87,14 @@ func TestAutomaticMTUMultipathDefault(t *testing.T) {
 	s.Clients = testClients(key) // A roaming peer uses the default-route fallback.
 	m := testManager(t, t.TempDir())
 	for _, tc := range []struct {
+		table  string
 		metric []string
 		want   int
 	}{
-		{nil, 1220},
-		{[]string{"mtu", "1250"}, 1170},
+		{"1000", nil, 1220},
+		{"main", []string{"mtu", "1250"}, 1170},
 	} {
-		args := append([]string{"route", "replace", "default"}, tc.metric...)
+		args := append([]string{"route", "replace", "default", "table", tc.table}, tc.metric...)
 		args = append(args, "nexthop", "via", "192.0.2.2", "dev", "wan1",
 			"nexthop", "via", "198.51.100.2", "dev", "wan2")
 		runCommand(t, "ip", args...)

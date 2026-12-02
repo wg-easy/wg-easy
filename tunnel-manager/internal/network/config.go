@@ -31,12 +31,13 @@ type Startup struct {
 // tunnelConfig holds the parsed peers and files used by one start or update.
 type tunnelConfig struct {
 	Startup
-	peerConfig string
-	peers      []vpn.Peer
-	addresses  []netip.Prefix
-	config     string
-	hookConfig string // Running configuration when the public export contains staged fields.
-	downConfig string // Teardown configuration with the recorded hook's table and MTU.
+	peerConfig    string
+	peers         []vpn.Peer
+	explicitSites map[netip.Prefix]bool
+	addresses     []netip.Prefix
+	config        string
+	hookConfig    string // Running configuration when the public export contains staged fields.
+	downConfig    string // Teardown configuration with the recorded hook's table and MTU.
 }
 
 // NetworkSettings are the saved values for the next explicit start.

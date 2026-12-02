@@ -28,14 +28,14 @@ func setMTU(int, int) error                        { return errLinuxRequired }
 func remove(int) error                             { return errLinuxRequired }
 
 func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
-func syncRoutes(int, routeState, routeState, bool, routeEndpoints) (error, error) {
+func (*routePlan) syncRoutes(int, routeState, routeState, routeEndpoints) (error, error) {
 	return nil, errLinuxRequired
 }
 func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
 func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, uint32, []vpn.PeerStat) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkStartedPools(string, []netip.Prefix, *mtuInputs) error {
+func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
 	return errLinuxRequired
 }
 func (m *Manager) checkLiveEndpoints(string, tunnelConfig) error { return errLinuxRequired }
