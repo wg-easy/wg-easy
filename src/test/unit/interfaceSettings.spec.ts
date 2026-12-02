@@ -242,9 +242,11 @@ describe('interface settings', () => {
       });
       await store.interfaces.update({ firewallEnabled: false });
       const before = await store.interfaces.get();
-      manager.check.mockRejectedValue(new Error('iptables unavailable'));
-
-      await expect(
+      const missingTool = Object.assign(new Error('iptables unavailable'), {
+        status: 400,
+      });
+      manager.check.mockRejectedValueOnce(missingTool);
+      const update = () =>
         settings.update(
           admin,
           InterfaceUpdateSchema.parse({
@@ -252,8 +254,12 @@ describe('interface settings', () => {
             port: 51830,
             firewallEnabled: true,
           })
-        )
-      ).rejects.toMatchObject({ status: 400 });
+        );
+
+      await expect(update()).rejects.toBe(missingTool);
+      const exited = new Error('Tunnel manager exited');
+      manager.check.mockRejectedValueOnce(exited);
+      await expect(update()).rejects.toBe(exited);
 
       expect(manager.check).toHaveBeenCalledWith('wg0', {
         filterTables: true,

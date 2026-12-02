@@ -229,6 +229,7 @@ for (const backend of ['wg', 'awg'] as const) {
           `grep '^AllowedIPs = .*${siteSubnet}' "$CONFIG_FILE"`,
           'test "$INTERFACE" = {{interface}}',
           'test "$TABLE" = "{{table}}"',
+          'test "$TABLE" = auto',
           'test "$MTU" = "{{mtu}}"',
           `cmd ${backend} set %i fwmark 0x42; get_fwmark mark; test "$mark" = 66`,
           `ping -c 1 -W 4 ${siteHost}`,

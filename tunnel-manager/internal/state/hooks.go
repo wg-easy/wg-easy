@@ -102,6 +102,37 @@ func openPrivate(path string, directory bool) (*os.File, error) {
 // means it cleared the failure by truncating the file instead of unlinking it.
 const legacyHookMarker = "failed-post-up"
 
+// The Node manager removed its per-interface JSON file only after teardown.
+// Its policy tags and link ownership cannot be inferred from a Go journal.
+func checkNodeTeardown(dir *os.File) error {
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || entry.IsDir() {
+			continue
+		}
+		file, err := openPrivate(filepath.Join(fdPath(dir), entry.Name()), false)
+		if err != nil {
+			return err
+		}
+		var record struct {
+			Version int
+			Name    string
+		}
+		err = json.NewDecoder(file).Decode(&record)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
+		}
+		if record.Version == 1 && record.Name == name {
+			return fmt.Errorf("unfinished Node tunnel teardown for %s: use the previous development image in its original network namespace to finish cleanup before upgrading", name)
+		}
+	}
+	return nil
+}
+
 func (j *HookJournal) LegacyHookPending() (bool, error) {
 	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -254,6 +285,21 @@ func (j *HookJournal) Remove(name string) error {
 // outside its network namespace. A subsequent generation can reuse its name.
 func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	archive := "retired-" + j.generation(r)
+	// Publish the saved input before the journal. Removal can then clear the
+	// live copy without stranding a retired hook that read CONFIG_FILE.
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if err == nil {
+		defer closeDirectory(dir)
+		if err := j.archiveFile(filepath.Join(fdPath(dir), r.Name+".conf"), archive+".conf", true); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive, false)
+}
+
+func (j *HookJournal) archiveFile(source, archive string, optional bool) error {
 	f, err := openPrivate(filepath.Join(j.path, archive), false)
 	if err == nil {
 		return f.Close() // A retry must retain the original instructions.
@@ -261,7 +307,10 @@ func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	f, err = openPrivate(filepath.Join(j.path, hookPrefix+r.Name), false)
+	f, err = openPrivate(source, false)
+	if optional && errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
