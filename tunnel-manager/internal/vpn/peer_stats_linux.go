@@ -28,7 +28,7 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 	}
 	req := nl.NewNetlinkRequest(int(family.ID), unix.NLM_F_DUMP)
 	req.AddRawData([]byte{unix.WG_CMD_GET_DEVICE, uint8(family.Version), 0, 0})
-	req.AddRawData(nl.NewRtAttr(unix.WGDEVICE_A_IFNAME, nl.ZeroTerminated(c.Name)).Serialize())
+	req.AddRawData(nl.NewRtAttr(unix.WGDEVICE_A_IFINDEX, nl.Uint32Attr(uint32(c.Index))).Serialize())
 	// Execute inspects NLM_F_DUMP_INTR even on the terminal NLMSG_DONE.
 	messages, err := completePeerDump(func() ([][]byte, error) {
 		return req.Execute(unix.NETLINK_GENERIC, family.ID)
@@ -38,6 +38,7 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 	}
 	stats := DeviceStats{Peers: []PeerStat{}}
 	deviceName := ""
+	var index uint32
 	for _, raw := range messages {
 		var msg genetlink.Message
 		if err := msg.UnmarshalBinary(raw); err != nil {
@@ -49,6 +50,8 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 		}
 		for device.Next() {
 			switch device.Type() {
+			case unix.WGDEVICE_A_IFINDEX:
+				index = device.Uint32()
 			case unix.WGDEVICE_A_IFNAME:
 				deviceName = device.String()
 			case unix.WGDEVICE_A_LISTEN_PORT:
@@ -67,7 +70,7 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 			return nil, err
 		}
 	}
-	if deviceName != name {
+	if deviceName != name || index != uint32(c.Index) {
 		return nil, errors.New("WireGuard device ownership changed")
 	}
 	return &stats, nil

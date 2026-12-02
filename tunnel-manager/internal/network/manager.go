@@ -152,7 +152,7 @@ func (d peerDevice) control() vpn.Control {
 	if d.daemon != nil {
 		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax}
 	}
-	return vpn.Control{Name: d.link.Name, Kind: d.link.Kind}
+	return vpn.Control{Name: d.link.Name, Index: d.link.Index, Kind: d.link.Kind}
 }
 
 // SetMTU applies the selected MTU to the owned link.

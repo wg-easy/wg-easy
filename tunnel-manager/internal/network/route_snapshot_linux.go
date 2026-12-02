@@ -54,7 +54,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	var multipath []byte
 	route := liveRoute{
 		direct:  msg.Type == unix.RTN_UNICAST,
-		uplink:  msg.Type == unix.RTN_UNICAST && !conditional,
+		uplink:  msg.Type == unix.RTN_UNICAST && !conditional && msg.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) == 0,
 		managed: msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
 	}
 	for _, attr := range attrs {
