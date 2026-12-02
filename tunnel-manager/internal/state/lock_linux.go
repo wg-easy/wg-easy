@@ -21,6 +21,9 @@ func openOwnerFile(dir string) (*os.File, error) {
 		return nil, err
 	}
 	defer closeDirectory(d)
+	if err := checkNodeTeardown(d); err != nil {
+		return nil, err
+	}
 	return os.OpenFile(filepath.Join(fdPath(d), ownerFile), os.O_CREATE|os.O_RDWR|ownerOpenFlags, 0600)
 }
 

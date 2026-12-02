@@ -13,6 +13,8 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 )
 
+var ErrMissingTool = errors.New("missing per-client firewall tool")
+
 type Config struct {
 	Enabled           *bool    `json:"enabled"`
 	IPv4CIDR          string   `json:"-"`

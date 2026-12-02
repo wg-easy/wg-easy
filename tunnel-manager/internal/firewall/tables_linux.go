@@ -166,8 +166,13 @@ func (t table) checkOwnership(listing filterListing, id uint64) (bool, error) {
 // binary on first enable therefore cannot prevent a later unfiltered start.
 func Check(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	for _, t := range tables(name, ipv6) {
-		if _, err := exec.LookPath(t.binary() + "-restore"); err != nil {
-			return err
+		for _, binary := range []string{t.binary(), t.binary() + "-restore"} {
+			if _, err := exec.LookPath(binary); err != nil {
+				if errors.Is(err, exec.ErrNotFound) {
+					return fmt.Errorf("%w: install %s on the host system", ErrMissingTool, binary)
+				}
+				return err
+			}
 		}
 		listing, err := t.list(ctx)
 		if err != nil {

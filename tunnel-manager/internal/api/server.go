@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -99,6 +100,8 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)
 	switch {
+	case errors.Is(err, firewall.ErrMissingTool):
+		reply.Status = http.StatusBadRequest
 	case errors.Is(err, network.ErrHookHold):
 		reply.Status = http.StatusServiceUnavailable
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),
