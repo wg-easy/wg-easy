@@ -150,7 +150,7 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 	for _, tc := range []struct{ name, table, preUp string }{
 		{"manager mark", "auto", "true"},
 		{"changed hook table", "100", `if [[ $TABLE == 100 ]]; then wg set %i fwmark 700; fi`},
-		{"hook mark", "auto", `if [[ $TABLE == auto && -z $MTU ]] && grep -q "AllowedIPs = .*::/0$" "$CONFIG_FILE"; then wg set %i fwmark 700; fi`},
+		{"hook mark", "auto", "true # comment\n" + `if [[ $TABLE == auto && -z $MTU ]] && grep -q "AllowedIPs = .*::/0$" "$CONFIG_FILE"; then wg set %i fwmark 700; fi`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enterNetworkNamespace(t)
@@ -185,6 +185,11 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 				runCommand(t, "ip", "rule", "del", "pref", "101")
 			} else {
 				changed := s
+				changed.Hooks.PreUp = strings.ReplaceAll(s.Hooks.PreUp, "\n", " ")
+				if err := m.Check(name, false, nil, changed); !errors.Is(err, policy.ErrMark) {
+					t.Fatalf("reused old PreUp mark after a command became a comment: %v", err)
+				}
+				changed = s
 				changed.MTU = 1400
 				if err := m.Check(name, false, nil, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark with different MTU: %v", err)

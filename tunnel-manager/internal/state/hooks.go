@@ -97,6 +97,32 @@ func openPrivate(path string, directory bool) (*os.File, error) {
 	return f, nil
 }
 
+// The previous Node manager used one volume-wide marker. An empty marker
+// means it cleared the failure by truncating the file instead of unlinking it.
+const legacyHookMarker = "failed-post-up"
+
+func (j *HookJournal) LegacyHookPending() (bool, error) {
+	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	info, err := file.Stat()
+	if err := errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	return info.Size() > 0, nil
+}
+
+func (j *HookJournal) ClearLegacyHook() error {
+	if err := os.Remove(filepath.Join(j.path, legacyHookMarker)); err != nil {
+		return err
+	}
+	return j.Sync()
+}
+
 func (j *HookJournal) Names() ([]string, error) {
 	entries, err := os.ReadDir(j.path)
 	if err != nil {

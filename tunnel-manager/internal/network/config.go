@@ -51,13 +51,14 @@ type NetworkSettings struct {
 type hookConfigFile struct {
 	digest  [sha256.Size]byte
 	private bool
+	command string
 }
 
 func (s tunnelConfig) preUpFile() hookConfigFile {
 	if s.hookConfig != "" {
-		return hookConfigFile{digest: sha256.Sum256([]byte(s.hookConfig)), private: true}
+		return hookConfigFile{digest: sha256.Sum256([]byte(s.hookConfig)), private: true, command: s.Hooks.PreUp}
 	}
-	return hookConfigFile{digest: sha256.Sum256([]byte(s.config))}
+	return hookConfigFile{digest: sha256.Sum256([]byte(s.config)), command: s.Hooks.PreUp}
 }
 
 func (m *Manager) prepareUpdate(name string, saved tunnelConfig) (tunnelConfig, error) {

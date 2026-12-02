@@ -42,6 +42,33 @@ test('an administrator can repair a saved endpoint from the client editor after 
   await expect(card).toContainText('Offline', { ignoreCase: true });
 });
 
+test('repairs two malformed saved endpoints across separate client saves', async ({
+  app,
+  api: { create, json, post },
+}) => {
+  const first = await create('First site');
+  const second = await create('Second site');
+  await app.stopProcess('TERM');
+  await app.execServer([
+    'node',
+    '-e',
+    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+     db.prepare('UPDATE clients_table SET server_endpoint = ?').run('missing-port');`,
+  ]);
+  await app.startProcess();
+  await expectRestartRequired(json, true);
+  await post(first, { ...(await json(first)), serverEndpoint: null });
+  expect((await json(first)).serverEndpoint).toBeNull();
+  const remaining = await json(second);
+  expect((await json(iface)).restartReason).toContain(
+    `client ${remaining.id} has an invalid endpoint`
+  );
+  expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+  await post(second, { ...remaining, serverEndpoint: null });
+  await expectRestartRequired(json, false);
+  expect(await app.peers()).toHaveLength(2);
+});
+
 function expectRestartRequired(
   json: Awaited<ReturnType<typeof admin>>['json'],
   required: boolean
@@ -382,6 +409,16 @@ for (const [evidence, reason] of [
     app,
     api: { json, post },
   }) => {
+    if (evidence === 'stale record') {
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
+      test.skip(link.includes('tun type tun'), 'Requires kernel WireGuard');
+    }
     await post('/api/admin/hooks', {
       preUp: '',
       postUp: '',

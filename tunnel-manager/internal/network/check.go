@@ -89,6 +89,7 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	// A save keeps the running port and address families until restart.
 	s.Device = &vpn.DeviceSettings{Amnezia: s.Device.Amnezia, ListenPort: m.configured[r.Name].port}
 	s.DisableIPv6 = r.Env.DisableIPv6
+	s.addresses = m.configured[r.Name].addresses
 	if s.Clients != nil {
 		s.peers = make([]vpn.Peer, len(s.Clients))
 		for i, client := range s.Clients {

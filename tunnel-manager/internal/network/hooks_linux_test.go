@@ -208,3 +208,66 @@ func TestDownHookKeepsOriginalSiteTable(t *testing.T) {
 		t.Fatal("down hook left its policy rule behind:", rules)
 	}
 }
+
+func TestLegacyHookHold(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	private := filepath.Join(dir, ".wg-easy")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(private, "failed-post-up")
+	if err := os.WriteFile(marker, []byte(`{"name":"old","failedDownHook":"PostDown"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := testManager(t, dir)
+	const name = "wg-new"
+	s := testStartup(t)
+	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("automatic recovery bypassed a legacy hold: %v", err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("direct startup bypassed a legacy hold: %v", err)
+	}
+	if err := m.SaveHeldConfig(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manual restart did not clear the legacy marker: %v", err)
+	}
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatalf("truncated legacy marker blocked startup: %v", err)
+	}
+}
+
+func TestCleanupRetriesAfterSuccessfulPostDown(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-cleanup"
+	s := testStartup(t)
+	s.Hooks.PostDown = `echo done >> "$CONFIG_FILE.log"
+umask 077
+mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstacle"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); !errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("expected a cleanup failure after PostDown: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, ".wg-easy", "down-configs", name+".conf", "obstacle")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatalf("automatic cleanup retry: %v", err)
+	}
+	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
+		t.Fatal("PostDown ran more than once:", got)
+	}
+}

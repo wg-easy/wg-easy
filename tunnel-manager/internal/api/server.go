@@ -99,11 +99,11 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)
 	switch {
+	case errors.Is(err, network.ErrHookHold):
+		reply.Status = http.StatusServiceUnavailable
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),
 		errors.Is(err, network.ErrForeignLink), errors.Is(err, network.ErrLinkExists), errors.Is(err, state.ErrConfigBusy):
 		reply.Status = http.StatusConflict
-	case errors.Is(err, network.ErrHookHold):
-		reply.Status = http.StatusServiceUnavailable
 	case invalidPeer, errors.Is(err, network.ErrAutomaticMTU), errors.Is(err, network.ErrRoutedReply),
 		errors.Is(err, vpn.ErrPacketDescription), errors.Is(err, vpn.ErrAmneziaSettings):
 		reply.Status = http.StatusUnprocessableEntity

@@ -19,6 +19,12 @@ export async function readSettings(tx: Repositories) {
 
 export type Saved = Awaited<ReturnType<typeof readSettings>>;
 
+export function activeClients(clients: Saved['clients'], now: number) {
+  return clients.filter(
+    (client) => client.enabled && !isExpired(client.expiresAt, now)
+  );
+}
+
 export function tunnelSettings(
   saved: Saved,
   options: {
@@ -29,9 +35,7 @@ export function tunnelSettings(
   now = Date.now()
 ) {
   const { network, hooks } = saved;
-  const clients = saved.clients.filter(
-    (client) => client.enabled && !isExpired(client.expiresAt, now)
-  );
+  const clients = activeClients(saved.clients, now);
   validateTunnelSettings(saved, clients);
   const { kind, enableIpv6, uiPort } = options;
   const savedMtu = network.mtu;

@@ -3,6 +3,7 @@ package network
 import (
 	"cmp"
 	"errors"
+	"net/netip"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -15,6 +16,8 @@ type configuredTunnel struct {
 	kind      string
 	preUpFile hookConfigFile
 	preUpMark uint32
+	addresses []netip.Prefix
+	table     tableSetting
 	network   *NetworkSettings
 	port      uint16
 	mtu       int
@@ -127,6 +130,11 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 }
 
 func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePlan, updateMTU bool) (restart bool, routeErr, err error) {
+	base := m.configured[r.Name]
+	liveTable := routes.table
+	if routes.defaults != base.defaults {
+		liveTable = base.table
+	}
 	var peerErr error
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
@@ -135,7 +143,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		})
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {
-				routeErr = m.syncLiveSites(r, s, routes.table, nil)
+				routeErr = m.syncLiveSites(r, s, liveTable, nil)
 			} else if !restart {
 				// A route conflict must still allow verified peers' permissions.
 				routeErr = errors.Join(m.syncRoutePlan(r.Name, routes, r.Gateway))
@@ -154,7 +162,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			return errors.Join(applyErr, verifyErr)
 		}
 		if partial && !restart {
-			routeErr = m.syncLiveSites(r, s, routes.table, verified)
+			routeErr = m.syncLiveSites(r, s, liveTable, verified)
 		}
 		if filtering {
 			allowed, reduced := verifiedClients(s.Firewall.Clients, verified)
