@@ -61,6 +61,9 @@ for (const backend of ['wg', 'awg'] as const) {
       const link = () =>
         app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
       const usesTun = (await link()).includes('tun type tun');
+      if (backend === 'wg' && process.env.E2E_REQUIRE_WG_USERSPACE) {
+        expect(usesTun).toBe(true);
+      }
       const checkBackend = async () =>
         expect(await link()).toContain(usesTun ? 'tun type tun' : kind);
       await checkBackend();

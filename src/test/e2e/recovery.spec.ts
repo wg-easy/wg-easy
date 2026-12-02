@@ -105,6 +105,13 @@ for (const backend of ['wg', 'awg'] as const) {
       const client = await json(url);
       await post(url, { ...client, serverAllowedIps: ['0.0.0.0/0', '::/0'] });
       const index = await app.read('/sys/class/net/wg0/ifindex');
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
       expect(await app.execServer(['stat', '-c', '%u %a', record])).toBe(
         '0 600'
       );
@@ -143,11 +150,11 @@ while [ ! -f /tmp/locked ]; do sleep 0.05; done`);
         firewallEnabled: true,
       });
       await app.stopProcess('KILL');
-      if (
-        backend === 'wg' &&
-        (await app.execServer(['wg', 'show', 'interfaces'])) === 'wg0'
-      ) {
-        expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+      const survivingIndex = await app.shell(
+        'cat /sys/class/net/wg0/ifindex 2>/dev/null || test ! -e /sys/class/net/wg0'
+      );
+      if (!link.includes('tun type tun') || survivingIndex) {
+        expect(survivingIndex).toBe(index);
       }
       expect(await rules()).toContain('old-hook');
       const namespace = await app.execServer(['readlink', '/proc/self/ns/net']);

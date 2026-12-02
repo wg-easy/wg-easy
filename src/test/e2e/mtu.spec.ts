@@ -16,6 +16,7 @@ test.describe('AmneziaWG padding', () => {
     await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
     await app.execServer(['ip', 'link', 'set', 'eth0', 'mtu', '1500']);
     const index = await app.read('/sys/class/net/wg0/ifindex');
+    const mtu = await app.read('/sys/class/net/wg0/mtu');
 
     const response = await request.post(iface, {
       headers,
@@ -26,6 +27,7 @@ test.describe('AmneziaWG padding', () => {
     expect(await json(iface)).toMatchObject({ s4: before.s4, mtu: before.mtu });
     expect(await download(peer)).toBe(profile);
     expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+    expect(await app.read('/sys/class/net/wg0/mtu')).toBe(mtu);
     expect(await app.pingFromClient('10.8.0.1')).toBe(true);
   });
 });

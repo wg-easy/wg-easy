@@ -162,8 +162,12 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	const name = "wg-old"
+	const downConfig = "[Interface]\nListenPort = 51821\n"
 	withTestJournal(t, dir, func(j *state.HookJournal) {
 		r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", Filtering: true, PostDown: "exit 1"}
+		if err := j.WriteDownConfig(name, downConfig); err != nil {
+			t.Fatal(err)
+		}
 		if err := j.Save(r, state.HookReady); err != nil {
 			t.Fatal(err)
 		}
@@ -186,11 +190,14 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("acknowledged recovery kept the record: %v", err)
 	}
-	archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*"))
+	archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*.conf"))
 	if err != nil || len(archives) != 1 {
 		t.Fatalf("retired records: %v (%v)", archives, err)
 	}
-	if data, err := os.ReadFile(archives[0]); err != nil || string(data) != string(before) {
+	if data, err := os.ReadFile(archives[0]); err != nil || string(data) != downConfig {
+		t.Fatalf("original teardown config was lost: %s (%v)", data, err)
+	}
+	if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
 		t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
 	}
 }
