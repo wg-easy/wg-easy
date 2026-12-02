@@ -47,6 +47,54 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 	return unix.EEXIST
 }
 
+// Read the broadcast routes Linux installed for existing IPv4 addresses.
+// A kernel with backported unicast support need not match its release number.
+func installsLowerBroadcast() (bool, error) {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_BROADCAST, Protocol: unix.RTPROT_KERNEL}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE|netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		return false, err
+	}
+	type destination struct {
+		index int
+		ip    netip.Addr
+	}
+	broadcast := make(map[destination]bool)
+	for _, route := range routes {
+		if route.Dst != nil {
+			broadcast[destination{route.LinkIndex, iputil.PrefixFromIPNet(*route.Dst).Addr()}] = true
+		}
+	}
+	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	if err != nil {
+		return false, err
+	}
+	observed := false
+	for _, addr := range addresses {
+		if addr.IPNet == nil || addr.Peer != nil || addr.Flags&(unix.IFA_F_SECONDARY|unix.IFA_F_NOPREFIXROUTE) != 0 {
+			continue
+		}
+		prefix := iputil.PrefixFromIPNet(*addr.IPNet)
+		base := prefix.Masked().Addr()
+		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
+			continue
+		}
+		if broadcast[destination{addr.LinkIndex, base}] {
+			return true, nil
+		}
+		if broadcast[destination{addr.LinkIndex, upperBroadcast(prefix)}] {
+			observed = true
+		}
+	}
+	// Without a representative subnet, keep the serving link on ambiguity.
+	return !observed, nil
+}
+
+func upperBroadcast(prefix netip.Prefix) netip.Addr {
+	ip := prefix.Masked().Addr().As4()
+	binary.BigEndian.PutUint32(ip[:], binary.BigEndian.Uint32(ip[:])|(^uint32(0)>>prefix.Bits()))
+	return netip.AddrFrom4(ip)
+}
+
 // Linux installs the gateway in table local. Larger IPv4 subnets also get a
 // directed broadcast. IPv6 routers join the subnet-router anycast address.
 func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.Prefix]bool, error) {
@@ -57,20 +105,13 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.
 		return prefixes, nil
 	}
 	if addr.Is4() && gateway.Bits() < 31 {
-		ip := base.As4()
-		binary.BigEndian.PutUint32(ip[:], binary.BigEndian.Uint32(ip[:])|(^uint32(0)>>gateway.Bits()))
-		prefixes[netip.PrefixFrom(netip.AddrFrom4(ip), hostBits)] = true
+		prefixes[netip.PrefixFrom(upperBroadcast(gateway), hostBits)] = true
 		if slices.ContainsFunc(covered, func(ep netip.AddrPort) bool { return ep.Addr() == base }) {
-			// Linux 5.14 made the lowest address usable as unicast.
-			var kernel unix.Utsname
-			if err := unix.Uname(&kernel); err != nil {
+			lower, err := installsLowerBroadcast()
+			if err != nil {
 				return nil, err
 			}
-			var major, minor int
-			if _, err := fmt.Sscanf(unix.ByteSliceToString(kernel.Release[:]), "%d.%d", &major, &minor); err != nil {
-				return nil, fmt.Errorf("read kernel release for IPv4 broadcast routes: %w", err)
-			}
-			if major < 5 || (major == 5 && minor < 14) {
+			if lower {
 				prefixes[netip.PrefixFrom(base, hostBits)] = true
 			}
 		}

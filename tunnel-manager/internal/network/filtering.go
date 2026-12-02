@@ -33,9 +33,20 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 		if linkErr == nil {
 			linkErr = suspend(link.Index)
 		}
-		err = errors.Join(err, linkErr, m.Stop(name))
+		err = errors.Join(err, linkErr, m.stopForRebuild(name))
 	}
 	return errors.Join(cause, err)
+}
+
+// Fail closed while retaining the running settings for the next valid apply.
+func (m *Manager) stopForRebuild(name string) error {
+	base, ok := m.configured[name]
+	err := m.Stop(name)
+	if ok {
+		base.rebuild = true
+		m.configured[name] = base
+	}
+	return err
 }
 
 // ReconcileAccess enforces revocations when the application rejects saved
@@ -81,7 +92,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		return err
 	}
 	stop := func(cause error) error {
-		return errors.Join(cause, suspend(link.Index), m.Stop(name))
+		return errors.Join(cause, suspend(link.Index), m.stopForRebuild(name))
 	}
 	ctx := m.lifetime(name)
 	ipv6 := !r.Env.DisableIPv6

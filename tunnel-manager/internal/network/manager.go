@@ -210,6 +210,14 @@ func (m *Manager) createDown(name, kind string) error {
 	if err != nil {
 		return err
 	}
+	legacy, err := journal.LegacyHookPending()
+	if err != nil || legacy {
+		journal.Release()
+		if err != nil {
+			return err
+		}
+		return legacyHookHold
+	}
 	record, err := journal.Read(name)
 	journal.Release()
 	if err != nil {

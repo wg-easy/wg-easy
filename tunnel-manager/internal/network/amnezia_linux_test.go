@@ -288,6 +288,14 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	saveCheck := func() error {
 		return m.Check(name, false, nil, network.Startup{Device: s.Device, MTU: s.MTU, Clients: s.Clients})
 	}
+	runCommand(t, "ip", "route", "add", "default", "dev", "narrow")
+	s.Device.Amnezia.S4 = new(100)
+	s.Clients[0].ServerEndpoint = new("10.8.0.77:51820")
+	if err := saveCheck(); err != nil {
+		t.Fatalf("save failed to retain the working peer endpoint: %v", err)
+	}
+	runCommand(t, "ip", "route", "del", "default", "dev", "narrow")
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
 	s.Device.Amnezia.S4 = new(200)
 	assertRejected(saveCheck(), 64, 1376)
 	s.MTU = 1280

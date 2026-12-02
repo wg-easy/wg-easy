@@ -318,21 +318,25 @@ func setIPv6Forwarding(t *testing.T, value string) {
 	t.Helper()
 	const knob = "sys/net/ipv6/conf/all/forwarding"
 	err := os.WriteFile(filepath.Join("/proc", knob), []byte(value), 0)
-	if errors.Is(err, unix.EROFS) {
+	if err == nil {
+		return
+	}
+	if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		dir := t.TempDir()
-		if err := unix.Mount("proc", dir, "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
-			t.Fatal(err)
+		if mountErr := unix.Mount("proc", dir, "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); mountErr != nil {
+			t.Fatalf("write forwarding: %v; mount private proc: %v", err, mountErr)
 		}
 		t.Cleanup(func() {
 			if err := unix.Unmount(dir, 0); err != nil {
 				t.Error(err)
 			}
 		})
-		err = os.WriteFile(filepath.Join(dir, knob), []byte(value), 0)
+		if writeErr := os.WriteFile(filepath.Join(dir, knob), []byte(value), 0); writeErr != nil {
+			t.Fatalf("write forwarding: %v; write through private proc: %v", err, writeErr)
+		}
+		return
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Fatalf("write forwarding: %v", err)
 }
 
 func TestPoolLocalRoutes(t *testing.T) {
