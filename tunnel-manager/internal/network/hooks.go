@@ -56,16 +56,26 @@ func (m *Manager) Recover(name string, manual bool) error {
 		return err
 	}
 	if legacy && !manual {
+		ownedMarker := false
 		for _, old := range names {
 			r, err := j.Read(old)
 			if err != nil {
 				return err
 			}
-			if r != nil && r.Phase == state.HookHeld {
-				return hookHold(r)
+			if r != nil {
+				if r.Phase == state.HookHeld {
+					return hookHold(r)
+				}
+				matches, err := j.OwnsLegacyHook(r)
+				if err != nil {
+					return err
+				}
+				ownedMarker = ownedMarker || matches
 			}
 		}
-		return legacyHookHold
+		if !ownedMarker {
+			return legacyHookHold
+		}
 	}
 	if !slices.Contains(names, name) {
 		names = append(names, name)
@@ -145,6 +155,11 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if !sameNamespace && mode != manualTeardown && record.Phase != state.HookHeld {
 		return fmt.Errorf("teardown for %s belongs to network namespace %s. Recover there or inspect its resources before choosing Restart Interface", name, record.Namespace)
 	}
+	if !sameNamespace && mode == manualTeardown && record.Phase != state.HookHeld {
+		if err := journal.ArchiveTeardown(record); err != nil {
+			return err
+		}
+	}
 	if link != nil && record.Filtering && record.Phase == state.HookReady {
 		if err := m.guardBeforeTeardown(link, record); err != nil {
 			return err
@@ -155,6 +170,13 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if sameNamespace && record.HasDownHooks() {
 		configDir, err = journal.DownConfigDir(name)
 		if err != nil {
+			return m.journalFailure(name, err)
+		}
+	}
+	// Protect image-only rollback before either a down hook or link removal
+	// can leave partial effects that the previous manager cannot recover.
+	if !alreadyHeld && (record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+		if err := journal.MarkLegacyHook(record); err != nil {
 			return m.journalFailure(name, err)
 		}
 	}
@@ -178,6 +200,13 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 		}
 	}
 	if record.Failed == "" || (mode == manualTeardown && alreadyHeld) {
+		if ours, err := journal.OwnsLegacyHook(record); err != nil {
+			return err
+		} else if ours {
+			if err := journal.ClearLegacyHook(); err != nil {
+				return err
+			}
+		}
 		return journal.Remove(name)
 	}
 	if err := journal.MarkLegacyHook(record); err != nil {

@@ -38,27 +38,26 @@ export function assertClientEnabled(
 
 export function assertClientAddresses(
   settings: { ipv4Address: string; ipv6Address: string },
+  current: { ipv4Address: string; ipv6Address: string },
   network: { ipv4Cidr: string; ipv6Cidr: string },
   otherClients: { ipv4Address: string; ipv6Address: string }[]
 ) {
-  if (!containsCidr(network.ipv4Cidr, settings.ipv4Address)) {
-    throw new Error('IPv4 address is not within the CIDR range');
-  }
-  if (!containsCidr(network.ipv6Cidr, settings.ipv6Address)) {
-    throw new Error('IPv6 address is not within the CIDR range');
-  }
   const addresses = {
     ipv4Address: normalizeAddress(settings.ipv4Address),
     ipv6Address: normalizeAddress(settings.ipv6Address),
   };
   for (const version of [4, 6] as const) {
     const field = `ipv${version}Address` as const;
-    if (
-      !isClientAddress(
-        addresses[field],
-        parseCidr(network[`ipv${version}Cidr`])
-      )
-    ) {
+    const cidr = network[`ipv${version}Cidr`];
+    if (!containsCidr(cidr, addresses[field])) {
+      // Cold-start renumbering can roll back while the new subnet stays saved.
+      if (addresses[field] !== normalizeAddress(current[field])) {
+        throw createError({
+          status: 422,
+          statusText: `IPv${version} address is not within the CIDR range`,
+        });
+      }
+    } else if (!isClientAddress(addresses[field], parseCidr(cidr))) {
       throw createError({
         status: 422,
         statusText: `IPv${version} address is reserved`,

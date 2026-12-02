@@ -409,14 +409,14 @@ for (const [evidence, reason] of [
     app,
     api: { json, post },
   }) => {
+    const link = await app.execServer([
+      'ip',
+      '-details',
+      'link',
+      'show',
+      'wg0',
+    ]);
     if (evidence === 'stale record') {
-      const link = await app.execServer([
-        'ip',
-        '-details',
-        'link',
-        'show',
-        'wg0',
-      ]);
       test.skip(link.includes('tun type tun'), 'Requires kernel WireGuard');
     }
     await post('/api/admin/hooks', {
@@ -432,7 +432,7 @@ for (const [evidence, reason] of [
       // Even a matching live generation must not authorize untrusted hooks.
       await app.execServer(['chmod', '0640', record]);
     } else {
-      await app.execServer(['ip', 'link', 'del', 'wg0']);
+      await app.shell('ip link del wg0 || test ! -e /sys/class/net/wg0');
       await app.execServer([
         'ip',
         'link',
@@ -449,14 +449,18 @@ for (const [evidence, reason] of [
         await app.execServer(['rm', record]);
       }
     }
-    await app.shell('ip route add 192.0.2.0/24 dev wg0 table 741');
+    const witness =
+      evidence === 'unsafe permissions' && link.includes('tun type tun')
+        ? 'lo'
+        : 'wg0';
+    await app.shell(`ip route add 192.0.2.0/24 dev ${witness} table 741`);
     await app.shell('ip rule add pref 14444 lookup 741');
     await app.shell(
       'iptables -A FORWARD -i wg0 -m comment --comment foreign -j ACCEPT'
     );
     const inspect = () =>
       Promise.all([
-        app.read('/sys/class/net/wg0/ifindex'),
+        app.read(`/sys/class/net/${witness}/ifindex`),
         app.execServer(['ip', 'route', 'show', 'table', '741']),
         app.execServer(['ip', 'rule', 'show']),
         app.execServer(['iptables', '-w', '-S']),

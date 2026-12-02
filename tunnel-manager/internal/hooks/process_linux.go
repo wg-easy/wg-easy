@@ -108,7 +108,20 @@ func supervise() error {
 
 	waitErr := waitForShell(lifetimeFD, sh.Process.Pid, pidfd)
 	if waitErr == nil {
-		return sh.Wait()
+		// A normal shell exit leaves intentional background jobs running. A
+		// signal can kill Bash while its foreground command is still active.
+		// Inspect before reaping so the group ID cannot have been recycled.
+		var status unix.Siginfo
+		for {
+			waitErr = unix.Waitid(unix.P_PID, sh.Process.Pid, &status, unix.WEXITED|unix.WNOWAIT, nil)
+			if waitErr != unix.EINTR {
+				break
+			}
+		}
+		const cldExited = 1 // CLD_EXITED, an ordinary exit(2).
+		if waitErr == nil && status.Code == cldExited {
+			return sh.Wait()
+		}
 	}
 
 	group := -sh.Process.Pid

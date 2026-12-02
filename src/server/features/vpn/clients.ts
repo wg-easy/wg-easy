@@ -243,6 +243,7 @@ export async function update(
       assertClientEnabled(data.enabled, data.expiresAt);
       const addresses = assertClientAddresses(
         data,
+        client,
         runningSettings(await tx.interfaces.get()),
         (await tx.clients.getAll()).filter((client) => client.id !== clientId)
       );

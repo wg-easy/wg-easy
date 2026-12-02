@@ -11,7 +11,7 @@ import {
   expectNoKeyGeneration,
 } from '../helpers/wireguardKeys';
 
-import { start } from '#server/features/vpn/lifecycle';
+import { start, stop } from '#server/features/vpn/lifecycle';
 import * as schema from '#db/schema';
 import { ClientRepository } from '#db/repositories/client/repository';
 import bulkAction from '#server/api/client/bulk.post';
@@ -197,14 +197,35 @@ describe('client mutation sequencing', () => {
 
   test('keeps a committed revocation when Go cannot finish applying it', async () => {
     manager.applyTunnel.mockRejectedValueOnce(new Error('Conflicting route'));
-    await expect(disableClient(clientEvent())).rejects.toThrow(
-      'Conflicting route'
-    );
+    await expect(disableClient(clientEvent())).rejects.toMatchObject({
+      status: 503,
+      message: expect.stringContaining(
+        'Live access removal is pending. Conflicting route'
+      ),
+      data: { committed: true },
+    });
     expect((await clients.get(1))?.enabled).toBe(false);
   });
 });
 
 describe('client creation and settings', () => {
+  test('corrects an endpoint after cold-start renumbering rolled back', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await db.update(schema.wgInterface).set({ ipv4Cidr: '10.9.0.0/24' });
+    await clients.update(1, { serverEndpoint: 'broken' });
+    await start();
+    const form = { ...(await clients.get(1)), serverEndpoint: null };
+    expect(form.ipv4Address).toBe('10.8.0.2');
+    await expect(
+      updateClient(clientEvent(1, { ...form, ipv4Address: '10.7.0.4' }))
+    ).rejects.toMatchObject({ status: 422 });
+    await updateClient(clientEvent(1, form));
+    expect(await clients.get(1)).toMatchObject({
+      serverEndpoint: null,
+      ipv4Address: '10.9.0.2',
+    });
+  });
   test.each([
     'not-a-date',
     '2026-13-01',

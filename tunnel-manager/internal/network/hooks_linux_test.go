@@ -74,6 +74,7 @@ func TestInterruptedServerHook(t *testing.T) {
 		cmd := func(hook string) string {
 			body := "echo " + hook + ` >> "${CONFIG_FILE%/*}/effects"`
 			if hook == phase {
+				body += `; test -s "${CONFIG_FILE%/*}/.wg-easy/failed-post-up" || exit 1`
 				// Leave Bash waiting on a separate foreground process when Go dies.
 				body += `; sh -c 'echo $$ > "$WG_TEST_LOG.child"; kill -KILL "$WG_TEST_MANAGER"; exec sleep 60'; :`
 			}
@@ -184,6 +185,58 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("acknowledged recovery kept the record: %v", err)
+	}
+	archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*"))
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("retired records: %v (%v)", archives, err)
+	}
+	if data, err := os.ReadFile(archives[0]); err != nil || string(data) != string(before) {
+		t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
+	}
+}
+
+func TestKilledHookShellReapsForegroundCommand(t *testing.T) {
+	dir := t.TempDir()
+	journal, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	script := `sh -c 'echo $$ > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; exec sleep 60'; :`
+	if err := (hooks.Environment{}).Run(t.Context(), "PreUp", script, "wg0", dir, journal); err == nil {
+		t.Fatal("expected the killed shell to fail")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "wg0.conf.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+		t.Fatalf("foreground child still exists after the journal was released: %v", err)
+	}
+}
+
+func TestFailedPreUpRequiresInspection(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Hooks.PreUp = `echo partial >> "$CONFIG_FILE.log"; exit 1`
+	const name = "wg-partial"
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("failed PreUp did not hold startup: %v", err)
+	}
+	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("automatic recovery bypassed inspection: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "partial\n" {
+		t.Fatalf("PreUp effects: %q (%v)", got, err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
 	}
 }
 
