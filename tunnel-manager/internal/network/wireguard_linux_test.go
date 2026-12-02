@@ -2,6 +2,7 @@ package network_test
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -341,12 +342,13 @@ func killUserspaceDaemon(t *testing.T, kind, name string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	executable := cmp.Or(os.Getenv("WG_QUICK_USERSPACE_IMPLEMENTATION"), kind+"-go")
 	for child := range strings.FieldsSeq(string(children)) {
 		args, err := os.ReadFile(filepath.Join("/proc", child, "cmdline"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(args, []byte(kind+"-go\x00-f\x00"+name+"\x00")) {
+		if !bytes.Equal(args, []byte(executable+"\x00-f\x00"+name+"\x00")) {
 			continue
 		}
 		pid, err := strconv.Atoi(child)

@@ -122,15 +122,22 @@ func TestRouteReconciliation(t *testing.T) {
 	if err := netlink.RouteReplace(&replacement); err != nil {
 		t.Fatal(err)
 	}
+	checkReplacement := func() {
+		t.Helper()
+		got := routes(numeric, site)
+		if len(got) != 1 || got[0].Protocol != 242 || got[0].MTU != 1400 {
+			t.Fatalf("operator route changed: %v", got)
+		}
+	}
 	sync("off")
-	check(numeric, site, 242)
+	checkReplacement()
 	for _, dst := range []string{peer, v6} {
 		check(numeric, dst, 0)
 	}
 	// A direct route from another owner can satisfy a request without being claimed.
 	sync("70000", site)
 	sync("off")
-	check(numeric, site, 242)
+	checkReplacement()
 
 	other := &netlink.Dummy{Name: "uplink-test"}
 	if err := netlink.LinkAdd(other); err != nil {
@@ -437,6 +444,12 @@ func TestAutomaticSiteWithScopedEndpointPolicy(t *testing.T) {
 	if err != nil || link.PendingRoutes != nil {
 		t.Fatalf("site with a matching scoped uplink: %+v, %v", link, err)
 	}
+	siteRoute := func() string {
+		return runCommand(t, "ip", "-6", "route", "show", "table", "main", "exact", site, "dev", name)
+	}
+	if got := siteRoute(); !strings.Contains(got, site) {
+		t.Fatal("missing scoped site route:", got)
+	}
 	if got := runCommand(t, "ip", "-6", "route", "get", endpoint, "oif", "wan1", "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan1") || !strings.Contains(got, "table 1000") {
 		t.Fatal("unexpected scoped endpoint route:", got)
 	}
@@ -445,6 +458,9 @@ func TestAutomaticSiteWithScopedEndpointPolicy(t *testing.T) {
 	runCommand(t, "ip", "-6", "route", "add", "throw", endpoint+"/128", "from", "fe80::1/128", "table", "1000")
 	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("source-specific throw could capture a learned reply: %v", err)
+	}
+	if got := siteRoute(); got != "" {
+		t.Fatal("conflicting scoped site route remains:", got)
 	}
 	runCommand(t, "ip", "-6", "route", "del", "throw", endpoint+"/128", "from", "fe80::1/128", "table", "1000")
 	s.Clients[0].ServerEndpoint = new("[" + endpoint + "%wan2]:51821")

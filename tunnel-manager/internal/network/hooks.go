@@ -23,6 +23,8 @@ func networkNamespace() (string, error) {
 
 var ErrHookHold = errors.New("VPN hook needs inspection")
 
+var legacyHookHold = fmt.Errorf("a previous wg-easy version left a hook marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
+
 // Recover also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
 func (m *Manager) Recover(name string, manual bool) error {
@@ -36,8 +38,16 @@ func (m *Manager) Recover(name string, manual bool) error {
 	if err != nil {
 		return err
 	}
+	defer j.Release()
+	legacy, err := j.LegacyHookPending()
+	if err != nil {
+		return err
+	}
+	if legacy && !manual {
+		return legacyHookHold
+	}
 	names, err := j.Names()
-	if err := errors.Join(err, j.Close()); err != nil {
+	if err != nil {
 		return err
 	}
 	if !slices.Contains(names, name) {
@@ -47,6 +57,9 @@ func (m *Manager) Recover(name string, manual bool) error {
 	clear(m.configured)
 	for _, old := range names {
 		teardownErr = errors.Join(teardownErr, m.stop(old, manual))
+	}
+	if legacy && teardownErr == nil {
+		return j.ClearLegacyHook()
 	}
 	return teardownErr
 }
@@ -254,7 +267,8 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 	if err := record.Env.Run(context.Background(), string(record.Phase), record.PostDown, record.Name, configDir, journal.File); err != nil {
 		record.Failed = joinFailure(record.Failed, string(record.Phase))
 	}
-	return nil
+	record.PostDown = ""
+	return journal.Save(record, state.HookDeleting)
 }
 
 // Another process can reuse the interface name between teardown steps.
@@ -286,12 +300,19 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 	if err != nil {
 		return err
 	}
+	defer j.Release()
 	r, err := j.Read(name)
-	if err := errors.Join(err, j.Close()); err != nil {
+	if err != nil {
 		return err
 	}
 	if r == nil || r.Phase != state.HookHeld {
-		return errors.New("interface is not held for hook repair")
+		legacy, err := j.LegacyHookPending()
+		if err != nil {
+			return err
+		}
+		if !legacy {
+			return errors.New("interface is not held for hook repair")
+		}
 	}
 	s, err := input.startConfig(name)
 	if err != nil {

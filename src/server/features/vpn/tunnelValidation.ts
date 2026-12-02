@@ -114,28 +114,42 @@ export function validateTunnelSettings(
   if (wgPublicKey(network.privateKey) !== network.publicKey) {
     throw invalid('Saved interface key pair does not match');
   }
-  const keys = new Set([network.publicKey]);
+  for (const problem of peerValidationErrors(network.publicKey, clients)) {
+    throw invalid(problem);
+  }
+}
+
+export function* peerValidationErrors(
+  publicKey: string,
+  clients: Saved['clients']
+) {
+  const keys = new Set([publicKey]);
   const addresses = new Set<string>();
   for (const client of clients) {
     const result = peerFields.safeParse(client);
-    if (!result.success) {
-      const field = result.error.issues[0]?.path[0];
+    const invalidFields = new Set(
+      result.error?.issues.map((issue) => issue.path[0])
+    );
+    for (const field of invalidFields) {
       const problem =
         field === 'serverEndpoint'
           ? 'invalid endpoint'
           : field === 'serverAllowedIps'
             ? 'invalid allowed IP'
             : `invalid ${String(field)}`;
-      throw invalid(`client ${client.id} has an ${problem}`);
+      yield `client ${client.id} has an ${problem}`;
     }
     if (keys.has(client.publicKey)) {
-      throw invalid(`client ${client.id} shares a public key`);
+      yield `client ${client.id} shares a public key`;
     }
     keys.add(client.publicKey);
-    for (const ip of [client.ipv4Address, client.ipv6Address]) {
-      const address = normalizeAddress(ip);
+    for (const field of ['ipv4Address', 'ipv6Address'] as const) {
+      if (invalidFields.has(field)) {
+        continue;
+      }
+      const address = normalizeAddress(client[field]);
       if (addresses.has(address)) {
-        throw invalid(`client ${client.id} shares a VPN address`);
+        yield `client ${client.id} shares a VPN address`;
       }
       addresses.add(address);
     }

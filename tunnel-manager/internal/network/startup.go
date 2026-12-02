@@ -158,6 +158,8 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	base := configuredTunnel{
 		kind:      kind,
 		network:   s.Network,
+		addresses: s.addresses,
+		table:     routes.table,
 		port:      s.Device.ListenPort,
 		mtu:       s.MTU,
 		autoMTU:   autoMTU,
