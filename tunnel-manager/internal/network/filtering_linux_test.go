@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -24,6 +25,13 @@ func TestAccessFailureCanRebuildOnNextApply(t *testing.T) {
 	s := testStartup(t)
 	key := testKey(t)
 	s.Clients = testClients(key)
+	s.Hooks.PostDown = `if test -e "$CONFIG_FILE.interrupt-cleanup"; then
+umask 077
+mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstacle"
+fi`
+	if err := os.WriteFile(filepath.Join(dir, name+".conf.interrupt-cleanup"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -34,11 +42,19 @@ func TestAccessFailureCanRebuildOnNextApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCommand(t, "wg", "set", name, "private-key", path)
-	if err := m.ReconcileAccess(name, s, nil); err == nil {
-		t.Fatal("expected peer access update to fail")
+	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("expected unfinished teardown after peer access failure: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("unfiltered link after access failure: %+v (%v)", link, err)
+	}
+	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("apply did not retry unfinished teardown: %v", err)
+	}
+	for _, path := range []string{filepath.Join(dir, name+".conf.interrupt-cleanup"), filepath.Join(dir, ".wg-easy", "down-configs", name+".conf", "obstacle")} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal("retry after correcting the settings:", err)

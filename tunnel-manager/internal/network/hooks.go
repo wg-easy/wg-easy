@@ -25,6 +25,14 @@ var ErrHookHold = errors.New("VPN hook needs inspection")
 
 var legacyHookHold = fmt.Errorf("a previous wg-easy version left a hook marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
 
+type teardownMode int
+
+const (
+	automaticTeardown teardownMode = iota
+	manualTeardown
+	resumeRecordedTeardown
+)
+
 // Recover also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
 func (m *Manager) Recover(name string, manual bool) error {
@@ -55,8 +63,12 @@ func (m *Manager) Recover(name string, manual bool) error {
 	}
 	var teardownErr error
 	clear(m.configured)
+	mode := automaticTeardown
+	if manual {
+		mode = manualTeardown
+	}
 	for _, old := range names {
-		teardownErr = errors.Join(teardownErr, m.stop(old, manual))
+		teardownErr = errors.Join(teardownErr, m.stop(old, mode))
 	}
 	if legacy && teardownErr == nil {
 		return j.ClearLegacyHook()
@@ -66,7 +78,7 @@ func (m *Manager) Recover(name string, manual bool) error {
 
 func (m *Manager) Stop(name string) error {
 	delete(m.configured, name)
-	return m.stop(name, false)
+	return m.stop(name, automaticTeardown)
 }
 
 // An unreadable journal cannot authorize touching a prior generation. If this
@@ -82,7 +94,7 @@ func (m *Manager) journalFailure(name string, cause error) error {
 	return errors.Join(cause, suspend(link.Index))
 }
 
-func (m *Manager) stop(name string, manual bool) error {
+func (m *Manager) stop(name string, mode teardownMode) error {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -100,6 +112,9 @@ func (m *Manager) stop(name string, manual bool) error {
 		return m.journalFailure(name, err)
 	}
 	if record == nil {
+		if mode == resumeRecordedTeardown {
+			return nil
+		}
 		if err := m.stopLink(name, owner, nil); err != nil {
 			return err
 		}
@@ -144,7 +159,7 @@ func (m *Manager) stop(name string, manual bool) error {
 			return err
 		}
 	}
-	if record.Failed == "" || (manual && alreadyHeld) {
+	if record.Failed == "" || (mode == manualTeardown && alreadyHeld) {
 		return journal.Remove(name)
 	}
 	if !alreadyHeld {
