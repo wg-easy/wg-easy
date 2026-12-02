@@ -4,6 +4,7 @@ package hooks
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 )
@@ -12,8 +13,8 @@ func MaybeRunSupervisor() {}
 
 func WaitForHook(*os.File) error { return nil }
 
-func runHook(ctx context.Context, script string, env []string, _ *os.File) error {
-	sh := exec.CommandContext(ctx, "bash", "-c", script)
-	sh.Env = env
+func runHook(ctx context.Context, script io.Reader, env []string, _ *os.File) error {
+	sh := exec.CommandContext(ctx, "bash", "-c", bashHook)
+	sh.Env, sh.Stdin = env, script
 	return sh.Run()
 }

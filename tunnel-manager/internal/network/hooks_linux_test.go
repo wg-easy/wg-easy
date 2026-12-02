@@ -23,11 +23,42 @@ func TestMain(m *testing.M) {
 func TestHookSupervisorReportsMissingShell(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	const script = "echo private-hook-value"
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "--supervise-hook", script)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "--supervise-hook")
+	cmd.Stdin = strings.NewReader(script + "\x00")
 	output, err := cmd.CombinedOutput()
 	exit, ok := errors.AsType[*exec.ExitError](err)
 	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), "start bash") || strings.Contains(string(output), script) {
 		t.Errorf("missing shell: output %q, error %v", output, err)
+	}
+}
+
+func TestHookProcessArguments(t *testing.T) {
+	dir := t.TempDir()
+	journal, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+
+	const marker = "wg-easy-private-hook-marker"
+	script := `: ` + marker + `
+[[ $0 == bash && $# == 0 && /dev/stdin -ef /dev/null ]]
+if read -r line; then exit 1; fi
+cat "/proc/$$/cmdline" > "$CONFIG_FILE.shell"
+cat "/proc/$PPID/cmdline" > "$CONFIG_FILE.supervisor"
+exit 7`
+	err = (hooks.Environment{}).Run(t.Context(), "PreUp", script, "wg0", dir, journal)
+	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 7 {
+		t.Fatalf("hook exit status: %v", err)
+	}
+	for _, process := range []string{"shell", "supervisor"} {
+		args, err := os.ReadFile(filepath.Join(dir, "wg0.conf."+process))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(args), marker) {
+			t.Errorf("%s exposed the hook in its process arguments", process)
+		}
 	}
 }
 
