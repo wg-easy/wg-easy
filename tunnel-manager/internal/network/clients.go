@@ -43,6 +43,7 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 		peers[i] = c.peer(s.DisableIPv6)
 	}
 	sites, owners := parseClientSites(s.Clients, peers)
+	explicitSites := make(map[netip.Prefix]bool)
 
 	cfg := *s.Firewall
 	if filtering {
@@ -65,6 +66,7 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 				continue
 			}
 			p.AllowedIPs = append(p.AllowedIPs, site)
+			explicitSites[site] = true
 			values = append(values, value)
 		}
 		if filtering {
@@ -83,7 +85,7 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 		writePeer(&export, c, values)
 	}
 	s.Firewall = &cfg
-	return tunnelConfig{Startup: s, peers: peers, peerConfig: export.String()}, nil
+	return tunnelConfig{Startup: s, peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
 }
 
 func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {

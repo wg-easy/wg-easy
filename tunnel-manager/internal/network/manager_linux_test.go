@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -152,8 +154,7 @@ func testClients(key wgtypes.Key, sites ...string) []network.ClientSettings {
 }
 
 func TestForeignInterface(t *testing.T) {
-	dir := t.TempDir()
-	m := network.NewManager(dir)
+	m := testManager(t, t.TempDir())
 	link, err := m.Status("lo")
 	if err != nil || link == nil || link.Owned {
 		t.Fatalf("loopback status = %+v, %v", link, err)
@@ -320,6 +321,51 @@ func TestRecoverStagedKernelLink(t *testing.T) {
 				t.Fatalf("foreign link was disturbed: %v", err)
 			}
 		}
+	}
+}
+
+func TestPrepareRestartAfterSocketCleanupFailure(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name = "wg-retry"
+	m := testManager(t, dir)
+	s := testStartup(t)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	// Socket recovery checks both backends after the link has been deleted.
+	owner, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-link-owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte("wg-easy-go-" + string(owner) + "-" + name))
+	obstacle := vpn.UserspaceSocketPath(vpn.AmneziaWG, fmt.Sprintf(":gt%x", hash[:6]))
+	if err := os.MkdirAll(filepath.Dir(obstacle), 0755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(obstacle, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeTestResource(t, f)
+	t.Cleanup(func() { _ = os.Remove(obstacle) })
+	if err := m.Recover(name, false); err == nil || !strings.Contains(err.Error(), obstacle) {
+		t.Fatalf("expected socket cleanup failure: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("link survived partial teardown: %+v (%v)", link, err)
+	}
+	if err := os.Remove(obstacle); err != nil {
+		t.Fatal(err)
+	}
+	if checked, err := m.PrepareRestart(name, nil, s); err != nil || checked != nil {
+		t.Fatalf("preflight tried to read the deleted device: %v (%v)", checked, err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
 	}
 }
 

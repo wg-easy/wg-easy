@@ -143,6 +143,27 @@ describe('setup', () => {
     expect((await store.interfaces.get()).port).toBe(51900);
   });
 
+  test.each([{ ipv4Cidr: '10.9.0.0/24' }, { ipv6Cidr: 'fd99::/64' }])(
+    'completes unattended setup and keeps both pools for a partial CIDR group %o',
+    async (cidr) => {
+      const { store } = await fixture();
+      const { ipv4Cidr, ipv6Cidr } = await store.interfaces.get();
+      await setup.initialize({
+        ...cidr,
+        username: 'admin',
+        password: 'a-long-password',
+        host: 'vpn.example.com',
+        port: 51900,
+      });
+      expect(await store.interfaces.get()).toMatchObject({
+        ipv4Cidr,
+        ipv6Cidr,
+      });
+      expect(await store.users.count()).toBe(1);
+      expect(await setup.status()).toEqual({ step: 0, done: true });
+    }
+  );
+
   test('restores initial defaults if account creation fails', async () => {
     const { store } = await fixture();
     await store.users.insert({

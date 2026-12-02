@@ -325,6 +325,12 @@ describe('client list pagination', () => {
     data.value = page(1, 1);
     await store.refresh({ updateCharts: true });
     expect(store.clients![0]!.transferRxCurrent).toBe(0);
+    expect(store.clients![0]!.transferTxCurrent).toBe(0);
+    data.value.clients[0]!.transferRx = 125;
+    data.value.clients[0]!.transferTx = 260;
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(25);
+    expect(store.clients![0]!.transferTxCurrent).toBe(60);
   });
 
   test.each(['throw', 'error ref'])(

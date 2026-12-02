@@ -150,6 +150,16 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 	if err := m.Check(name, false, nil, s); err != nil {
 		t.Fatalf("restart preflight after restoring zone interface: %v", err)
 	}
+	runCommand(t, "ip", "link", "set", "uplink", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "fe80::9/64", "dev", "uplink", "nodad")
+	s.Network.IPv6CIDR = "fe80::/64"
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("equal-metric pool captured a peer scoped to the uplink: %v", err)
+	}
+	s.Clients[0].ServerEndpoint = new("[fe80::2%" + name + "]:51820")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("restart accepted a peer scoped to the departing tunnel: %v", err)
+	}
 }
 
 func TestPoolProtectsPeerEndpoint(t *testing.T) {
@@ -384,6 +394,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 				// Observe the kernel's behavior on the current /24 before
 				// asking the manager to predict it for the replacement.
 				tc.captured = strings.Contains(runCommand(t, "ip", "-4", "route", "show", "table", "local", "exact", "10.8.0.0/32", "dev", name), "broadcast")
+				runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "broadcast", "192.0.2.0", "dev", "wan")
 			}
 			s.Network = &saved
 			check := func(err error) {

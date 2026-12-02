@@ -1,10 +1,12 @@
 package network_test
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
 
 func TestMain(m *testing.M) {
@@ -127,8 +130,21 @@ func TestInterruptedServerHook(t *testing.T) {
 			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err == nil {
 				t.Fatal("startup bypassed the hold")
 			}
+			marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
+			data, err := os.ReadFile(marker)
+			var legacy struct{ Name, Generation, FailedDownHook string }
+			if err != nil || json.Unmarshal(data, &legacy) != nil || legacy.Name != "wg-hook" ||
+				!regexp.MustCompile(`^wg-easy-[a-f0-9-]{36}$`).MatchString(legacy.Generation) {
+				t.Fatalf("missing Node-compatible hold for %s: %s (%v)", tc.phase, data, err)
+			}
+			if strings.HasSuffix(tc.phase, "Down") && legacy.FailedDownHook != tc.phase {
+				t.Fatalf("rollback would lose the failed down hook: %s", data)
+			}
 			if err := m.Recover("wg-new", true); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("acknowledged hold left a rollback marker: %v", err)
 			}
 			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err != nil {
 				t.Fatal(err)
@@ -138,6 +154,36 @@ func TestInterruptedServerHook(t *testing.T) {
 				t.Fatalf("effects = %q (%v), want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name = "wg-old"
+	withTestJournal(t, dir, func(j *state.HookJournal) {
+		r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", Filtering: true, PostDown: "exit 1"}
+		if err := j.Save(r, state.HookReady); err != nil {
+			t.Fatal(err)
+		}
+	})
+	record := filepath.Join(dir, ".wg-easy", "go-hooks-"+name)
+	before, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := testManager(t, dir)
+	if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), "previous namespace") {
+		t.Fatalf("automatic recovery discarded the other namespace: %v", err)
+	}
+	if after, err := os.ReadFile(record); err != nil || string(after) != string(before) {
+		t.Fatalf("automatic recovery changed pending teardown: %s (%v)", after, err)
+	}
+	if err := m.Recover("wg-new", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("acknowledged recovery kept the record: %v", err)
 	}
 }
 

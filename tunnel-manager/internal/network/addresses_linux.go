@@ -75,7 +75,7 @@ func installsLowerBroadcast() (bool, error) {
 		}
 		prefix := iputil.PrefixFromIPNet(*addr.IPNet)
 		base := prefix.Masked().Addr()
-		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
+		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base || addr.Broadcast.Equal(base.AsSlice()) {
 			continue
 		}
 		if broadcast[destination{addr.LinkIndex, base}] {
@@ -132,10 +132,29 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.
 // Assigning a gateway also installs its connected prefix in the main table,
 // independently of the routing table configured for peer AllowedIPs.
 func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) error {
+	for _, ep := range paths.endpoints {
+		if zone := ep.Addr().Zone(); zone != "" {
+			scope, err := iputil.ZoneIndex(zone)
+			if err != nil {
+				return err
+			}
+			if int(scope) == index {
+				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
+			}
+			if _, err := netlink.LinkByIndex(int(scope)); err != nil {
+				return fmt.Errorf("peer endpoint %s has an unavailable zone: %w", ep, err)
+			}
+		}
+	}
 	for _, gateway := range addresses {
 		pool := gateway.Masked()
 		covered := routeEndpoints{listenPort: paths.listenPort, firewallMark: paths.firewallMark}
 		for _, ep := range paths.endpoints {
+			// A scoped link-local lookup is bound to the surviving interface
+			// verified above, even when both links have the same pool metric.
+			if ep.Addr().IsLinkLocalUnicast() && ep.Addr().Zone() != "" {
+				continue
+			}
 			if pool.Contains(ep.Addr().WithZone("")) {
 				covered.endpoints = append(covered.endpoints, ep)
 			}
@@ -178,14 +197,12 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) 
 
 // PostUp can install an uplink exception or change the socket mark. Check the
 // final path after those hooks and the automatic routing rules are in effect.
-func (m *Manager) checkStartedPools(name string, addresses []netip.Prefix, paths *mtuInputs) error {
-	if paths == nil {
-		var err error
-		paths, err = m.liveMTUInputs(name)
-		if err != nil {
-			return err
-		}
+func (m *Manager) checkStartedPools(name string, addresses []netip.Prefix) error {
+	device, err := m.deviceStats(name)
+	if err != nil {
+		return err
 	}
+	paths := deviceEndpoints(device)
 	for _, ep := range paths.endpoints {
 		if err := paths.checkPoolEndpoint(m.active[name].index, addresses, ep); err != nil {
 			return err

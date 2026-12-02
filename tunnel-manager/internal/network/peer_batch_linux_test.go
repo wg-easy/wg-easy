@@ -45,18 +45,18 @@ func TestMappedPeerBatches(t *testing.T) {
 	if err := m.ApplySettings(name, s); !errors.Is(err, vpn.ErrPartialPeerUpdate) || !strings.Contains(err.Error(), bad.PublicKey) {
 		t.Fatalf("expected failed peer identity: %v", err)
 	}
-	check := func(want int) {
+	check := func(excludedKey string) {
 		t.Helper()
 		device, err := control.Open(name)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer closeTestResource(t, device)
-		if len(device.Peers) != want {
-			t.Fatalf("got %d peers, want %d", len(device.Peers), want)
-		}
 		prefixes := make(map[string][]string)
 		for _, c := range s.Clients {
+			if c.PublicKey == excludedKey {
+				continue
+			}
 			want := append([]string{c.IPv4Address + "/32", c.IPv6Address + "/128"}, c.ServerAllowedIPs...)
 			slices.Sort(want)
 			prefixes[c.PublicKey] = want
@@ -72,12 +72,17 @@ func TestMappedPeerBatches(t *testing.T) {
 				got = append(got, netip.PrefixFrom(addr, bits).String())
 			}
 			slices.Sort(got)
-			if !slices.Equal(got, prefixes[peer.PublicKey.String()]) {
+			key := peer.PublicKey.String()
+			if want, ok := prefixes[key]; !ok || !slices.Equal(got, want) {
 				t.Fatalf("wrong prefixes on peer %s: %v", peer.PublicKey, got)
 			}
+			delete(prefixes, key)
+		}
+		if len(prefixes) != 0 {
+			t.Fatalf("missing peers: %v", prefixes)
 		}
 	}
-	check(len(s.Clients) - 1)
+	check(bad.PublicKey)
 	bad.ServerEndpoint = nil
 	for i := range s.Clients {
 		s.Clients[i].ServerAllowedIPs = append(s.Clients[i].ServerAllowedIPs, fmt.Sprintf("::ffff:198.51.100.%d/128", i+1))
@@ -85,13 +90,13 @@ func TestMappedPeerBatches(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	check(len(s.Clients))
+	check("")
 	// Replace the large prefix list again and verify later chunks only append.
 	s.Clients[0].ServerAllowedIPs = s.Clients[0].ServerAllowedIPs[:150]
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	check(len(s.Clients))
+	check("")
 	peers, err := m.PeerStats(name)
 	if err != nil {
 		t.Fatal(err)

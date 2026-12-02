@@ -143,7 +143,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		}
 	}
 	if len(s.peers) > 0 {
-		if err := m.checkStartedPools(name, s.addresses, autoMTU); err != nil {
+		if err := m.checkStartedPools(name, s.addresses); err != nil {
 			return nil, err
 		}
 	}

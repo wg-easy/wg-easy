@@ -107,4 +107,6 @@ If `PreDown` exits with an error, wg-easy records the failure, removes the inter
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 
+If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to retire the old record and start in the current namespace.
+
 If recovery reports that the interface is not the expected VPN tunnel, inspect the link with `ip -d link show dev <interface>`. wg-easy assigns a new interface group ID to each tunnel it starts. An older recovery record can identify a surviving link by its wg-easy alternate name. If an older link has neither marker, first verify its ownership and retire it manually. If another service owns the name, move that service to its intended interface before retrying **Restart Interface**.
