@@ -87,7 +87,7 @@ export function initialize(config: InitialSetup) {
     if ((await tx.general.getSetupStep()).done) {
       return;
     }
-    if (config.ipv4Cidr || config.ipv6Cidr) {
+    if (config.ipv4Cidr && config.ipv6Cidr) {
       await changeCidr(
         tx,
         InterfaceCidrUpdateSchema.parse({

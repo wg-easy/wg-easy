@@ -23,7 +23,7 @@ func networkNamespace() (string, error) {
 
 var ErrHookHold = errors.New("VPN hook needs inspection")
 
-var legacyHookHold = fmt.Errorf("a previous wg-easy version left a hook marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
+var legacyHookHold = fmt.Errorf("the configuration volume has a hook failure marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
 
 type teardownMode int
 
@@ -51,12 +51,21 @@ func (m *Manager) Recover(name string, manual bool) error {
 	if err != nil {
 		return err
 	}
-	if legacy && !manual {
-		return legacyHookHold
-	}
 	names, err := j.Names()
 	if err != nil {
 		return err
+	}
+	if legacy && !manual {
+		for _, old := range names {
+			r, err := j.Read(old)
+			if err != nil {
+				return err
+			}
+			if r != nil && r.Phase == state.HookHeld {
+				return hookHold(r)
+			}
+		}
+		return legacyHookHold
 	}
 	if !slices.Contains(names, name) {
 		names = append(names, name)
@@ -102,6 +111,12 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if err != nil {
 		return err
 	}
+	// Once teardown starts, retries recover from the journal. The live stats
+	// and saved settings used for preflight may already have been removed.
+	if runtime := m.tunnels[name]; runtime.record != nil {
+		runtime.record = nil
+		m.tunnels[name] = runtime
+	}
 	journal, err := m.owner.OpenHookJournal()
 	if err != nil {
 		return m.journalFailure(name, err)
@@ -112,7 +127,7 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 		return m.journalFailure(name, err)
 	}
 	if record == nil {
-		if mode == resumeRecordedTeardown {
+		if _, tracked := m.active[name]; mode == resumeRecordedTeardown && !tracked {
 			return nil
 		}
 		if err := m.stopLink(name, owner, nil); err != nil {
@@ -126,6 +141,9 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	link, sameNamespace, err := m.linkForTeardown(record)
 	if err != nil {
 		return err
+	}
+	if !sameNamespace && mode != manualTeardown && record.Phase != state.HookHeld {
+		return fmt.Errorf("teardown for %s belongs to network namespace %s. Recover there or inspect its resources before choosing Restart Interface", name, record.Namespace)
 	}
 	if link != nil && record.Filtering && record.Phase == state.HookReady {
 		if err := m.guardBeforeTeardown(link, record); err != nil {
@@ -162,14 +180,20 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if record.Failed == "" || (mode == manualTeardown && alreadyHeld) {
 		return journal.Remove(name)
 	}
+	if err := journal.MarkLegacyHook(record); err != nil {
+		return err
+	}
 	if !alreadyHeld {
 		record.PreDown, record.PostDown = "", ""
 		if err := journal.Save(record, state.HookHeld); err != nil {
 			return err
 		}
 	}
-	hold := fmt.Errorf("%s failed for %s. Check the hook's effects and explicitly restart the tunnel: %w", record.Failed, name, ErrHookHold)
-	return errors.Join(hold, journal.ClearDownConfig(name))
+	return errors.Join(hookHold(record), journal.ClearDownConfig(name))
+}
+
+func hookHold(record *state.HookRecord) error {
+	return fmt.Errorf("%s failed for %s. Check the hook's effects and explicitly restart the tunnel: %w", record.Failed, record.Name, ErrHookHold)
 }
 
 // Down hooks and host rules belong to the network namespace in the journal.

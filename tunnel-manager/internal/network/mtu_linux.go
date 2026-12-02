@@ -166,7 +166,7 @@ func defaultRouteMTU(linkMTUs map[int]int) (int, error) {
 	}
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		// A nil destination with RT_FILTER_DST selects this family's /0.
-		routes, err := netlink.RouteListFiltered(family, &netlink.Route{}, netlink.RT_FILTER_DST)
+		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Type: unix.RTN_UNICAST}, netlink.RT_FILTER_DST|netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
 		if err != nil {
 			return 0, fmt.Errorf("list default routes for MTU detection: %w", err)
 		}
