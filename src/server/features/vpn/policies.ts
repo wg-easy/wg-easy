@@ -3,7 +3,11 @@ import { createError } from 'nuxt/server';
 
 import { authorize } from '#server/features/authorization';
 import type { Actor } from '#shared/contracts/identity';
-import { isClientAddress, normalizeAddress } from '#server/utils/ip';
+import {
+  isClientAddress,
+  normalizeAddress,
+  normalizeStoredAddress,
+} from '#server/utils/ip';
 
 export { authorize, type Actor };
 
@@ -52,7 +56,7 @@ export function assertClientAddresses(
     const cidr = network[`ipv${version}Cidr`];
     // A failed cold start can leave the old peer address in a staged pool.
     // The next successful start renumbers it before installing any peers.
-    const changed = addresses[field] !== normalizeAddress(current[field]);
+    const changed = addresses[field] !== normalizeStoredAddress(current[field]);
     if (!containsCidr(cidr, addresses[field])) {
       if (changed) {
         throw createError({
@@ -71,7 +75,7 @@ export function assertClientAddresses(
     }
     if (
       otherClients.some(
-        (client) => normalizeAddress(client[field]) === addresses[field]
+        (client) => normalizeStoredAddress(client[field]) === addresses[field]
       )
     ) {
       throw createError({

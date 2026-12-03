@@ -87,6 +87,9 @@ test('reloads saved settings and shows Restart required until they match the run
   await expect(port).toHaveValue('51830');
   await expect(device).toHaveValue('lo');
   await expect(notice).toBeVisible();
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Restart required' })
+  ).toContainText('Port and Device');
   await port.fill('51820');
   await device.fill('eth0');
   await save.click();

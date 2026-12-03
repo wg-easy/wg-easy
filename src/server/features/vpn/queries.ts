@@ -26,16 +26,19 @@ export async function list(actor: Actor, query: ClientQueryType) {
     query.status === 'online' || query.status === 'offline';
   const peers = await readPeerStats(filterByHandshake);
   const timestamp = Date.now();
-  const onlineKeys =
+  const matchingPeerKeys =
     filterByHandshake && peers
       ? peers
-          .filter((peer) => isPeerConnected(peer, timestamp))
+          .filter(
+            (peer) =>
+              isPeerConnected(peer, timestamp) === (query.status === 'online')
+          )
           .map((peer) => peer.publicKey)
       : [];
   const result = await getDatabase().clients.getPage(
     query,
     actor.role === roles.ADMIN ? undefined : actor.id,
-    onlineKeys,
+    matchingPeerKeys,
     timestamp
   );
   return {
@@ -55,6 +58,6 @@ export async function get(actor: Actor, id: number) {
   return {
     ...client,
     endpoint: peer?.endpoint,
-    statsAvailable: peers !== null,
+    statsAvailable: peer !== undefined,
   };
 }

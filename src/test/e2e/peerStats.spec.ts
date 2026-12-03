@@ -1,4 +1,35 @@
 import { expect, test } from './fixtures';
+import { clientCard, login } from './helpers';
+
+test('shows unavailable statistics for a saved peer waiting for endpoint resolution', async ({
+  api: { create, headers, json, post },
+  page,
+  request,
+}) => {
+  await create('Installed peer');
+  const pending = await create('Pending peer');
+  await post(pending + '/disable');
+  const disabled = await json(pending);
+  await post(pending, { ...disabled, serverEndpoint: 'offline.invalid:51820' });
+  const enable = await request.post(pending + '/enable', { headers });
+  expect(enable.ok()).toBe(false);
+  expect(await json(pending)).toMatchObject({
+    enabled: true,
+    statsAvailable: false,
+  });
+  const offline = await json('/api/client?status=offline');
+  expect(offline.total).toBe(1);
+  expect(offline.clients[0].name).toBe('Installed peer');
+
+  await login(page);
+  const card = clientCard(page, 'Pending peer');
+  await expect(card).toContainText('Live status unavailable');
+  await expect(clientCard(page, 'Installed peer')).toContainText('Offline');
+
+  await post(pending, { ...(await json(pending)), serverEndpoint: null });
+  await expect(card).toContainText('Offline');
+  expect((await json('/api/client?status=offline')).total).toBe(2);
+});
 
 for (const backend of ['wg', 'awg'] as const) {
   test.describe(backend, () => {

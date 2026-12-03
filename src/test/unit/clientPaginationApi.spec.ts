@@ -108,6 +108,7 @@ describe('paginated client API', () => {
     expect(result.clients).toHaveLength(25);
     expect(result.clients[0]).toMatchObject({
       id: 26,
+      statsAvailable: true,
       latestHandshakeAt: handshake,
       transferRx: 123,
       transferTx: 456,
@@ -115,10 +116,14 @@ describe('paginated client API', () => {
     expect(result.clients.at(-1)?.id).toBe(50);
     expect(result.clients[1]).toMatchObject({
       id: 27,
+      statsAvailable: false,
       latestHandshakeAt: null,
       transferRx: null,
       transferTx: null,
     });
+    const event = requestEvent('http://localhost/api/client/27');
+    event.context.params = { clientId: '27' };
+    expect(await getClient(event)).toMatchObject({ statsAvailable: false });
     expect((await request('?page=3')).clients).toHaveLength(10);
   });
 
@@ -271,6 +276,7 @@ describe('paginated client API', () => {
       { publicKey: 'public-26', latestHandshakeAt: new Date(now - 1000) },
       { publicKey: 'public-27', latestHandshakeAt: new Date(now - 600_000) },
       { publicKey: 'public-28', latestHandshakeAt: null },
+      { publicKey: 'public-59', latestHandshakeAt: null },
       { publicKey: 'public-60', latestHandshakeAt: new Date(now - 1000) },
     ]);
     await db
@@ -281,16 +287,12 @@ describe('paginated client API', () => {
     const online = await request('?status=online&pageSize=1&page=5');
     expect(online).toMatchObject({ total: 1, page: 1 });
     expect(online.clients.map(({ id }) => id)).toEqual([26]);
-    const offline = await request('?status=offline&pageSize=100');
-    expect(offline.total).toBe(33);
-    expect(offline.clients.map(({ id }) => id)).not.toContain(1);
-    expect(offline.clients.map(({ id }) => id)).not.toContain(26);
-    expect(offline.clients.map(({ id }) => id)).toEqual(
-      expect.arrayContaining([27, 28])
-    );
+    const offline = await request('?status=offline&pageSize=1&page=5');
+    expect(offline).toMatchObject({ total: 2, page: 2 });
+    expect(offline.clients.map(({ id }) => id)).toEqual([28]);
     peerStats.mockResolvedValue([]);
     expect((await request('?status=online')).total).toBe(0);
-    expect((await request('?status=offline')).total).toBe(34);
+    expect((await request('?status=offline')).total).toBe(0);
   });
 
   test('handles expiry boundaries and timezone offsets', async () => {
