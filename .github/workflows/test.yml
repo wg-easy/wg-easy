@@ -48,9 +48,10 @@ jobs:
               -v "$RUNNER_TEMP/network.test:/network.test:ro" \
               wg-easy-e2e:local iptables-backend /network.test -test.v "$selector"
           }
-          network_test '-test.skip=^TestPoolLocalRoutes$'
-          # Only the forwarding cases need to mount procfs to write a namespace sysctl.
-          network_test '-test.run=^TestPoolLocalRoutes$' --security-opt apparmor=unconfined
+          sysctl_tests='^(TestPoolLocalRoutes|TestAutomaticMTUFallbackNexthops)$'
+          network_test "-test.skip=$sysctl_tests"
+          # These tests mount procfs to change sysctls in their private network namespaces.
+          network_test "-test.run=$sysctl_tests" --security-opt apparmor=unconfined
       - name: Test WireGuard lifecycle and recovery without the kernel driver
         env:
           E2E_WG_DRIVER: userspace
