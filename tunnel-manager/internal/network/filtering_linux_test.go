@@ -75,6 +75,10 @@ func TestHookFreeTeardownProtectsRollbackUntilFirewallCleanup(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
+	marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
+	if data, err := os.ReadFile(marker); err != nil || len(data) == 0 {
+		t.Fatalf("hookless firewall startup left no rollback marker: %v", err)
+	}
 	const chain = "WG_CLIENTS_" + name
 	runCommand(t, "iptables", "-N", "host_filter")
 	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
@@ -84,7 +88,6 @@ func TestHookFreeTeardownProtectsRollbackUntilFirewallCleanup(t *testing.T) {
 	if got, err := m.Status(name); err != nil || got != nil {
 		t.Fatalf("link survived teardown: %+v (%v)", got, err)
 	}
-	marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
 	if data, err := os.ReadFile(marker); err != nil || len(data) == 0 {
 		t.Fatalf("missing rollback marker: %v", err)
 	}

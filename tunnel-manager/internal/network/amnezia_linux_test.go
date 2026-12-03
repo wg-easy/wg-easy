@@ -418,6 +418,7 @@ func TestRestartMTUAfterHookRemovesHostRoute(t *testing.T) {
 		t.Fatalf("serving tunnel changed: %+v (%v)", got, err)
 	}
 	runCommand(t, "ip", "link", "set", "narrow", "mtu", "1500")
+	s.Device.Amnezia.S4 = new(160) // A known IPv4 endpoint leaves exactly 1280 bytes.
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("rejected a usable surviving route: %v", err)
 	}

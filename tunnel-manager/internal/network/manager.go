@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
@@ -39,9 +41,10 @@ type Status struct {
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
-	index  int
-	group  uint32
-	routes routeState
+	index   int
+	group   uint32
+	routes  routeState
+	learned map[string]netip.AddrPort
 }
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
@@ -153,7 +156,7 @@ type peerDevice struct {
 
 func (d peerDevice) control() vpn.Control {
 	if d.daemon != nil {
-		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax, ScalarHeadersOnly: d.daemon.ScalarHeadersOnly}
+		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax, HeaderRanges: d.daemon.HeaderRanges}
 	}
 	return vpn.Control{Name: d.link.Name, Index: d.link.Index, Kind: d.link.Kind}
 }
@@ -304,6 +307,11 @@ func (m *Manager) Close() error {
 	if !m.owner.Held() {
 		return nil
 	}
+	parent := m.hookContext
+	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	defer cancel()
+	m.hookContext = ctx
+	defer m.SetHookContext(parent)
 	var err error
 	for name := range m.active {
 		err = errors.Join(err, m.Stop(name))

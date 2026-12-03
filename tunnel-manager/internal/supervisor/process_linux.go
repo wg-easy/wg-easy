@@ -147,8 +147,8 @@ func Start(name, kind, control string, tun *os.File, crashes chan<- error) (*Pro
 			// A compatible executable can lack Go build information.
 			info, _ = buildinfo.ReadFile(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid))
 		}
-		p.ScalarHeadersOnly = vpn.ScalarHeadersOnly(info)
 		p.PacketSyntax = vpn.DetectPacketSyntax(reportsDefaultHeader, info)
+		p.HeaderRanges = vpn.SupportsHeaderRanges(p.PacketSyntax, info)
 	}
 	go p.watch(crashes, cancel)
 	return p, nil

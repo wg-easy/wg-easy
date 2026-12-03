@@ -58,6 +58,7 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 }
 
 type routePlan struct {
+	learned       map[string]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
 	entries       routeState
 	explicitSites map[netip.Prefix]bool
 	table         tableSetting
@@ -212,6 +213,30 @@ func deviceEndpoints(device *vpn.DeviceStats) routeEndpoints {
 	return routeEndpoints{endpoints: device.Endpoints(), listenPort: device.ListenPort, firewallMark: device.FirewallMark}
 }
 
+// A replacement has no learned socket addresses until its peers contact it.
+// Keep their last addresses for route checks until the device learns new ones.
+func (m *Manager) routingStats(name string) (*vpn.DeviceStats, error) {
+	device, err := m.deviceStats(name)
+	if err != nil {
+		return nil, err
+	}
+	link := m.active[name]
+	if len(link.learned) > 0 {
+		remaining := make(map[string]netip.AddrPort)
+		for i := range device.Peers {
+			peer := &device.Peers[i]
+			key := peer.PublicKey.String()
+			if addr, ok := link.learned[key]; ok && peer.Endpoint == nil {
+				peer.Endpoint = &addr
+				remaining[key] = addr
+			}
+		}
+		link.learned = remaining
+		m.active[name] = link
+	}
+	return device, nil
+}
+
 // Startup can defer site conflicts. Live callers report them together with any other errors.
 func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy.Gateway) (pending, err error) {
 	entries, err := desired.routesFor(gateway)
@@ -224,12 +249,14 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 	}
 	var paths routeEndpoints
 	// In auto mode only the saved main-table sites need an endpoint check.
-	if desired.table.automatic && len(desired.entries) > 0 {
-		device, err := m.deviceStats(name)
+	if desired.table.automatic && len(desired.entries) > 0 || len(m.active[name].learned) > 0 {
+		device, err := m.routingStats(name)
 		if err != nil {
 			return nil, err
 		}
-		paths = deviceEndpoints(device)
+		if desired.table.automatic {
+			paths = deviceEndpoints(device)
+		}
 	}
 	pending, err = desired.syncRoutes(link.Index, m.active[name].routes, entries, paths)
 	if base, ok := m.configured[name]; ok && err == nil {
