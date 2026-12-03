@@ -115,8 +115,9 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mar
 		return err
 	}
 	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
-	afterHooks := paths.beforeRestart(r, s)
-	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, r.HasDownHooks() || s.Hooks.PreUp != ""); err != nil {
+	hasHooks := s.hasRestartHooks(r)
+	afterHooks := paths.beforeRestart(hasHooks)
+	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, hasHooks); err != nil {
 		return err
 	}
 	if padding := s.automaticPadding(); padding > 0 && r.HasDownHooks() {
@@ -136,8 +137,12 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mar
 	return s.checkPadding(name, paths, len(s.peers), nil)
 }
 
-func (paths routeEndpoints) beforeRestart(r *state.HookRecord, s tunnelConfig) routeEndpoints {
-	if r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != "" {
+func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
+	return r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
+}
+
+func (paths routeEndpoints) beforeRestart(hasHooks bool) routeEndpoints {
+	if hasHooks {
 		// Hooks can remove policy rules or change the socket mark. Only an
 		// independent uplink route can protect an endpoint across teardown.
 		paths.listenPort = 0

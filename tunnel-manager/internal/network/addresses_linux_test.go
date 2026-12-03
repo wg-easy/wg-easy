@@ -101,6 +101,11 @@ func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
 	}
 	runCommand(t, "ip", "-6", "route", "add", "fe80::2/128", "dev", "lan0", "metric", "10")
 	runCommand(t, "ip", "-6", "route", "add", "fe80::2/128", "dev", "lan1", "metric", "20")
+	for _, lan := range []string{"lan0", "lan1"} {
+		runCommand(t, "ip", "-6", "addr", "add", "2001:db8:1::1/128", "dev", lan, "nodad")
+	}
+	runCommand(t, "ip", "-6", "route", "add", "2001:db8::2/128", "dev", "lan0", "metric", "10")
+	runCommand(t, "ip", "-6", "route", "add", "2001:db8::2/128", "dev", "lan1", "metric", "20")
 	key := testKey(t)
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
@@ -119,6 +124,21 @@ func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
 		}
 		if link.MTU != 1520 {
 			t.Fatalf("%s endpoint with zone %s: got MTU %d, want 1520", tc.kind, tc.zone, link.MTU)
+		}
+		s.Clients[0].ServerEndpoint = new("[2001:db8::2%" + tc.zone + "]:51820")
+		if err := m.ApplySettings("wg-mtu", s); err != nil {
+			t.Fatal(err)
+		}
+		live, err := netlink.LinkByName("wg-mtu")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 1520 // Kernel WireGuard supplies the configured OIF.
+		if _, userspace := live.(*netlink.Tuntap); userspace {
+			want = 1320 // UDP ignores the zone on global unicast.
+		}
+		if got := live.Attrs().MTU; got != want {
+			t.Fatalf("%s global endpoint with zone %s: got MTU %d, want %d", tc.kind, tc.zone, got, want)
 		}
 		if err := m.Stop("wg-mtu"); err != nil {
 			t.Fatal(err)
@@ -413,6 +433,16 @@ func TestPoolLocalRoutes(t *testing.T) {
 					t.Fatalf("preflight ignored PreUp forwarding: %v", err)
 				}
 				s.Hooks.PreUp = ""
+				s.Hooks.PostUp = "sysctl -w net.ipv6.conf.%i.forwarding=1"
+				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+					t.Fatalf("preflight ignored PostUp forwarding for a configured endpoint: %v", err)
+				}
+				s.Clients[0].ServerEndpoint = nil
+				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+					t.Fatalf("preflight ignored PostUp forwarding for a learned endpoint: %v", err)
+				}
+				s.Clients[0].ServerEndpoint = &endpoint
+				s.Hooks.PostUp = ""
 			}
 			if err := m.Stop(name); err != nil {
 				t.Fatal(err)

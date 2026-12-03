@@ -438,6 +438,34 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	}
 }
 
+func TestUnstartedPreUpAllowsAutomaticRecovery(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Hooks.PreUp = `echo started >> "$CONFIG_FILE.log"`
+	const name = "wg-pending"
+	path := os.Getenv("PATH")
+	// Only Bash should fail to launch. A userspace tunnel still needs its driver.
+	if err := os.WriteFile(filepath.Join(dir, "bash"), []byte("invalid executable"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+path)
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, hooks.ErrNotStarted) || errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("expected a safe-to-retry PreUp launch failure: %v", err)
+	}
+	t.Setenv("PATH", path)
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "started\n" {
+		t.Fatalf("PreUp effects: %q (%v)", got, err)
+	}
+}
+
 func TestFailedPreUpRequiresInspection(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()

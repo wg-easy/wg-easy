@@ -116,14 +116,26 @@ func readRules(ipv6 bool) ([]rule, error) {
 	return rules, nil
 }
 
-// LookupPrefixes gives the shortest prefix that any policy lookup into each
-// table can return. An l3mdev rule looks up the table of the matching VRF.
-func LookupPrefixes(ipv6 bool, vrfs []uint32) (map[uint32]uint32, error) {
+// PrefixLookups records the shortest eligible prefix for ordinary rules and
+// l3mdev rules. The latter look up only the table of the socket's VRF.
+type PrefixLookups struct {
+	fixed, vrf map[uint32]uint32
+}
+
+func (p PrefixLookups) Match(table uint32, bits uint8) (matched, requiresVRF bool) {
+	if shortest, ok := p.fixed[table]; ok && uint32(bits) >= shortest {
+		return true, false
+	}
+	shortest, ok := p.vrf[table]
+	return ok && uint32(bits) >= shortest, true
+}
+
+func LookupPrefixes(ipv6 bool, vrfs []uint32) (PrefixLookups, error) {
 	rules, err := readRules(ipv6)
 	if err != nil {
-		return nil, err
+		return PrefixLookups{}, err
 	}
-	tables := make(map[uint32]uint32)
+	lookups := PrefixLookups{fixed: make(map[uint32]uint32), vrf: make(map[uint32]uint32)}
 	for _, rule := range rules {
 		if !rule.lookup {
 			continue
@@ -133,8 +145,10 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32) (map[uint32]uint32, error) {
 			shortest = rule.suppress + 1
 		}
 		ids := []uint32{rule.table}
+		tables := lookups.fixed
 		if rule.l3mdev {
 			ids = vrfs
+			tables = lookups.vrf
 		}
 		for _, id := range ids {
 			if prev, ok := tables[id]; id != 0 && (!ok || shortest < prev) {
@@ -142,7 +156,7 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32) (map[uint32]uint32, error) {
 			}
 		}
 	}
-	return tables, nil
+	return lookups, nil
 }
 
 // TablesBefore identifies tables for which a successful socket route

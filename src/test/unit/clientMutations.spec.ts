@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { mockTunnelManager } from '../helpers/tunnelManager';
@@ -11,7 +11,7 @@ import {
   expectNoKeyGeneration,
 } from '../helpers/wireguardKeys';
 
-import { start, stop } from '#server/features/vpn/lifecycle';
+import { restart, start, stop } from '#server/features/vpn/lifecycle';
 import * as schema from '#db/schema';
 import { ClientRepository } from '#db/repositories/client/repository';
 import bulkAction from '#server/api/client/bulk.post';
@@ -210,6 +210,135 @@ describe('client mutation sequencing', () => {
 });
 
 describe('client creation and settings', () => {
+  test('keeps routed-reply checks consistent with live peer expiry on an unrelated edit', async () => {
+    await stop();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    await clients.update(1, {
+      expiresAt: '2099-01-01T00:00:00+15:00',
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
+    await start();
+    expect(manager.check).toHaveBeenCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+    manager.check.mockClear();
+    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
+
+    await updateClient(
+      clientEvent(2, { ...(await clients.get(2)), name: 'Renamed' })
+    );
+    expect((await clients.get(2))?.name).toBe('Renamed');
+    expect(manager.check).not.toHaveBeenCalled();
+  });
+
+  test('lets an admin repair malformed saved site lists across separate client saves', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    await db
+      .update(schema.client)
+      .set({ serverAllowedIps: sql`'{}'` })
+      .where(eq(schema.client.id, 1));
+    await db
+      .update(schema.client)
+      .set({ serverAllowedIps: sql`'null'` })
+      .where(eq(schema.client.id, 2));
+    manager.startTunnel.mockClear();
+    await start();
+
+    const saveSites = async (id: number, serverAllowedIps: string[]) =>
+      updateClient(
+        clientEvent(id, { ...(await clients.get(id)), serverAllowedIps })
+      );
+    await saveSites(1, []);
+    expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
+    expect((await clients.get(2))?.serverAllowedIps).toBeNull();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.check).not.toHaveBeenCalled();
+
+    await saveSites(2, ['192.0.2.0/24']);
+    expect(manager.check).toHaveBeenCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 2, serverAllowedIps: ['192.0.2.0/24'] })
+    );
+  });
+
+  test('probes routed replies only for sites without an assigned peer address', async () => {
+    await stop();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    const sites = ['10.8.0.3/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:3/128'];
+    await clients.update(1, { serverAllowedIps: sites });
+    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
+    manager.startTunnel.mockClear();
+
+    await start();
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    await restart();
+    expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual([]);
+
+    const form = await clients.get(1);
+    const saveSites = (serverAllowedIps: string[]) =>
+      updateClient(clientEvent(1, { ...form, serverAllowedIps }));
+    await saveSites([]);
+    await saveSites(sites);
+    expect(manager.check).not.toHaveBeenCalled();
+    await expect(saveSites([...sites, '10.8.0.3/31'])).rejects.toThrow(
+      'Routed replies unavailable'
+    );
+    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+  });
+
+  test('starts after the last endpoint repair when startup can replace another peer address', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await clients.update(2, { serverEndpoint: 'missing-port' });
+    await clients.update(3, { ipv4Address: 'broken address' });
+    manager.startTunnel.mockClear();
+    await start();
+
+    const fixEndpoint = async (id: number) =>
+      updateClient(
+        clientEvent(id, { ...(await clients.get(id)), serverEndpoint: null })
+      );
+    await fixEndpoint(1);
+    expect((await clients.get(1))?.serverEndpoint).toBeNull();
+    expect((await clients.get(3))?.ipv4Address).toBe('broken address');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+
+    await fixEndpoint(2);
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 3, ipv4Address: '10.8.0.4' })
+    );
+    expect((await clients.get(3))?.ipv4Address).toBe('10.8.0.4');
+  });
+
+  test('saves an admin-selected replacement address while another peer still needs repair', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await clients.update(3, { ipv4Address: 'broken address' });
+    manager.startTunnel.mockClear();
+    await start();
+
+    await updateClient(
+      clientEvent(3, { ...(await clients.get(3)), ipv4Address: '10.8.0.20' })
+    );
+    expect((await clients.get(3))?.ipv4Address).toBe('10.8.0.20');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+
+    await updateClient(
+      clientEvent(1, { ...(await clients.get(1)), serverEndpoint: null })
+    );
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 3, ipv4Address: '10.8.0.20' })
+    );
+  });
+
   test.each([
     ['10.9.0.0/24', '10.9.0.2', '10.7.0.4'],
     ['10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
