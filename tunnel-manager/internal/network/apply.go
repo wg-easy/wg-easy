@@ -148,7 +148,7 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		if err := m.checkRestart(old, s, routes); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
-		if err := m.rememberLearned(old, routes); err != nil {
+		if err := m.rememberLearned(old, routes.learned); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
 		if err := m.Stop(name); err != nil {

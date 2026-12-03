@@ -60,6 +60,8 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 
 type routePlan struct {
 	learned       map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
+	peers         []vpn.Peer
+	pools         []netip.Prefix
 	entries       routeState
 	explicitSites map[netip.Prefix]bool
 	table         tableSetting
@@ -83,7 +85,7 @@ func (d defaultRoutes) automatic() policy.Families {
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
-	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites}
+	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites, peers: s.peers, pools: s.addresses}
 	if table.id == 0 {
 		return desired, nil
 	}
@@ -221,21 +223,65 @@ func (m *Manager) routingStats(name string) (*vpn.DeviceStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	link := m.active[name]
-	if len(link.learned) > 0 {
-		remaining := make(map[wgtypes.Key]netip.AddrPort)
-		for i := range device.Peers {
-			peer := &device.Peers[i]
-			key := peer.PublicKey
-			if addr, ok := link.learned[key]; ok && peer.Endpoint == nil {
-				peer.Endpoint = &addr
-				remaining[key] = addr
+	m.active[name].inheritEndpoints(device)
+	return device, nil
+}
+
+func (link managedLink) inheritEndpoints(device *vpn.DeviceStats) map[wgtypes.Key]netip.AddrPort {
+	remaining := make(map[wgtypes.Key]netip.AddrPort)
+	if len(link.learned) == 0 {
+		return remaining
+	}
+	for i := range device.Peers {
+		peer := &device.Peers[i]
+		if addr, ok := link.learned[peer.PublicKey]; ok && peer.Endpoint == nil {
+			peer.Endpoint = &addr
+			remaining[peer.PublicKey] = addr
+		}
+	}
+	return remaining
+}
+
+// An uplink exception can disappear between generations. Remember each passive
+// endpoint covered by a proposed site or pool even while that exception exists.
+func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.AddrPort {
+	byKey := make(map[wgtypes.Key]netip.AddrPort)
+	for _, peer := range peers {
+		if peer.Endpoint != nil && p.coversEndpoint(peer.Endpoint.Addr().WithZone("")) {
+			byKey[peer.PublicKey] = *peer.Endpoint
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+	hints := make(map[wgtypes.Key]netip.AddrPort)
+	for _, peer := range p.peers {
+		if peer.Endpoint == nil {
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if addr, ok := byKey[key]; err == nil && ok {
+				hints[key] = addr
 			}
 		}
-		link.learned = remaining
-		m.active[name] = link
 	}
-	return device, nil
+	return hints
+}
+
+func (p *routePlan) coversEndpoint(addr netip.Addr) bool {
+	for _, pool := range p.pools {
+		if pool.Contains(addr) {
+			return true
+		}
+	}
+	prefixes := p.entries[routeTable{p.table.id, addr.Is6()}]
+	if !p.table.automatic || len(prefixes) == 0 {
+		return false
+	}
+	for bits := addr.BitLen(); bits > 0; bits-- {
+		if prefixes[netip.PrefixFrom(addr, bits).Masked()] {
+			return true
+		}
+	}
+	return false
 }
 
 // Startup can defer site conflicts. Live callers report them together with any other errors.
@@ -249,18 +295,34 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 		return nil, err
 	}
 	var paths routeEndpoints
-	// In auto mode only the saved main-table sites need an endpoint check.
-	if desired.table.automatic && len(desired.entries) > 0 || len(m.active[name].learned) > 0 {
-		device, err := m.routingStats(name)
+	current := m.active[name]
+	var inherited, durable map[wgtypes.Key]netip.AddrPort
+	// A site in the automatic main table or a connected pool can capture a
+	// peer's transport. A save can also remove the last inherited hint.
+	if len(desired.peers) > 0 || len(current.learned) > 0 {
+		device, err := m.deviceStats(name)
 		if err != nil {
 			return nil, err
 		}
+		inherited = current.inheritEndpoints(device)
+		durable = desired.durableHints(device.Peers)
 		if desired.table.automatic {
 			paths = deviceEndpoints(device)
 		}
 	}
-	pending, err = desired.syncRoutes(link.Index, m.active[name].routes, entries, paths)
-	if base, ok := m.configured[name]; ok && err == nil {
+	pending, err = desired.syncRoutes(link.Index, current.routes, entries, paths)
+	if err != nil {
+		return pending, err
+	}
+	if r := m.tunnels[name].record; r != nil && !maps.Equal(durable, current.savedLearned) {
+		if err := m.rememberLearned(r, durable); err != nil {
+			return pending, err
+		}
+	}
+	maps.Copy(inherited, durable)
+	current.learned, current.savedLearned = inherited, durable
+	m.active[name] = current
+	if base, ok := m.configured[name]; ok {
 		base.table = desired.table
 		m.configured[name] = base
 	}

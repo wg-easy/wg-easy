@@ -81,7 +81,7 @@ The host must support `iptables` and, when IPv6 is enabled, `ip6tables`. Custom 
 
 Server hooks run commands when the VPN starts or stops. The default hooks allow clients to reach networks beyond the server. Hooks configured on a client's page run on that device.
 
-- **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. A route to a client's network may still be waiting for a conflict to clear.
+- **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. With per-client filtering enabled, wg-easy blocks incoming tunnel traffic until PostUp finishes and wg-easy verifies the peers and their firewall rules. A route to a client's network may still be waiting for a conflict to clear.
 - **PreDown** runs before shutdown. **PostDown** runs afterward.
 
 Each hook runs in a fresh Bash shell and preserves line breaks between commands. In the exported `.conf` file, each hook occupies one line and line breaks become spaces. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
@@ -107,10 +107,10 @@ If `PreDown` exits with an error, wg-easy records the failure, removes the inter
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 
-If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. Automatic recovery waits for this acknowledgement.
+If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
 
 If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to start in the current namespace. wg-easy saves the original teardown record under `/etc/wireguard/.wg-easy/retired-wg-easy-*` for inspection. The matching `.conf` file contains the configuration available to that generation’s down hooks.
 
-The retired `.conf` can contain the server private key and peer preshared keys. Once you finish inspecting the old generation and cleaning up its hook effects, delete its retired record and matching `.conf`. Protect any volume backups containing these files with the same access controls and retention policy as the live VPN configuration.
+The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. A rollback to the previous Node manager will report unfinished work. Once you finish cleaning up the old generation, delete its retired record and matching `.conf`, select **Restart Interface**, and stop the container cleanly before rolling back.
 
 If recovery reports that the interface is not the expected VPN tunnel, inspect the link with `ip -d link show dev <interface>`. wg-easy assigns a new interface group ID to each tunnel it starts. An older recovery record can identify a surviving link by its wg-easy alternate name. If an older link has neither marker, first verify its ownership and retire it manually. If another service owns the name, move that service to its intended interface before retrying **Restart Interface**.

@@ -152,7 +152,7 @@ func writeAtomic(dir *os.File, name string, contents io.ReadCloser) error {
 	return dir.Sync()
 }
 
-// Keep passive peer addresses across teardown until replacement startup succeeds.
+// Keep passive peer addresses across teardown while routes depend on them.
 // The files are private to the volume and the addresses belong to a network namespace.
 type LearnedEndpoints struct {
 	Namespace string                    `json:"namespace"`

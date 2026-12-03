@@ -200,7 +200,7 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	}
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
-	if !alreadyHeld && (record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
 		if err := journal.MarkLegacyHook(record); err != nil {
 			return m.journalFailure(name, err)
 		}

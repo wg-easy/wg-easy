@@ -1,14 +1,17 @@
 package network
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"slices"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
@@ -62,20 +65,19 @@ func linkStatus(link netlink.Link) *Status {
 // name and renaming it. Only remove a link with their staging group or tag.
 func recoverLegacyStagedLink(owner, name string) error {
 	temporary := socketID(owner, name)
-	link, err := linkByName(temporary)
-	if err != nil || link == nil {
-		return err
-	}
-	attrs := link.Attrs()
-	if attrs.Name != temporary || !vpn.ValidKind(link.Type()) {
-		return nil
-	}
 	tag := "wg-easy-go-" + owner + "-" + name
 	hash := sha256.Sum256([]byte(tag))
-	if attrs.Group == max(1, binary.BigEndian.Uint32(hash[6:10])) || slices.Contains(attrs.AltNames, tag) {
-		return remove(attrs.Index)
-	}
-	return nil
+	return removeCheckedLink(temporary, func() (*Status, error) {
+		link, err := lookup(temporary)
+		if err != nil || link == nil {
+			return nil, err
+		}
+		if link.Name == temporary && vpn.ValidKind(link.Kind) &&
+			(link.group == max(1, binary.BigEndian.Uint32(hash[6:10])) || slices.Contains(link.altNames, tag)) {
+			return link, nil
+		}
+		return nil, nil
+	})
 }
 
 func recoverSockets(name, control string) error {
@@ -88,14 +90,25 @@ func recoverSockets(name, control string) error {
 }
 
 func create(name, kind, control string, group uint32, crashes chan<- error) (*supervisor.Process, error) {
-	attrs := netlink.NewLinkAttrs()
-	attrs.Name, attrs.Group = name, group
-	link := &netlink.GenericLink{LinkAttrs: attrs, LinkType: kind}
-	if err := netlink.LinkAdd(link); !errors.Is(err, unix.EOPNOTSUPP) {
-		if errors.Is(err, unix.EEXIST) {
-			return nil, ErrLinkExists
+	// With no properties to set this is a capability check on loopback.
+	// Older kernels can still remove a userspace TUN by closing its fd.
+	probe := nl.NewNetlinkRequest(unix.RTM_NEWLINKPROP, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = 1 // LOOPBACK_IFINDEX
+	probe.AddData(msg)
+	_, probeErr := probe.Execute(unix.NETLINK_ROUTE, 0)
+	if probeErr == nil {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name, attrs.Group = name, group
+		link := &netlink.GenericLink{LinkAttrs: attrs, LinkType: kind}
+		if err := netlink.LinkAdd(link); !errors.Is(err, unix.EOPNOTSUPP) {
+			if errors.Is(err, unix.EEXIST) {
+				return nil, ErrLinkExists
+			}
+			return nil, err
 		}
-		return nil, err
+	} else if !errors.Is(probeErr, unix.EOPNOTSUPP) {
+		return nil, fmt.Errorf("check support for interface alternate names: %w", probeErr)
 	}
 	tun := &netlink.Tuntap{
 		Name: name, Mode: netlink.TUNTAP_MODE_TUN,
@@ -103,6 +116,9 @@ func create(name, kind, control string, group uint32, crashes chan<- error) (*su
 		Queues: 1, NonPersist: true,
 	}
 	if err := netlink.LinkAdd(tun); err != nil {
+		if errors.Is(probeErr, unix.EOPNOTSUPP) {
+			return nil, fmt.Errorf("kernel lacks interface alternate names; userspace tunnel needs /dev/net/tun: %w", err)
+		}
 		return nil, err
 	}
 	// The daemon inherits its own descriptor. Closing the last one removes the TUN.
@@ -121,10 +137,61 @@ func setMTU(index, mtu int) error { return netlink.LinkSetMTU(&netlink.Device{In
 func bringUp(index int) error     { return netlink.LinkSetUp(&netlink.Device{Index: index}) }
 func suspend(index int) error     { return netlink.LinkSetDown(&netlink.Device{Index: index}) }
 
-func remove(index int) error {
-	err := netlink.LinkDel(&netlink.Device{Index: index})
-	if errors.Is(err, unix.ENODEV) {
-		return nil
+// Select the candidate by name and attach a one-use tag in one kernel
+// operation, before inspecting its ownership. This also covers old links
+// whose reserved name and VPN kind are the only evidence we have.
+func removeCheckedLink(name string, inspect func() (*Status, error)) (err error) {
+	tag := "wg-easy-delete-" + rand.Text()
+	if err := deletionTag(unix.RTM_NEWLINKPROP, unix.IFLA_IFNAME, name, tag); err != nil {
+		current, inspectErr := inspect()
+		if inspectErr != nil || current == nil {
+			return inspectErr
+		}
+		return fmt.Errorf("mark %s for deletion: %w", name, err)
 	}
+	deleted := false
+	defer func() {
+		if !deleted {
+			cleanup := deletionTag(unix.RTM_DELLINKPROP, unix.IFLA_ALT_IFNAME, tag, tag)
+			if cleanup != nil && !errors.Is(cleanup, unix.ENOENT) && !errors.Is(cleanup, unix.ENODEV) {
+				err = errors.Join(err, cleanup)
+			}
+		}
+	}()
+	checked, err := inspect()
+	if err != nil || checked == nil {
+		return err
+	}
+	if !slices.Contains(checked.altNames, tag) {
+		return fmt.Errorf("%s changed before deletion: %w", name, ErrForeignLink)
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_DELLINK, unix.NLM_F_ACK)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	req.AddData(nl.NewRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag)))
+	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
+	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EINVAL) {
+		// Older kernels return EINVAL for a missing alternate name. Check
+		// whether the link vanished, changed, or rejected deletion itself.
+		current, inspectErr := inspect()
+		if inspectErr != nil || current == nil {
+			return inspectErr
+		}
+		if !slices.Contains(current.altNames, tag) {
+			return fmt.Errorf("%s changed during deletion: %w", name, ErrForeignLink)
+		}
+	}
+	deleted = err == nil
+	return err
+}
+
+// Neither tagging nor removing the temporary tag should follow a reused ifindex.
+func deletionTag(op, selector int, lookupName, tag string) error {
+	req := nl.NewNetlinkRequest(op, unix.NLM_F_ACK)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	req.AddData(nl.NewRtAttr(selector, nl.ZeroTerminated(lookupName)))
+	props := nl.NewRtAttr(unix.IFLA_PROP_LIST|unix.NLA_F_NESTED, nil)
+	props.AddRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag))
+	req.AddData(props)
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
 	return err
 }
