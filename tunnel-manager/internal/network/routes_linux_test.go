@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -372,12 +374,72 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			if got := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(got, "(none)") {
 				t.Fatal("passive peer was assigned an endpoint:", got)
 			}
+			// A prepared replacement can be abandoned while the old link is
+			// still serving. Its next sync must restore the durable route hint.
+			proposed := s
+			proposed.Clients = []network.ClientSettings{}
+			if _, err := m.PrepareRestart(name, nil, proposed); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("missed conflict after an abandoned preflight: %v", err)
+			}
+			coldStart := func() *network.Status {
+				t.Helper()
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+				m = testManager(t, dir)
+				if err := m.Recover(name, false); err != nil {
+					t.Fatal(err)
+				}
+				link, err := m.StartTunnel(name, "wireguard", s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return link
+			}
+			if link := coldStart(); !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
+				t.Fatalf("second manager forgot the passive endpoint: %v", link.PendingRoutes)
+			}
+			if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
+				t.Fatal("cold start installed the recursive site:", got)
+			}
+			s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retained a durable hint after removing its site: %v", err)
+			}
+			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
+			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("serving generation forgot the peer when the site was added again: %v", err)
+			}
 			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Fatal(err)
 			}
 			if got := runCommand(t, "ip", "route", "show", "exact", site); !strings.Contains(got, "dev "+name) {
 				t.Fatal("persistent WAN route did not permit site:", got)
+			}
+			runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
+			runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", "198.51.100.3:51821")
+			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("missed conflict after roaming within the site: %v", err)
+			}
+			if link := coldStart(); !errors.Is(link.PendingRoutes, network.ErrRouteConflict) || !strings.Contains(link.PendingRoutes.Error(), "198.51.100.3") {
+				t.Fatalf("cold start lost the new conflicting endpoint: %v", link.PendingRoutes)
+			}
+			runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", "203.0.113.3:51821")
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Fatal(err)
+			}
+			if link := coldStart(); link.PendingRoutes != nil {
+				t.Fatalf("cold start retained the obsolete endpoint: %v", link.PendingRoutes)
+			}
+			if got := runCommand(t, "ip", "route", "show", "exact", site); !strings.Contains(got, "dev "+name) {
+				t.Fatal("site missing after the peer roamed away:", got)
 			}
 		})
 	}

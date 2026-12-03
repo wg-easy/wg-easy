@@ -20,12 +20,12 @@ func lookupIndex(int) (*Status, error) { return nil, errLinuxRequired }
 func create(string, string, string, uint32, chan<- error) (*supervisor.Process, error) {
 	return nil, errLinuxRequired
 }
-func recoverLegacyStagedLink(string, string) error { return errLinuxRequired }
-func recoverSockets(string, string) error          { return errLinuxRequired }
-func suspend(int) error                            { return errLinuxRequired }
-func bringUp(int) error                            { return errLinuxRequired }
-func setMTU(int, int) error                        { return errLinuxRequired }
-func remove(int) error                             { return errLinuxRequired }
+func recoverLegacyStagedLink(string, string) error            { return errLinuxRequired }
+func recoverSockets(string, string) error                     { return errLinuxRequired }
+func suspend(int) error                                       { return errLinuxRequired }
+func bringUp(int) error                                       { return errLinuxRequired }
+func setMTU(int, int) error                                   { return errLinuxRequired }
+func removeCheckedLink(string, func() (*Status, error)) error { return errLinuxRequired }
 
 func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
 func (*routePlan) syncRoutes(int, routeState, routeState, routeEndpoints) (error, error) {

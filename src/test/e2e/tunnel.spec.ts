@@ -271,15 +271,16 @@ for (const backend of ['wg', 'awg'] as const) {
       await post(hooksUrl, {
         ...fixed,
         postUp: [
-          `ping -c 1 -W 4 ${peer.ipv4Address}`,
+          'iptables -C INPUT -i %i -m comment --comment "wg-easy rebuild %i" -j DROP',
           `ip route add ${hookRoute} dev %i`,
-          'iptables -I INPUT 1 -i %i -m comment --comment site-hook -j ACCEPT',
+          'iptables -I INPUT 2 -i %i -m comment --comment site-hook -j ACCEPT',
           'iptables -D FORWARD -i %i -j WG_CLIENTS_%i',
           'iptables -F WG_CLIENTS_%i',
         ].join('; '),
       });
       await post(restartUrl);
 
+      await app.execServer(['ping', '-c', '1', '-W', '4', peer.ipv4Address]);
       expect(await app.pingFromClient('10.8.0.1')).toBe(true);
       expect(await app.pingFromClient(localTarget)).toBe(false);
       expect(await app.execServer(['iptables', '-S', 'INPUT'])).toContain(

@@ -115,6 +115,52 @@ func TestAutomaticMTUMultipathDefault(t *testing.T) {
 	}
 }
 
+func TestAutomaticMTUUsesUDPPolicyTables(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "table", "1000", "mtu", "1300")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "table", "1000", "ipproto", "tcp")
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Clients = testClients(testKey(t))
+	m := testManager(t, t.TempDir())
+	for _, tc := range []struct {
+		selector []string
+		wantMTU  int
+	}{
+		{nil, 1420}, // Only the TCP rule selects this table.
+		{[]string{"not", "ipproto", "udp"}, 1420},
+		{[]string{"not", "ipproto", "udp", "suppress_ifgroup", "42"}, 1420},
+		{[]string{"not", "ipproto", "udp", "realms", "42"}, 1420},
+		{[]string{"not", "ipproto", "udp", "fwmark", "1/0"}, 1420},
+		{[]string{"not", "ipproto", "udp", "fwmark", "1/1"}, 1220},
+		{[]string{"not", "ipproto", "tcp"}, 1220},
+		{[]string{"ipproto", "udp", "dport", "51820"}, 1220},
+		{[]string{"not", "ipproto", "udp", "to", "192.0.2.0/24"}, 1220},
+		{[]string{"to", "192.0.2.0/24"}, 1220},
+	} {
+		if tc.selector != nil {
+			args := append([]string{"rule", "add", "pref", "101", "table", "1000"}, tc.selector...)
+			runCommand(t, "ip", args...)
+		}
+		link, err := m.StartTunnel("wg-udp-mtu", "wireguard", s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if link.MTU != tc.wantMTU {
+			t.Errorf("additional selector %v: got MTU %d, want %d", tc.selector, link.MTU, tc.wantMTU)
+		}
+		if err := m.Stop("wg-udp-mtu"); err != nil {
+			t.Fatal(err)
+		}
+		if tc.selector != nil {
+			runCommand(t, "ip", "rule", "del", "pref", "101")
+		}
+	}
+}
+
 func TestAutomaticMTUFallbackNexthops(t *testing.T) {
 	for _, mode := range []string{"single", "multipath", "compact"} {
 		t.Run(mode, func(t *testing.T) {

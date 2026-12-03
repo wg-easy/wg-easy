@@ -24,6 +24,7 @@ type rule struct {
 	hasMark, invert, extra    bool
 	permanent                 bool
 	lookup, l3mdev            bool
+	excludesUDP               bool
 	unknownFlow               bool // Lookup depends on more than the observed UDP socket tuple.
 }
 
@@ -69,7 +70,8 @@ func readRules(ipv6 bool) ([]rule, error) {
 		r.permanent = msg.Flags&unix.FIB_RULE_PERMANENT != 0
 		r.unknownFlow = msg.Type != nl.FR_ACT_TO_TBL || msg.Src_len != 0 || msg.Tos != 0 ||
 			msg.Flags&^uint32(netlink.FibRuleInvert|unix.FIB_RULE_PERMANENT) != 0
-		r.extra = r.unknownFlow || msg.Dst_len != 0
+		otherSelector := r.unknownFlow || msg.Dst_len != 0
+		var ipProtocol uint8
 		attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 		if err != nil {
 			return nil, err
@@ -94,15 +96,23 @@ func readRules(ipv6 bool) ([]rule, error) {
 					return nil, io.ErrUnexpectedEOF
 				}
 				r.protocol = uint32(attr.Value[0])
+			case nl.FRA_IP_PROTO:
+				if len(attr.Value) != 1 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				ipProtocol = attr.Value[0]
+			case nl.FRA_SUPPRESS_IFGROUP, nl.FRA_FLOW:
+				// Interface-group suppression and route realms apply to the
+				// lookup result, after Linux evaluates the inverted match.
+				r.extra, r.unknownFlow = true, true
 			case nl.FRA_L3MDEV:
 				r.l3mdev = len(attr.Value) == 1 && attr.Value[0] != 0
-				r.extra, r.unknownFlow = true, true
+				otherSelector, r.unknownFlow = true, true
 			case nl.FRA_PAD:
-			case nl.FRA_DST, nl.FRA_IP_PROTO, nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
-				r.extra = true
+			case nl.FRA_DST, nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
+				otherSelector = true
 			default:
-				r.unknownFlow = true
-				r.extra = true
+				otherSelector, r.unknownFlow = true, true
 			}
 			if dest != nil {
 				if len(attr.Value) != 4 {
@@ -111,6 +121,17 @@ func readRules(ipv6 bool) ([]rule, error) {
 				*dest = nl.NativeEndian().Uint32(attr.Value)
 			}
 		}
+		if ipProtocol != 0 {
+			// Inversion applies to the whole rule. With another selector,
+			// even "not ipproto udp" can match some UDP destinations or ports.
+			if r.invert {
+				restrictsMark := r.hasMark && r.mask != 0
+				r.excludesUDP = ipProtocol == unix.IPPROTO_UDP && !otherSelector && !restrictsMark
+			} else {
+				r.excludesUDP = ipProtocol != unix.IPPROTO_UDP
+			}
+		}
+		r.extra = r.extra || otherSelector || ipProtocol != 0
 		rules = append(rules, r)
 	}
 	return rules, nil
@@ -137,7 +158,7 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32) (PrefixLookups, error) {
 	}
 	lookups := PrefixLookups{fixed: make(map[uint32]uint32), vrf: make(map[uint32]uint32)}
 	for _, rule := range rules {
-		if !rule.lookup {
+		if !rule.lookup || rule.excludesUDP {
 			continue
 		}
 		shortest := uint32(0)
