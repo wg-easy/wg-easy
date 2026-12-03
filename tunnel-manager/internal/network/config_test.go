@@ -105,7 +105,10 @@ func TestClientSourceOwnership(t *testing.T) {
 				t.Errorf("client %d firewall sites = %v, want %v", c.ID, got, tc.sites[i])
 			}
 			wantIPs := append([]string{c.IPv4Address + "/32", c.IPv6Address + "/128"}, tc.sites[i]...)
-			if !strings.Contains(s.peerConfig, "AllowedIPs = "+strings.Join(wantIPs, ", ")+"\n") {
+			sections := strings.Split(s.peerConfig, "[Peer]\n")[1:]
+			if !slices.ContainsFunc(sections, func(section string) bool {
+				return strings.HasPrefix(section, "PublicKey = "+c.PublicKey+"\n") && strings.Contains(section, "\nAllowedIPs = "+strings.Join(wantIPs, ", ")+"\n")
+			}) {
 				t.Errorf("client %d exported prefixes differ from saved spellings: %s", c.ID, s.peerConfig)
 			}
 			if !slices.Equal(s.peers[i].AllowedIPs, testPrefixes(wantIPs)) {

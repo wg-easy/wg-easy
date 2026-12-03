@@ -287,19 +287,21 @@ func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	archive := "retired-" + j.generation(r)
 	// Publish the saved input before the journal. Removal can then clear the
 	// live copy without stranding a retired hook that read CONFIG_FILE.
-	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
-	if err == nil {
-		defer closeDirectory(dir)
-		if err := j.archiveFile(filepath.Join(fdPath(dir), r.Name+".conf"), archive+".conf", true); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := j.PreserveDownConfig(r.Name); err != nil {
 		return err
 	}
-	return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive, false)
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	if err := j.archiveFile(filepath.Join(fdPath(dir), r.Name+".conf"), archive+".conf"); err != nil {
+		return err
+	}
+	return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
 }
 
-func (j *HookJournal) archiveFile(source, archive string, optional bool) error {
+func (j *HookJournal) archiveFile(source, archive string) error {
 	f, err := openPrivate(filepath.Join(j.path, archive), false)
 	if err == nil {
 		return f.Close() // A retry must retain the original instructions.
@@ -308,9 +310,6 @@ func (j *HookJournal) archiveFile(source, archive string, optional bool) error {
 		return err
 	}
 	f, err = openPrivate(source, false)
-	if optional && errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
 	if err != nil {
 		return err
 	}

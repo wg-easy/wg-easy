@@ -120,11 +120,22 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 		return nil, m.rejectSettings(name, running, err)
 	}
 	// Explicit restart uses the saved port, addresses and hook expansion.
+	if input.ReplacementClients != nil {
+		input.Clients = input.ReplacementClients
+		saved, err = input.parseConfig()
+		if err != nil {
+			return nil, m.rejectSettings(name, running, err)
+		}
+	}
 	next, err := saved.forGeneration(name, configuredTunnel{}, nil)
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
-	err = m.checkRestart(r, next, plan)
+	nextPlan, err := next.routePlan()
+	if err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
+	err = m.checkRestart(r, next, nextPlan)
 	if err == nil {
 		return next.peers, nil
 	}

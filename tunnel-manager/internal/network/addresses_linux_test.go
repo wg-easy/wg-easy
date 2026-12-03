@@ -394,7 +394,8 @@ func TestPoolLocalRoutes(t *testing.T) {
 				// Observe the kernel's behavior on the current /24 before
 				// asking the manager to predict it for the replacement.
 				tc.captured = strings.Contains(runCommand(t, "ip", "-4", "route", "show", "table", "local", "exact", "10.8.0.0/32", "dev", name), "broadcast")
-				runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "broadcast", "192.0.2.0", "dev", "wan")
+				runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "broadcast", "+", "dev", "wan")
+				runCommand(t, "ip", "addr", "add", "203.0.113.1/24", "broadcast", "192.0.2.0", "dev", "wan")
 			}
 			s.Network = &saved
 			check := func(err error) {
@@ -407,6 +408,13 @@ func TestPoolLocalRoutes(t *testing.T) {
 				}
 			}
 			check(m.Check(name, false, nil, s))
+			if tc.forwarding == "0" && tc.ip == "2001:db8:5::" {
+				s.Hooks.PreUp = "sysctl -w net.ipv6.conf.%i.forwarding=1"
+				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+					t.Fatalf("preflight ignored PreUp forwarding: %v", err)
+				}
+				s.Hooks.PreUp = ""
+			}
 			if err := m.Stop(name); err != nil {
 				t.Fatal(err)
 			}

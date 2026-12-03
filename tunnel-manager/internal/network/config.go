@@ -17,15 +17,16 @@ import (
 
 // Startup contains the settings supplied by the application.
 type Startup struct {
-	Clients          []ClientSettings               `json:"clients"`
-	CheckedEndpoints map[string]vpn.CheckedEndpoint `json:"checkedEndpoints,omitempty"`
-	Network          *NetworkSettings               `json:"network"`
-	Device           *vpn.DeviceSettings            `json:"device"`
-	Firewall         *firewall.Config               `json:"firewall"`
-	MTU              int                            `json:"mtu"`
-	RoutingTable     string                         `json:"routingTable"`
-	Hooks            hooks.Commands                 `json:"hooks"`
-	DisableIPv6      bool                           `json:"disableIpv6"`
+	ReplacementClients []ClientSettings               `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
+	Clients            []ClientSettings               `json:"clients"`
+	CheckedEndpoints   map[string]vpn.CheckedEndpoint `json:"checkedEndpoints,omitempty"`
+	Network            *NetworkSettings               `json:"network"`
+	Device             *vpn.DeviceSettings            `json:"device"`
+	Firewall           *firewall.Config               `json:"firewall"`
+	MTU                int                            `json:"mtu"`
+	RoutingTable       string                         `json:"routingTable"`
+	Hooks              hooks.Commands                 `json:"hooks"`
+	DisableIPv6        bool                           `json:"disableIpv6"`
 }
 
 // tunnelConfig holds the parsed peers and files used by one start or update.

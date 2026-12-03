@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 
 import { isExpired } from './policies';
-import { renumberClients } from './subnets';
+import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
   activeClients,
@@ -12,7 +12,7 @@ import {
   peerAccessSettings,
   type Saved,
 } from './tunnelSettings';
-import { peerValidationErrors } from './tunnelValidation';
+import { savedValidationProblems } from './tunnelValidation';
 
 import { getDatabase } from '#db';
 import type { DatabaseStore, Repositories } from '#db/store';
@@ -47,6 +47,11 @@ function stagedSettings({ port, device, ipv4Cidr, ipv6Cidr }: InterfaceType) {
 
 export function runningSettings(saved: InterfaceType) {
   return { ...saved, ...hosts.get(getDatabase())?.activeNetwork };
+}
+
+export function isRepairingSavedSettings() {
+  const host = hosts.get(getDatabase());
+  return host?.retry === 'repair' && !host.activeNetwork;
 }
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
@@ -139,23 +144,33 @@ function options(): Parameters<typeof tunnelSettings>[1] {
 }
 
 async function requiredReplyFamilies(tx: Repositories) {
+  if (!(await tx.interfaces.get()).firewallEnabled) {
+    return new Set<string>();
+  }
+  return replyFamilies(await tx.clients.getEnabledSiteGateways());
+}
+
+function replyFamilies(
+  gateways: Pick<
+    Saved['clients'][number],
+    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'
+  >[]
+) {
   const families = new Set<string>();
-  if ((await tx.interfaces.get()).firewallEnabled) {
-    for (const gateway of await tx.clients.getEnabledSiteGateways()) {
-      for (const prefix of gateway.serverAllowedIps) {
-        // A corrupt saved site grants no route. It must not block a revocation.
-        if (!AllowedIpEntrySchema.safeParse(prefix).success) {
-          continue;
-        }
-        const ipv6 = prefix.includes(':');
-        const address = ipv6 ? gateway.ipv6Address : gateway.ipv4Address;
-        if (
-          AllowedIpEntrySchema.safeParse(address).success &&
-          !(ipv6 && WG_ENV.DISABLE_IPV6) &&
-          normalizePrefix(prefix) !== normalizePrefix(address)
-        ) {
-          families.add(ipv6 ? 'IPv6' : 'IPv4');
-        }
+  for (const gateway of gateways) {
+    for (const prefix of gateway.serverAllowedIps) {
+      // A corrupt saved site grants no route. It must not block a revocation.
+      if (!AllowedIpEntrySchema.safeParse(prefix).success) {
+        continue;
+      }
+      const ipv6 = prefix.includes(':');
+      const address = ipv6 ? gateway.ipv6Address : gateway.ipv4Address;
+      if (
+        AllowedIpEntrySchema.safeParse(address).success &&
+        !(ipv6 && WG_ENV.DISABLE_IPV6) &&
+        normalizePrefix(prefix) !== normalizePrefix(address)
+      ) {
+        families.add(ipv6 ? 'IPv6' : 'IPv4');
       }
     }
   }
@@ -233,7 +248,6 @@ async function startSavedTunnel(
   onAccessApplied?: () => void
 ) {
   const network = await database.interfaces.get();
-  const families = await database.transaction(requiredReplyFamilies);
   let checkedEndpoints:
     Awaited<ReturnType<Manager['prepareRestart']>> | undefined;
   // Use one membership snapshot across teardown, even if a hook takes long
@@ -243,15 +257,29 @@ async function startSavedTunnel(
   if (host.activeNetwork) {
     // Go needs the committed peers even when a restart prerequisite fails.
     saved = await database.transaction((tx) => readSettings(tx));
+    const settings = await settingsForHost(
+      saved,
+      host,
+      manager,
+      checkedAt,
+      onAccessApplied
+    );
+    assertSubnetCapacity(saved.network, saved.clients.length);
+    const changes = replacementAddresses(saved.clients, saved.network);
+    const clients = settings.clients.map((peer) => ({
+      ...peer,
+      ...changes.get(peer.id),
+    }));
     checkedEndpoints = await manager.prepareRestart(
-      await settingsForHost(saved, host, manager, checkedAt, onAccessApplied),
-      [...families]
+      settings,
+      settings.firewall.enabled ? [...replyFamilies(clients)] : [],
+      changes.size ? clients : undefined
     );
   }
   host.retry = 'start';
   await manager.recover(network.name, manual);
   onAccessApplied?.();
-  const wasRunning = !!host.activeNetwork;
+  const preflighted = checkedEndpoints != null;
   delete host.activeNetwork;
   if (
     !MtuSchema.safeParse(network.mtu).success ||
@@ -269,13 +297,21 @@ async function startSavedTunnel(
     await renumberClients(tx, next.clients, next.network);
     let settings;
     try {
-      settings = tunnelSettings(next, options(), checkedAt);
+      settings = tunnelSettings(
+        next,
+        options(),
+        preflighted ? checkedAt : undefined
+      );
     } catch (error) {
       host.retry = 'repair';
       throw error;
     }
-    if (!wasRunning) {
-      await checkReplies(manager, network.name, families);
+    if (!preflighted && settings.firewall.enabled) {
+      await checkReplies(
+        manager,
+        network.name,
+        replyFamilies(settings.clients)
+      );
     }
     return { next, settings };
   });
@@ -356,11 +392,12 @@ async function apply(
   delete host.retry;
 }
 
-function peerProblems(saved: Saved, now: number) {
+function validationProblems(saved: Saved, now: number) {
   return new Set(
-    peerValidationErrors(
-      saved.network.publicKey,
-      activeClients(saved.clients, now)
+    savedValidationProblems(
+      saved,
+      activeClients(saved.clients, now),
+      WG_ENV.WG_KIND === 'amneziawg'
     )
   );
 }
@@ -383,16 +420,14 @@ export function commit<T>(
       }
       const before = await requiredReplyFamilies(tx);
       const now = Date.now();
-      const repairing =
-        mode === 'peer' && host?.retry === 'repair' && !host.activeNetwork;
-      const previousProblems = repairing
-        ? peerProblems(await readSettings(tx), now)
+      const previousProblems = isRepairingSavedSettings()
+        ? validationProblems(await readSettings(tx), now)
         : undefined;
       const value = await change(tx);
       if (value !== unchanged) {
         committed = await readSettings(tx);
         if (previousProblems?.size) {
-          const problems = peerProblems(committed, now);
+          const problems = validationProblems(committed, now);
           if (
             problems.size &&
             problems.size < previousProblems.size &&
@@ -401,14 +436,11 @@ export function commit<T>(
             remainingProblems = [...problems];
           }
         }
-        // A partial repair still validates the interface, hooks and firewall.
-        const settings = tunnelSettings(
-          remainingProblems ? { ...committed, clients: [] } : committed,
-          options(),
-          now
-        );
-        if (mode === 'interface') {
-          await checkInterface(database, settings);
+        if (!remainingProblems) {
+          const settings = tunnelSettings(committed, options(), now);
+          if (mode === 'interface') {
+            await checkInterface(database, settings);
+          }
         }
       }
       const added = (await requiredReplyFamilies(tx)).difference(before);

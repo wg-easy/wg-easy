@@ -153,10 +153,14 @@ export function startTunnelManager(executable: string) {
         pendingStats--;
       }
     },
-    prepareRestart(settings: Settings, replyFamilies: string[]) {
+    prepareRestart(
+      settings: Settings,
+      replyFamilies: string[],
+      replacementClients?: Settings['clients']
+    ) {
       return call(
         'tunnel.prepareRestart',
-        { ...settings, replyFamilies },
+        { ...settings, replyFamilies, replacementClients },
         checkedEndpoints
       );
     },

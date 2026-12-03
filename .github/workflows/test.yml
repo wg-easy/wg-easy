@@ -33,6 +33,8 @@ jobs:
       - name: Enable WireGuard in the runner kernel
         run: sudo modprobe wireguard
       - run: pnpm test:e2e
+        env:
+          E2E_WG_DRIVER: kernel
       - name: Test the Go tunnel manager in isolated Linux network namespaces
         working-directory: tunnel-manager
         run: |
@@ -51,7 +53,7 @@ jobs:
           network_test '-test.run=^TestPoolLocalRoutes$' --security-opt apparmor=unconfined
       - name: Test WireGuard lifecycle and recovery without the kernel driver
         env:
-          E2E_REQUIRE_WG_USERSPACE: '1'
+          E2E_WG_DRIVER: userspace
         run: |
           config=/etc/modprobe.d/wg-easy-e2e.conf
           trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT

@@ -3,7 +3,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
-import { commit, runningSettings, unchanged } from './lifecycle';
+import {
+  commit,
+  isRepairingSavedSettings,
+  runningSettings,
+  unchanged,
+} from './lifecycle';
 import {
   authorize,
   authorizeClient,
@@ -245,7 +250,8 @@ export async function update(
         data,
         client,
         runningSettings(await tx.interfaces.get()),
-        (await tx.clients.getAll()).filter((client) => client.id !== clientId)
+        (await tx.clients.getAll()).filter((client) => client.id !== clientId),
+        isRepairingSavedSettings()
       );
       await tx.clients.update(clientId, { ...data, ...addresses });
     },

@@ -12,6 +12,21 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
 
+// SetHookContext scopes lifecycle hooks to the current IPC session. Close runs
+// ordinary shutdown hooks after Serve has released the session.
+func (m *Manager) SetHookContext(ctx context.Context) { m.hookContext = ctx }
+
+func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command, configDir string, journal *state.HookJournal) error {
+	ctx, cancel := context.WithCancel(m.hookContext)
+	defer cancel()
+	stop := context.AfterFunc(lifetime, cancel)
+	defer stop()
+	if err := lifetime.Err(); err != nil {
+		return err
+	}
+	return record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
+}
+
 func networkNamespace() (string, error) {
 	ns, err := os.Readlink("/proc/thread-self/ns/net")
 	if err != nil {
@@ -175,7 +190,7 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	}
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
-	if !alreadyHeld && (record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+	if !alreadyHeld && (record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
 		if err := journal.MarkLegacyHook(record); err != nil {
 			return m.journalFailure(name, err)
 		}
@@ -291,7 +306,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 			if ctx.Err() != nil {
 				ctx = context.Background()
 			}
-			if err := record.Env.Run(ctx, string(record.Phase), record.PreDown, record.Name, configDir, journal.File); err != nil {
+			if err := m.runHook(ctx, record, record.PreDown, configDir, journal); err != nil {
 				record.Failed = string(record.Phase)
 			}
 		}
@@ -332,7 +347,7 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 	if err := journal.Save(record, state.HookPostDown); err != nil {
 		return err
 	}
-	if err := record.Env.Run(context.Background(), string(record.Phase), record.PostDown, record.Name, configDir, journal.File); err != nil {
+	if err := m.runHook(context.Background(), record, record.PostDown, configDir, journal); err != nil {
 		record.Failed = joinFailure(record.Failed, string(record.Phase))
 	}
 	record.PostDown = ""
