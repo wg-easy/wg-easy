@@ -82,12 +82,15 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 	for _, when := range []string{"before inspection", "after inspection"} {
 		t.Run(when, func(t *testing.T) {
 			EnterNetworkNamespace(t)
-			link := &netlink.Dummy{Name: "wg-reused"}
+			link := &netlink.GenericLink{Name: "wg-reused", LinkType: "wireguard"}
 			if err := netlink.LinkAdd(link); err != nil {
+				if errors.Is(err, unix.EOPNOTSUPP) {
+					t.Skip("requires kernel WireGuard")
+				}
 				t.Fatal(err)
 			}
 			// Model an unjournaled link with no generation-specific group.
-			replacement := &netlink.Dummy{Name: link.Name, Index: link.Index}
+			replacement := &netlink.GenericLink{Name: link.Name, Index: link.Index, LinkType: link.LinkType}
 			swap := func() {
 				t.Helper()
 				if err := netlink.LinkDel(link); err != nil {
@@ -117,6 +120,33 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				t.Fatalf("replacement after deletion: %+v (%v)", got, err)
 			}
 		})
+	}
+}
+
+func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
+	EnterNetworkNamespace(t)
+	for _, link := range []netlink.Link{
+		&netlink.Dummy{Name: "other-device"},
+		&netlink.Tuntap{Name: "other-tap", Mode: netlink.TUNTAP_MODE_TAP},
+	} {
+		if err := netlink.LinkAdd(link); err != nil {
+			if link.Type() == "tuntap" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODEV)) {
+				t.Log("TAP unavailable:", err)
+				continue
+			}
+			t.Fatal(err)
+		}
+		name := link.Attrs().Name
+		err := removeCheckedLink(name, func() (*Status, error) {
+			seen, err := lookup(name)
+			if err != nil || seen == nil || len(seen.altNames) != 0 {
+				t.Fatalf("changed foreign link during inspection: %+v (%v)", seen, err)
+			}
+			return nil, ErrForeignLink
+		})
+		if !errors.Is(err, ErrForeignLink) {
+			t.Fatal("expected a name collision", err)
+		}
 	}
 }
 

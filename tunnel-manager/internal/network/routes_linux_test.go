@@ -304,6 +304,41 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	checkPath()
 }
 
+func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint, site = "wg-late", "198.51.100.2", "198.51.100.0/24"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	key := testKey(t)
+	s.Clients = testClients(key, site)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	// The peer contacts the serving tunnel after its last settings update.
+	runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", endpoint+":51821")
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
+	m = testManager(t, dir)
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
+		t.Fatalf("cold start lost the last endpoint: %+v (%v)", link, err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
+		t.Fatal("cold start installed the recursive site:", got)
+	}
+}
+
 func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 	for _, explicit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
