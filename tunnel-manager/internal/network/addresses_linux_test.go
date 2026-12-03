@@ -324,9 +324,8 @@ func TestLiveEndpointUsesRunningPool(t *testing.T) {
 
 // Containers can mount /proc/sys read-only. A private proc mount still
 // exposes the sysctls of this test's isolated network namespace.
-func setIPv6Forwarding(t *testing.T, value string) {
+func setNamespaceSysctl(t *testing.T, knob, value string) {
 	t.Helper()
-	const knob = "sys/net/ipv6/conf/all/forwarding"
 	err := os.WriteFile(filepath.Join("/proc", knob), []byte(value), 0)
 	if err == nil {
 		return
@@ -334,7 +333,7 @@ func setIPv6Forwarding(t *testing.T, value string) {
 	if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
 		dir := t.TempDir()
 		if mountErr := unix.Mount("proc", dir, "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); mountErr != nil {
-			t.Fatalf("write forwarding: %v; mount private proc: %v", err, mountErr)
+			t.Fatalf("write %s: %v; mount private proc: %v", knob, err, mountErr)
 		}
 		t.Cleanup(func() {
 			if err := unix.Unmount(dir, 0); err != nil {
@@ -342,11 +341,11 @@ func setIPv6Forwarding(t *testing.T, value string) {
 			}
 		})
 		if writeErr := os.WriteFile(filepath.Join(dir, knob), []byte(value), 0); writeErr != nil {
-			t.Fatalf("write forwarding: %v; write through private proc: %v", err, writeErr)
+			t.Fatalf("write %s: %v; write through private proc: %v", knob, err, writeErr)
 		}
 		return
 	}
-	t.Fatalf("write forwarding: %v", err)
+	t.Fatalf("write %s: %v", knob, err)
 }
 
 func TestPoolLocalRoutes(t *testing.T) {
@@ -378,7 +377,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 			family := "-4"
 			if addr.Is6() {
 				family = "-6"
-				setIPv6Forwarding(t, tc.forwarding)
+				setNamespaceSysctl(t, "sys/net/ipv6/conf/all/forwarding", tc.forwarding)
 				saved.IPv6CIDR = tc.pool
 			} else {
 				saved.IPv4CIDR = tc.pool

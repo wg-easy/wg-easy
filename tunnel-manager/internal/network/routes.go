@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -58,7 +59,7 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 }
 
 type routePlan struct {
-	learned       map[string]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
+	learned       map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
 	entries       routeState
 	explicitSites map[netip.Prefix]bool
 	table         tableSetting
@@ -222,10 +223,10 @@ func (m *Manager) routingStats(name string) (*vpn.DeviceStats, error) {
 	}
 	link := m.active[name]
 	if len(link.learned) > 0 {
-		remaining := make(map[string]netip.AddrPort)
+		remaining := make(map[wgtypes.Key]netip.AddrPort)
 		for i := range device.Peers {
 			peer := &device.Peers[i]
-			key := peer.PublicKey.String()
+			key := peer.PublicKey
 			if addr, ok := link.learned[key]; ok && peer.Endpoint == nil {
 				peer.Endpoint = &addr
 				remaining[key] = addr

@@ -132,5 +132,9 @@ func (d *Device) SetMark(mark uint32) error {
 	if uint32(d.FirewallMark) == mark {
 		return nil
 	}
-	return d.configure(wgtypes.Config{FirewallMark: new(int(mark))})
+	if err := d.configure(wgtypes.Config{FirewallMark: new(int(mark))}); err != nil {
+		return err
+	}
+	d.FirewallMark = int(mark)
+	return nil
 }

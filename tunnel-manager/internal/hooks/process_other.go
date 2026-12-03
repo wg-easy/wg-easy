@@ -12,7 +12,7 @@ import (
 
 func MaybeRunSupervisor() {}
 
-func WaitForHook(*os.File) error { return nil }
+func WaitForHook(*os.File, bool) error { return nil }
 
 func runHook(ctx context.Context, script io.Reader, env []string, _ *os.File) error {
 	sh := exec.CommandContext(ctx, "bash", "-c", bashHook)

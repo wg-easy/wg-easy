@@ -58,7 +58,7 @@ func (m *Manager) Recover(name string, manual bool) error {
 	if _, err := m.owner.Claim(); err != nil {
 		return err
 	}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenRecoveryJournal(manual)
 	if err != nil {
 		return err
 	}
@@ -317,6 +317,12 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 				ctx = context.Background()
 			}
 			if err := m.runHook(ctx, record, record.PreDown, configDir, journal); err != nil {
+				if errors.Is(err, hooks.ErrUnconfirmedGroup) {
+					return err
+				}
+				if errors.Is(err, hooks.ErrNotStarted) {
+					return errors.Join(err, journal.Save(record, state.HookReady))
+				}
 				record.Failed = string(record.Phase)
 			}
 		}
@@ -358,6 +364,9 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 		return err
 	}
 	if err := m.runHook(context.Background(), record, record.PostDown, configDir, journal); err != nil {
+		if errors.Is(err, hooks.ErrUnconfirmedGroup) {
+			return err
+		}
 		if errors.Is(err, hooks.ErrNotStarted) {
 			// A fresh session can safely retry this command after link removal.
 			return errors.Join(err, journal.Save(record, state.HookDeleting))

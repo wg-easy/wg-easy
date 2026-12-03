@@ -14,6 +14,9 @@ import (
 // ErrNotStarted means the hook supervisor never launched the command.
 var ErrNotStarted = errors.New("hook did not start")
 
+// ErrUnconfirmedGroup requires the operator to stop any surviving hook processes.
+var ErrUnconfirmedGroup = errors.New("hook supervisor stopped before confirming completion. Stop any surviving hook processes, inspect their effects, then explicitly restart the tunnel")
+
 type Commands struct {
 	PreUp    string `json:"preUp"`
 	PostUp   string `json:"postUp"`

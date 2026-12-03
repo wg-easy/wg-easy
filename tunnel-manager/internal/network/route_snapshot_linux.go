@@ -2,6 +2,7 @@ package network
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"slices"
@@ -163,35 +164,60 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 
 func multipathRemoved(data []byte, index int, anyHop bool) (bool, error) {
 	var usesOld, usesOther bool
-	for len(data) > 0 {
-		if len(data) < unix.SizeofRtNexthop {
-			return false, io.ErrUnexpectedEOF
-		}
-		hop := nl.DeserializeRtNexthop(data)
-		size := (int(hop.RtNexthop.Len) + 3) &^ 3
-		if hop.RtNexthop.Len < unix.SizeofRtNexthop || size > len(data) {
-			return false, io.ErrUnexpectedEOF
-		}
-		if int(hop.Ifindex) == index && index != 0 {
+	err := walkMultipath(data, func(hop routeHop) {
+		if hop.index == index && index != 0 {
 			usesOld = true
 		} else {
 			usesOther = true
 		}
+	})
+	return usesOld && (anyHop || !usesOther), err
+}
+
+type routeHop struct {
+	index int
+	flags uint32
+}
+
+func walkMultipath(data []byte, visit func(routeHop)) error {
+	for len(data) > 0 {
+		if len(data) < unix.SizeofRtNexthop {
+			return io.ErrUnexpectedEOF
+		}
+		hop := nl.DeserializeRtNexthop(data)
+		size := (int(hop.RtNexthop.Len) + 3) &^ 3
+		if hop.RtNexthop.Len < unix.SizeofRtNexthop || size > len(data) {
+			return io.ErrUnexpectedEOF
+		}
+		visit(routeHop{int(hop.Ifindex), uint32(hop.Flags)})
 		data = data[size:]
 	}
-	return usesOld && (anyHop || !usesOther), nil
+	return nil
 }
 
 // With nexthop_compat_mode disabled, the route carries only its nexthop ID.
 // A group is removed along with the link only if it loses every member.
 func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
+	objects, err := readNexthops()
+	if err != nil {
+		return nil, err
+	}
+	removed := make(map[uint32]bool)
+	for id, hops := range objects {
+		removed[id] = index != 0 && len(hops) > 0 && !slices.ContainsFunc(hops, func(hop routeHop) bool { return hop.index != index })
+	}
+	return removed, nil
+}
+
+func readNexthops() (map[uint32][]routeHop, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETNEXTHOP, unix.NLM_F_DUMP)
 	req.AddRawData(make([]byte, unix.SizeofNhmsg))
 	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWNEXTHOP)
 	if err != nil {
 		return nil, err
 	}
-	removed := make(map[uint32]bool)
+	objects := make(map[uint32][]routeHop)
+	groupFlags := make(map[uint32]uint32)
 	groups := make(map[uint32][]uint32)
 	for _, message := range messages {
 		if len(message) < unix.SizeofNhmsg {
@@ -226,14 +252,24 @@ func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
 				}
 			}
 		}
+		flags := nl.NativeEndian().Uint32(message[4:8])
 		if len(members) > 0 {
-			groups[id] = members
-		} else if device != 0 && device == uint32(index) {
-			removed[id] = true
+			groups[id], groupFlags[id] = members, flags
+		} else {
+			objects[id] = []routeHop{{int(device), flags}}
 		}
 	}
 	for group, members := range groups {
-		removed[group] = !slices.ContainsFunc(members, func(id uint32) bool { return !removed[id] })
+		for _, id := range members {
+			hops, ok := objects[id]
+			if !ok {
+				return nil, fmt.Errorf("nexthop group %d references missing member %d", group, id)
+			}
+			for _, hop := range hops {
+				hop.flags |= groupFlags[group]
+				objects[group] = append(objects[group], hop)
+			}
+		}
 	}
-	return removed, nil
+	return objects, nil
 }
