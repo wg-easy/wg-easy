@@ -262,13 +262,18 @@ func TestRecoverReusedVPNIndex(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := m.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
+	// Close releases the volume lease but keeps the journal when it sees the replacement.
+	if err := m.Close(); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("closed original generation: %v", err)
+	}
+	fresh := testManager(t, dir)
+	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("recovered a different generation: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, name+".conf.ran-down")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ran the old generation's hook: %v", err)
 	}
-	if got, err := m.Status(name); err != nil || got == nil || got.Index != original.Index || got.Owned {
+	if got, err := netlink.LinkByName(name); err != nil || got.Attrs().Index != original.Index || got.Attrs().Group != replacement.Group {
 		t.Fatalf("replacement was disturbed: %+v (%v)", got, err)
 	}
 }
