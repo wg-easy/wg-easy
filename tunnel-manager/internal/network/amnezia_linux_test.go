@@ -9,6 +9,7 @@ import (
 
 	"github.com/Jipok/wgctrl-go"
 	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -239,6 +240,55 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	}
 	s.Device.Amnezia.S4 = nil
 	check(1420)
+}
+
+func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wide", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wide", "mtu", "1500", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "fe80::1/64", "dev", "wide", "nodad")
+	runCommand(t, "ip", "link", "add", "narrow", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "narrow", "mtu", "1280", "up")
+	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "narrow")
+	m := testManager(t, t.TempDir())
+	const name = "wg-scoped-mtu"
+	s := testStartup(t)
+	s.Hooks.PostDown = "true"
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	if err := m.Check(name, false, nil, s); err != nil {
+		t.Fatalf("an unrelated default blocked the scoped endpoint: %v", err)
+	}
+	// Linux userspace UDP ignores a zone on a global unicast destination.
+	// The host route may disappear in the down hook, leaving the narrow default.
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:1::1/64", "dev", "wide", "nodad")
+	runCommand(t, "ip", "-6", "route", "add", "2001:db8::2/128", "dev", "wide")
+	s.Clients[0].ServerEndpoint = new("[2001:db8::2%wide]:51820")
+	device, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, userspace := device.(*netlink.Tuntap)
+	if err := m.Check(name, false, nil, s); (userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!userspace && err != nil) {
+		t.Fatalf("global endpoint MTU fallback for %s: %v", device.Type(), err)
+	}
+	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
+	second := testClients(testKey(t))[0]
+	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
+	s.Clients = append(s.Clients, second)
+	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("unknown endpoint did not consider the narrow default: %v", err)
+	}
+	s.Clients = s.Clients[:1]
+	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wide", "metric", "200", "mtu", "1300")
+	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("scoped endpoint did not consider the default on its own interface: %v", err)
+	}
 }
 
 func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {

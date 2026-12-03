@@ -24,7 +24,11 @@ import {
   MtuSchema,
   RoutingTableSchema,
 } from '#shared/contracts/validation';
-import { assertSubnetCapacity, normalizePrefix } from '#server/utils/ip';
+import {
+  assertSubnetCapacity,
+  normalizePrefix,
+  normalizeStoredAddress,
+} from '#server/utils/ip';
 import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
 
@@ -147,38 +151,54 @@ function options(): Parameters<typeof tunnelSettings>[1] {
   };
 }
 
-async function requiredReplyFamilies(tx: Repositories) {
+async function requiredReplyFamilies(tx: Repositories, now: number) {
   if (!(await tx.interfaces.get()).firewallEnabled) {
     return new Set<string>();
   }
-  return replyFamilies(await tx.clients.getEnabledSiteGateways());
+  const routes = await tx.clients.getEnabledRoutes();
+  return replyFamilies(
+    routes.filter((peer) => !isExpired(peer.expiresAt, now))
+  );
 }
 
 function replyFamilies(
-  gateways: Pick<
+  clients: Pick<
     Saved['clients'][number],
     'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'
   >[]
 ) {
-  const families = new Set<string>();
-  for (const gateway of gateways) {
-    for (const prefix of gateway.serverAllowedIps) {
+  const sites = new Map<string, string>();
+  for (const client of clients) {
+    if (!Array.isArray(client.serverAllowedIps)) {
+      continue;
+    }
+    for (const prefix of client.serverAllowedIps) {
       // A corrupt saved site grants no route. It must not block a revocation.
       if (!AllowedIpEntrySchema.safeParse(prefix).success) {
         continue;
       }
       const ipv6 = prefix.includes(':');
-      const address = ipv6 ? gateway.ipv6Address : gateway.ipv4Address;
-      if (
-        AllowedIpEntrySchema.safeParse(address).success &&
-        !(ipv6 && WG_ENV.DISABLE_IPV6) &&
-        normalizePrefix(prefix) !== normalizePrefix(address)
-      ) {
-        families.add(ipv6 ? 'IPv6' : 'IPv4');
+      const address = ipv6 ? client.ipv6Address : client.ipv4Address;
+      if (!(ipv6 && WG_ENV.DISABLE_IPV6) && normalizeStoredAddress(address)) {
+        sites.set(normalizePrefix(prefix), ipv6 ? 'IPv6' : 'IPv4');
       }
     }
   }
-  return families;
+  // An active peer's host route takes precedence over every site claim.
+  for (const client of clients) {
+    if (!sites.size) {
+      break;
+    }
+    const ipv4 = normalizeStoredAddress(client.ipv4Address);
+    const ipv6 = normalizeStoredAddress(client.ipv6Address);
+    if (ipv4) {
+      sites.delete(`${ipv4}/32`);
+    }
+    if (ipv6) {
+      sites.delete(`${ipv6}/128`);
+    }
+  }
+  return new Set(sites.values());
 }
 
 async function checkReplies(
@@ -411,6 +431,37 @@ function validationProblems(saved: Saved, now: number) {
   );
 }
 
+function repairState(saved: Saved, now: number) {
+  const savedProblems = validationProblems(saved, now);
+  let preview = saved;
+  try {
+    const changes = replacementAddresses(saved.clients, saved.network);
+    if (changes.size) {
+      preview = {
+        ...saved,
+        clients: saved.clients.map((client) => ({
+          ...client,
+          ...changes.get(client.id),
+        })),
+      };
+    }
+  } catch {
+    // An invalid or exhausted pool cannot supply replacement addresses.
+  }
+  return {
+    preview,
+    savedProblems,
+    blockers:
+      preview === saved ? savedProblems : validationProblems(preview, now),
+  };
+}
+
+function savedReplyFamilies(saved: Saved, now: number) {
+  return saved.network.firewallEnabled
+    ? replyFamilies(activeClients(saved.clients, now))
+    : new Set<string>();
+}
+
 export const unchanged = Symbol('unchanged');
 
 export function commit<T>(
@@ -427,22 +478,29 @@ export function commit<T>(
       if (mode === 'revoke') {
         return change(tx);
       }
-      const before = await requiredReplyFamilies(tx);
       const now = Date.now();
-      const previousProblems = isRepairingSavedSettings()
-        ? validationProblems(await readSettings(tx), now)
+      const previous = isRepairingSavedSettings()
+        ? repairState(await readSettings(tx), now)
         : undefined;
+      const before = previous
+        ? savedReplyFamilies(previous.preview, now)
+        : await requiredReplyFamilies(tx, now);
       const value = await change(tx);
       if (value !== unchanged) {
         committed = await readSettings(tx);
-        if (previousProblems?.size) {
-          const problems = validationProblems(committed, now);
+        if (previous) {
+          const next = repairState(committed, now);
+          committed = next.preview;
+          // Also allow an admin to repair a saved address manually while
+          // another peer still prevents startup.
           if (
-            problems.size &&
-            problems.size < previousProblems.size &&
-            problems.isSubsetOf(previousProblems)
+            next.blockers.size &&
+            next.blockers.isSubsetOf(previous.blockers) &&
+            (next.blockers.size < previous.blockers.size ||
+              (next.savedProblems.size < previous.savedProblems.size &&
+                next.savedProblems.isSubsetOf(previous.savedProblems)))
           ) {
-            remainingProblems = [...problems];
+            remainingProblems = [...next.blockers];
           }
         }
         if (!remainingProblems) {
@@ -457,14 +515,14 @@ export function commit<T>(
             disableIpv6: WG_ENV.DISABLE_IPV6,
           });
         }
-      }
-      const added = (await requiredReplyFamilies(tx)).difference(before);
-      if (added.size) {
-        await checkReplies(
-          connection(database).manager,
-          (await tx.interfaces.get()).name,
-          added
-        );
+        const added = savedReplyFamilies(committed, now).difference(before);
+        if (added.size) {
+          await checkReplies(
+            connection(database).manager,
+            committed.network.name,
+            added
+          );
+        }
       }
       return value;
     });

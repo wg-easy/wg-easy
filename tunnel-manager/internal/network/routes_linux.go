@@ -55,7 +55,8 @@ func (t routeTable) metric() uint32 {
 	if t.ipv6 {
 		return 1024
 	}
-	return 0
+	// Linux treats priority zero as a wildcard on IPv4 route deletion.
+	return 1
 }
 
 // Send the prefix in its original family, including IPv4-mapped IPv6.
@@ -72,9 +73,7 @@ func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
 	req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(t.id)))
 	req.AddData(nl.NewRtAttr(unix.RTA_DST, prefix.Addr().AsSlice()))
 	req.AddData(nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(uint32(index))))
-	if metric := t.metric(); metric != 0 {
-		req.AddData(nl.NewRtAttr(unix.RTA_PRIORITY, nl.Uint32Attr(metric)))
-	}
+	req.AddData(nl.NewRtAttr(unix.RTA_PRIORITY, nl.Uint32Attr(t.metric())))
 	if op == unix.RTM_DELROUTE && !t.ipv6 {
 		// IPv4 compares only the metrics supplied in the delete request.
 		// Our newly created direct routes have zero for each metric.
@@ -227,8 +226,8 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 				return append(failures, err)
 			}
 		}
-		// IPv4 treats priority zero as a wildcard. IPv6 ignores RTAX metrics.
-		// A recheck narrows the race with a concurrent replacement.
+		// Recheck attributes that the kernel cannot match during deletion,
+		// such as the MTU of an IPv6 route.
 		live[prefix] = current[prefix]
 		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
 		if entry < 0 {
@@ -409,8 +408,9 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	if len(paths.endpoints) == 0 {
 		return nil
 	}
-	paths = paths.beforeRestart(r, s)
-	if err := checkPoolRoutes(r.Index, s.addresses, paths, r.HasDownHooks() || s.Hooks.PreUp != ""); err != nil {
+	hasHooks := s.hasRestartHooks(r)
+	paths = paths.beforeRestart(hasHooks)
+	if err := checkPoolRoutes(r.Index, s.addresses, paths, hasHooks); err != nil {
 		return err
 	}
 	if !p.table.automatic {

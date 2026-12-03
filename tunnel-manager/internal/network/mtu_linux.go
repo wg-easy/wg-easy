@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -112,14 +113,17 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 		return 0, err
 	}
 	underlays := make(map[int]*netlink.LinkAttrs, len(links))
-	var vrfs []uint32
+	vrfs := make(map[int]uint32)
+	userspace := false
 	for _, link := range links {
 		if vrf, ok := link.(*netlink.Vrf); ok {
-			vrfs = append(vrfs, vrf.Table)
+			vrfs[vrf.Index] = vrf.Table
 		}
-		if link.Attrs().Name != name {
-			underlays[link.Attrs().Index] = link.Attrs()
+		if link.Attrs().Name == name {
+			_, userspace = link.(*netlink.Tuntap)
+			continue
 		}
+		underlays[link.Attrs().Index] = link.Attrs()
 	}
 
 	const ipv4Overhead, ipv6Overhead = 60, 80
@@ -130,11 +134,17 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 		}
 	}
 	unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
-	var fallback4, fallback6 bool
+	fallback := make(map[int][]mtuEndpoint)
 	for _, endpoint := range inputs.endpoints {
-		headers := ipv6Overhead
+		family, headers := unix.AF_INET6, ipv6Overhead
 		if endpoint.Addr().Is4() {
-			headers = ipv4Overhead
+			family, headers = unix.AF_INET, ipv4Overhead
+		}
+		addr := endpoint.Addr()
+		if userspace && addr.Zone() != "" && !requiresIPv6Scope(addr) {
+			// UDP sendmsg ignores a scope ID on a global destination.
+			addr = addr.WithZone("")
+			endpoint = netip.AddrPortFrom(addr, endpoint.Port())
 		}
 		route := inputs.lookup(endpoint, 0)
 		path := pathMTU(underlays[route.index], route.mtu)
@@ -142,28 +152,31 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			consider(path, headers)
 		}
 		if path == 0 || inputs.routesMayDisappear {
-			if endpoint.Addr().Is4() {
-				fallback4 = true
-			} else {
-				fallback6 = true
-			}
+			fallback[family] = append(fallback[family], fallbackEndpoint(addr, vrfs, underlays))
 		}
 	}
 	var unknownDefault int
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		ipv6 := family == unix.AF_INET6
-		known := !ipv6 && fallback4 || ipv6 && fallback6
+		endpoints := fallback[family]
+		known := len(endpoints) > 0
 		if !known && !unknown {
 			continue
 		}
-		tables, err := policy.LookupPrefixes(ipv6, vrfs)
+		defaultEndpoints := endpoints
+		if unknown {
+			// A roaming peer can use any default, including one outside
+			// the scope of all configured endpoints.
+			defaultEndpoints = nil
+		}
+		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)))
 		if ipv6 && !known && errors.Is(err, unix.EAFNOSUPPORT) {
 			continue
 		}
 		if err != nil {
 			return 0, fmt.Errorf("read routing policy for MTU detection: %w", err)
 		}
-		path, err := smallestRouteMTU(underlays, family, tables, nil)
+		path, err := smallestRouteMTU(underlays, family, tables, defaultEndpoints, true)
 		if err != nil {
 			return 0, err
 		}
@@ -179,7 +192,7 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			if inputs.routesMayDisappear {
 				// Without a surviving default the replacement starts at 1500.
 				path = min(path, 1500)
-				alternate, err := smallestRouteMTU(underlays, family, tables, inputs.endpoints)
+				alternate, err := smallestRouteMTU(underlays, family, tables, endpoints, false)
 				if err != nil {
 					return 0, err
 				}
@@ -211,6 +224,31 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 	return mtu, nil
 }
 
+type mtuEndpoint struct {
+	addr  netip.Addr
+	index int
+	vrf   uint32
+}
+
+func fallbackEndpoint(addr netip.Addr, vrfs map[int]uint32, links map[int]*netlink.LinkAttrs) mtuEndpoint {
+	scope, err := iputil.ZoneIndex(addr.Zone())
+	if err != nil {
+		return mtuEndpoint{} // The selected device is unavailable.
+	}
+	ep := mtuEndpoint{addr: addr.WithZone(""), index: int(scope), vrf: vrfs[int(scope)]}
+	if ep.vrf != 0 && !requiresIPv6Scope(addr) {
+		// A VRF master selects its l3mdev table and clears OIF for lookup.
+		ep.index = 0
+	} else if link := links[ep.index]; link != nil {
+		ep.vrf = vrfs[link.MasterIndex]
+	}
+	return ep
+}
+
+func requiresIPv6Scope(addr netip.Addr) bool {
+	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast()
+}
+
 func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
 	if link == nil {
 		return 0
@@ -221,9 +259,9 @@ func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
 	return link.MTU
 }
 
-// Without endpoints, inspect only default routes. Before down hooks, inspect
-// every matching unicast route that could take over if a preferred route goes away.
-func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables map[uint32]uint32, endpoints []netip.AddrPort) (int, error) {
+// Inspect defaults or more-specific alternatives. Each nexthop must be usable
+// by at least one endpoint, unless a roaming peer could use any default.
+func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables policy.PrefixLookups, endpoints []mtuEndpoint, defaultsOnly bool) (int, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}})
 	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
@@ -237,14 +275,15 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables map[u
 			return 0, io.ErrUnexpectedEOF
 		}
 		msg := nl.DeserializeRtMsg(data)
-		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || (msg.Dst_len == 0) != (len(endpoints) == 0) {
+		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || (msg.Dst_len == 0) != defaultsOnly {
 			continue
 		}
 		route, err := parseMTURoute(data, msg)
 		if err != nil {
 			return 0, err
 		}
-		if shortest, ok := tables[route.table]; !ok || uint32(msg.Dst_len) < shortest {
+		matched, requiresVRF := tables.Match(route.table, msg.Dst_len)
+		if !matched {
 			continue
 		}
 		if route.nhID != 0 && len(route.hops) == 0 {
@@ -263,7 +302,7 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables map[u
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
-			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index) {
+			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, requiresVRF) {
 				continue
 			}
 			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)
@@ -287,6 +326,9 @@ type mtuRoute struct {
 
 func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 	route := mtuRoute{table: uint32(msg.Table)}
+	if msg.Dst_len == 0 {
+		route.prefix = (routeTable{ipv6: msg.Family == unix.AF_INET6}).defaultPrefix()
+	}
 	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 	if err != nil {
 		return route, err
@@ -335,17 +377,9 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 	return route, nil
 }
 
-func (route mtuRoute) matchesEndpoint(endpoints []netip.AddrPort, index int) bool {
-	return len(endpoints) == 0 || slices.ContainsFunc(endpoints, func(ep netip.AddrPort) bool {
-		addr := ep.Addr()
-		if !route.prefix.Contains(addr.WithZone("")) {
-			return false
-		}
-		if addr.Zone() == "" {
-			return true
-		}
-		scope, err := iputil.ZoneIndex(addr.Zone())
-		return err == nil && int(scope) == index
+func (route mtuRoute) matchesEndpoint(endpoints []mtuEndpoint, index int, requiresVRF bool) bool {
+	return len(endpoints) == 0 || slices.ContainsFunc(endpoints, func(ep mtuEndpoint) bool {
+		return route.prefix.Contains(ep.addr) && (ep.index == 0 || ep.index == index) && (!requiresVRF || ep.vrf == route.table)
 	})
 }
 

@@ -21,13 +21,28 @@ const rtaNextHopID = 30 // Linux RTA_NH_ID, absent from x/sys/unix.
 // The endpoint policy check also needs to see conditional routes that might
 // return a learned peer's traffic to the main table.
 func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, error) {
+	sock, err := nl.Subscribe(unix.NETLINK_ROUTE)
+	if err != nil {
+		return nil, err
+	}
+	defer sock.Close()
+	if err := sock.SetSendTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, err
+	}
+	if err := sock.SetReceiveTimeout(&nl.SocketTimeoutTv); err != nil {
+		return nil, err
+	}
+	// Older kernels ignore table filters on non-strict dumps. record also
+	// checks the table, so the same request works without the socket option.
+	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
 	req.AddData(&nl.RtMsg{Family: t.family()})
 	req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(t.id)))
 
 	live := make(routeSnapshot)
 	var parseErr error
-	err := req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
+	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
 		parseErr = live.record(data, t, index, forEndpointPolicy)
 		return parseErr == nil
 	})
