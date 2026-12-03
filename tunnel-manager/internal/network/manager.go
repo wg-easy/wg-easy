@@ -42,10 +42,11 @@ type Status struct {
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
-	index   int
-	group   uint32
-	routes  routeState
-	learned map[wgtypes.Key]netip.AddrPort
+	index        int
+	group        uint32
+	routes       routeState
+	learned      map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
+	savedLearned map[wgtypes.Key]netip.AddrPort // Only addresses covered by this generation's sites or pools.
 }
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
@@ -275,23 +276,18 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 		tunnel.daemon = nil
 		m.tunnels[name] = tunnel
 	}
-	var current *Status
-	var err error
-	if record != nil {
-		current, _, err = m.linkForTeardown(record)
-	} else {
-		current, err = m.status(name)
-	}
-	if err != nil {
+	if err := removeCheckedLink(name, func() (*Status, error) {
+		if record != nil {
+			link, _, err := m.linkForTeardown(record)
+			return link, err
+		}
+		link, err := m.status(name)
+		if err == nil && link != nil && !link.Owned {
+			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		return link, err
+	}); err != nil {
 		return err
-	}
-	if current != nil {
-		if !current.Owned {
-			return fmt.Errorf("%s: %w", name, ErrForeignLink)
-		}
-		if err := remove(current.Index); err != nil {
-			return err
-		}
 	}
 	if err := recoverSockets(name, socketID(owner, name)); err != nil {
 		return err

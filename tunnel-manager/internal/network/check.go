@@ -127,7 +127,7 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 	err = m.checkRestart(r, next, nextPlan)
 	if err == nil {
 		if prepare {
-			if err := m.rememberLearned(r, nextPlan); err != nil {
+			if err := m.rememberLearned(r, nextPlan.learned); err != nil {
 				return nil, m.rejectSettings(name, running, err)
 			}
 		}
@@ -215,14 +215,26 @@ func probeListenPort(name string, port uint16) error {
 	return nil
 }
 
-func (m *Manager) rememberLearned(record *state.HookRecord, routes *routePlan) error {
+func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
 	j, err := m.owner.OpenHookJournal()
 	if err != nil {
 		return err
 	}
 	defer j.Release()
-	learned := state.LearnedEndpoints{Namespace: record.Namespace, Peers: make(map[string]netip.AddrPort, len(routes.learned))}
-	for key, addr := range routes.learned {
+	if err := saveLearned(j, record, peers); err != nil {
+		return err
+	}
+	// A prepared replacement can be abandoned before the serving link stops.
+	// Its next live save must compare against what preflight actually wrote.
+	link := m.active[record.Name]
+	link.savedLearned = peers
+	m.active[record.Name] = link
+	return nil
+}
+
+func saveLearned(j *state.HookJournal, record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
+	learned := state.LearnedEndpoints{Namespace: record.Namespace, Peers: make(map[string]netip.AddrPort, len(peers))}
+	for key, addr := range peers {
 		learned.Peers[key.String()] = addr
 	}
 	return j.SaveLearned(record.Name, learned)

@@ -103,7 +103,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 			if err != nil {
 				return nil, err
 			}
-			if addr, ok := remembered[key.String()]; ok {
+			if addr, ok := remembered[key.String()]; ok && !routes.learned[key].IsValid() {
 				if routes.learned == nil {
 					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
 				}
@@ -167,14 +167,14 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err != nil {
 		return nil, err
 	}
-	applyFilter := func() error {
-		if !record.Filtering {
-			return nil
+	if record.Filtering {
+		apply := firewall.Apply
+		if s.Hooks.PostUp != "" {
+			apply = firewall.ApplyGuarded
 		}
-		return firewall.Apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall)
-	}
-	if err := applyFilter(); err != nil {
-		return nil, err
+		if err := apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
+			return nil, err
+		}
 	}
 
 	mtuBeforeHook, err := m.runPostUp(journal, record, s.Hooks.PostUp, configDir)
@@ -195,8 +195,10 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 				return nil, err
 			}
 		}
-		if err := applyFilter(); err != nil {
-			return nil, err
+		if record.Filtering {
+			if err := firewall.Apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(s.peers) > 0 {
@@ -226,7 +228,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if preUpMark != 0 {
 		base.preUpFile = s.preUpFile()
 	}
-	if err := journal.SaveLearned(name, state.LearnedEndpoints{}); err != nil {
+	if err := saveLearned(journal, record, m.active[name].savedLearned); err != nil {
 		return nil, err
 	}
 	m.configured[name] = base

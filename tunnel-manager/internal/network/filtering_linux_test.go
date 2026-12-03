@@ -459,6 +459,31 @@ func TestPostUpRechecksFilteredSources(t *testing.T) {
 	}
 }
 
+func TestPostUpKeepsFilterGuards(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-post-guard"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	s.Hooks.PostUp = `for tool in iptables ip6tables; do
+		for chain in INPUT FORWARD; do
+			"$tool" -S "$chain" 1 | grep -F -- "wg-easy rebuild $INTERFACE" | grep -F -- "-j DROP"
+			"$tool" -C "$chain" -i "$INTERFACE" -j "WG_CLIENTS_$INTERFACE"
+		done
+	done`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		for _, chain := range []string{"INPUT", "FORWARD"} {
+			rules := runCommand(t, tool, "-S", chain)
+			if strings.Contains(rules, "wg-easy rebuild") || !strings.Contains(rules, "-i "+name+" -j WG_CLIENTS_"+name) {
+				t.Fatalf("%s %s after successful PostUp: %s", tool, chain, rules)
+			}
+		}
+	}
+}
+
 func TestFilteringPreservesForeignChain(t *testing.T) {
 	for _, phase := range []string{"existing", "created-by-hook"} {
 		t.Run(phase, func(t *testing.T) {

@@ -272,11 +272,19 @@ func (b *filterBatch) commit(ctx context.Context, t table) error {
 // Apply replaces the rules behind previously installed guards. Both families
 // must have complete chains and jumps before either family releases traffic.
 func Apply(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) error {
+	if err := ApplyGuarded(ctx, name, ipv6, id, cfg); err != nil {
+		return err
+	}
+	return removeGuards(ctx, tables(name, ipv6))
+}
+
+// ApplyGuarded installs both chains and leaves their DROP guards at the head
+// of INPUT and FORWARD while startup runs and verifies a PostUp hook.
+func ApplyGuarded(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) error {
 	if id == 0 {
 		return errors.New("filtering requires a journaled chain owner")
 	}
-	families := tables(name, ipv6)
-	for _, t := range families {
+	for _, t := range tables(name, ipv6) {
 		rules, err := cfg.rules(name, t.ipv6)
 		if err != nil {
 			return err
@@ -319,7 +327,7 @@ func Apply(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) 
 			return err
 		}
 	}
-	return removeGuards(ctx, families)
+	return nil
 }
 
 func removeGuards(ctx context.Context, families []table) error {
