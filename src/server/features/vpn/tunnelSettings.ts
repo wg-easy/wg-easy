@@ -19,6 +19,10 @@ export async function readSettings(tx: Repositories) {
 
 export type Saved = Awaited<ReturnType<typeof readSettings>>;
 
+export type CheckSavedSettings = (
+  saved: Record<string, unknown>
+) => Promise<void>;
+
 export function activeClients(clients: Saved['clients'], now: number) {
   return clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)

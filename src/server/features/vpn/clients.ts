@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
+import type { CheckSavedSettings } from './tunnelSettings';
 import {
   commit,
   isRepairingSavedSettings,
@@ -226,7 +227,8 @@ export function setKeyMode(
 export async function update(
   actor: Actor,
   clientId: number,
-  data: UpdateClientType
+  data: UpdateClientType,
+  checkSaved?: CheckSavedSettings
 ) {
   await commit(
     async (tx) => {
@@ -252,6 +254,7 @@ export async function update(
       ) {
         authorize(actor, 'admin', 'any');
       }
+      await checkSaved?.(client);
       assertClientEnabled(data.enabled, data.expiresAt);
       const addresses = assertClientAddresses(
         data,
