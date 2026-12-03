@@ -40,7 +40,7 @@ type endpointResolution struct {
 }
 
 // CheckedEndpoint binds a restart preflight's address to the saved endpoint
-// it came from. The exported server configuration keeps the original name.
+// it came from. An empty Endpoint carries a learned address for route checks only.
 type CheckedEndpoint struct {
 	Endpoint string         `json:"endpoint"`
 	Address  netip.AddrPort `json:"address"`

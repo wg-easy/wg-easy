@@ -53,7 +53,18 @@ func (m *Manager) stopForRebuild(name string) error {
 // settings. It never applies a device configuration or starts a new generation.
 func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
 	if m.tunnels[name].record == nil {
-		return errors.New("tunnel is not running")
+		// A previous recovery may have started teardown while the app still
+		// remembers this generation. Its access is gone once the link is gone
+		// or the remaining, verified link is suspended.
+		link, err := m.Status(name)
+		if err != nil || link == nil {
+			return err
+		}
+		link, err = m.activeLink(name)
+		if err != nil {
+			return err
+		}
+		return suspend(link.Index)
 	}
 	saved, err := input.configWithExport(rejected)
 	if err != nil {
@@ -176,6 +187,9 @@ func (m *Manager) recordFiltering(r *state.HookRecord, enabled bool) error {
 		return err
 	}
 	*r = next
+	if enabled {
+		return j.MarkLegacyHook(r)
+	}
 	return nil
 }
 

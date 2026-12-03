@@ -42,7 +42,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 - **Port** is the UDP port on which the server listens. After saving a change, select **Restart Interface** to use the new port. Set the public port that clients connect to under **Config**.
 - **Device** is the network interface used by the default forwarding rules, such as `eth0`.
-- **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save.
+- **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
 - **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
@@ -103,7 +103,7 @@ Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$
 
 ### If a hook fails
 
-If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`.
+If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`. When the manager exits, shutdown hooks share an eight-second deadline. If it expires during a hook, inspect and undo any partial changes. A `PostDown` that never started stays pending for the next recovery.
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 

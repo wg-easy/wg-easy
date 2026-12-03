@@ -1,10 +1,10 @@
 package network_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"io"
 	"os"
 	"os/exec"
@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -214,6 +215,66 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 				t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
 			}
 		})
+	}
+}
+
+func TestCanceledPostDownRunsInNextSession(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-pending"
+	s := testStartup(t)
+	s.Hooks.PostDown = `echo cleanup >> "$CONFIG_FILE.log"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.SetHookContext(ctx)
+	if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
+		t.Fatalf("expected a pending PostDown: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := testManager(t, dir)
+	for range 2 {
+		if err := fresh.Recover(name, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(data) != "cleanup\n" {
+		t.Fatalf("post-down effects: %q, %v", data, err)
+	}
+}
+
+func TestCloseBoundsShutdownHooks(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-deadline"
+	s := testStartup(t)
+	s.Hooks.PostDown = `echo $$ > "$CONFIG_FILE.pid"; exec sleep 30`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := m.Close(); !errors.Is(err, network.ErrHookHold) || time.Since(start) > 20*time.Second {
+		t.Fatalf("shutdown took %v; inspection hold: %v", time.Since(start), err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err != nil || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		t.Fatal("shutdown hook survived the deadline")
+	}
+	fresh := testManager(t, dir)
+	if err := fresh.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("fresh manager did not acquire the lease and report the hold: %v", err)
+	}
+	if err := fresh.Recover(name, true); err != nil {
+		t.Fatal(err)
 	}
 }
 

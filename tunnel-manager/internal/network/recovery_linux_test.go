@@ -87,7 +87,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	if err := netlink.LinkSetUp(link); err != nil {
 		t.Fatal(err)
 	}
-	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64"} {
+	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64", "198.51.100.0/24"} {
 		prefix := netip.MustParsePrefix(cidr)
 		table := routeTable{id: 100, ipv6: prefix.Addr().Is6()}
 		if err := table.changeRoute(unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
@@ -102,7 +102,14 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 		if err != nil || len(routes) != 1 {
 			t.Fatalf("expected one route: %v (%v)", routes, err)
 		}
-		routes[0].MTU = 1400
+		if cidr == "198.51.100.0/24" {
+			if err := netlink.RouteDel(&routes[0]); err != nil {
+				t.Fatal(err)
+			}
+			routes[0].Priority = 100
+		} else {
+			routes[0].MTU = 1400
+		}
 		if err := netlink.RouteReplace(&routes[0]); err != nil {
 			t.Fatal(err)
 		}

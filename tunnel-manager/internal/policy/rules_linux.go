@@ -23,6 +23,7 @@ type rule struct {
 	mark, mask, suppress      uint32
 	hasMark, invert, extra    bool
 	permanent                 bool
+	lookup, l3mdev            bool
 	unknownFlow               bool // Lookup depends on more than the observed UDP socket tuple.
 }
 
@@ -63,6 +64,7 @@ func readRules(ipv6 bool) ([]rule, error) {
 			continue
 		}
 		r := rule{table: uint32(msg.Table), mask: math.MaxUint32, suppress: math.MaxUint32}
+		r.lookup = msg.Type == nl.FR_ACT_TO_TBL
 		r.invert = msg.Flags&netlink.FibRuleInvert != 0
 		r.permanent = msg.Flags&unix.FIB_RULE_PERMANENT != 0
 		r.unknownFlow = msg.Type != nl.FR_ACT_TO_TBL || msg.Src_len != 0 || msg.Tos != 0 ||
@@ -92,6 +94,9 @@ func readRules(ipv6 bool) ([]rule, error) {
 					return nil, io.ErrUnexpectedEOF
 				}
 				r.protocol = uint32(attr.Value[0])
+			case nl.FRA_L3MDEV:
+				r.l3mdev = len(attr.Value) == 1 && attr.Value[0] != 0
+				r.extra, r.unknownFlow = true, true
 			case nl.FRA_PAD:
 			case nl.FRA_DST, nl.FRA_IP_PROTO, nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
 				r.extra = true
@@ -109,6 +114,35 @@ func readRules(ipv6 bool) ([]rule, error) {
 		rules = append(rules, r)
 	}
 	return rules, nil
+}
+
+// LookupPrefixes gives the shortest prefix that any policy lookup into each
+// table can return. An l3mdev rule looks up the table of the matching VRF.
+func LookupPrefixes(ipv6 bool, vrfs []uint32) (map[uint32]uint32, error) {
+	rules, err := readRules(ipv6)
+	if err != nil {
+		return nil, err
+	}
+	tables := make(map[uint32]uint32)
+	for _, rule := range rules {
+		if !rule.lookup {
+			continue
+		}
+		shortest := uint32(0)
+		if rule.suppress != math.MaxUint32 {
+			shortest = rule.suppress + 1
+		}
+		ids := []uint32{rule.table}
+		if rule.l3mdev {
+			ids = vrfs
+		}
+		for _, id := range ids {
+			if prev, ok := tables[id]; id != 0 && (!ok || shortest < prev) {
+				tables[id] = shortest
+			}
+		}
+	}
+	return tables, nil
 }
 
 // TablesBefore identifies tables for which a successful socket route

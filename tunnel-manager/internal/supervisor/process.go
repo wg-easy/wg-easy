@@ -16,14 +16,14 @@ import (
 func controlName(socketID string) string { return ":" + socketID[1:] }
 
 type Process struct {
-	Kind              string
-	ControlName       string
-	PacketSyntax      vpn.UserspacePacketSyntax
-	ScalarHeadersOnly bool
-	cmd               *exec.Cmd
-	lifetime          context.Context
-	stopping          atomic.Bool
-	cleanup           func() error
+	Kind         string
+	ControlName  string
+	PacketSyntax vpn.UserspacePacketSyntax
+	HeaderRanges bool
+	cmd          *exec.Cmd
+	lifetime     context.Context
+	stopping     atomic.Bool
+	cleanup      func() error
 }
 
 func (p *Process) Lifetime() context.Context { return p.lifetime }

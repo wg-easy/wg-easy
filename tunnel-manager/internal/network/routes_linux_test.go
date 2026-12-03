@@ -302,6 +302,64 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	checkPath()
 }
 
+func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit=%t", explicit), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+			m := testManager(t, t.TempDir())
+			const name, endpoint, site = "wg-learned", "198.51.100.2", "198.51.100.0/24"
+			s := testStartup(t)
+			s.RoutingTable = "auto"
+			key := testKey(t)
+			s.Clients = testClients(key)
+			s.Hooks.PostUp = "ip route add 198.51.100.2/32 dev wan"
+			s.Hooks.PostDown = "ip route del 198.51.100.2/32 dev wan"
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", endpoint+":51821")
+			s.Hooks.PostUp, s.Hooks.PostDown = "", ""
+			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
+			if explicit {
+				checked, err := m.PrepareRestart(name, nil, s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Recover(name, true); err != nil {
+					t.Fatal(err)
+				}
+				s.CheckedEndpoints = checked
+				link, err := m.StartTunnel(name, "wireguard", s)
+				if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
+					t.Fatalf("replacement missed conflict: %+v, %v", link, err)
+				}
+				s.CheckedEndpoints = nil
+			} else if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("automatic replacement missed conflict: %v", err)
+			}
+			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("retry forgot endpoint: %v", err)
+			}
+			if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
+				t.Fatal("recursive site installed:", got)
+			}
+			if got := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(got, "(none)") {
+				t.Fatal("passive peer was assigned an endpoint:", got)
+			}
+			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Fatal(err)
+			}
+			if got := runCommand(t, "ip", "route", "show", "exact", site); !strings.Contains(got, "dev "+name) {
+				t.Fatal("persistent WAN route did not permit site:", got)
+			}
+		})
+	}
+}
+
 func TestRouteConflictOrder(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())

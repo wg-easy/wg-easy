@@ -185,32 +185,55 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 }
 
 func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool) []error {
-	stale := make(map[netip.Prefix]int)
+	stale := make(map[netip.Prefix]bool)
 	for prefix := range owned {
 		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
 		switch {
 		case entry < 0:
 			delete(owned, prefix) // A missing or replaced route is no longer ours.
 		case !wanted[prefix]:
-			stale[prefix] = entry
+			stale[prefix] = true
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	// A route lookup returns only the winning entry. Subscribe before taking a
+	// fresh dump so batch withdrawals can revalidate each prefix, including all
+	// its competitors, without reading the whole table for every removal.
+	var watch *nl.NetlinkSocket
+	if len(stale) > 1 {
+		group := uint(unix.RTNLGRP_IPV4_ROUTE)
+		if t.ipv6 {
+			group = unix.RTNLGRP_IPV6_ROUTE
+		}
+		watch, _ = nl.Subscribe(unix.NETLINK_ROUTE, group)
+		if watch != nil {
+			defer watch.Close()
 		}
 	}
 	var failures []error
+	var current routeSnapshot
+	changed := make(map[netip.Prefix]bool)
 	for _, prefix := range sortedPrefixes(stale) {
-		if t.ipv6 {
-			// IPv6 RTM_DELROUTE does not compare RTAX metrics. Check again
-			// immediately before the delete and relinquish a replaced route.
-			current, err := t.read(index, false)
+		if watch != nil && !t.collectRouteChanges(watch, index, changed) {
+			watch = nil // Lost notifications: use a fresh dump before each delete.
+		}
+		if current == nil || watch == nil || changed[prefix] {
+			clear(changed)
+			var err error
+			current, err = t.read(index, false)
 			if err != nil {
-				failures = append(failures, err)
-				continue
+				return append(failures, err)
 			}
-			live[prefix] = current[prefix]
-			stale[prefix] = slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
-			if stale[prefix] < 0 {
-				delete(owned, prefix)
-				continue
-			}
+		}
+		// IPv4 treats priority zero as a wildcard. IPv6 ignores RTAX metrics.
+		// A recheck narrows the race with a concurrent replacement.
+		live[prefix] = current[prefix]
+		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
+		if entry < 0 {
+			delete(owned, prefix)
+			continue
 		}
 		err := t.changeRoute(unix.RTM_DELROUTE, index, prefix)
 		if errors.Is(err, unix.ESRCH) {
@@ -230,7 +253,6 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 			continue
 		}
 		delete(owned, prefix)
-		entry := stale[prefix]
 		live[prefix] = slices.Delete(live[prefix], entry, entry+1)
 	}
 	return failures
@@ -377,6 +399,10 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
 	for _, peer := range livePeers {
 		if peer.Endpoint != nil && keys[peer.PublicKey] {
+			if p.learned == nil {
+				p.learned = make(map[string]netip.AddrPort)
+			}
+			p.learned[peer.PublicKey.String()] = *peer.Endpoint
 			paths.endpoints = append(paths.endpoints, *peer.Endpoint)
 		}
 	}
