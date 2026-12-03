@@ -33,6 +33,7 @@ import {
   assertSubnetCapacity,
   nextIP,
   normalizeAddress,
+  normalizeStoredAddress,
 } from '#server/utils/ip';
 
 type ClientAction =
@@ -239,9 +240,9 @@ export async function update(
         'expiresAt',
       ] as const;
       if (
-        normalizeAddress(client.ipv4Address) !==
+        normalizeStoredAddress(client.ipv4Address) !==
           normalizeAddress(data.ipv4Address) ||
-        normalizeAddress(client.ipv6Address) !==
+        normalizeStoredAddress(client.ipv6Address) !==
           normalizeAddress(data.ipv6Address) ||
         accessFields.some(
           (key) => !isDeepStrictEqual(client[key], data[key])
