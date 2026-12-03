@@ -71,24 +71,23 @@ function invalid(message: string) {
   return createError({ status: 422, message });
 }
 
-function parseSaved<T>(schema: z.ZodType<T>, value: unknown, subject: string) {
-  const result = schema.safeParse(value);
-  if (!result.success) {
-    const field = result.error.issues[0]?.path.join('.');
-    throw invalid(
-      field ? `Invalid saved ${subject}: ${field}` : `Invalid saved ${subject}`
-    );
+function* savedIssues(error: z.ZodError | undefined, subject: string) {
+  for (const issue of error?.issues ?? []) {
+    const field = issue.path.join('.');
+    yield field
+      ? `Invalid saved ${subject}: ${field}`
+      : `Invalid saved ${subject}`;
   }
-  return result.data;
 }
 
 export function serverAmnezia(network: InterfaceType) {
-  const validated = parseSaved(
-    savedAmneziaInterface,
-    network,
-    'AmneziaWG settings'
-  );
-  const settings = amneziaSettings({ ...network, ...validated });
+  const validated = savedAmneziaInterface.safeParse(network);
+  if (!validated.success) {
+    throw invalid(
+      savedIssues(validated.error, 'AmneziaWG settings').next().value!
+    );
+  }
+  const settings = amneziaSettings({ ...network, ...validated.data });
   const formats: Record<string, PacketFormat[]> = {};
   for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
     const value = settings[field];
@@ -103,26 +102,55 @@ export function serverAmnezia(network: InterfaceType) {
 }
 
 export function validateTunnelSettings(
-  { network, hooks, defaultAllowedIps }: Saved,
+  saved: Saved,
   clients: Saved['clients']
 ) {
-  parseSaved(prefixes, defaultAllowedIps, 'firewall defaults');
-  parseSaved(HooksUpdateSchema, hooks, 'hooks');
-  parseSaved(interfaceFields, network, 'interface settings');
-  parseSaved(InterfaceCidrUpdateSchema, network, 'address pools');
-  parseSaved(nonzeroKey, network.privateKey, 'interface private key');
-  if (wgPublicKey(network.privateKey) !== network.publicKey) {
-    throw invalid('Saved interface key pair does not match');
-  }
-  for (const problem of peerValidationErrors(network.publicKey, clients)) {
+  for (const problem of savedValidationProblems(saved, clients, false)) {
     throw invalid(problem);
   }
 }
 
-export function* peerValidationErrors(
-  publicKey: string,
-  clients: Saved['clients']
+export function* savedValidationProblems(
+  { network, hooks, defaultAllowedIps }: Saved,
+  clients: Saved['clients'],
+  amnezia: boolean
 ) {
+  yield* savedIssues(
+    prefixes.safeParse(defaultAllowedIps).error,
+    'firewall defaults'
+  );
+  yield* savedIssues(HooksUpdateSchema.safeParse(hooks).error, 'hooks');
+  yield* savedIssues(
+    interfaceFields.safeParse(network).error,
+    'interface settings'
+  );
+  yield* savedIssues(
+    InterfaceCidrUpdateSchema.safeParse(network).error,
+    'address pools'
+  );
+  const key = nonzeroKey.safeParse(network.privateKey);
+  if (!key.success) {
+    yield 'Invalid saved interface private key';
+  } else if (wgPublicKey(key.data) !== network.publicKey) {
+    yield 'Saved interface key pair does not match';
+  }
+  if (amnezia) {
+    yield* savedIssues(
+      savedAmneziaInterface.safeParse(network).error,
+      'AmneziaWG settings'
+    );
+    const settings = amneziaSettings(network);
+    for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
+      const value = settings[field];
+      if (typeof value === 'string' && value && !packetFormats(value).length) {
+        yield `Invalid saved AmneziaWG packet description: ${field}`;
+      }
+    }
+  }
+  yield* peerValidationErrors(network.publicKey, clients);
+}
+
+function* peerValidationErrors(publicKey: string, clients: Saved['clients']) {
   const keys = new Set([publicKey]);
   const addresses = new Set<string>();
   for (const client of clients) {
@@ -149,7 +177,7 @@ export function* peerValidationErrors(
       }
       const address = normalizeAddress(client[field]);
       if (addresses.has(address)) {
-        yield `client ${client.id} shares a VPN address`;
+        yield `client ${client.id} shares an ${field === 'ipv4Address' ? 'IPv4' : 'IPv6'} VPN address`;
       }
       addresses.add(address);
     }

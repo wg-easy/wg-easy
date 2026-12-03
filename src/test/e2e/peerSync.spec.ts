@@ -240,6 +240,8 @@ test('maintenance retries the latest peer settings while a route conflict is pen
     true
   );
   expect((await json('/api/admin/interface')).syncReason).toContain(conflict);
+  const revokedKey = (await json(revoked)).publicKey;
+  expect(await app.peers()).not.toContain(revokedKey);
   await route('del', conflict, 'dev', 'lo');
   await expect
     .poll(() => route('show', 'exact', conflict), {
@@ -248,7 +250,7 @@ test('maintenance retries the latest peer settings while a route conflict is pen
     })
     .toContain('dev wg0');
   expect(await route('show', 'exact', revokedRoute)).toBe('');
-  expect(await app.peers()).not.toContain((await json(revoked)).publicKey);
+  expect(await app.peers()).not.toContain(revokedKey);
   expect(await app.pingFromClient('10.8.0.1')).toBe(true);
   expect(await handshake()).toBe(original);
 });

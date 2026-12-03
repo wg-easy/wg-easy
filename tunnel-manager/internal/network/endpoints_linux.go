@@ -116,8 +116,17 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mar
 	}
 	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
 	afterHooks := paths.beforeRestart(r, s)
-	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks); err != nil {
+	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, r.HasDownHooks() || s.Hooks.PreUp != ""); err != nil {
 		return err
+	}
+	if padding := s.automaticPadding(); padding > 0 && r.HasDownHooks() {
+		// The current host route itself may have been added by PostUp. Consider
+		// less-specific alternatives, even when the UDP selectors are unchanged.
+		inputs := paths.mtuInputs(len(s.peers), padding)
+		inputs.routesMayDisappear = true
+		if _, err := inputs.detect(name, s.DisableIPv6); err != nil {
+			return err
+		}
 	}
 	if afterHooks.listenPort != paths.listenPort {
 		if err := s.checkPadding(name, afterHooks, len(s.peers), nil); err != nil {

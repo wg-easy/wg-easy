@@ -3,6 +3,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -162,6 +163,10 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 // must supply a stream whose Close interrupts a pending Read.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
 	defer func() { err = errors.Join(err, input.Close()) }()
+	ctx, cancelHooks := context.WithCancel(context.Background())
+	defer cancelHooks()
+	manager.SetHookContext(ctx)
+	defer manager.SetHookContext(context.Background())
 	done := make(chan struct{})
 	commands, stats := make(chan *request), make(chan *request)
 	replies := make(chan completedRequest)
@@ -184,10 +189,14 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		return fmt.Errorf("start peer statistics reader: %w", err)
 	}
 	inputs := make(chan readResult)
-	go readRequests(input, inputs, done)
+	go func() {
+		defer cancelHooks() // EOF can arrive while dispatch is draining an active hook.
+		readRequests(input, inputs, done)
+	}()
 	finished := make(chan error, 1)
 	go func() {
 		finished <- dispatch(inputs, commands, stats, replies, json.NewEncoder(output), manager.Crashes())
+		cancelHooks() // A failed reply or daemon exit ends the session even with stdin open.
 		close(done)
 	}()
 	worker(commands)
