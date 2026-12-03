@@ -304,7 +304,12 @@ func testPeerTraffic(t *testing.T, kind string) {
 		// Even with no pending Node requests, daemon death ends the session.
 		in, out := io.Pipe()
 		defer closeTestResource(t, out)
-		if err := api.Serve(in, io.Discard, server); err == nil {
+		timeout := time.AfterFunc(5*time.Second, func() { _ = out.Close() })
+		err = api.Serve(in, io.Discard, server)
+		if !timeout.Stop() {
+			t.Fatal("timed out waiting for daemon death to end the idle IPC session")
+		}
+		if err == nil {
 			t.Fatal("daemon crash did not terminate the idle IPC session")
 		}
 		if err := server.Close(); err != nil {

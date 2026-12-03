@@ -115,6 +115,59 @@ func TestAutomaticMTUMultipathDefault(t *testing.T) {
 	}
 }
 
+func TestAutomaticMTUFallbackNexthops(t *testing.T) {
+	for _, mode := range []string{"single", "multipath", "compact"} {
+		t.Run(mode, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+			runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+			runCommand(t, "ip", "link", "add", "backup", "type", "veth", "peer", "name", "carrier")
+			runCommand(t, "ip", "link", "set", "backup", "mtu", "1300", "up")
+			runCommand(t, "ip", "addr", "add", "198.51.100.1/24", "dev", "backup")
+			switch mode {
+			case "single":
+				runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+				runCommand(t, "ip", "route", "add", "default", "metric", "200", "dev", "backup")
+			case "multipath":
+				runCommand(t, "ip", "route", "add", "default", "nexthop", "via", "192.0.2.2", "dev", "wan", "nexthop", "via", "198.51.100.2", "dev", "backup")
+			case "compact":
+				setNamespaceSysctl(t, "sys/net/ipv4/nexthop_compat_mode", "0")
+				// Nexthop objects require carrier at creation.
+				runCommand(t, "ip", "link", "set", "dev", "carrier", "up")
+				runCommand(t, "ip", "nexthop", "add", "id", "1", "dev", "wan")
+				runCommand(t, "ip", "nexthop", "add", "id", "2", "dev", "backup")
+				runCommand(t, "ip", "nexthop", "add", "id", "3", "group", "1/2")
+				runCommand(t, "ip", "route", "add", "default", "nhid", "3")
+			}
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.DisableIPv6 = true
+			s.Clients = testClients(testKey(t))
+			for _, tc := range []struct {
+				ignore string
+				want   int
+			}{{"0", 1220}, {"1", 1420}} {
+				if mode == "compact" && tc.ignore == "1" {
+					// Taking the carrier down removes this nexthop object from the group.
+					runCommand(t, "ip", "link", "set", "dev", "carrier", "down")
+				}
+				setNamespaceSysctl(t, "sys/net/ipv4/conf/backup/ignore_routes_with_linkdown", tc.ignore)
+				link, err := m.StartTunnel("wg-fallback", "wireguard", s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if link.MTU != tc.want {
+					t.Errorf("ignore linkdown %s: got MTU %d, want %d", tc.ignore, link.MTU, tc.want)
+				}
+				if err := m.Stop("wg-fallback"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestAutomaticMTUAfterPostUp(t *testing.T) {
 	for _, tc := range []struct {
 		name, extraHook string
@@ -929,6 +982,54 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	}
 	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
 		t.Fatal("private configuration survived teardown:", err)
+	}
+}
+
+func TestCancelStagedPortRefreshesDownConfigBeforePublish(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-stage"
+	s := testStartup(t)
+	s.Hooks.PostDown = "true"
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort = 51830
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	public := filepath.Join(dir, name+".conf")
+	private := filepath.Join(dir, ".wg-easy", "down-configs", name+".conf")
+	first := s.Clients[0].PublicKey
+	if cfg, err := os.ReadFile(private); err != nil || !strings.Contains(string(cfg), first) {
+		t.Fatalf("no staged down config: %v", err)
+	}
+	// Block the public rename after the serving peers have changed.
+	if err := os.Rename(public, public+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(public, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort = 51820
+	s.Clients = testClients(testKey(t))
+	if err := m.ApplySettings(name, s); !errors.Is(err, unix.EEXIST) && !errors.Is(err, unix.EISDIR) {
+		t.Fatalf("expected publication failure: %v", err)
+	}
+	cfg, err := os.ReadFile(private)
+	if err != nil || strings.Contains(string(cfg), first) || !strings.Contains(string(cfg), s.Clients[0].PublicKey) {
+		t.Fatalf("down config missed the live peer replacement: %v", err)
+	}
+	if err := os.Remove(public); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("redundant private file survived: %v", err)
 	}
 }
 

@@ -2,11 +2,17 @@ package network
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"golang.org/x/sys/unix"
@@ -105,14 +111,14 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	linkMTUs := make(map[int]int, len(links))
+	underlays := make(map[int]*netlink.LinkAttrs, len(links))
 	var vrfs []uint32
 	for _, link := range links {
 		if vrf, ok := link.(*netlink.Vrf); ok {
 			vrfs = append(vrfs, vrf.Table)
 		}
 		if link.Attrs().Name != name {
-			linkMTUs[link.Attrs().Index] = link.Attrs().MTU
+			underlays[link.Attrs().Index] = link.Attrs()
 		}
 	}
 
@@ -131,7 +137,7 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			headers = ipv4Overhead
 		}
 		route := inputs.lookup(endpoint, 0)
-		path := pathMTU(linkMTUs[route.index], route.mtu)
+		path := pathMTU(underlays[route.index], route.mtu)
 		if path != 0 {
 			consider(path, headers)
 		}
@@ -151,10 +157,13 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			continue
 		}
 		tables, err := policy.LookupPrefixes(ipv6, vrfs)
+		if ipv6 && !known && errors.Is(err, unix.EAFNOSUPPORT) {
+			continue
+		}
 		if err != nil {
 			return 0, fmt.Errorf("read routing policy for MTU detection: %w", err)
 		}
-		path, err := smallestRouteMTU(linkMTUs, family, tables, nil)
+		path, err := smallestRouteMTU(underlays, family, tables, nil)
 		if err != nil {
 			return 0, err
 		}
@@ -170,7 +179,7 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			if inputs.routesMayDisappear {
 				// Without a surviving default the replacement starts at 1500.
 				path = min(path, 1500)
-				alternate, err := smallestRouteMTU(linkMTUs, family, tables, inputs.endpoints)
+				alternate, err := smallestRouteMTU(underlays, family, tables, inputs.endpoints)
 				if err != nil {
 					return 0, err
 				}
@@ -202,64 +211,167 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 	return mtu, nil
 }
 
-func pathMTU(linkMTU, routeMTU int) int {
-	if routeMTU > 0 {
-		return min(linkMTU, routeMTU)
+func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
+	if link == nil {
+		return 0
 	}
-	return linkMTU
+	if routeMTU > 0 {
+		return min(link.MTU, routeMTU)
+	}
+	return link.MTU
 }
 
 // Without endpoints, inspect only default routes. Before down hooks, inspect
 // every matching unicast route that could take over if a preferred route goes away.
-func smallestRouteMTU(linkMTUs map[int]int, family int, tables map[uint32]uint32, endpoints []netip.AddrPort) (int, error) {
-	mask := uint64(netlink.RT_FILTER_TABLE | netlink.RT_FILTER_TYPE)
-	if len(endpoints) == 0 {
-		mask |= netlink.RT_FILTER_DST
-	}
-	routes, err := netlink.RouteListFiltered(family, &netlink.Route{Type: unix.RTN_UNICAST}, mask)
+func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables map[uint32]uint32, endpoints []netip.AddrPort) (int, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
+	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}})
+	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
 	if err != nil {
 		return 0, fmt.Errorf("list routes for MTU detection: %w", err)
 	}
 	var smallest int
-	for _, route := range routes {
-		var prefix netip.Prefix
-		if len(endpoints) > 0 {
-			if route.Dst == nil {
-				continue
-			} // Defaults have already been checked.
-			prefix = iputil.PrefixFromIPNet(*route.Dst)
+	var objects map[uint32][]routeHop
+	for _, data := range messages {
+		if len(data) < unix.SizeofRtMsg {
+			return 0, io.ErrUnexpectedEOF
 		}
-		bits := 0
-		if prefix.IsValid() {
-			bits = prefix.Bits()
-		}
-		if shortest, ok := tables[uint32(route.Table)]; !ok || uint32(bits) < shortest {
+		msg := nl.DeserializeRtMsg(data)
+		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || (msg.Dst_len == 0) != (len(endpoints) == 0) {
 			continue
 		}
-		consider := func(index int) {
-			path := pathMTU(linkMTUs[index], route.MTU)
-			if path == 0 || smallest != 0 && path >= smallest {
-				return
-			}
-			if prefix.IsValid() && !slices.ContainsFunc(endpoints, func(ep netip.AddrPort) bool {
-				addr := ep.Addr()
-				if !prefix.Contains(addr.WithZone("")) {
-					return false
-				}
-				if addr.Zone() == "" {
-					return true
-				}
-				scope, err := iputil.ZoneIndex(addr.Zone())
-				return err == nil && int(scope) == index
-			}) {
-				return
-			}
-			smallest = path
+		route, err := parseMTURoute(data, msg)
+		if err != nil {
+			return 0, err
 		}
-		consider(route.LinkIndex)
-		for _, hop := range route.MultiPath {
-			consider(hop.LinkIndex)
+		if shortest, ok := tables[route.table]; !ok || uint32(msg.Dst_len) < shortest {
+			continue
+		}
+		if route.nhID != 0 && len(route.hops) == 0 {
+			if objects == nil {
+				objects, err = readNexthops()
+				if err != nil {
+					return 0, fmt.Errorf("read nexthops for MTU detection: %w", err)
+				}
+			}
+			hops, ok := objects[route.nhID]
+			if !ok {
+				return 0, fmt.Errorf("route references missing nexthop %d during MTU detection", route.nhID)
+			}
+			route.hops = hops
+		}
+		for _, hop := range route.hops {
+			link := links[hop.index]
+			path := pathMTU(link, route.mtu)
+			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index) {
+				continue
+			}
+			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)
+			if err != nil {
+				return 0, err
+			}
+			if usable {
+				smallest = path
+			}
 		}
 	}
 	return smallest, nil
+}
+
+type mtuRoute struct {
+	table, nhID uint32
+	mtu         int
+	prefix      netip.Prefix
+	hops        []routeHop
+}
+
+func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
+	route := mtuRoute{table: uint32(msg.Table)}
+	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
+	if err != nil {
+		return route, err
+	}
+	for _, attr := range attrs {
+		v := attr.Value
+		switch attr.Attr.Type {
+		case unix.RTA_TABLE, unix.RTA_OIF, rtaNextHopID:
+			if len(v) != 4 {
+				return route, io.ErrUnexpectedEOF
+			}
+			n := nl.NativeEndian().Uint32(v)
+			switch attr.Attr.Type {
+			case unix.RTA_TABLE:
+				route.table = n
+			case rtaNextHopID:
+				route.nhID = n
+			case unix.RTA_OIF:
+				route.hops = append(route.hops, routeHop{index: int(n)})
+			}
+		case unix.RTA_DST:
+			addr, ok := netip.AddrFromSlice(v)
+			if !ok {
+				return route, errors.New("invalid MTU route destination")
+			}
+			route.prefix = netip.PrefixFrom(addr, int(msg.Dst_len))
+		case unix.RTA_MULTIPATH:
+			if err := walkMultipath(v, func(h routeHop) { route.hops = append(route.hops, h) }); err != nil {
+				return route, err
+			}
+		case unix.RTA_METRICS:
+			metrics, err := nl.ParseRouteAttr(v)
+			if err != nil {
+				return route, err
+			}
+			for _, metric := range metrics {
+				if metric.Attr.Type == unix.RTAX_MTU {
+					if len(metric.Value) != 4 {
+						return route, io.ErrUnexpectedEOF
+					}
+					route.mtu = int(nl.NativeEndian().Uint32(metric.Value))
+				}
+			}
+		}
+	}
+	return route, nil
+}
+
+func (route mtuRoute) matchesEndpoint(endpoints []netip.AddrPort, index int) bool {
+	return len(endpoints) == 0 || slices.ContainsFunc(endpoints, func(ep netip.AddrPort) bool {
+		addr := ep.Addr()
+		if !route.prefix.Contains(addr.WithZone("")) {
+			return false
+		}
+		if addr.Zone() == "" {
+			return true
+		}
+		scope, err := iputil.ZoneIndex(addr.Zone())
+		return err == nil && int(scope) == index
+	})
+}
+
+func usableMTUHop(family int, device string, flags uint32) (bool, error) {
+	if flags&unix.RTNH_F_DEAD != 0 {
+		return false, nil
+	}
+	if flags&unix.RTNH_F_LINKDOWN == 0 {
+		return true, nil
+	}
+	// IPv4 combines the all and per-device settings. IPv6 tests the device.
+	protocol, devices := "ipv6", []string{device}
+	if family == unix.AF_INET {
+		protocol, devices = "ipv4", []string{"all", device}
+	}
+	for _, name := range devices {
+		value, err := os.ReadFile(filepath.Join("/proc/sys/net", protocol, "conf", name, "ignore_routes_with_linkdown"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(string(value)) == "1" {
+			return false, nil
+		}
+	}
+	return true, nil
 }

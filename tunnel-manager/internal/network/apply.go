@@ -64,7 +64,16 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 			return err
 		}
 	} else {
-		// A later save can cancel a pending restart and continue on this link.
+		// Recovery prefers the private file until its removal is durable.
+		dir, err := j.DownConfigDir(name)
+		if err != nil {
+			return err
+		}
+		if dir != m.owner.Dir {
+			if err := j.WriteDownConfig(name, s.config); err != nil {
+				return err
+			}
+		}
 		if err := m.owner.WriteConfig(name, s.config); err != nil {
 			return err
 		}
@@ -137,6 +146,9 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		}
 	} else if old := m.tunnels[name].record; old != nil {
 		if err := m.checkRestart(old, s, routes); err != nil {
+			return nil, m.reconcileRejectedUpdate(name, s, err)
+		}
+		if err := m.rememberLearned(old, routes); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
 		if err := m.Stop(name); err != nil {

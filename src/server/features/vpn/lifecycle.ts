@@ -447,6 +447,12 @@ export function commit<T>(
             await checkInterface(database, settings);
           }
         }
+        if (mode === 'interface' && committed.network.firewallEnabled) {
+          await connection(database).manager.check(committed.network.name, {
+            filterTables: true,
+            disableIpv6: WG_ENV.DISABLE_IPV6,
+          });
+        }
       }
       const added = (await requiredReplyFamilies(tx)).difference(before);
       if (added.size) {
@@ -530,13 +536,6 @@ async function checkInterface(
       })),
     });
   }
-  if (!settings.firewall.enabled) {
-    return;
-  }
-  await connection(database).manager.check(name, {
-    filterTables: true,
-    disableIpv6: WG_ENV.DISABLE_IPV6,
-  });
 }
 
 export function maintain() {
