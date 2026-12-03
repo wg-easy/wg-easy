@@ -26,6 +26,6 @@ Mount the whole `/etc/wireguard` folder with write access. It holds the server c
 
 wg-easy manages the VPN interface selected by `WG_INTERFACE` (default `wg0`). On startup it tears down any existing VPN tunnel with that name before applying the saved configuration. Use a distinct name for each tunnel sharing a network namespace.
 
-wg-easy installs routes with protocol 242. Use a different protocol for routes managed by another service. Linux can still delete a route replaced between wg-easy's final ownership check and deletion. IPv4 treats priority zero as a wildcard during deletion. IPv6 ignores changes to route metrics such as MTU when the prefix, table, interface, priority and protocol match.
+wg-easy installs routes with protocol 242 and metric 1 for IPv4 or 1024 for IPv6. Use a different protocol for routes managed by another service. On IPv6, Linux can still delete a route whose MTU changed after wg-easy's final ownership check if the prefix, table, interface, priority and protocol still match.
 
 For automatic default routes, the container needs `iptables` for IPv4 and `ip6tables` for IPv6. The standard image includes both. To use a userspace driver, expose `/dev/net/tun` and put `wireguard-go` or `amneziawg-go` on `PATH`. [Driver startup](internal/supervisor/process_linux.go)

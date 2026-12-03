@@ -268,6 +268,9 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 		return 0, err
 	}
 	if err := m.runHook(ctx, record, command, configDir, journal); err != nil {
+		if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+			return 0, errors.Join(err, journal.Save(record, state.HookStarting))
+		}
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {

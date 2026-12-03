@@ -98,20 +98,33 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		dst := iputil.IPNetFromPrefix(prefix)
-		routes, err := netlink.RouteListFiltered(int(table.family()), &netlink.Route{Dst: &dst, Table: 100}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
-		if err != nil || len(routes) != 1 {
-			t.Fatalf("expected one route: %v (%v)", routes, err)
+		readRoute := func() netlink.Route {
+			t.Helper()
+			filter := &netlink.Route{Dst: &dst, Table: int(table.id)}
+			routes, err := netlink.RouteListFiltered(int(table.family()), filter, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
+			if err != nil || len(routes) != 1 {
+				t.Fatalf("expected one route for %s: %v (%v)", prefix, routes, err)
+			}
+			return routes[0]
 		}
+		replacement := readRoute()
 		if cidr == "198.51.100.0/24" {
-			if err := netlink.RouteDel(&routes[0]); err != nil {
+			if err := netlink.RouteDel(&replacement); err != nil {
 				t.Fatal(err)
 			}
-			routes[0].Priority = 100
+			replacement.Priority = 100
 		} else {
-			routes[0].MTU = 1400
+			replacement.MTU = 1400
 		}
-		if err := netlink.RouteReplace(&routes[0]); err != nil {
+		if err := netlink.RouteReplace(&replacement); err != nil {
 			t.Fatal(err)
+		}
+		if cidr == "198.51.100.0/24" {
+			// A replacement can also arrive after the final ownership check.
+			// Send the same delete that would follow that stale check.
+			if err := table.changeRoute(unix.RTM_DELROUTE, link.Index, prefix); !errors.Is(err, unix.ESRCH) {
+				t.Fatalf("delete matched a different route priority: %v", err)
+			}
 		}
 		owned := map[netip.Prefix]bool{prefix: true}
 		if failures := table.removeStaleRoutes(link.Index, live, owned, nil); len(failures) != 0 {
@@ -124,6 +137,10 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 		current, err := table.read(link.Index, false)
 		if err != nil || len(current[prefix]) != 1 || current[prefix][0].managed {
 			t.Fatalf("kernel lost replacement %s: %v (%v)", prefix, current[prefix], err)
+		}
+		left := readRoute()
+		if left.MTU != replacement.MTU || left.Priority != replacement.Priority {
+			t.Fatalf("kernel changed replacement %s: got %v, want MTU %d and priority %d", prefix, left, replacement.MTU, replacement.Priority)
 		}
 	}
 }
