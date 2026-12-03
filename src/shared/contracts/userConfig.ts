@@ -25,14 +25,16 @@ export const UserConfigSetupSchema = z.object({
   port: PortSchema,
 });
 
-export const UserConfigUpdateSchema = z
-  .object({
-    port: PortSchema,
-    defaultMtu: MtuSchema,
-    defaultPersistentKeepalive: PersistentKeepaliveSchema,
-    defaultGeneratePreSharedKey: z.boolean(),
-    defaultDns: DnsSchema,
-    defaultAllowedIps: AllowedIpsSchema,
+const wireGuardUserConfigUpdateSchema = UserConfigSetupSchema.extend({
+  defaultMtu: MtuSchema,
+  defaultPersistentKeepalive: PersistentKeepaliveSchema,
+  defaultGeneratePreSharedKey: z.boolean(),
+  defaultDns: DnsSchema,
+  defaultAllowedIps: AllowedIpsSchema,
+});
+
+export const UserConfigUpdateSchema = wireGuardUserConfigUpdateSchema
+  .extend({
     defaultJC: JcSchema,
     defaultJMin: JminSchema,
     defaultJMax: JmaxSchema,
@@ -41,10 +43,16 @@ export const UserConfigUpdateSchema = z
     defaultI3: ISchema,
     defaultI4: ISchema,
     defaultI5: ISchema,
-    host: host,
   })
   .superRefine(({ defaultJMin, defaultJMax }, ctx) =>
     checkJunkSizes(defaultJMin, defaultJMax, ctx, 'defaultJMax')
   );
 
-export type UserConfigUpdateType = z.infer<typeof UserConfigUpdateSchema>;
+export const userConfigUpdateSchemas = {
+  wireguard: wireGuardUserConfigUpdateSchema,
+  amneziawg: UserConfigUpdateSchema,
+};
+
+export type UserConfigUpdateType = z.infer<
+  typeof wireGuardUserConfigUpdateSchema | typeof UserConfigUpdateSchema
+>;

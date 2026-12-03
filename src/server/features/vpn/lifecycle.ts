@@ -1,5 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
-
 import { createError } from 'nuxt/server';
 
 import { isExpired } from './policies';
@@ -68,14 +66,20 @@ export function interfaceStatus(saved: InterfaceType) {
   const host = hosts.get(getDatabase());
   const failure = host?.failure;
   const restartFailure = failure?.kind === 'sync' ? undefined : failure;
+  const active = host?.activeNetwork;
+  const pendingFields = active
+    ? (Object.keys(active) as (keyof typeof active)[]).filter(
+        (field) => active[field] !== saved[field]
+      )
+    : [];
   return {
+    pendingFields,
     restartRequired:
       !!restartFailure ||
       host?.retry === 'start' ||
       host?.retry === 'repair' ||
       host?.retry === 'held' ||
-      (!!host?.activeNetwork &&
-        !isDeepStrictEqual(host.activeNetwork, stagedSettings(saved))),
+      pendingFields.length > 0,
     restartReason: restartFailure?.message,
     routingRestartReason:
       failure?.kind === 'routing' ? failure.message : undefined,

@@ -7,7 +7,7 @@ import type { LocalClient } from '../../app/utils/client';
 
 type Client = Pick<
   LocalClient,
-  'id' | 'name' | 'transferRx' | 'transferTx' | 'statsAvailable'
+  'id' | 'name' | 'publicKey' | 'transferRx' | 'transferTx' | 'statsAvailable'
 >;
 type Query = {
   page: number;
@@ -43,6 +43,7 @@ function page(pageNumber = 1, total = 51, pageSize = 25): Page {
       (_, index) => ({
         id: start + index + 1,
         name: `Client ${start + index + 1}`,
+        publicKey: `public-${start + index + 1}`,
         statsAvailable: true,
         transferRx: 100,
         transferTx: 200,
@@ -295,6 +296,41 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferRxCurrent).toBe(20);
     expect(store.clients![0]!.transferRxSeries[0]?.data).toHaveLength(50);
     expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(20);
+  });
+
+  test('samples the new counters when a peer restarts between polls', async () => {
+    const store = useClientsStore();
+    data.value = page(1, 1);
+    await store.refresh();
+    data.value.clients[0]!.transferRx = 12;
+    data.value.clients[0]!.transferTx = 250;
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(12);
+    expect(store.clients![0]!.transferTxCurrent).toBe(250);
+    data.value.clients[0]!.transferRx = 19;
+    data.value.clients[0]!.transferTx = 0;
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(19);
+    expect(store.clients![0]!.transferTxCurrent).toBe(0);
+  });
+
+  test('samples both new counters after a key rotation even when both increased', async () => {
+    const store = useClientsStore();
+    data.value = page(1, 1);
+    await store.refresh();
+    Object.assign(data.value.clients[0]!, {
+      publicKey: 'replacement',
+      transferRx: 110,
+      transferTx: 280,
+    });
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(110);
+    expect(store.clients![0]!.transferTxSeries[0]?.data.at(-1)).toBe(280);
+    data.value.clients[0]!.transferRx = 120;
+    data.value.clients[0]!.transferTx = 300;
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxCurrent).toBe(10);
+    expect(store.clients![0]!.transferTxCurrent).toBe(20);
   });
 
   test('starts with zero traffic for a new client without live status', async () => {

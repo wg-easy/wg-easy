@@ -1,7 +1,7 @@
 import { Resolver } from 'node:dns/promises';
 import { networkInterfaces } from 'node:os';
 
-import { normalizeIp, parseIp, stringifyIp } from 'ip-bigint';
+import { ipVersion, normalizeIp, parseIp, stringifyIp } from 'ip-bigint';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
@@ -22,6 +22,13 @@ export function normalizePrefix(value: string) {
 
 export function normalizeAddress(address: string) {
   return normalizeIp(address, { hexify: true });
+}
+
+/** Only usable, unscoped addresses in a saved row can reserve a client IP. */
+export function normalizeStoredAddress(address: string) {
+  if (!address.includes('%') && ipVersion(address)) {
+    return normalizeIp(address, { hexify: true, validate: false });
+  }
 }
 
 function gatewayNumber(cidr: ParsedCidr) {
@@ -59,9 +66,11 @@ export function isClientAddress(address: string, cidr: ParsedCidr) {
 
 export function nextIP(cidr: ParsedCidr, clients: ClientNextIpType[]) {
   const usedAddresses = new Set(
-    clients.map((client) =>
-      normalizeAddress(client[`ipv${cidr.version}Address`])
-    )
+    clients
+      .map((client) =>
+        normalizeStoredAddress(client[`ipv${cidr.version}Address`])
+      )
+      .filter((address) => address !== undefined)
   );
 
   return nextIPFromUsedAddresses(cidr, usedAddresses);

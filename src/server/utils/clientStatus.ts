@@ -17,7 +17,7 @@ export function mergeClientStatuses<T extends { publicKey: string }>(
     const status = byPublicKey.get(client.publicKey);
     return {
       ...client,
-      statsAvailable: statuses !== null,
+      statsAvailable: status !== undefined,
       latestHandshakeAt: status?.latestHandshakeAt ?? null,
       endpoint: status?.endpoint ?? null,
       transferRx: status?.transferRx ?? null,

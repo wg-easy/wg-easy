@@ -16,6 +16,23 @@ export type LocalClient = ApiClient & {
   transferTxSeries: TrafficSeries;
 };
 
+function trafficBaseline(client: ApiClient, previous?: LocalClient) {
+  if (!previous?.statsAvailable) {
+    return;
+  }
+  // WireGuard resets both counters when it recreates a peer.
+  if (
+    client.publicKey !== previous.publicKey ||
+    (client.transferRx !== null &&
+      client.transferRx < (previous.transferRx ?? 0)) ||
+    (client.transferTx !== null &&
+      client.transferTx < (previous.transferTx ?? 0))
+  ) {
+    return { transferRx: 0, transferTx: 0 };
+  }
+  return previous;
+}
+
 function sampleTraffic(
   name: string,
   total: number | null,
@@ -46,7 +63,7 @@ export function toLocalClients(
   );
   return clients.map((client) => {
     const previous = previousById.get(client.id);
-    const baseline = previous?.statsAvailable === false ? undefined : previous;
+    const baseline = trafficBaseline(client, previous);
     const rx = sampleTraffic(
       'Rx',
       client.transferRx,
