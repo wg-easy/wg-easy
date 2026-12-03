@@ -314,7 +314,14 @@ describe('client creation and settings', () => {
 
   test('lets the owner edit settings without changing keys', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
-    expect(await updateClient(clientEvent(1, await settings()))).toEqual({
+    expect(
+      await updateClient(
+        clientEvent(1, {
+          ...(await settings()),
+          ipv6Address: 'fdcc:ad94:bacf:61a4:0:0:cafe:2',
+        })
+      )
+    ).toEqual({
       success: true,
     });
     expect(await clients.get(1)).toMatchObject({

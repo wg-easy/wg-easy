@@ -239,6 +239,29 @@ test('cold start omits reply probes for gateways that expire during recovery', a
   expect(manager.check).not.toHaveBeenCalled();
 });
 
+test('checks filter tables before committing a partial interface repair', async () => {
+  const { store, manager } = await vpnFixture();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await store.interfaces.update({ mtu: 1280.5, firewallEnabled: false });
+  await store.clients.update(1, { serverEndpoint: 'no-port' });
+  await lifecycle.start();
+  manager.check.mockRejectedValueOnce(new Error('iptables unavailable'));
+  await expect(
+    lifecycle.commit(
+      (tx) => tx.interfaces.update({ mtu: 1400, firewallEnabled: true }),
+      'interface'
+    )
+  ).rejects.toThrow('iptables unavailable');
+  expect(manager.check).toHaveBeenCalledWith(
+    (await store.interfaces.get()).name,
+    expect.objectContaining({ filterTables: true })
+  );
+  expect(await store.interfaces.get()).toMatchObject({
+    mtu: 1280.5,
+    firewallEnabled: false,
+  });
+});
+
 test.each(['peer', 'interface'])(
   'allows repairing %s first when both peer and interface are invalid',
   async (first) => {

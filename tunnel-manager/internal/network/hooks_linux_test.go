@@ -30,13 +30,15 @@ func TestMain(m *testing.M) {
 
 func TestHookSupervisorReportsMissingShell(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	const script = "echo private-hook-value"
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "--supervise-hook")
-	cmd.Stdin = strings.NewReader(script + "\x00")
-	output, err := cmd.CombinedOutput()
-	exit, ok := errors.AsType[*exec.ExitError](err)
-	if !ok || exit.ExitCode() != 1 || !strings.Contains(string(output), "start bash") || strings.Contains(string(output), script) {
-		t.Errorf("missing shell: output %q, error %v", output, err)
+	dir := t.TempDir()
+	j, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	err = (hooks.Environment{}).Run(t.Context(), "PostDown", "echo private-hook-value", "wg0", dir, j)
+	if !errors.Is(err, hooks.ErrNotStarted) || strings.Contains(err.Error(), "private-hook-value") {
+		t.Fatalf("expected a safe-to-retry launch failure, got %v", err)
 	}
 }
 
@@ -218,33 +220,50 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 	}
 }
 
-func TestCanceledPostDownRunsInNextSession(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	m := testManager(t, dir)
-	const name = "wg-pending"
-	s := testStartup(t)
-	s.Hooks.PostDown = `echo cleanup >> "$CONFIG_FILE.log"`
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	m.SetHookContext(ctx)
-	if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
-		t.Fatalf("expected a pending PostDown: %v", err)
-	}
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
-	}
-	fresh := testManager(t, dir)
-	for range 2 {
-		if err := fresh.Recover(name, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if data, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(data) != "cleanup\n" {
-		t.Fatalf("post-down effects: %q, %v", data, err)
+func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
+	for _, phase := range []string{"PreDown", "PostDown"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			const name = "wg-pending"
+			s := testStartup(t)
+			command := `echo cleanup >> "$CONFIG_FILE.log"`
+			if phase == "PreDown" {
+				s.Hooks.PreDown = command
+			} else {
+				s.Hooks.PostDown = command
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			m.SetHookContext(ctx)
+			if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
+				t.Fatalf("expected pending %s: %v", phase, err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-hooks-"+name))
+			var record state.HookRecord
+			if err != nil || json.Unmarshal(data, &record) != nil || record.Failed != "" ||
+				(phase == "PreDown" && (record.Phase != state.HookReady || record.PreDown != command)) ||
+				(phase == "PostDown" && (record.Phase != state.HookDeleting || record.PostDown != command)) {
+				t.Fatalf("lost unstarted %s: %s (%v)", phase, data, err)
+			}
+			err = m.Close()
+			if (phase == "PreDown" && !errors.Is(err, hooks.ErrNotStarted)) || (phase == "PostDown" && err != nil) {
+				t.Fatalf("close with pending %s: %v", phase, err)
+			}
+			fresh := testManager(t, dir)
+			for range 2 {
+				if err := fresh.Recover(name, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(data) != "cleanup\n" {
+				t.Fatalf("%s effects: %q, %v", phase, data, err)
+			}
+		})
 	}
 }
 
@@ -372,6 +391,50 @@ func TestKilledHookShellReapsForegroundCommand(t *testing.T) {
 	}
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
 		t.Fatalf("foreground child still exists after the journal was released: %v", err)
+	}
+}
+
+func TestLostSupervisorBlocksTeardown(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-orphan"
+	s := testStartup(t)
+	s.Hooks.PreDown = `echo $$ > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; exec sleep 60`
+	s.Hooks.PostDown = `echo cleaned >> "$CONFIG_FILE.log"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []func() error{func() error { return m.Stop(name) }, func() error { return m.Recover(name, false) }} {
+		if err := stop(); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+			t.Fatalf("expected supervisor inspection hold: %v", err)
+		}
+		if link, err := m.Status(name); err != nil || link == nil {
+			t.Fatalf("teardown advanced before acknowledgement: %v %v", link, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, name+".conf.log")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("PostDown ran: %v", err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("expected interrupted PreDown inspection: %v", err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "cleaned\n" {
+		t.Fatalf("PostDown after acknowledgement: %q, %v", got, err)
 	}
 }
 

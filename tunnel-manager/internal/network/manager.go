@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -44,7 +45,7 @@ type managedLink struct {
 	index   int
 	group   uint32
 	routes  routeState
-	learned map[string]netip.AddrPort
+	learned map[wgtypes.Key]netip.AddrPort
 }
 
 // Failed teardown can leave a daemon or hook record to recover after Close.

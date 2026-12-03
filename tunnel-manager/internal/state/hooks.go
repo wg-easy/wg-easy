@@ -71,6 +71,10 @@ func closeDirectory(dir io.Closer) {
 }
 
 func (o *Owner) OpenHookJournal() (*HookJournal, error) {
+	return o.OpenRecoveryJournal(false)
+}
+
+func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
 	if !o.Held() {
 		return nil, errors.New("reading hook state requires the volume lease")
 	}
@@ -81,7 +85,7 @@ func (o *Owner) OpenHookJournal() (*HookJournal, error) {
 	}
 	// A previous manager can die while its hook supervisor is still reaping
 	// the foreground group. Wait before reading or advancing the journal.
-	if err := hooks.WaitForHook(d); err != nil {
+	if err := hooks.WaitForHook(d, acknowledge); err != nil {
 		return nil, errors.Join(err, d.Close())
 	}
 	return &HookJournal{File: d, path: fdPath(d), owner: o.id}, nil

@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 
 const (
 	supervisorFlag = "--supervise-hook"
+	groupMarker    = "go-hook-group"
+	noLaunchStatus = "not-started\n"
 	journalFD      = 3 // monitor.ExtraFiles[0]
 	lifetimeFD     = 4 // monitor.ExtraFiles[1]
 )
@@ -32,11 +35,30 @@ func flock(journal *os.File, operation int) error {
 }
 
 // WaitForHook waits for any interrupted foreground group on this volume.
-func WaitForHook(journal *os.File) error {
+func WaitForHook(journal *os.File, acknowledge bool) error {
 	if err := flock(journal, unix.LOCK_EX); err != nil {
 		return err
 	}
-	return flock(journal, unix.LOCK_UN)
+	return errors.Join(checkHookGroup(int(journal.Fd()), acknowledge), flock(journal, unix.LOCK_UN))
+}
+
+// A killed supervisor cannot certify that its foreground children exited.
+// The volume lease serializes acknowledgement with starting another hook.
+func checkHookGroup(fd int, acknowledge bool) error {
+	var err error
+	if acknowledge {
+		err = unix.Unlinkat(fd, groupMarker, 0)
+	} else {
+		var stat unix.Stat_t
+		err = unix.Fstatat(fd, groupMarker, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			return ErrUnconfirmedGroup
+		}
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
 }
 
 func runHook(ctx context.Context, script io.Reader, env []string, journal *os.File) error {
@@ -51,7 +73,8 @@ func runHook(ctx context.Context, script io.Reader, env []string, journal *os.Fi
 	monitor := exec.CommandContext(ctx, "/proc/self/exe", supervisorFlag)
 	monitor.Env, monitor.Stdin = env, script
 	// Only the supervisor reports diagnostics. The Bash child keeps its output private.
-	monitor.Stderr = os.Stderr
+	var status bytes.Buffer
+	monitor.Stdout, monitor.Stderr = &status, os.Stderr
 	monitor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	monitor.ExtraFiles = []*os.File{journal, reader}
 	// Closing the pipe on cancellation has the same effect as manager death.
@@ -60,6 +83,10 @@ func runHook(ctx context.Context, script io.Reader, env []string, journal *os.Fi
 	err = monitor.Start()
 	if err == nil {
 		err = monitor.Wait()
+		if err != nil && status.String() == noLaunchStatus {
+			err = errors.Join(ErrNotStarted, err)
+		}
+		err = errors.Join(err, checkHookGroup(int(journal.Fd()), false))
 	} else {
 		err = errors.Join(ErrNotStarted, err)
 	}
@@ -76,6 +103,9 @@ func MaybeRunSupervisor() {
 		return
 	}
 	if err := supervise(); err != nil {
+		if errors.Is(err, ErrNotStarted) {
+			_, _ = io.WriteString(os.Stdout, noLaunchStatus)
+		}
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			if code := exit.ExitCode(); code > 0 {
 				os.Exit(code)
@@ -93,13 +123,21 @@ func supervise() error {
 	unix.CloseOnExec(journalFD)
 	unix.CloseOnExec(lifetimeFD)
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
-		return fmt.Errorf("set child subreaper: %w", err)
+		return errors.Join(ErrNotStarted, fmt.Errorf("set child subreaper: %w", err))
 	}
 	sh := exec.Command("bash", "-c", bashHook)
 	sh.Stdin = os.Stdin
 	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	fd, err := unix.Openat(journalFD, groupMarker, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return errors.Join(ErrNotStarted, fmt.Errorf("record hook group: %w", err))
+	}
+	clearGroup := func() error { return unix.Unlinkat(journalFD, groupMarker, 0) }
+	if err := unix.Close(fd); err != nil {
+		return errors.Join(ErrNotStarted, err, clearGroup())
+	}
 	if err := sh.Start(); err != nil {
-		return fmt.Errorf("start bash: %w", err)
+		return errors.Join(ErrNotStarted, fmt.Errorf("start bash: %w", err), clearGroup())
 	}
 	// Opening the descriptor is optional. The unreaped child still owns its PID.
 	pidfd, err := unix.PidfdOpen(sh.Process.Pid, 0)
@@ -125,7 +163,7 @@ func supervise() error {
 		}
 		const cldExited = 1 // CLD_EXITED, an ordinary exit(2).
 		if waitErr == nil && status.Code == cldExited {
-			return sh.Wait()
+			return errors.Join(sh.Wait(), clearGroup())
 		}
 	}
 
@@ -143,7 +181,10 @@ func supervise() error {
 			return fmt.Errorf("wait for hook process group: %w", err)
 		}
 	}
-	return errors.Join(killErr, shellErr, waitErr)
+	if killErr != nil && !errors.Is(killErr, unix.ESRCH) {
+		return errors.Join(killErr, shellErr, waitErr)
+	}
+	return errors.Join(shellErr, waitErr, clearGroup())
 }
 
 // Keep the leader unreaped until the caller chooses whether to kill its group.
