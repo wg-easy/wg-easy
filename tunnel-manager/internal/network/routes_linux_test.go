@@ -309,7 +309,8 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
 			runCommand(t, "ip", "link", "set", "wan", "up")
 			runCommand(t, "ip", "route", "add", "default", "dev", "wan")
-			m := testManager(t, t.TempDir())
+			dir := t.TempDir()
+			m := testManager(t, dir)
 			const name, endpoint, site = "wg-learned", "198.51.100.2", "198.51.100.0/24"
 			s := testStartup(t)
 			s.RoutingTable = "auto"
@@ -324,19 +325,41 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			s.Hooks.PostUp, s.Hooks.PostDown = "", ""
 			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
 			if explicit {
+				// A different base64 padding spelling still identifies this peer.
+				keyText := s.Clients[0].PublicKey
+				const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+				last := strings.IndexByte(alphabet, keyText[len(keyText)-2])
+				s.Clients[0].PublicKey = keyText[:len(keyText)-2] + string(alphabet[last+1]) + "="
 				checked, err := m.PrepareRestart(name, nil, s)
 				if err != nil {
 					t.Fatal(err)
 				}
+				if hint := checked[keyText]; hint.Address.String() != endpoint+":51821" || hint.Endpoint != "" {
+					t.Fatalf("preflight lost the passive peer: %v", checked)
+				}
 				if err := m.Recover(name, true); err != nil {
 					t.Fatal(err)
 				}
+				// Fail the first startup after teardown, then retry in a new manager
+				// without an IPC preflight result, as Node does on a cold retry.
 				s.CheckedEndpoints = checked
+				runCommand(t, "ip", "link", "add", name, "type", "dummy")
+				if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrLinkExists) {
+					t.Fatalf("expected collision, got %v", err)
+				}
+				runCommand(t, "ip", "link", "del", name)
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+				m = testManager(t, dir)
+				if err := m.Recover(name, false); err != nil {
+					t.Fatal(err)
+				}
+				s.CheckedEndpoints = nil
 				link, err := m.StartTunnel(name, "wireguard", s)
 				if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
 					t.Fatalf("replacement missed conflict: %+v, %v", link, err)
 				}
-				s.CheckedEndpoints = nil
 			} else if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
 				t.Fatalf("automatic replacement missed conflict: %v", err)
 			}

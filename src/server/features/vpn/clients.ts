@@ -29,7 +29,11 @@ import type {
   UpdateClientType,
 } from '#shared/contracts/client';
 import type { UserConfigType } from '#db/repositories/userConfig/types';
-import { assertSubnetCapacity, nextIP } from '#server/utils/ip';
+import {
+  assertSubnetCapacity,
+  nextIP,
+  normalizeAddress,
+} from '#server/utils/ip';
 
 type ClientAction =
   | ClientBulkType['action']
@@ -232,11 +236,13 @@ export async function update(
         'firewallIps',
         'serverAllowedIps',
         'serverEndpoint',
-        'ipv4Address',
-        'ipv6Address',
         'expiresAt',
       ] as const;
       if (
+        normalizeAddress(client.ipv4Address) !==
+          normalizeAddress(data.ipv4Address) ||
+        normalizeAddress(client.ipv6Address) !==
+          normalizeAddress(data.ipv6Address) ||
         accessFields.some(
           (key) => !isDeepStrictEqual(client[key], data[key])
         ) ||

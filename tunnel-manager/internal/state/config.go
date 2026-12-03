@@ -1,10 +1,13 @@
 package state
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,4 +150,46 @@ func writeAtomic(dir *os.File, name string, contents io.ReadCloser) error {
 		return errors.Join(err, os.Remove(f.Name()))
 	}
 	return dir.Sync()
+}
+
+// Keep passive peer addresses across teardown until replacement startup succeeds.
+// The files are private to the volume and the addresses belong to a network namespace.
+type LearnedEndpoints struct {
+	Namespace string                    `json:"namespace"`
+	Peers     map[string]netip.AddrPort `json:"peers"`
+}
+
+func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+	file, err := openPrivate(filepath.Join(j.path, "go-learned-"+name), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var record LearnedEndpoints
+	if err := errors.Join(json.NewDecoder(file).Decode(&record), file.Close()); err != nil {
+		return nil, err
+	}
+	if record.Namespace != namespace {
+		return nil, nil
+	}
+	return record.Peers, nil
+}
+
+func (j *HookJournal) SaveLearned(name string, record LearnedEndpoints) error {
+	file := "go-learned-" + name
+	if len(record.Peers) == 0 {
+		if err := os.Remove(filepath.Join(j.path, file)); errors.Is(err, fs.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return j.Sync()
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, file, io.NopCloser(bytes.NewReader(data)))
 }

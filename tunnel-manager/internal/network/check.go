@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -18,17 +20,17 @@ var ErrRoutedReply = errors.New("routed reply firewall check failed")
 // Check verifies host requirements before SQLite commits a new routed reply
 // family or an explicit restart tears down a working generation.
 func (m *Manager) Check(name string, filter bool, families []string, s Startup) error {
-	_, err := m.check(name, filter, families, s)
+	_, err := m.check(name, filter, families, s, false)
 	return err
 }
 
 // PrepareRestart returns the exact addresses that passed preflight on the
 // running link. A cold start resolves its own endpoints.
 func (m *Manager) PrepareRestart(name string, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
-	return m.check(name, false, families, s)
+	return m.check(name, false, families, s, true)
 }
 
-func (m *Manager) check(name string, filter bool, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
+func (m *Manager) check(name string, filter bool, families []string, s Startup, prepare bool) (map[string]vpn.CheckedEndpoint, error) {
 	link, err := m.Status(name)
 	if err != nil {
 		return nil, err
@@ -48,7 +50,7 @@ func (m *Manager) check(name string, filter bool, families []string, s Startup) 
 		}
 	}
 	if r != nil && s.RoutingTable != "" {
-		return m.checkSavedRestart(r, families, s)
+		return m.checkSavedRestart(r, families, s, prepare)
 	}
 	if err := checkReplyFamilies(ctx, families); err != nil {
 		return nil, err
@@ -86,7 +88,7 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	return m.checkLiveEndpoints(r.Name, s)
 }
 
-func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup) (map[string]vpn.CheckedEndpoint, error) {
+func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup, prepare bool) (map[string]vpn.CheckedEndpoint, error) {
 	name := r.Name
 	saved, err := input.parseConfig()
 	if err != nil {
@@ -124,12 +126,21 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 	}
 	err = m.checkRestart(r, next, nextPlan)
 	if err == nil {
+		if prepare {
+			if err := m.rememberLearned(r, nextPlan); err != nil {
+				return nil, m.rejectSettings(name, running, err)
+			}
+		}
 		checked := make(map[string]vpn.CheckedEndpoint)
 		for _, peer := range next.peers {
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if err != nil {
+				return nil, err
+			}
 			if endpoint, ok := peer.CheckedEndpoint(); ok {
-				checked[peer.PublicKey] = endpoint
-			} else if addr, ok := nextPlan.learned[peer.PublicKey]; ok {
-				checked[peer.PublicKey] = vpn.CheckedEndpoint{Address: addr}
+				checked[key.String()] = endpoint
+			} else if addr, ok := nextPlan.learned[key]; ok {
+				checked[key.String()] = vpn.CheckedEndpoint{Address: addr}
 			}
 		}
 		return checked, nil
@@ -202,4 +213,17 @@ func probeListenPort(name string, port uint16) error {
 		}
 	}
 	return nil
+}
+
+func (m *Manager) rememberLearned(record *state.HookRecord, routes *routePlan) error {
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	learned := state.LearnedEndpoints{Namespace: record.Namespace, Peers: make(map[string]netip.AddrPort, len(routes.learned))}
+	for key, addr := range routes.learned {
+		learned.Peers[key.String()] = addr
+	}
+	return j.SaveLearned(record.Name, learned)
 }

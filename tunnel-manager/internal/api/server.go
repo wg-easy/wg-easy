@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -103,7 +104,7 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	switch {
 	case errors.Is(err, firewall.ErrMissingTool):
 		reply.Status = http.StatusBadRequest
-	case errors.Is(err, network.ErrHookHold):
+	case errors.Is(err, network.ErrHookHold), errors.Is(err, hooks.ErrUnconfirmedGroup):
 		reply.Status = http.StatusServiceUnavailable
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),
 		errors.Is(err, network.ErrForeignLink), errors.Is(err, network.ErrLinkExists), errors.Is(err, state.ErrConfigBusy):

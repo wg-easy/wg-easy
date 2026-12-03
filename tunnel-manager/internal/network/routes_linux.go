@@ -400,9 +400,9 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	for _, peer := range livePeers {
 		if peer.Endpoint != nil && keys[peer.PublicKey] {
 			if p.learned == nil {
-				p.learned = make(map[string]netip.AddrPort)
+				p.learned = make(map[wgtypes.Key]netip.AddrPort)
 			}
-			p.learned[peer.PublicKey.String()] = *peer.Endpoint
+			p.learned[peer.PublicKey] = *peer.Endpoint
 			paths.endpoints = append(paths.endpoints, *peer.Endpoint)
 		}
 	}

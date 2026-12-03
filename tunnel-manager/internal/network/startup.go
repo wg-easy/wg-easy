@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
@@ -47,16 +48,20 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 	if s.CheckedEndpoints != nil {
 		for i := range s.peers {
 			peer := &s.peers[i]
-			checked := s.CheckedEndpoints[peer.PublicKey]
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			checked := s.CheckedEndpoints[key.String()]
 			if peer.Endpoint != nil {
 				if err := peer.UseCheckedEndpoint(checked); err != nil {
 					return nil, err
 				}
 			} else if checked.Endpoint == "" && checked.Address.IsValid() {
 				if routes.learned == nil {
-					routes.learned = make(map[string]netip.AddrPort)
+					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
 				}
-				routes.learned[peer.PublicKey] = checked.Address
+				routes.learned[key] = checked.Address
 			}
 		}
 	}
@@ -67,9 +72,6 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err := m.createDown(name, kind); err != nil {
 		return nil, err
 	}
-	linkState := m.active[name]
-	linkState.learned = routes.learned
-	m.active[name] = linkState
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, m.Stop(name))
@@ -88,6 +90,30 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err != nil {
 		return nil, err
 	}
+	remembered, err := journal.ReadLearned(name, namespace)
+	if err != nil {
+		return nil, err
+	}
+	if len(remembered) > 0 {
+		for _, peer := range s.peers {
+			if peer.Endpoint != nil {
+				continue
+			}
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			if addr, ok := remembered[key.String()]; ok {
+				if routes.learned == nil {
+					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+				}
+				routes.learned[key] = addr
+			}
+		}
+	}
+	linkState := m.active[name]
+	linkState.learned = routes.learned
+	m.active[name] = linkState
 	record := &state.HookRecord{
 		Name:      name,
 		Index:     m.active[name].index,
@@ -199,6 +225,9 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	}
 	if preUpMark != 0 {
 		base.preUpFile = s.preUpFile()
+	}
+	if err := journal.SaveLearned(name, state.LearnedEndpoints{}); err != nil {
+		return nil, err
 	}
 	m.configured[name] = base
 	return link, nil

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -44,5 +45,37 @@ func TestRejectedRemovalStillRevokesOtherPeers(t *testing.T) {
 	}
 	if want := map[wgtypes.Key]bool{busy: true, keep: true}; !maps.Equal(client.peers, want) {
 		t.Errorf("remaining peers = %v, want %v", client.peers, want)
+	}
+}
+
+type markClient struct {
+	marks []int
+	err   error
+}
+
+func (c *markClient) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+	c.marks = append(c.marks, *cfg.FirewallMark)
+	return c.err
+}
+func (*markClient) Close() error { return nil }
+
+func TestSetMarkOnReusedDevice(t *testing.T) {
+	client := &markClient{}
+	d := &Device{Device: &wgtypes.Device{}, client: client}
+	if err := d.SetMark(100); err != nil {
+		t.Fatal(err)
+	}
+	client.err = syscall.EBUSY
+	if err := d.SetMark(0); !errors.Is(err, syscall.EBUSY) || d.FirewallMark != 100 {
+		t.Fatalf("failed mark write: %d, %v", d.FirewallMark, err)
+	}
+	client.err = nil
+	for range 2 {
+		if err := d.SetMark(0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(client.marks, []int{100, 0, 0}) || d.FirewallMark != 0 {
+		t.Fatalf("mark writes: %v; final mark %d", client.marks, d.FirewallMark)
 	}
 }
