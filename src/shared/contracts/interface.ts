@@ -56,12 +56,17 @@ const cidr6 = z
  */
 const HEADER_PROTECTION_MIN_JUNK_SIZE = 12;
 
-export const InterfaceUpdateSchema = z
-  .object({
-    device: device,
-    port: PortSchema,
-    mtu: MtuSchema,
-    routingTable: RoutingTableSchema,
+const wireGuardInterfaceUpdateSchema = z.object({
+  device: device,
+  port: PortSchema,
+  mtu: MtuSchema,
+  routingTable: RoutingTableSchema,
+  enabled: EnabledSchema,
+  firewallEnabled: EnabledSchema,
+});
+
+export const InterfaceUpdateSchema = wireGuardInterfaceUpdateSchema
+  .extend({
     jC: JcSchema,
     jMin: JminSchema,
     jMax: JmaxSchema,
@@ -90,9 +95,6 @@ export const InterfaceUpdateSchema = z
     maxHandshakeAttempts: AwgRangeSchema,
     randomTrailers: z.boolean().nullable(),
     disableCookies: z.boolean().nullable(),
-
-    enabled: EnabledSchema,
-    firewallEnabled: EnabledSchema,
   })
   .superRefine((data, ctx) => {
     checkJunkSizes(data.jMin, data.jMax, ctx);
@@ -123,6 +125,20 @@ export const DualStackInterfaceUpdateSchema = InterfaceUpdateSchema.safeExtend({
   mtu: Ipv6MtuSchema,
 });
 
-export type InterfaceUpdateType = z.infer<typeof InterfaceUpdateSchema>;
+export const interfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema,
+  amneziawg: InterfaceUpdateSchema,
+};
+
+export const dualStackInterfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema.extend({
+    mtu: Ipv6MtuSchema,
+  }),
+  amneziawg: DualStackInterfaceUpdateSchema,
+};
+
+export type InterfaceUpdateType = z.infer<
+  typeof wireGuardInterfaceUpdateSchema | typeof InterfaceUpdateSchema
+>;
 
 export type InterfaceCidrUpdateType = z.infer<typeof InterfaceCidrUpdateSchema>;

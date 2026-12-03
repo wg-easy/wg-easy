@@ -28,6 +28,36 @@ async function settingsFixture() {
 }
 
 describe('interface settings', () => {
+  test('identifies staged settings and clears each one when it matches the running interface', async () => {
+    const { store } = await settingsFixture();
+    await vpn.start();
+    const before = await store.interfaces.get();
+    await settings.update(
+      admin,
+      InterfaceUpdateSchema.parse({ ...before, port: 51830, device: 'lo' })
+    );
+    await settings.updateCidr(admin, {
+      ipv4Cidr: '10.91.0.0/24',
+      ipv6Cidr: 'fd91::/64',
+    });
+    expect((await settings.get(admin)).pendingFields).toEqual([
+      'port',
+      'device',
+      'ipv4Cidr',
+      'ipv6Cidr',
+    ]);
+    await settings.update(admin, InterfaceUpdateSchema.parse(before));
+    expect((await settings.get(admin)).pendingFields).toEqual([
+      'ipv4Cidr',
+      'ipv6Cidr',
+    ]);
+    await vpn.restart();
+    expect(await settings.get(admin)).toMatchObject({
+      restartRequired: false,
+      pendingFields: [],
+    });
+  });
+
   test.each([
     [{ i2: '<c>' }, { I2: '<c>' }, 'I2: invalid AmneziaWG packet description'],
     [{ s4: 200, mtu: null }, { S4: 200 }, 'below the IPv6 minimum'],
@@ -186,6 +216,7 @@ describe('interface settings', () => {
 
     expect(await settings.get(admin)).toEqual({
       ...before,
+      pendingFields: [],
       restartRequired: false,
       privateKey: undefined,
     });

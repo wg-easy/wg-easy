@@ -6,7 +6,6 @@ import {
   like,
   and,
   inArray,
-  notInArray,
   isNull,
   gt,
   lte,
@@ -54,7 +53,7 @@ function activePeer() {
 
 function clientFilter(
   query: ClientQueryType,
-  onlinePublicKeys: string[],
+  matchingPeerKeys: string[],
   now: number
 ) {
   const filter = query.filter?.trim();
@@ -62,18 +61,17 @@ function clientFilter(
   const expiry = sql`julianday(${client.expiresAt})`;
   const today = sql`julianday(${new Date(now).toISOString()})`;
   const nextWeek = sql`julianday(${new Date(now + 7 * 86400000).toISOString()})`;
+  // Large tunnels can exceed SQLite's bind limit with one parameter per peer.
+  const matchingPeers = and(
+    eq(client.enabled, true),
+    sql`${client.publicKey} IN (SELECT value FROM json_each(${JSON.stringify(matchingPeerKeys)}))`
+  );
   const statusFilters = {
     all: undefined,
     enabled: eq(client.enabled, true),
     disabled: eq(client.enabled, false),
-    online: and(
-      eq(client.enabled, true),
-      inArray(client.publicKey, onlinePublicKeys)
-    ),
-    offline: and(
-      eq(client.enabled, true),
-      notInArray(client.publicKey, onlinePublicKeys)
-    ),
+    online: matchingPeers,
+    offline: matchingPeers,
   };
   const expiryFilters = {
     all: undefined,
@@ -142,12 +140,12 @@ export class ClientRepository {
   async getPage(
     query: ClientQueryType,
     userId?: number,
-    onlinePublicKeys: string[] = [],
+    matchingPeerKeys: string[] = [],
     now = Date.now()
   ) {
     const where = and(
       userId === undefined ? undefined : eq(client.userId, userId),
-      clientFilter(query, onlinePublicKeys, now)
+      clientFilter(query, matchingPeerKeys, now)
     );
     return this.db.transaction(async (tx) => {
       const total = await tx.$count(client, where);

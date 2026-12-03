@@ -118,21 +118,27 @@ export const ClientBulkSchema = z.object({
 
 export type ClientBulkType = z.infer<typeof ClientBulkSchema>;
 
-export const ClientUpdateSchema = z
-  .object({
-    name: name,
-    enabled: EnabledSchema,
-    expiresAt: expiresAt,
-    ipv4Address: address4,
-    ipv6Address: address6,
-    preUp: HookSchema,
-    postUp: HookSchema,
-    preDown: HookSchema,
-    postDown: HookSchema,
-    allowedIps: AllowedIpsSchema.nullable(),
-    serverAllowedIps: serverAllowedIps,
-    firewallIps: FirewallIpsSchema.nullable(),
-    mtu: MtuSchema,
+const wireGuardClientUpdateSchema = z.object({
+  name: name,
+  enabled: EnabledSchema,
+  expiresAt: expiresAt,
+  ipv4Address: address4,
+  ipv6Address: address6,
+  preUp: HookSchema,
+  postUp: HookSchema,
+  preDown: HookSchema,
+  postDown: HookSchema,
+  allowedIps: AllowedIpsSchema.nullable(),
+  serverAllowedIps: serverAllowedIps,
+  firewallIps: FirewallIpsSchema.nullable(),
+  mtu: MtuSchema,
+  persistentKeepalive: PersistentKeepaliveSchema,
+  serverEndpoint: EndpointSchema.nullable(),
+  dns: DnsSchema.nullable(),
+});
+
+export const ClientUpdateSchema = wireGuardClientUpdateSchema
+  .extend({
     jC: JcSchema,
     jMin: JminSchema,
     jMax: JmaxSchema,
@@ -148,9 +154,6 @@ export const ClientUpdateSchema = z
     keepaliveTimeout: AwgRangeSchema,
     maxHandshakeAttempts: AwgRangeSchema,
     disableCookies: z.boolean().nullable(),
-    persistentKeepalive: PersistentKeepaliveSchema,
-    serverEndpoint: EndpointSchema.nullable(),
-    dns: DnsSchema.nullable(),
   })
   .superRefine(({ jMin, jMax }, ctx) => checkJunkSizes(jMin, jMax, ctx));
 
@@ -160,4 +163,11 @@ export const ClientGetSchema = z.object({
   clientId: clientId,
 });
 
-export type UpdateClientType = z.infer<typeof ClientUpdateSchema>;
+export const clientUpdateSchemas = {
+  wireguard: wireGuardClientUpdateSchema,
+  amneziawg: ClientUpdateSchema,
+};
+
+export type UpdateClientType = z.infer<
+  typeof wireGuardClientUpdateSchema | typeof ClientUpdateSchema
+>;

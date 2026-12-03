@@ -312,6 +312,52 @@ describe('client creation and settings', () => {
     };
   }
 
+  test('lets an administrator replace a malformed saved address with an unused host address', async () => {
+    await clients.update(1, { ipv4Address: 'broken address' });
+    await clients.update(2, { enabled: false, ipv4Address: 'also broken' });
+    const form = await settings();
+    const save = (ipv4Address: string) =>
+      updateClient(clientEvent(1, { ...form, ipv4Address }));
+
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await expect(save('10.8.0.20')).rejects.toMatchObject({ status: 403 });
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    await expect(save('10.8.0.1')).rejects.toMatchObject({ status: 422 });
+    await expect(save('10.8.0.4')).rejects.toMatchObject({ status: 409 });
+    expect((await clients.get(1))?.ipv4Address).toBe('broken address');
+
+    await save('10.8.0.20');
+    expect((await clients.get(1))?.ipv4Address).toBe('10.8.0.20');
+    const { clientId } = await createClientRoute(
+      clientEvent(1, { name: 'New client', expiresAt: null })
+    );
+    expect((await clients.get(clientId))?.ipv4Address).toBe('10.8.0.2');
+  });
+
+  test('cold start replaces malformed addresses and reserves usable addresses of disabled peers', async () => {
+    await stop();
+    await clients.update(1, {
+      ipv4Address: 'broken address',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:5%eth0',
+    });
+    await clients.update(2, {
+      enabled: false,
+      ipv4Address: '10.8.0.2',
+      ipv6Address: 'FDCC:AD94:BACF:61A4:0:0:CAFE:2',
+    });
+    manager.startTunnel.mockClear();
+
+    await start();
+    const replacement = {
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    };
+    expect(await clients.get(1)).toMatchObject(replacement);
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 1, ...replacement })
+    );
+  });
+
   test('lets the owner edit settings without changing keys', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
     expect(

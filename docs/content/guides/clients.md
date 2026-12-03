@@ -10,12 +10,13 @@ Each client card shows its name, VPN address, connection status, last handshake,
 
 - **Enabled** means the client is allowed to connect. The switch on the card saves immediately.
 - **Online** means an enabled client has completed a handshake within the last 10 minutes. This is based on handshake activity, not a continuous connectivity check.
-- **Offline** means an enabled client has no handshake within that window. Disabled clients have a separate status.
+- **Offline** means the running tunnel reports the enabled peer and its last handshake was at least 10 minutes ago, or it has never completed a handshake.
+- **Live status unavailable** means wg-easy could not read statistics for the enabled client. This can happen while the tunnel is down or while a peer is waiting for its endpoint to resolve.
 
 ### Search, Filter, and Sort
 
 - **Search clients** matches names, IPv4 addresses, and IPv6 addresses across the whole list.
-- **Status** filters by enabled, disabled, online, or offline clients.
+- **Status** filters by enabled, disabled, online, or offline clients. The **Online** and **Offline** filters require live statistics. Use **Enabled** to include clients whose live status is unavailable.
 - **Expiry** filters by **Never expires**, **Expires in 7 days**, or **Expired**. The seven-day filter includes future expirations within the next seven days.
 - **Sort by** orders clients by name, creation time, IPv4 address, or expiration in either direction. Clients without an expiration appear last when sorting by expiry.
 - **Clear filters** resets the search, status, and expiry filters.

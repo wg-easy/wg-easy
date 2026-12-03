@@ -6,7 +6,7 @@ import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
 import {
   isClientAddress,
   nextIPFromUsedAddresses,
-  normalizeAddress,
+  normalizeStoredAddress,
 } from '#server/utils/ip';
 
 export async function changeCidr(
@@ -33,8 +33,8 @@ export function replacementAddresses(
     const used = new Set<string>();
     const moved = [];
     for (const client of clients) {
-      const address = normalizeAddress(client[field]);
-      if (isClientAddress(address, pool) && !used.has(address)) {
+      const address = normalizeStoredAddress(client[field]);
+      if (address && isClientAddress(address, pool) && !used.has(address)) {
         used.add(address);
       } else {
         moved.push(client);
