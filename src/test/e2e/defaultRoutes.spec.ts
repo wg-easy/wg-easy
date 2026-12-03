@@ -334,6 +334,10 @@ test('keeps host routing precedence when automatic policy has no free priorities
   test.slow(); // Wait for maintenance to apply the saved policy.
   const request = page.request;
   const api = await routingAdmin(request, app.url);
+  // Load the admin page before Docker changes the browser host's network.
+  await goto(page, '/admin/interface');
+  const notice = page.getByText('Restart required', { exact: true });
+  await expect(notice).toBeHidden();
   const peer = await api.peer('Default gateway');
   await peer.routes(['0.0.0.0/0']);
   const witness = await api.peer('Connected peer');
@@ -370,9 +374,7 @@ test('keeps host routing precedence when automatic policy has no free priorities
   const reason = (await failed.json()).message;
   expect(reason).toContain('IPv6 host rule priority 32765 is occupied');
   expect(reason).toContain('still running with its previous routing policy');
-  await goto(page, '/admin/interface');
   await reload(page);
-  const notice = page.getByText('Restart required', { exact: true });
   await expect(notice).toBeVisible();
   await expect(page.getByText(reason, { exact: true })).toBeVisible();
   expect(await ip('rule', 'show')).toBe(before);
