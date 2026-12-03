@@ -141,6 +141,21 @@ func suspend(index int) error     { return netlink.LinkSetDown(&netlink.Device{I
 // operation, before inspecting its ownership. This also covers old links
 // whose reserved name and VPN kind are the only evidence we have.
 func removeCheckedLink(name string, inspect func() (*Status, error)) (err error) {
+	candidate, err := lookup(name)
+	if err != nil {
+		return err
+	}
+	if candidate == nil || candidate.Name != name || !vpn.ValidKind(candidate.Kind) {
+		// Only a TUN with a verified VPN control socket is eligible. Let the
+		// journal distinguish an absent link from a rename or a collision.
+		current, err := inspect()
+		if err != nil || current == nil {
+			return err
+		}
+		if candidate == nil || candidate.Name != name || candidate.Kind != "tuntap" {
+			return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
+		}
+	}
 	tag := "wg-easy-delete-" + rand.Text()
 	if err := deletionTag(unix.RTM_NEWLINKPROP, unix.IFLA_IFNAME, name, tag); err != nil {
 		current, inspectErr := inspect()
