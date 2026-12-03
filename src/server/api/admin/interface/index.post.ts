@@ -10,7 +10,7 @@ import {
 import { WG_ENV } from '#server/utils/config';
 
 export default defineAuthenticatedEventHandler(async ({ event, user }) => {
-  const data = await readValidatedBody(
+  const { data, checkSaved } = await readValidatedBody(
     event,
     validateTunnelUpdate(
       WG_ENV.DISABLE_IPV6
@@ -20,6 +20,6 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
     )
   );
 
-  await vpnSettings.update(user, data);
+  await vpnSettings.update(user, data, checkSaved);
   return { success: true };
 });
