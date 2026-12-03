@@ -42,10 +42,10 @@ func WaitForHook(journal *os.File) error {
 func runHook(ctx context.Context, script io.Reader, env []string, journal *os.File) error {
 	reader, lifetime, err := os.Pipe()
 	if err != nil {
-		return err
+		return errors.Join(ErrNotStarted, err)
 	}
 	if err := flock(journal, unix.LOCK_EX); err != nil {
-		return errors.Join(err, reader.Close(), lifetime.Close())
+		return errors.Join(ErrNotStarted, err, reader.Close(), lifetime.Close())
 	}
 
 	monitor := exec.CommandContext(ctx, "/proc/self/exe", supervisorFlag)
@@ -57,7 +57,12 @@ func runHook(ctx context.Context, script io.Reader, env []string, journal *os.Fi
 	// Closing the pipe on cancellation has the same effect as manager death.
 	closeLifetime := sync.OnceValue(lifetime.Close)
 	monitor.Cancel = closeLifetime
-	err = monitor.Run()
+	err = monitor.Start()
+	if err == nil {
+		err = monitor.Wait()
+	} else {
+		err = errors.Join(ErrNotStarted, err)
+	}
 	// The journal advances according to the command's exit status.
 	if closeErr := errors.Join(reader.Close(), closeLifetime(), flock(journal, unix.LOCK_UN)); closeErr != nil {
 		slog.Warn("release hook supervisor resources", "error", closeErr)

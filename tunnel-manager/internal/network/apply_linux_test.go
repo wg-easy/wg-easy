@@ -91,6 +91,7 @@ func TestAutomaticMTUMultipathDefault(t *testing.T) {
 		metric []string
 		want   int
 	}{
+		{"1000", nil, 1420}, // No lookup rule selects this table yet.
 		{"1000", nil, 1220},
 		{"main", []string{"mtu", "1250"}, 1170},
 	} {
@@ -107,6 +108,9 @@ func TestAutomaticMTUMultipathDefault(t *testing.T) {
 		}
 		if err := m.Stop("wg-ecmp"); err != nil {
 			t.Fatal(err)
+		}
+		if tc.want == 1420 {
+			runCommand(t, "ip", "rule", "add", "priority", "100", "table", "1000")
 		}
 	}
 }

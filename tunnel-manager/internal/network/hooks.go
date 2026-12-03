@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
 
@@ -22,7 +23,7 @@ func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, co
 	stop := context.AfterFunc(lifetime, cancel)
 	defer stop()
 	if err := lifetime.Err(); err != nil {
-		return err
+		return errors.Join(hooks.ErrNotStarted, err)
 	}
 	return record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
 }
@@ -348,6 +349,10 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 		return err
 	}
 	if err := m.runHook(context.Background(), record, record.PostDown, configDir, journal); err != nil {
+		if errors.Is(err, hooks.ErrNotStarted) {
+			// A fresh session can safely retry this command after link removal.
+			return errors.Join(err, journal.Save(record, state.HookDeleting))
+		}
 		record.Failed = joinFailure(record.Failed, string(record.Phase))
 	}
 	record.PostDown = ""

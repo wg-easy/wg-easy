@@ -264,6 +264,11 @@ async function startSavedTunnel(
       checkedAt,
       onAccessApplied
     );
+    if (host.retry === 'start' || onAccessApplied) {
+      // A retry can fail before Go reaches its restart preflight.
+      await manager.reconcileAccess({ settings, exportFields: {} });
+      onAccessApplied?.();
+    }
     assertSubnetCapacity(saved.network, saved.clients.length);
     const changes = replacementAddresses(saved.clients, saved.network);
     const clients = settings.clients.map((peer) => ({

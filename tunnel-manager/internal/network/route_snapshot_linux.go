@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/netip"
 	"slices"
+	"syscall"
 
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
@@ -33,6 +34,39 @@ func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, erro
 		return routeSnapshot{}, nil // A table is created with its first route.
 	}
 	return live, errors.Join(err, parseErr)
+}
+
+// Drain notifications without waiting. An overflow, truncated datagram or busy
+// producer falls back to ordinary dumps for the rest of this withdrawal batch.
+func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
+	var buf [8192]byte
+	for range 64 {
+		n, from, err := unix.Recvfrom(watch.GetFd(), buf[:], unix.MSG_DONTWAIT|unix.MSG_TRUNC)
+		if errors.Is(err, unix.EAGAIN) {
+			return true
+		}
+		sender, ok := from.(*unix.SockaddrNetlink)
+		if err != nil || n > len(buf) || !ok || sender.Pid != 0 {
+			return false
+		}
+		msgs, err := syscall.ParseNetlinkMessage(buf[:n])
+		if err != nil {
+			return false
+		}
+		updated := make(routeSnapshot)
+		for _, msg := range msgs {
+			if msg.Header.Type != unix.RTM_NEWROUTE && msg.Header.Type != unix.RTM_DELROUTE {
+				return false
+			}
+			if err := updated.record(msg.Data, t, index, true); err != nil {
+				return false
+			}
+		}
+		for prefix := range updated {
+			changed[prefix] = true
+		}
+	}
+	return false
 }
 
 func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpointPolicy bool) error {

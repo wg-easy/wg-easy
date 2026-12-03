@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"net/netip"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -38,20 +40,25 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 	if err != nil {
 		return nil, err
 	}
-	if s.CheckedEndpoints != nil {
-		for i := range s.peers {
-			peer := &s.peers[i]
-			if peer.Endpoint == nil {
-				continue
-			}
-			if err := peer.UseCheckedEndpoint(s.CheckedEndpoints[peer.PublicKey]); err != nil {
-				return nil, err
-			}
-		}
-	}
 	routes, err := s.routePlan()
 	if err != nil {
 		return nil, err
+	}
+	if s.CheckedEndpoints != nil {
+		for i := range s.peers {
+			peer := &s.peers[i]
+			checked := s.CheckedEndpoints[peer.PublicKey]
+			if peer.Endpoint != nil {
+				if err := peer.UseCheckedEndpoint(checked); err != nil {
+					return nil, err
+				}
+			} else if checked.Endpoint == "" && checked.Address.IsValid() {
+				if routes.learned == nil {
+					routes.learned = make(map[string]netip.AddrPort)
+				}
+				routes.learned[peer.PublicKey] = checked.Address
+			}
+		}
 	}
 	return m.startTunnel(name, kind, s, routes)
 }
@@ -60,6 +67,9 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err := m.createDown(name, kind); err != nil {
 		return nil, err
 	}
+	linkState := m.active[name]
+	linkState.learned = routes.learned
+	m.active[name] = linkState
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, m.Stop(name))
@@ -94,6 +104,21 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		PostDown:  s.Hooks.PostDown,
 	}
 
+	if record.Filtering {
+		record.FilterID = rand.Uint64() | 1
+		if err := firewall.Check(m.lifetime(name), name, !record.Env.DisableIPv6, record.FilterID); err != nil {
+			return nil, err
+		}
+	}
+	if err := journal.Save(record, state.HookStarting); err != nil {
+		return nil, err
+	}
+	if record.Filtering || routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
+		// The previous manager cannot recover host rules if this link disappears.
+		if err := journal.MarkLegacyHook(record); err != nil {
+			return nil, err
+		}
+	}
 	preUpMark, err := m.runPreUp(journal, record, s.Hooks.PreUp, configDir)
 	if err != nil {
 		return nil, err
@@ -203,24 +228,14 @@ func (m *Manager) guardStartingLink(record *state.HookRecord) error {
 func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord, command, configDir string) (uint32, error) {
 	ctx := m.lifetime(record.Name)
 	if record.Filtering {
-		record.FilterID = rand.Uint64() | 1
-		if err := firewall.Check(ctx, record.Name, !record.Env.DisableIPv6, record.FilterID); err != nil {
-			return 0, err
-		}
-		if err := journal.Save(record, state.HookStarting); err != nil {
-			return 0, err
-		}
 		if err := m.guardStartingLink(record); err != nil {
 			return 0, err
 		}
 	}
 	if command == "" {
-		return 0, journal.Save(record, state.HookStarting)
+		return 0, nil
 	}
 	if err := journal.Save(record, state.HookPreUp); err != nil {
-		return 0, err
-	}
-	if err := journal.MarkLegacyHook(record); err != nil {
 		return 0, err
 	}
 	if err := m.runHook(ctx, record, command, configDir, journal); err != nil {
@@ -230,9 +245,6 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 		return 0, err
 	}
 	if err := journal.Save(record, state.HookStarting); err != nil {
-		return 0, err
-	}
-	if err := journal.ClearLegacyHook(); err != nil {
 		return 0, err
 	}
 	if record.Filtering {
@@ -265,16 +277,13 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 	if err := journal.Save(record, state.HookPostUp); err != nil {
 		return 0, err
 	}
-	if err := journal.MarkLegacyHook(record); err != nil {
-		return 0, err
-	}
 	if err := m.runHook(m.lifetime(record.Name), record, command, configDir, journal); err != nil {
 		return 0, err
 	}
 	if err := journal.Save(record, state.HookReady); err != nil {
 		return 0, err
 	}
-	return mtuBeforeHook, journal.ClearLegacyHook()
+	return mtuBeforeHook, nil
 }
 
 // PostUp can replace the link or reassign a source prefix or preshared key.

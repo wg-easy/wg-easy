@@ -204,7 +204,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 // PostUp can install an uplink exception or change the socket mark. Check the
 // final path after those hooks and the automatic routing rules are in effect.
 func (m *Manager) checkStartedPools(name string, addresses []netip.Prefix) error {
-	device, err := m.deviceStats(name)
+	device, err := m.routingStats(name)
 	if err != nil {
 		return err
 	}
