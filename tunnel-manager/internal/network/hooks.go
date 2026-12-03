@@ -90,6 +90,15 @@ func (m *Manager) Recover(name string, manual bool) error {
 			}
 		}
 		if !ownedMarker {
+			// A missing journal can leave both a rollback marker and a foreign
+			// interface. The operator needs to address both before restarting.
+			link, err := m.Status(name)
+			if err != nil {
+				return errors.Join(err, legacyHookHold)
+			}
+			if link != nil && !link.Owned {
+				return errors.Join(fmt.Errorf("%s: %w", name, ErrForeignLink), legacyHookHold)
+			}
 			return legacyHookHold
 		}
 	}
