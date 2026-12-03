@@ -42,6 +42,7 @@ type Status struct {
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
+	hintRoutes   *routePlan
 	index        int
 	group        uint32
 	routes       routeState
@@ -310,8 +311,8 @@ func (m *Manager) Close() error {
 	m.hookContext = ctx
 	defer m.SetHookContext(parent)
 	var err error
-	for name := range m.active {
-		err = errors.Join(err, m.Stop(name))
+	for name, link := range m.active {
+		err = errors.Join(err, m.saveShutdownHints(name, link), m.Stop(name))
 	}
 	clear(m.active)
 	return errors.Join(err, m.owner.Close())
