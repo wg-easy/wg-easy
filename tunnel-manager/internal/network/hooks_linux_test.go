@@ -487,6 +487,11 @@ func TestLegacyHookHold(t *testing.T) {
 	if err := m.SaveHeldConfig(name, s); err != nil {
 		t.Fatal(err)
 	}
+	runCommand(t, "ip", "link", "add", name, "type", "dummy")
+	if err := m.Recover(name, false); !errors.Is(err, network.ErrForeignLink) || !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("expected the interface collision and the outstanding marker: %v", err)
+	}
+	runCommand(t, "ip", "link", "del", name)
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
