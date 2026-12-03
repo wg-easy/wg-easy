@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -45,20 +46,27 @@ func WaitForHook(journal *os.File, acknowledge bool) error {
 // A killed supervisor cannot certify that its foreground children exited.
 // The volume lease serializes acknowledgement with starting another hook.
 func checkHookGroup(fd int, acknowledge bool) error {
-	var err error
-	if acknowledge {
-		err = unix.Unlinkat(fd, groupMarker, 0)
-	} else {
-		var stat unix.Stat_t
-		err = unix.Fstatat(fd, groupMarker, &stat, unix.AT_SYMLINK_NOFOLLOW)
-		if err == nil {
-			return ErrUnconfirmedGroup
-		}
-	}
+	markerFD, err := unix.Openat(fd, groupMarker, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	marker := os.NewFile(uintptr(markerFD), groupMarker)
+	defer marker.Close()
+	if !acknowledge {
+		return ErrUnconfirmedGroup
+	}
+	// Bash and its descendants inherit only the marker lease. If the
+	// supervisor died, an explicit recovery must still wait for its holders.
+	if err := flock(marker, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return ErrUnconfirmedGroup
+		}
+		return err
+	}
+	return unix.Unlinkat(fd, groupMarker, 0)
 }
 
 func runHook(ctx context.Context, script io.Reader, env []string, journal *os.File) error {
@@ -128,14 +136,17 @@ func supervise() error {
 	sh := exec.Command("bash", "-c", bashHook)
 	sh.Stdin = os.Stdin
 	sh.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	fd, err := unix.Openat(journalFD, groupMarker, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC, 0600)
+	fd, err := unix.Openat(journalFD, groupMarker, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return errors.Join(ErrNotStarted, fmt.Errorf("record hook group: %w", err))
 	}
 	clearGroup := func() error { return unix.Unlinkat(journalFD, groupMarker, 0) }
-	if err := unix.Close(fd); err != nil {
+	marker := os.NewFile(uintptr(fd), groupMarker)
+	defer marker.Close()
+	if err := flock(marker, unix.LOCK_EX); err != nil {
 		return errors.Join(ErrNotStarted, err, clearGroup())
 	}
+	sh.ExtraFiles = []*os.File{marker}
 	if err := sh.Start(); err != nil {
 		return errors.Join(ErrNotStarted, fmt.Errorf("start bash: %w", err), clearGroup())
 	}
@@ -150,46 +161,88 @@ func supervise() error {
 	}
 
 	waitErr := waitForShell(lifetimeFD, sh.Process.Pid, pidfd)
-	if waitErr == nil {
-		// A normal shell exit leaves intentional background jobs running. A
-		// signal can kill Bash while its foreground command is still active.
-		// Inspect before reaping so the group ID cannot have been recycled.
+	if waitErr != nil {
+		if err := sh.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return errors.Join(waitErr, err)
+		}
+	}
+	shellErr := sh.Wait()
+	if waitErr == nil && shellErr == nil {
+		// A successful hook may deliberately leave background jobs running.
+		return clearGroup()
+	}
+	if err := reapHookChildren(); err != nil {
+		return errors.Join(waitErr, shellErr, err)
+	}
+	return errors.Join(waitErr, shellErr, clearGroup())
+}
+
+// Each time a child exits, its descendants become children of this dedicated
+// subreaper, even if they started another process group or session.
+func reapHookChildren() error {
+	flags := unix.WALL | unix.WNOHANG
+	for {
+		pid, err := unix.Wait4(-1, nil, flags, nil)
+		if err == unix.ECHILD {
+			return nil
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("wait for hook children: %w", err)
+		}
+		if pid != 0 {
+			flags = unix.WALL | unix.WNOHANG
+			continue
+		}
+		if err := killHookChildren(); err != nil {
+			return err
+		}
+		flags = unix.WALL // Wait for a signalled child before scanning again.
+	}
+}
+
+func killHookChildren() error {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		// Only signal our own direct children. WNOWAIT pins their PIDs until
+		// the next wait4; no other thread in this supervisor reaps children.
 		var status unix.Siginfo
 		for {
-			waitErr = unix.Waitid(unix.P_PID, sh.Process.Pid, &status, unix.WEXITED|unix.WNOWAIT, nil)
-			if waitErr != unix.EINTR {
+			err = unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WALL, nil)
+			if err != unix.EINTR {
 				break
 			}
 		}
-		const cldExited = 1 // CLD_EXITED, an ordinary exit(2).
-		if waitErr == nil && status.Code == cldExited {
-			return errors.Join(sh.Wait(), clearGroup())
+		if err == unix.ECHILD || err == unix.ESRCH {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("identify hook child: %w", err)
+		}
+		found = true
+		if err := unix.Kill(pid, unix.SIGKILL); err != nil && err != unix.ESRCH {
+			return fmt.Errorf("stop hook child: %w", err)
 		}
 	}
-
-	group := -sh.Process.Pid
-	killErr := unix.Kill(group, unix.SIGKILL)
-	shellErr := sh.Wait()
-	// Orphaned grandchildren are adopted by this subreaper. Wait until every
-	// foreground process has exited before allowing journal recovery to proceed.
-	for {
-		_, err := unix.Wait4(group, nil, 0, nil)
-		if err == unix.ECHILD {
-			break
-		}
-		if err != nil && err != unix.EINTR {
-			return fmt.Errorf("wait for hook process group: %w", err)
-		}
+	if !found {
+		return errors.New("cannot locate surviving hook children in procfs")
 	}
-	if killErr != nil && !errors.Is(killErr, unix.ESRCH) {
-		return errors.Join(killErr, shellErr, waitErr)
-	}
-	return errors.Join(shellErr, waitErr, clearGroup())
+	return nil
 }
 
-// Keep the leader unreaped until the caller chooses whether to kill its group.
+// Keep the shell unreaped for the caller's Wait.
 // On kernels without pidfds, poll the lifetime pipe and inspect the child with
-// waitid(WNOWAIT). Reaping it here would allow the group ID to be recycled.
+// waitid(WNOWAIT).
 func waitForShell(lifetime, pid, pidfd int) error {
 	fds := []unix.PollFd{{Fd: int32(lifetime), Events: unix.POLLIN}, {Fd: int32(pidfd), Events: unix.POLLIN}}
 	timeout := -1

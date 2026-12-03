@@ -78,6 +78,48 @@ func TestResumeTeardownBeforeFirstJournalWrite(t *testing.T) {
 	}
 }
 
+func TestDeleteKeepsReusedLink(t *testing.T) {
+	for _, when := range []string{"before inspection", "after inspection"} {
+		t.Run(when, func(t *testing.T) {
+			EnterNetworkNamespace(t)
+			link := &netlink.Dummy{Name: "wg-reused"}
+			if err := netlink.LinkAdd(link); err != nil {
+				t.Fatal(err)
+			}
+			// Model an unjournaled link with no generation-specific group.
+			replacement := &netlink.Dummy{Name: link.Name, Index: link.Index}
+			swap := func() {
+				t.Helper()
+				if err := netlink.LinkDel(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := netlink.LinkAdd(replacement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			swapped := false
+			err := removeCheckedLink(link.Name, func() (*Status, error) {
+				if !swapped && when == "before inspection" {
+					swap()
+				}
+				checked, err := lookup(link.Name)
+				if !swapped && when == "after inspection" {
+					swap()
+				}
+				swapped = true
+				return checked, err
+			})
+			if !errors.Is(err, ErrForeignLink) {
+				t.Fatalf("delete after replacement: %v", err)
+			}
+			got, err := lookup(replacement.Name)
+			if err != nil || got == nil || got.Index != link.Index || len(got.altNames) != 0 {
+				t.Fatalf("replacement after deletion: %+v (%v)", got, err)
+			}
+		})
+	}
+}
+
 func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	EnterNetworkNamespace(t)
 	link := &netlink.Dummy{Name: "routes"}

@@ -83,7 +83,7 @@ func TestInterruptedServerHook(t *testing.T) {
 			if hook == phase {
 				body += `; test -s "${CONFIG_FILE%/*}/.wg-easy/failed-post-up" || exit 1`
 				// Leave Bash waiting on a separate foreground process when Go dies.
-				body += `; sh -c 'echo $$ > "$WG_TEST_LOG.child"; kill -KILL "$WG_TEST_MANAGER"; exec sleep 60'; :`
+				body += `; set -m; sh -c 'echo $$ > "$WG_TEST_LOG.child"; kill -KILL "$WG_TEST_MANAGER"; exec sleep 60'; :`
 			}
 			return body
 		}
@@ -215,6 +215,61 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			}
 			if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
 				t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
+			}
+			marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
+			readMarker := func() (generation string, retired bool) {
+				t.Helper()
+				var r struct {
+					Name, Generation string
+					Retired          bool
+				}
+				data, err := os.ReadFile(marker)
+				if err != nil || json.Unmarshal(data, &r) != nil || r.Name != name {
+					t.Fatalf("unreadable rollback marker: %s (%v)", data, err)
+				}
+				return r.Generation, r.Retired
+			}
+			oldGeneration, retired := readMarker()
+			if !retired || filepath.Base(archives[0]) != "retired-"+oldGeneration+".conf" {
+				t.Fatal("retirement cleared the rollback hold")
+			}
+			// A volume from the preceding Go version can already have an
+			// archive with no marker. Repair it even on a hookless recovery.
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover("wg-new", false); err != nil {
+				t.Fatal(err)
+			}
+			if gen, retired := readMarker(); !retired || gen != oldGeneration {
+				t.Fatal("existing archive did not regain its rollback hold")
+			}
+			// A new generation can use the same name. Node must see its marker
+			// while it runs and the retired marker again after a clean stop.
+			s := testStartup(t)
+			s.Hooks.PreDown = "true"
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			if gen, retired := readMarker(); retired || gen == oldGeneration {
+				t.Fatal("active generation did not publish its own marker")
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if gen, retired := readMarker(); !retired || gen != oldGeneration {
+				t.Fatal("clean stop lost the retired generation's rollback hold")
+			}
+			for _, file := range []string{archives[0], strings.TrimSuffix(archives[0], ".conf")} {
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Recover(name, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("cleaned archive still holds rollback: %v", err)
 			}
 		})
 	}
@@ -377,20 +432,64 @@ func TestKilledHookShellReapsForegroundCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer journal.Close()
-	script := `sh -c 'echo $$ > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; exec sleep 60'; :`
+	script := `set -m; sh -c 'sleep 60 & echo $! > "$CONFIG_FILE.grandchild"; echo $$ > "$CONFIG_FILE.child"; kill -KILL "$PPID"; wait'; :`
 	if err := (hooks.Environment{}).Run(t.Context(), "PreUp", script, "wg0", dir, journal); err == nil {
 		t.Fatal("expected the killed shell to fail")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "wg0.conf.pid"))
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"child", "grandchild"} {
+		data, err := os.ReadFile(filepath.Join(dir, "wg0.conf."+name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+			t.Errorf("%s still exists after the journal was released: %v", name, err)
+		}
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
-		t.Fatalf("foreground child still exists after the journal was released: %v", err)
+}
+
+func TestHookBackgroundJobFollowsShellOutcome(t *testing.T) {
+	for _, status := range []int{0, 7} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			dir := t.TempDir()
+			journal, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			script := fmt.Sprintf(`set -m; sleep 60 & echo $! > "$CONFIG_FILE.pid"; exit %d`, status)
+			env := hooks.Environment{}
+			err = env.Run(t.Context(), "PostUp", script, "wg0", dir, journal)
+			if status == 0 && err != nil {
+				t.Fatal(err)
+			}
+			if status != 0 {
+				if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != status {
+					t.Fatalf("hook exit status: %v", err)
+				}
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "wg0.conf.pid"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = syscall.Kill(pid, 0)
+			if err == nil {
+				t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			}
+			if status == 0 && err != nil || status != 0 && err != syscall.ESRCH {
+				t.Fatalf("background process after exit %d: %v", status, err)
+			}
+			if err := env.Run(t.Context(), "PreDown", ":", "wg0", dir, journal); err != nil {
+				t.Fatalf("run next hook: %v", err)
+			}
+		})
 	}
 }
 
@@ -405,7 +504,7 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	for _, stop := range []func() error{func() error { return m.Stop(name) }, func() error { return m.Recover(name, false) }} {
+	for _, stop := range []func() error{func() error { return m.Stop(name) }, func() error { return m.Recover(name, false) }, func() error { return m.Recover(name, true) }} {
 		if err := stop(); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 			t.Fatalf("expected supervisor inspection hold: %v", err)
 		}
@@ -427,7 +526,15 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Recover(name, true); !errors.Is(err, network.ErrHookHold) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = m.Recover(name, true)
+		if !errors.Is(err, hooks.ErrUnconfirmedGroup) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !errors.Is(err, network.ErrHookHold) {
 		t.Fatalf("expected interrupted PreDown inspection: %v", err)
 	}
 	if err := m.Recover(name, true); err != nil {
