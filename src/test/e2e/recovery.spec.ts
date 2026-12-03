@@ -460,6 +460,11 @@ for (const [evidence, reason] of [
       evidence === 'unsafe permissions' && link.includes('tun type tun')
         ? 'lo'
         : 'wg0';
+    const expectTunnelGone = () =>
+      app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+    if (witness === 'lo') {
+      await expect(expectTunnelGone).toPass({ timeout: 10_000 });
+    }
     await app.shell(`ip route add 192.0.2.0/24 dev ${witness} table 741`);
     await app.shell('ip rule add pref 14444 lookup 741');
     await app.shell(
@@ -481,6 +486,9 @@ for (const [evidence, reason] of [
       });
     }).toPass({ timeout: 10_000 });
     expect(await inspect()).toEqual(before);
+    if (witness === 'lo') {
+      await expectTunnelGone();
+    }
     await app.execServer(['test', '!', '-e', '/tmp/ran-down']);
   });
 }

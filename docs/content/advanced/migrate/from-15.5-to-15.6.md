@@ -16,6 +16,6 @@ title: Upgrade from 15.5 to 15.6
 
 On the first startup after an AmneziaWG upgrade, Bash runs the saved hooks automatically. For example, `echo office#lan; touch /tmp/ready` previously printed `office` with `awg-quick`. With Bash it prints `office#lan` and also creates `/tmp/ready`. For an unattended update, edit affected hooks in the old image before deploying 15.6.
 
-Before rolling back, inspect and correct any reported hook failure, acknowledge it with **Restart Interface**, and stop the container cleanly. The Go manager writes an inspection marker before running a hook so the previous Node tunnel manager can detect an interruption. Older releases that use `wg-quick` or `awg-quick` can start hooks on rollback even while a failure is recorded.
+Before rolling back, inspect and correct any reported hook failure, acknowledge it with **Restart Interface**, and stop the container cleanly. The Go manager writes an inspection marker before running a hook or removing a link with pending firewall or routing cleanup so the previous Node tunnel manager can detect an interruption. Older releases that use `wg-quick` or `awg-quick` can start hooks on rollback even while a failure is recorded.
 
 For a standard installation, keep your existing volume and client profiles and follow the [usual update steps](../../examples/tutorials/basic-installation.md#update-wg-easy).

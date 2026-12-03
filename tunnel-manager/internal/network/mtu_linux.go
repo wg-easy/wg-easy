@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/vishvananda/netlink"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,8 +15,9 @@ import (
 // endpoint is still unknown. Count missing endpoints before deduplicating.
 type mtuInputs struct {
 	routeEndpoints
-	unknownEndpoint  bool
-	transportPadding int
+	unknownEndpoint    bool
+	routesMayDisappear bool
+	transportPadding   int
 }
 
 func (paths routeEndpoints) mtuInputs(peerCount, padding int) *mtuInputs {
@@ -129,12 +131,31 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 			fallback = true
 		}
 	}
-	if fallback {
+	if fallback || inputs.routesMayDisappear {
+		// If teardown removes every default, detection falls back to 1500.
 		path, err := defaultRouteMTU(linkMTUs)
 		if err != nil {
 			return 0, err
 		}
+		if inputs.routesMayDisappear {
+			path = min(path, 1500)
+		}
 		consider(path, ipv6Overhead)
+	}
+	if inputs.routesMayDisappear && len(inputs.endpoints) > 0 {
+		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+			path, err := smallestRouteMTU(linkMTUs, family, inputs.endpoints)
+			if err != nil {
+				return 0, err
+			}
+			if path > 0 {
+				headers := ipv4Overhead
+				if family == unix.AF_INET6 {
+					headers = ipv6Overhead
+				}
+				consider(path, headers)
+			}
+		}
 	}
 	overhead += inputs.transportPadding
 	mtu := underlay - overhead
@@ -158,25 +179,63 @@ func pathMTU(linkMTU, routeMTU int) int {
 }
 
 func defaultRouteMTU(linkMTUs map[int]int) (int, error) {
-	var smallest int
-	consider := func(index, routeMTU int) {
-		mtu := pathMTU(linkMTUs[index], routeMTU)
+	smallest := 0
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		mtu, err := smallestRouteMTU(linkMTUs, family, nil)
+		if err != nil {
+			return 0, err
+		}
 		if mtu != 0 && (smallest == 0 || mtu < smallest) {
 			smallest = mtu
 		}
 	}
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		// A nil destination with RT_FILTER_DST selects this family's /0.
-		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Type: unix.RTN_UNICAST}, netlink.RT_FILTER_DST|netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE)
-		if err != nil {
-			return 0, fmt.Errorf("list default routes for MTU detection: %w", err)
+	return cmp.Or(smallest, 1500), nil
+}
+
+// Without endpoints, inspect only default routes. Before down hooks, inspect
+// every matching unicast route that could take over if a preferred route goes away.
+func smallestRouteMTU(linkMTUs map[int]int, family int, endpoints []netip.AddrPort) (int, error) {
+	mask := uint64(netlink.RT_FILTER_TABLE | netlink.RT_FILTER_TYPE)
+	if len(endpoints) == 0 {
+		mask |= netlink.RT_FILTER_DST
+	}
+	routes, err := netlink.RouteListFiltered(family, &netlink.Route{Type: unix.RTN_UNICAST}, mask)
+	if err != nil {
+		return 0, fmt.Errorf("list routes for MTU detection: %w", err)
+	}
+	var smallest int
+	for _, route := range routes {
+		var prefix netip.Prefix
+		if len(endpoints) > 0 {
+			if route.Dst == nil {
+				continue
+			} // Defaults have already been checked.
+			prefix = iputil.PrefixFromIPNet(*route.Dst)
 		}
-		for _, route := range routes {
-			consider(route.LinkIndex, route.MTU)
-			for _, hop := range route.MultiPath {
-				consider(hop.LinkIndex, route.MTU)
+		consider := func(index int) {
+			path := pathMTU(linkMTUs[index], route.MTU)
+			if path == 0 || smallest != 0 && path >= smallest {
+				return
 			}
+			if prefix.IsValid() && !slices.ContainsFunc(endpoints, func(ep netip.AddrPort) bool {
+				addr := ep.Addr()
+				if !prefix.Contains(addr.WithZone("")) {
+					return false
+				}
+				if addr.Zone() == "" {
+					return true
+				}
+				scope, err := iputil.ZoneIndex(addr.Zone())
+				return err == nil && int(scope) == index
+			}) {
+				return
+			}
+			smallest = path
+		}
+		consider(route.LinkIndex)
+		for _, hop := range route.MultiPath {
+			consider(hop.LinkIndex)
 		}
 	}
-	return cmp.Or(smallest, 1500), nil
+	return smallest, nil
 }

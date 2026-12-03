@@ -3,6 +3,9 @@ package network_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
@@ -159,46 +163,130 @@ func TestInterruptedServerHook(t *testing.T) {
 }
 
 func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	const name = "wg-old"
-	const downConfig = "[Interface]\nListenPort = 51821\n"
-	withTestJournal(t, dir, func(j *state.HookJournal) {
-		r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", Filtering: true, PostDown: "exit 1"}
-		if err := j.WriteDownConfig(name, downConfig); err != nil {
-			t.Fatal(err)
-		}
-		if err := j.Save(r, state.HookReady); err != nil {
-			t.Fatal(err)
-		}
-	})
-	record := filepath.Join(dir, ".wg-easy", "go-hooks-"+name)
-	before, err := os.ReadFile(record)
-	if err != nil {
-		t.Fatal(err)
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged=%t", staged), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			const name = "wg-old"
+			const downConfig = "[Interface]\nListenPort = 51821\n"
+			withTestJournal(t, dir, func(j *state.HookJournal) {
+				r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", Filtering: true, PostDown: "exit 1"}
+				public := downConfig
+				if staged {
+					public = "replacement config"
+					if err := j.WriteDownConfig(name, downConfig); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(public), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.Save(r, state.HookReady); err != nil {
+					t.Fatal(err)
+				}
+			})
+			record := filepath.Join(dir, ".wg-easy", "go-hooks-"+name)
+			before, err := os.ReadFile(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := testManager(t, dir)
+			if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), "previous namespace") {
+				t.Fatalf("automatic recovery discarded the other namespace: %v", err)
+			}
+			if after, err := os.ReadFile(record); err != nil || string(after) != string(before) {
+				t.Fatalf("automatic recovery changed pending teardown: %s (%v)", after, err)
+			}
+			if err := m.Recover("wg-new", true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("acknowledged recovery kept the record: %v", err)
+			}
+			archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*.conf"))
+			if err != nil || len(archives) != 1 {
+				t.Fatalf("retired records: %v (%v)", archives, err)
+			}
+			if data, err := os.ReadFile(archives[0]); err != nil || string(data) != downConfig {
+				t.Fatalf("original teardown config was lost: %s (%v)", data, err)
+			}
+			if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
+				t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
+			}
+		})
 	}
-	m := testManager(t, dir)
-	if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), "previous namespace") {
-		t.Fatalf("automatic recovery discarded the other namespace: %v", err)
-	}
-	if after, err := os.ReadFile(record); err != nil || string(after) != string(before) {
-		t.Fatalf("automatic recovery changed pending teardown: %s (%v)", after, err)
-	}
-	if err := m.Recover("wg-new", true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("acknowledged recovery kept the record: %v", err)
-	}
-	archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*.conf"))
-	if err != nil || len(archives) != 1 {
-		t.Fatalf("retired records: %v (%v)", archives, err)
-	}
-	if data, err := os.ReadFile(archives[0]); err != nil || string(data) != downConfig {
-		t.Fatalf("original teardown config was lost: %s (%v)", data, err)
-	}
-	if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
-		t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
+}
+
+func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
+	for _, brokenOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("brokenOutput=%t", brokenOutput), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Hooks.PreDown = `echo $$ > "$CONFIG_FILE.pid"; exec sleep 15`
+			const name = "wg-session"
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			input, sender := io.Pipe()
+			defer sender.Close()
+			var output io.Writer = io.Discard
+			if brokenOutput {
+				reader, writer := io.Pipe()
+				reader.Close()
+				defer writer.Close()
+				output = writer
+			}
+			pidFile := filepath.Join(dir, name+".conf.pid")
+			sent := make(chan error, 1)
+			go func() {
+				if _, err := fmt.Fprintln(sender, `{"id":1,"method":"tunnel.recover","params":{"name":"wg-session"}}`); err != nil {
+					sent <- err
+					return
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					if data, _ := os.ReadFile(pidFile); len(data) > 0 {
+						break
+					}
+					if time.Now().After(deadline) {
+						sender.Close()
+						sent <- errors.New("down hook did not start")
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if brokenOutput {
+					_, err := fmt.Fprintln(sender, `{"id":2,"method":"tunnel.peerStats","params":{"name":"wg-session"}}`)
+					sent <- err
+				} else {
+					sent <- sender.Close()
+				}
+			}()
+			start := time.Now()
+			err := api.Serve(input, output, m)
+			if sendErr := <-sent; sendErr != nil {
+				t.Fatal(sendErr)
+			}
+			if brokenOutput && !errors.Is(err, io.ErrClosedPipe) || !brokenOutput && err != nil {
+				t.Fatal("session exit:", err)
+			}
+			if time.Since(start) >= 12*time.Second {
+				t.Fatal("waited for the blocked hook")
+			}
+			data, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+			if err != nil || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				t.Fatalf("hook process %q survived", data)
+			}
+			if got, err := m.Status(name); err != nil || got != nil {
+				t.Fatalf("tunnel survived session: %+v, %v", got, err)
+			}
+		})
 	}
 }
 

@@ -210,23 +210,29 @@ describe('client mutation sequencing', () => {
 });
 
 describe('client creation and settings', () => {
-  test('corrects an endpoint after cold-start renumbering rolled back', async () => {
-    await stop();
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    await db.update(schema.wgInterface).set({ ipv4Cidr: '10.9.0.0/24' });
-    await clients.update(1, { serverEndpoint: 'broken' });
-    await start();
-    const form = { ...(await clients.get(1)), serverEndpoint: null };
-    expect(form.ipv4Address).toBe('10.8.0.2');
-    await expect(
-      updateClient(clientEvent(1, { ...form, ipv4Address: '10.7.0.4' }))
-    ).rejects.toMatchObject({ status: 422 });
-    await updateClient(clientEvent(1, form));
-    expect(await clients.get(1)).toMatchObject({
-      serverEndpoint: null,
-      ipv4Address: '10.9.0.2',
-    });
-  });
+  test.each([
+    ['10.9.0.0/24', '10.9.0.2', '10.7.0.4'],
+    ['10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
+  ])(
+    'corrects an endpoint after renumbering into %s rolled back',
+    async (ipv4Cidr, expected, invalid) => {
+      await stop();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await db.update(schema.wgInterface).set({ ipv4Cidr });
+      await clients.update(1, { serverEndpoint: 'broken' });
+      await start();
+      const form = { ...(await clients.get(1)), serverEndpoint: null };
+      expect(form.ipv4Address).toBe('10.8.0.2');
+      await expect(
+        updateClient(clientEvent(1, { ...form, ipv4Address: invalid }))
+      ).rejects.toMatchObject({ status: 422 });
+      await updateClient(clientEvent(1, form));
+      expect(await clients.get(1)).toMatchObject({
+        serverEndpoint: null,
+        ipv4Address: expected,
+      });
+    }
+  );
   test.each([
     'not-a-date',
     '2026-13-01',

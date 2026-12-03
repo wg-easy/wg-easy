@@ -40,7 +40,8 @@ export function assertClientAddresses(
   settings: { ipv4Address: string; ipv6Address: string },
   current: { ipv4Address: string; ipv6Address: string },
   network: { ipv4Cidr: string; ipv6Cidr: string },
-  otherClients: { ipv4Address: string; ipv6Address: string }[]
+  otherClients: { ipv4Address: string; ipv6Address: string }[],
+  repairing: boolean
 ) {
   const addresses = {
     ipv4Address: normalizeAddress(settings.ipv4Address),
@@ -49,15 +50,20 @@ export function assertClientAddresses(
   for (const version of [4, 6] as const) {
     const field = `ipv${version}Address` as const;
     const cidr = network[`ipv${version}Cidr`];
+    // A failed cold start can leave the old peer address in a staged pool.
+    // The next successful start renumbers it before installing any peers.
+    const changed = addresses[field] !== normalizeAddress(current[field]);
     if (!containsCidr(cidr, addresses[field])) {
-      // Cold-start renumbering can roll back while the new subnet stays saved.
-      if (addresses[field] !== normalizeAddress(current[field])) {
+      if (changed) {
         throw createError({
           status: 422,
           statusText: `IPv${version} address is not within the CIDR range`,
         });
       }
-    } else if (!isClientAddress(addresses[field], parseCidr(cidr))) {
+    } else if (
+      (changed || !repairing) &&
+      !isClientAddress(addresses[field], parseCidr(cidr))
+    ) {
       throw createError({
         status: 422,
         statusText: `IPv${version} address is reserved`,

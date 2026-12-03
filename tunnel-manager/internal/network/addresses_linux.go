@@ -68,6 +68,12 @@ func installsLowerBroadcast() (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	explicit := make(map[destination]bool)
+	for _, addr := range addresses {
+		if ip := addr.Broadcast.To4(); ip != nil {
+			explicit[destination{addr.LinkIndex, netip.AddrFrom4([4]byte(ip))}] = true
+		}
+	}
 	observed := false
 	for _, addr := range addresses {
 		if addr.IPNet == nil || addr.Peer != nil || addr.Flags&(unix.IFA_F_SECONDARY|unix.IFA_F_NOPREFIXROUTE) != 0 {
@@ -75,7 +81,7 @@ func installsLowerBroadcast() (bool, error) {
 		}
 		prefix := iputil.PrefixFromIPNet(*addr.IPNet)
 		base := prefix.Masked().Addr()
-		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base || addr.Broadcast.Equal(base.AsSlice()) {
+		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base || explicit[destination{addr.LinkIndex, base}] {
 			continue
 		}
 		if broadcast[destination{addr.LinkIndex, base}] {
@@ -97,7 +103,7 @@ func upperBroadcast(prefix netip.Prefix) netip.Addr {
 
 // Linux installs the gateway in table local. Larger IPv4 subnets also get a
 // directed broadcast. IPv6 routers join the subnet-router anycast address.
-func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.Prefix]bool, error) {
+func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingMayChange bool) (map[netip.Prefix]bool, error) {
 	addr, base := gateway.Addr(), gateway.Masked().Addr()
 	hostBits := addr.BitLen()
 	prefixes := map[netip.Prefix]bool{netip.PrefixFrom(addr, hostBits): true}
@@ -122,7 +128,7 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(string(value)) != "0" {
+		if forwardingMayChange || strings.TrimSpace(string(value)) != "0" {
 			prefixes[netip.PrefixFrom(base, hostBits)] = true
 		}
 	}
@@ -131,7 +137,7 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort) (map[netip.
 
 // Assigning a gateway also installs its connected prefix in the main table,
 // independently of the routing table configured for peer AllowedIPs.
-func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) error {
+func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool) error {
 	for _, ep := range paths.endpoints {
 		if zone := ep.Addr().Zone(); zone != "" {
 			scope, err := iputil.ZoneIndex(zone)
@@ -162,7 +168,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints) 
 		if len(covered.endpoints) == 0 {
 			continue
 		}
-		localRoutes, err := poolLocalRoutes(gateway, covered.endpoints)
+		localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange)
 		if err != nil {
 			return err
 		}

@@ -15,7 +15,7 @@ for (const backend of ['wg', 'awg'] as const) {
         'show',
         'wg0',
       ]);
-      if (backend === 'wg' && process.env.E2E_REQUIRE_WG_USERSPACE) {
+      if (backend === 'wg' && process.env.E2E_WG_DRIVER === 'userspace') {
         expect(link).toContain('tun type tun');
       }
       test.skip(
@@ -61,8 +61,8 @@ for (const backend of ['wg', 'awg'] as const) {
       const link = () =>
         app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
       const usesTun = (await link()).includes('tun type tun');
-      if (backend === 'wg' && process.env.E2E_REQUIRE_WG_USERSPACE) {
-        expect(usesTun).toBe(true);
+      if (backend === 'wg' && process.env.E2E_WG_DRIVER) {
+        expect(usesTun).toBe(process.env.E2E_WG_DRIVER === 'userspace');
       }
       const checkBackend = async () =>
         expect(await link()).toContain(usesTun ? 'tun type tun' : kind);

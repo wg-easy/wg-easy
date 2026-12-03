@@ -44,6 +44,16 @@ func (d *Device) CheckSavedAmnezia(s AmneziaSettings) error {
 }
 
 func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bool, error) {
+	if d.control.ScalarHeadersOnly {
+		for i, header := range [...]*string{s.H1, s.H2, s.H3, s.H4} {
+			if header != nil {
+				r, err := wgtypes.ParseUintRange(*header)
+				if err == nil && r.Lo != r.Hi {
+					return false, fmt.Errorf("%w: H%d requires a single integer on this daemon", ErrAmneziaSettings, i+1)
+				}
+			}
+		}
+	}
 	restart, err := s.savedChanges(cfg, d.Device, d.control.PacketSyntax)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrAmneziaSettings, err)

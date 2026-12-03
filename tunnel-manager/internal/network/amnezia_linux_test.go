@@ -391,6 +391,38 @@ func TestRestartMTUBeforePostUpRule(t *testing.T) {
 	}
 }
 
+func TestRestartMTUAfterHookRemovesHostRoute(t *testing.T) {
+	enterNetworkNamespace(t)
+	for _, dev := range []struct{ name, mtu string }{{"wide", "1500"}, {"narrow", "1340"}} {
+		runCommand(t, "ip", "link", "add", dev.name, "type", "dummy")
+		runCommand(t, "ip", "link", "set", dev.name, "mtu", dev.mtu, "up")
+	}
+	runCommand(t, "ip", "route", "add", "192.0.2.0/24", "dev", "narrow")
+	m := testManager(t, t.TempDir())
+	const name = "wg-mtu-host"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51821")
+	s.Hooks.PostUp = "ip route add 192.0.2.2/32 dev wide"
+	s.Hooks.PostDown = "ip route del 192.0.2.2/32 dev wide"
+	link, err := m.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("accepted MTU based on a hook-owned route: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("serving tunnel changed: %+v (%v)", got, err)
+	}
+	runCommand(t, "ip", "link", "set", "narrow", "mtu", "1500")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("rejected a usable surviving route: %v", err)
+	}
+}
+
 func TestAmneziaSignaturePreflight(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())

@@ -223,7 +223,7 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 	if err := journal.MarkLegacyHook(record); err != nil {
 		return 0, err
 	}
-	if err := record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File); err != nil {
+	if err := m.runHook(ctx, record, command, configDir, journal); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -268,7 +268,7 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 	if err := journal.MarkLegacyHook(record); err != nil {
 		return 0, err
 	}
-	if err := record.Env.Run(m.lifetime(record.Name), string(record.Phase), command, record.Name, configDir, journal.File); err != nil {
+	if err := m.runHook(m.lifetime(record.Name), record, command, configDir, journal); err != nil {
 		return 0, err
 	}
 	if err := journal.Save(record, state.HookReady); err != nil {
