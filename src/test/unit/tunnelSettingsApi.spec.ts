@@ -8,10 +8,12 @@ import updateDefaults from '#server/api/admin/userconfig.post';
 import updateClient from '#server/api/client/[clientId]/index.post';
 import { start } from '#server/features/vpn/lifecycle';
 import { WG_ENV } from '#server/utils/config';
+import { clientUpdateSchemas } from '#shared/contracts/client';
+import { dualStackInterfaceUpdateSchemas } from '#shared/contracts/interface';
+import { userConfigUpdateSchemas } from '#shared/contracts/userConfig';
 
-vi.mock('#server/features/identity/session', () => ({
-  getCurrentUser: () => ({ id: 1, role: 1 }),
-}));
+const { getCurrentUser } = vi.hoisted(() => ({ getCurrentUser: vi.fn() }));
+vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
 vi.mock('#server/http/translation', () => ({
   useRequestTranslation: () => (key: string) => key,
 }));
@@ -27,6 +29,7 @@ function post(path: string, body: unknown) {
 }
 
 async function settingsFixture(kind: typeof WG_ENV.WG_KIND) {
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
   WG_ENV.WG_KIND = kind;
   WG_ENV.DISABLE_IPV6 = false;
   const { store } = await vpnFixture();
@@ -35,41 +38,74 @@ async function settingsFixture(kind: typeof WG_ENV.WG_KIND) {
   return store;
 }
 
-test('WireGuard edits preserve dormant AmneziaWG fields from an older database', async () => {
+test('a stale client form cannot undo a newer repair and the owner check runs first', async () => {
   const store = await settingsFixture('wireguard');
-  const junk = { jMin: 20, jMax: null, i1: 'old signature' };
-  await store.interfaces.update(junk);
-  await store.clients.update(1, junk);
-  await store.userConfigs.update({ defaultJMin: 20, defaultJMax: null });
-  const network = await store.interfaces.get();
-  const client = await store.clients.getPublic(1);
-  const defaults = await store.userConfigs.get();
-
-  await updateInterface(
-    post('admin/interface', { ...network, port: 52000, jMin: null })
-  );
-  await updateClient(
-    post('client/1', { ...client, name: 'Renamed', i1: undefined })
-  );
-  await updateDefaults(
-    post('admin/userconfig', {
-      ...defaults,
-      host: 'new.example',
-      defaultJMax: 10,
-    })
-  );
-
-  expect(await store.interfaces.get()).toMatchObject({ ...junk, port: 52000 });
-  expect(await store.clients.getPublic(1)).toMatchObject({
-    ...junk,
-    name: 'Renamed',
+  await store.clients.update(1, { jMin: 20, jMax: null });
+  const form = { ...(await store.clients.getPublic(1)), name: 'Stale edit' };
+  await updateClient(post('client/1', { ...form, name: 'Repaired', jMax: 30 }));
+  getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+  await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+    status: 403,
   });
-  expect(await store.userConfigs.get()).toMatchObject({
-    defaultJMin: 20,
-    defaultJMax: null,
-    host: 'new.example',
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+    status: 400,
+    message: 'validation.junkSizeBounds',
+  });
+  expect(await store.clients.getPublic(1)).toMatchObject({
+    name: 'Repaired',
+    jMax: 30,
   });
 });
+
+test.each(['full', 'common-only'] as const)(
+  'WireGuard %s edits preserve dormant AmneziaWG fields from an older database',
+  async (form) => {
+    const store = await settingsFixture('wireguard');
+    const junk = { jMin: 20, jMax: null, i1: 'old signature' };
+    await store.interfaces.update(junk);
+    await store.clients.update(1, junk);
+    await store.userConfigs.update({ defaultJMin: 20, defaultJMax: null });
+    const network = await store.interfaces.get();
+    const client = (await store.clients.getPublic(1))!;
+    const defaults = await store.userConfigs.get();
+
+    const networkForm =
+      form === 'full'
+        ? network
+        : dualStackInterfaceUpdateSchemas.wireguard.parse(network);
+    const clientForm =
+      form === 'full' ? client : clientUpdateSchemas.wireguard.parse(client);
+    const defaultsForm =
+      form === 'full'
+        ? defaults
+        : userConfigUpdateSchemas.wireguard.parse(defaults);
+    await updateInterface(
+      post('admin/interface', { ...networkForm, port: 52000 })
+    );
+    await updateClient(post('client/1', { ...clientForm, name: 'Renamed' }));
+    await updateDefaults(
+      post('admin/userconfig', {
+        ...defaultsForm,
+        host: 'new.example',
+      })
+    );
+
+    expect(await store.interfaces.get()).toMatchObject({
+      ...junk,
+      port: 52000,
+    });
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      ...junk,
+      name: 'Renamed',
+    });
+    expect(await store.userConfigs.get()).toMatchObject({
+      defaultJMin: 20,
+      defaultJMax: null,
+      host: 'new.example',
+    });
+  }
+);
 
 test.each(['wireguard', 'amneziawg'] as const)(
   '%s validates shared fields and enforces the IPv6 MTU minimum in dual-stack mode',
@@ -80,7 +116,7 @@ test.each(['wireguard', 'amneziawg'] as const)(
     const defaults = await store.userConfigs.get();
     await expect(
       updateInterface(post('admin/interface', { ...network, mtu: 1100 }))
-    ).rejects.toMatchObject({ status: 400 });
+    ).rejects.toMatchObject({ status: 400, message: 'validation.ipv6Mtu' });
     await expect(
       updateClient(post('client/1', { ...client, persistentKeepalive: 1.5 }))
     ).rejects.toMatchObject({ status: 400 });
@@ -94,7 +130,7 @@ test.each(['wireguard', 'amneziawg'] as const)(
 );
 
 test.each(['wireguard', 'amneziawg'] as const)(
-  '%s accepts complete API edits that configure AmneziaWG',
+  '%s persists valid AmneziaWG preparation and rejects newly invalid edits',
   async (kind) => {
     const store = await settingsFixture(kind);
     const network = await store.interfaces.get();
@@ -115,14 +151,15 @@ test.each(['wireguard', 'amneziawg'] as const)(
         ),
       ];
     }
-    if (kind === 'amneziawg') {
-      await Promise.all(
-        updateJunkSizes(null).map((request) =>
-          expect(request).rejects.toMatchObject({ status: 400 })
-        )
-      );
-    }
     await Promise.all(updateJunkSizes(30));
+    await Promise.all(
+      updateJunkSizes(null).map((request) =>
+        expect(request).rejects.toMatchObject({
+          status: 400,
+          message: 'validation.junkSizeBounds',
+        })
+      )
+    );
     expect(await store.interfaces.get()).toMatchObject({ jMin: 20, jMax: 30 });
     expect(await store.clients.getPublic(1)).toMatchObject({
       jMin: 20,

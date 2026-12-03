@@ -6,10 +6,10 @@ import { validateTunnelUpdate } from '#server/http/tunnelSettings';
 import { userConfigUpdateSchemas } from '#shared/contracts/userConfig';
 
 export default defineAuthenticatedEventHandler(async ({ event, user }) => {
-  const data = await readValidatedBody(
+  const { data, checkSaved } = await readValidatedBody(
     event,
     validateTunnelUpdate(userConfigUpdateSchemas, event)
   );
-  await vpnSettings.updateDefaults(user, data);
+  await vpnSettings.updateDefaults(user, data, checkSaved);
   return { success: true };
 });

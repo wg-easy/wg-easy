@@ -12,12 +12,12 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
     validateZod(ClientGetSchema, event)
   );
 
-  const data = await readValidatedBody(
+  const { data, checkSaved } = await readValidatedBody(
     event,
     validateTunnelUpdate(clientUpdateSchemas, event)
   );
 
-  await clients.update(user, clientId, data);
+  await clients.update(user, clientId, data, checkSaved);
 
   return { success: true };
 });

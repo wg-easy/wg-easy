@@ -5,6 +5,7 @@ import {
   stageCidrs,
 } from './lifecycle';
 import { authorize, type Actor } from './policies';
+import type { CheckSavedSettings } from './tunnelSettings';
 
 import { getDatabase } from '#db';
 import type {
@@ -24,9 +25,18 @@ export async function get(actor: Actor) {
   };
 }
 
-export async function update(actor: Actor, data: InterfaceUpdateType) {
+export async function update(
+  actor: Actor,
+  data: InterfaceUpdateType,
+  checkSaved?: CheckSavedSettings
+) {
   authorize(actor, 'admin', 'any');
-  await commit((tx) => tx.interfaces.update(data), 'interface');
+  await commit(async (tx) => {
+    if (checkSaved) {
+      await checkSaved(await tx.interfaces.get());
+    }
+    await tx.interfaces.update(data);
+  }, 'interface');
 }
 
 export async function updateCidr(actor: Actor, data: InterfaceCidrUpdateType) {
@@ -49,9 +59,18 @@ export function getDefaults(actor: Actor) {
   return getDatabase().userConfigs.get();
 }
 
-export async function updateDefaults(actor: Actor, data: UserConfigUpdateType) {
+export async function updateDefaults(
+  actor: Actor,
+  data: UserConfigUpdateType,
+  checkSaved?: CheckSavedSettings
+) {
   authorize(actor, 'admin', 'any');
-  await commit((tx) => tx.userConfigs.update(data));
+  await commit(async (tx) => {
+    if (checkSaved) {
+      await checkSaved(await tx.userConfigs.get());
+    }
+    await tx.userConfigs.update(data);
+  });
 }
 
 export function restart(actor: Actor) {
