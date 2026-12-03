@@ -268,6 +268,25 @@ test.each(['peer', 'interface'])(
   }
 );
 
+test('removes revoked access before a startup retry can fail preflight', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  manager.recover.mockRejectedValueOnce(new Error('cleanup pending'));
+  await expect(lifecycle.restart()).rejects.toThrow('cleanup pending');
+  manager.prepareRestart.mockImplementationOnce(async () => {
+    expect(manager.reconcileAccess.mock.lastCall?.[0].settings.clients).toEqual(
+      []
+    );
+    throw new Error('restart blocked');
+  });
+  await lifecycle.commit((tx) => tx.clients.setEnabled([1], false), 'revoke');
+  expect(manager.reconcileAccess).toHaveBeenCalledOnce();
+  expect(manager.peerStats).not.toHaveBeenCalled();
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+  ).toBe('restart blocked');
+});
+
 test('starts with the preflighted peers when an endpoint expires during teardown', async () => {
   const { store, manager } = await vpnFixture();
   const now = Date.now();

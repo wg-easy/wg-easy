@@ -21,12 +21,12 @@ func ValidKind(kind string) bool {
 }
 
 type Control struct {
-	Name              string
-	Index             int
-	Kind              string
-	Userspace         bool
-	PacketSyntax      UserspacePacketSyntax
-	ScalarHeadersOnly bool
+	Name         string
+	Index        int
+	Kind         string
+	Userspace    bool
+	PacketSyntax UserspacePacketSyntax
+	HeaderRanges bool
 }
 
 type Device struct {

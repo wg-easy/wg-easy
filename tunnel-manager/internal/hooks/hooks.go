@@ -3,12 +3,16 @@ package hooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
+
+// ErrNotStarted means the hook supervisor never launched the command.
+var ErrNotStarted = errors.New("hook did not start")
 
 type Commands struct {
 	PreUp    string `json:"preUp"`

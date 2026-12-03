@@ -44,7 +44,9 @@ func (d *Device) CheckSavedAmnezia(s AmneziaSettings) error {
 }
 
 func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bool, error) {
-	if d.control.ScalarHeadersOnly {
+	// A range in the live dump also confirms support on a custom daemon.
+	if d.Type == wgtypes.Userspace && !d.control.HeaderRanges && d.AmneziaVersion < wgtypes.AWG30 &&
+		d.H1.Lo == d.H1.Hi && d.H2.Lo == d.H2.Hi && d.H3.Lo == d.H3.Hi && d.H4.Lo == d.H4.Hi {
 		for i, header := range [...]*string{s.H1, s.H2, s.H3, s.H4} {
 			if header != nil {
 				r, err := wgtypes.ParseUintRange(*header)

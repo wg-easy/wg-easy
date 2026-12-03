@@ -25,23 +25,10 @@ func (m *Manager) Check(name string, filter bool, families []string, s Startup) 
 // PrepareRestart returns the exact addresses that passed preflight on the
 // running link. A cold start resolves its own endpoints.
 func (m *Manager) PrepareRestart(name string, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
-	var checked map[string]vpn.CheckedEndpoint
-	if m.tunnels[name].record != nil {
-		checked = make(map[string]vpn.CheckedEndpoint)
-	}
-	peers, err := m.check(name, false, families, s)
-	if err != nil {
-		return checked, err
-	}
-	for _, peer := range peers {
-		if endpoint, ok := peer.CheckedEndpoint(); ok {
-			checked[peer.PublicKey] = endpoint
-		}
-	}
-	return checked, nil
+	return m.check(name, false, families, s)
 }
 
-func (m *Manager) check(name string, filter bool, families []string, s Startup) ([]vpn.Peer, error) {
+func (m *Manager) check(name string, filter bool, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
 	link, err := m.Status(name)
 	if err != nil {
 		return nil, err
@@ -99,7 +86,7 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	return m.checkLiveEndpoints(r.Name, s)
 }
 
-func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup) ([]vpn.Peer, error) {
+func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup) (map[string]vpn.CheckedEndpoint, error) {
 	name := r.Name
 	saved, err := input.parseConfig()
 	if err != nil {
@@ -137,7 +124,15 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 	}
 	err = m.checkRestart(r, next, nextPlan)
 	if err == nil {
-		return next.peers, nil
+		checked := make(map[string]vpn.CheckedEndpoint)
+		for _, peer := range next.peers {
+			if endpoint, ok := peer.CheckedEndpoint(); ok {
+				checked[peer.PublicKey] = endpoint
+			} else if addr, ok := nextPlan.learned[peer.PublicKey]; ok {
+				checked[peer.PublicKey] = vpn.CheckedEndpoint{Address: addr}
+			}
+		}
+		return checked, nil
 	}
 	if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 		return nil, m.rejectSettings(name, running, err)
@@ -167,7 +162,7 @@ func (m *Manager) checkAmnezia(name string, s *vpn.AmneziaSettings) error {
 }
 
 func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *routePlan) error {
-	live, err := m.deviceStats(r.Name)
+	live, err := m.routingStats(r.Name)
 	if err != nil {
 		return err
 	}
