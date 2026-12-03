@@ -64,6 +64,39 @@ fi`
 	}
 }
 
+func TestHookFreeTeardownProtectsRollbackUntilFirewallCleanup(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-rollback"
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Firewall.Enabled = new(true)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	const chain = "WG_CLIENTS_" + name
+	runCommand(t, "iptables", "-N", "host_filter")
+	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+	if err := m.Stop(name); err == nil {
+		t.Fatal("expected pending firewall cleanup")
+	}
+	if got, err := m.Status(name); err != nil || got != nil {
+		t.Fatalf("link survived teardown: %+v (%v)", got, err)
+	}
+	marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
+	if data, err := os.ReadFile(marker); err != nil || len(data) == 0 {
+		t.Fatalf("missing rollback marker: %v", err)
+	}
+	runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup left marker: %v", err)
+	}
+}
+
 func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()

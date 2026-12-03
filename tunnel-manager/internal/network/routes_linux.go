@@ -384,7 +384,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 		return nil
 	}
 	paths = paths.beforeRestart(r, s)
-	if err := checkPoolRoutes(r.Index, s.addresses, paths); err != nil {
+	if err := checkPoolRoutes(r.Index, s.addresses, paths, r.HasDownHooks() || s.Hooks.PreUp != ""); err != nil {
 		return err
 	}
 	if !p.table.automatic {

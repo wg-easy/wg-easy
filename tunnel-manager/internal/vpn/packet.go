@@ -39,6 +39,12 @@ func DetectPacketSyntax(reportsDefaultHeader bool, info *debug.BuildInfo) Usersp
 	return PacketSyntaxUnknown
 }
 
+// ScalarHeadersOnly identifies the older UAPI that parses H1–H4 as single integers.
+// The next release kept the same packet grammar but added header ranges.
+func ScalarHeadersOnly(info *debug.BuildInfo) bool {
+	return info != nil && info.Main.Path == "github.com/amnezia-vpn/amneziawg-go" && info.Main.Version == "v0.2.13-beta-awg-1.5-fix6"
+}
+
 func (syntax UserspacePacketSyntax) legacy() bool {
 	return syntax == PacketSyntaxLegacy15 || syntax == PacketSyntaxLegacy20
 }

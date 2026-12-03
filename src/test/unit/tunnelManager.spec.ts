@@ -198,6 +198,76 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   });
 });
 
+test('preflights reply families using replacement addresses while preserving the serving grants', async () => {
+  const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ firewallEnabled: true });
+  await store.clients.update(1, { serverAllowedIps: ['10.8.0.2/32'] });
+  await lifecycle.start();
+  expect(manager.check).not.toHaveBeenCalled();
+  await lifecycle.stageCidrs({
+    ipv4Cidr: '10.9.0.1/24',
+    ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
+  });
+  manager.prepareRestart.mockRejectedValueOnce(new Error('missing conntrack'));
+  await expect(lifecycle.restart()).rejects.toThrow('missing conntrack');
+  const [serving, families, replacement] =
+    manager.prepareRestart.mock.lastCall!;
+  expect(families).toEqual(['IPv4']);
+  expect(serving.clients[0]?.ipv4Address).toBe('10.8.0.2');
+  expect(replacement?.[0]?.ipv4Address).toBe('10.9.0.2');
+  expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
+  expect(manager.recover).toHaveBeenCalledOnce();
+  await lifecycle.restart();
+  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(replacement);
+});
+
+test('cold start omits reply probes for gateways that expire during recovery', async () => {
+  const { store, manager } = await vpnFixture();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  await store.interfaces.update({ firewallEnabled: true });
+  await store.clients.update(1, {
+    expiresAt: new Date(now + 1000).toISOString(),
+    serverAllowedIps: ['192.0.2.0/24'],
+  });
+  manager.recover.mockImplementationOnce(async () => {
+    clock.mockReturnValue(now + 2000);
+    return true;
+  });
+  await lifecycle.start();
+  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.check).not.toHaveBeenCalled();
+});
+
+test.each(['peer', 'interface'])(
+  'allows repairing %s first when both peer and interface are invalid',
+  async (first) => {
+    const { store, manager } = await vpnFixture();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await store.interfaces.update({ mtu: 1280.5 });
+    await store.clients.update(1, { serverEndpoint: 'no-port' });
+    await lifecycle.start();
+    const repairInterface = () =>
+      lifecycle.commit(
+        (tx) => tx.interfaces.update({ mtu: 1400 }),
+        'interface'
+      );
+    const repairPeer = () =>
+      lifecycle.commit(
+        (tx) => tx.clients.update(1, { serverEndpoint: null }),
+        'peer'
+      );
+    const peerFirst = first === 'peer';
+    await (peerFirst ? repairPeer() : repairInterface());
+    expect(
+      lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+    ).toContain(peerFirst ? 'mtu' : 'invalid endpoint');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    await (peerFirst ? repairInterface() : repairPeer());
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+  }
+);
+
 test('starts with the preflighted peers when an endpoint expires during teardown', async () => {
   const { store, manager } = await vpnFixture();
   const now = Date.now();

@@ -210,6 +210,21 @@ func TestAmbiguousUserspacePacketSupport(t *testing.T) {
 	}
 }
 
+func TestLegacyUserspaceHeaderRangesBeforeRebuild(t *testing.T) {
+	for _, version := range []string{"v0.2.13-beta-awg-1.5-fix6", "v0.2.14-beta-awg-1.5-1"} {
+		info := &debug.BuildInfo{Main: debug.Module{Path: "github.com/amnezia-vpn/amneziawg-go", Version: version}}
+		d := &Device{Device: &wgtypes.Device{IsAmnezia: true, Type: wgtypes.Userspace, AmneziaVersion: wgtypes.AWG20, Jc: 4},
+			control: Control{PacketSyntax: DetectPacketSyntax(false, info), ScalarHeadersOnly: ScalarHeadersOnly(info)}}
+		for _, h := range []string{"10", "10-12"} {
+			err := d.CheckSavedAmnezia(AmneziaSettings{H1: &h})
+			reject := version == "v0.2.13-beta-awg-1.5-fix6" && h == "10-12"
+			if reject && !errors.Is(err, ErrAmneziaSettings) || !reject && err != nil {
+				t.Errorf("%s H1=%s: %v", version, h, err)
+			}
+		}
+	}
+}
+
 func TestDetectPacketSyntax(t *testing.T) {
 	const upstream = "github.com/amnezia-vpn/amneziawg-go"
 	for _, tc := range []struct {

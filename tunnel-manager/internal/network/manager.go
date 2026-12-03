@@ -2,6 +2,7 @@
 package network
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -50,6 +51,7 @@ type tunnelRuntime struct {
 }
 
 type Manager struct {
+	hookContext context.Context
 	peerDevices sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner       state.Owner
 	active      map[string]managedLink
@@ -60,11 +62,12 @@ type Manager struct {
 
 func NewManager(configDir string) *Manager {
 	return &Manager{
-		owner:      state.Owner{Dir: configDir},
-		active:     make(map[string]managedLink),
-		tunnels:    make(map[string]tunnelRuntime),
-		configured: make(map[string]configuredTunnel),
-		crashes:    make(chan error, 1),
+		hookContext: context.Background(),
+		owner:       state.Owner{Dir: configDir},
+		active:      make(map[string]managedLink),
+		tunnels:     make(map[string]tunnelRuntime),
+		configured:  make(map[string]configuredTunnel),
+		crashes:     make(chan error, 1),
 	}
 }
 
@@ -150,7 +153,7 @@ type peerDevice struct {
 
 func (d peerDevice) control() vpn.Control {
 	if d.daemon != nil {
-		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax}
+		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax, ScalarHeadersOnly: d.daemon.ScalarHeadersOnly}
 	}
 	return vpn.Control{Name: d.link.Name, Index: d.link.Index, Kind: d.link.Kind}
 }
