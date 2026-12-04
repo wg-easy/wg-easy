@@ -269,6 +269,33 @@ func (b *filterBatch) commit(ctx context.Context, t table) error {
 	return err
 }
 
+// BlockOwned closes an existing generation's filter without a link lookup.
+// Each transaction must find both its private reference and its attachment
+// to INPUT and FORWARD before changing which packets can pass.
+func BlockOwned(ctx context.Context, name string, ipv6 bool, id uint64) error {
+	if id == 0 {
+		return errors.New("cannot block an unidentified firewall generation")
+	}
+	var err error
+	for _, t := range tables(name, ipv6) {
+		batch := newFilterBatch()
+		chain, owner := t.chain(), anchor(id)
+		batch.rule("-D", owner, "-j", chain)
+		batch.rule("-A", owner, "-j", chain)
+		batch.rule("-F", chain)
+		batch.rule("-A", chain, "-j", "DROP")
+		for _, parent := range parents {
+			batch.rule("-D", parent, t.jump()...)
+			batch.rule("-I", parent, t.jump()...)
+		}
+		// A stuck helper for one family must leave time to block the other.
+		familyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = errors.Join(err, batch.commit(familyCtx, t))
+		cancel()
+	}
+	return err
+}
+
 // Apply replaces the rules behind previously installed guards. Both families
 // must have complete chains and jumps before either family releases traffic.
 func Apply(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) error {

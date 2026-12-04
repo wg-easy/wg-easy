@@ -14,6 +14,9 @@ import (
 // ErrNotStarted means the hook supervisor never launched the command.
 var ErrNotStarted = errors.New("hook did not start")
 
+// An invalid saved command cannot be retried by a subsequent teardown session.
+var ErrInvalidCommand = fmt.Errorf("%w: hook contains a NUL byte", ErrNotStarted)
+
 // ErrUnconfirmedGroup requires the operator to stop any surviving hook processes.
 var ErrUnconfirmedGroup = errors.New("hook supervisor stopped before confirming completion. Stop any surviving hook processes, inspect their effects, then explicitly restart the tunnel")
 
@@ -40,7 +43,7 @@ func (e Environment) Run(ctx context.Context, phase, command, name, configDir st
 		return nil
 	}
 	if strings.IndexByte(command, 0) >= 0 {
-		return fmt.Errorf("%s for %s: hook contains a NUL byte", phase, name)
+		return fmt.Errorf("%s for %s: %w", phase, name, ErrInvalidCommand)
 	}
 	tool := "wg"
 	if e.Amnezia {

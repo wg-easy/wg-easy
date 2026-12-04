@@ -24,7 +24,8 @@ type rule struct {
 	hasMark, invert, extra    bool
 	permanent                 bool
 	lookup, l3mdev            bool
-	excludesUDP               bool
+	ipProtocol                uint8
+	otherSelector             bool
 	unknownFlow               bool // Lookup depends on more than the observed UDP socket tuple.
 }
 
@@ -71,7 +72,6 @@ func readRules(ipv6 bool) ([]rule, error) {
 		r.unknownFlow = msg.Type != nl.FR_ACT_TO_TBL || msg.Src_len != 0 || msg.Tos != 0 ||
 			msg.Flags&^uint32(netlink.FibRuleInvert|unix.FIB_RULE_PERMANENT) != 0
 		otherSelector := r.unknownFlow || msg.Dst_len != 0
-		var ipProtocol uint8
 		attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 		if err != nil {
 			return nil, err
@@ -100,7 +100,7 @@ func readRules(ipv6 bool) ([]rule, error) {
 				if len(attr.Value) != 1 {
 					return nil, io.ErrUnexpectedEOF
 				}
-				ipProtocol = attr.Value[0]
+				r.ipProtocol = attr.Value[0]
 			case nl.FRA_SUPPRESS_IFGROUP, nl.FRA_FLOW:
 				// Interface-group suppression and route realms apply to the
 				// lookup result, after Linux evaluates the inverted match.
@@ -121,17 +121,8 @@ func readRules(ipv6 bool) ([]rule, error) {
 				*dest = nl.NativeEndian().Uint32(attr.Value)
 			}
 		}
-		if ipProtocol != 0 {
-			// Inversion applies to the whole rule. With another selector,
-			// even "not ipproto udp" can match some UDP destinations or ports.
-			if r.invert {
-				restrictsMark := r.hasMark && r.mask != 0
-				r.excludesUDP = ipProtocol == unix.IPPROTO_UDP && !otherSelector && !restrictsMark
-			} else {
-				r.excludesUDP = ipProtocol != unix.IPPROTO_UDP
-			}
-		}
-		r.extra = r.extra || otherSelector || ipProtocol != 0
+		r.otherSelector = otherSelector
+		r.extra = r.extra || otherSelector || r.ipProtocol != 0
 		rules = append(rules, r)
 	}
 	return rules, nil
@@ -143,6 +134,80 @@ type PrefixLookups struct {
 	fixed, vrf map[uint32]uint32
 }
 
+const maxSocketMarks = 64
+
+// SocketMarks returns one mark for every possible combination of rule matches.
+// The kernel evaluates the other selectors, rule order and route metrics for
+// the actual endpoint. Bound both the search and the resulting route lookups.
+// A more complex policy falls back to inspecting all candidate tables.
+func SocketMarks(ipv4, ipv6 bool) ([]uint32, error) {
+	var selectors []markSelector
+	for _, v6 := range []bool{false, true} {
+		if v6 && !ipv6 || !v6 && !ipv4 {
+			continue
+		}
+		rules, err := readRules(v6)
+		if v6 && errors.Is(err, unix.EAFNOSUPPORT) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, rule := range rules {
+			// A mark-selected goto can bypass a lookup without its own selector.
+			if !rule.hasMark || rule.mask == 0 || rule.ipProtocol != 0 && rule.ipProtocol != unix.IPPROTO_UDP {
+				continue
+			}
+			selector := markSelector{rule.mark & rule.mask, rule.mask}
+			if !slices.Contains(selectors, selector) {
+				selectors = append(selectors, selector)
+				if len(selectors) > maxSocketMarks {
+					return nil, nil
+				}
+			}
+		}
+	}
+	return representativeMarks(selectors), nil
+}
+
+func representativeMarks(selectors []markSelector) []uint32 {
+	var marks []uint32
+	seen := make(map[uint64]bool)
+	nodes := 0
+	var visit func(uint32, uint32) bool
+	visit = func(value, fixed uint32) bool {
+		nodes++
+		if nodes > 4096 {
+			return false
+		}
+		var matches uint64
+		var remaining uint32
+		for i, selector := range selectors {
+			if (selector.value^value)&selector.mask&fixed != 0 {
+				continue
+			}
+			if undecided := selector.mask &^ fixed; undecided != 0 {
+				remaining |= undecided
+			} else {
+				matches |= uint64(1) << i
+			}
+		}
+		if remaining != 0 {
+			bit := remaining & -remaining
+			return visit(value, fixed|bit) && visit(value|bit, fixed|bit)
+		}
+		if !seen[matches] {
+			seen[matches] = true
+			marks = append(marks, value)
+		}
+		return len(marks) <= maxSocketMarks
+	}
+	if !visit(0, 0) {
+		return nil
+	}
+	return marks
+}
+
 func (p PrefixLookups) Match(table uint32, bits uint8) (matched, requiresVRF bool) {
 	if shortest, ok := p.fixed[table]; ok && uint32(bits) >= shortest {
 		return true, false
@@ -151,14 +216,31 @@ func (p PrefixLookups) Match(table uint32, bits uint8) (matched, requiresVRF boo
 	return ok && uint32(bits) >= shortest, true
 }
 
-func LookupPrefixes(ipv6 bool, vrfs []uint32) (PrefixLookups, error) {
+// A live socket has a known mark even for a passive peer. A startup hook
+// can choose any mark on a replacement. Linux inverts the entire match.
+func (r rule) canMatchUDP(mark *uint32) bool {
+	matches := r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP
+	if r.hasMark && r.mask != 0 {
+		if mark == nil {
+			// Some marks match the selector and others do not.
+			return r.invert || matches
+		}
+		matches = matches && (r.mark^*mark)&r.mask == 0
+	}
+	if r.invert {
+		return !matches || r.otherSelector
+	}
+	return matches
+}
+
+func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32) (PrefixLookups, error) {
 	rules, err := readRules(ipv6)
 	if err != nil {
 		return PrefixLookups{}, err
 	}
 	lookups := PrefixLookups{fixed: make(map[uint32]uint32), vrf: make(map[uint32]uint32)}
 	for _, rule := range rules {
-		if !rule.lookup || rule.excludesUDP {
+		if !rule.lookup || !rule.canMatchUDP(mark) {
 			continue
 		}
 		shortest := uint32(0)

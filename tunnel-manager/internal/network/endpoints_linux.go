@@ -18,6 +18,14 @@ type socketRoute struct {
 	unicast, localDelivery bool
 }
 
+func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
+	if paths.userspace && addr.Zone() != "" && !requiresIPv6Scope(addr) {
+		// Linux UDP sendmsg ignores the scope ID for a global destination.
+		return addr.WithZone("")
+	}
+	return addr
+}
+
 // Include the WireGuard UDP socket selectors so policy routing resolves the
 // same underlay as an encrypted packet, including for a learned endpoint.
 func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socketRoute {
@@ -38,7 +46,7 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 		req.AddData(nl.NewRtAttr(unix.RTA_SPORT, binary.BigEndian.AppendUint16(nil, uint16(paths.listenPort))))
 		req.AddData(nl.NewRtAttr(unix.RTA_DPORT, binary.BigEndian.AppendUint16(nil, endpoint.Port())))
 	}
-	if zone := endpoint.Addr().Zone(); zone != "" {
+	if zone := paths.socketAddress(endpoint.Addr()).Zone(); zone != "" {
 		scope, err := iputil.ZoneIndex(zone)
 		if err != nil {
 			return socketRoute{}
@@ -92,7 +100,7 @@ func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
 	if err != nil {
 		return err
 	}
-	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark}
+	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.tunnels[name].daemon != nil}
 	peerCount := len(s.peers)
 	if s.peers == nil {
 		// A device-only save keeps every peer.
@@ -108,29 +116,28 @@ func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
 
 // A replacement link starts without learned endpoints. Resolve and check the
 // saved addresses before teardown, using the proposed socket mark and port.
-func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, mark uint32) error {
+func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
 	name := r.Name
 	endpoints, err := vpn.ProposedEndpoints(m.lifetime(name), s.peers, nil, nil)
 	if err != nil {
 		return err
 	}
-	paths := routeEndpoints{endpoints: endpoints, listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
+	paths.endpoints = endpoints
 	hasHooks := s.hasRestartHooks(r)
 	afterHooks := paths.beforeRestart(hasHooks)
-	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, hasHooks); err != nil {
+	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, hasHooks, m.active[name].hookRoutes); err != nil {
 		return err
 	}
-	if padding := s.automaticPadding(); padding > 0 && r.HasDownHooks() {
-		// The current host route itself may have been added by PostUp. Consider
-		// less-specific alternatives, even when the UDP selectors are unchanged.
+	if padding := s.automaticPadding(); padding > 0 && hasHooks {
+		// Down hooks can withdraw host routes. Up hooks can choose a mark,
+		// and teardown can change which automatic mark is available.
 		inputs := paths.mtuInputs(len(s.peers), padding)
-		inputs.routesMayDisappear = true
-		if _, err := inputs.detect(name, s.DisableIPv6); err != nil {
-			return err
+		inputs.routesMayDisappear = r.HasDownHooks()
+		if inputs.routesMayDisappear {
+			inputs.listenPort, inputs.firewallMark = 0, 0
 		}
-	}
-	if afterHooks.listenPort != paths.listenPort {
-		if err := s.checkPadding(name, afterHooks, len(s.peers), nil); err != nil {
+		inputs.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
+		if _, err := inputs.detect(name, s.DisableIPv6); err != nil {
 			return err
 		}
 	}

@@ -193,6 +193,8 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			runCommand(t, "ip", "link", "add", name, "type", "dummy")
+			dummy := runCommand(t, "ip", "-o", "link", "show", "dev", name)
 			m := testManager(t, dir)
 			if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), "previous namespace") {
 				t.Fatalf("automatic recovery discarded the other namespace: %v", err)
@@ -200,9 +202,16 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			if after, err := os.ReadFile(record); err != nil || string(after) != string(before) {
 				t.Fatalf("automatic recovery changed pending teardown: %s (%v)", after, err)
 			}
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
+				t.Fatalf("manual restart accepted a collision on the requested name: %v", err)
+			}
 			if err := m.Recover("wg-new", true); err != nil {
 				t.Fatal(err)
 			}
+			if after := runCommand(t, "ip", "-o", "link", "show", "dev", name); after != dummy {
+				t.Fatalf("retirement changed the local interface: %s", after)
+			}
+			runCommand(t, "ip", "link", "del", name)
 			if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("acknowledged recovery kept the record: %v", err)
 			}
@@ -545,31 +554,42 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	}
 }
 
-func TestUnstartedPreUpAllowsAutomaticRecovery(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	m := testManager(t, dir)
-	s := testStartup(t)
-	s.Hooks.PreUp = `echo started >> "$CONFIG_FILE.log"`
-	const name = "wg-pending"
-	path := os.Getenv("PATH")
-	// Only Bash should fail to launch. A userspace tunnel still needs its driver.
-	if err := os.WriteFile(filepath.Join(dir, "bash"), []byte("invalid executable"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+path)
-	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, hooks.ErrNotStarted) || errors.Is(err, network.ErrHookHold) {
-		t.Fatalf("expected a safe-to-retry PreUp launch failure: %v", err)
-	}
-	t.Setenv("PATH", path)
-	if err := m.Recover(name, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "started\n" {
-		t.Fatalf("PreUp effects: %q (%v)", got, err)
+func TestUnstartedUpHooksAllowAutomaticRecovery(t *testing.T) {
+	for _, phase := range []string{"PreUp", "PostUp"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			command := `echo started >> "$CONFIG_FILE.log"`
+			if phase == "PreUp" {
+				s.Hooks.PreUp = command
+			} else {
+				s.Hooks.PostUp = command
+			}
+			s.Hooks.PreDown = `echo cleanup >> "$CONFIG_FILE.log"`
+			s.Hooks.PostDown = s.Hooks.PreDown
+			const name = "wg-pending"
+			path := os.Getenv("PATH")
+			// Only Bash should fail to launch. A userspace tunnel still needs its driver.
+			if err := os.WriteFile(filepath.Join(dir, "bash"), []byte("invalid executable"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir+":"+path)
+			if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, hooks.ErrNotStarted) || errors.Is(err, network.ErrHookHold) {
+				t.Fatalf("expected a safe-to-retry launch failure: %v", err)
+			}
+			t.Setenv("PATH", path)
+			if err := m.Recover(name, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "started\n" {
+				t.Fatalf("hook effects: %q (%v)", got, err)
+			}
+		})
 	}
 }
 
@@ -588,6 +608,30 @@ func TestFailedPreUpRequiresInspection(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "partial\n" {
 		t.Fatalf("PreUp effects: %q (%v)", got, err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInvalidSavedHookRecovery(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name, invalid = "wg-invalid", "true\x00false"
+	s := testStartup(t)
+	s.Hooks.PostUp = invalid
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, hooks.ErrInvalidCommand) || errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("invalid PostUp required manual recovery: %v", err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Hooks = hooks.Commands{PreDown: invalid, PostDown: invalid}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown and PostDown") {
+		t.Fatalf("invalid recorded down hooks should require inspection: %v", err)
 	}
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)

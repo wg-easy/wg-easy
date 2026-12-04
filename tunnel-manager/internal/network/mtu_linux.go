@@ -24,6 +24,7 @@ import (
 type mtuInputs struct {
 	routeEndpoints
 	unknownEndpoint    bool
+	markMayChange      bool
 	routesMayDisappear bool
 	transportPadding   int
 }
@@ -67,7 +68,7 @@ func (m *Manager) liveMTUInputs(name string) (*mtuInputs, error) {
 	if err != nil {
 		return nil, err
 	}
-	return deviceEndpoints(device).mtuInputs(len(device.Peers), device.TransportPadding), nil
+	return m.deviceEndpoints(name, device).mtuInputs(len(device.Peers), device.TransportPadding), nil
 }
 
 func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous *mtuInputs) (*mtuInputs, error) {
@@ -108,19 +109,50 @@ func (m *Manager) refreshPostUpMTU(name string, disableIPv6 bool, before int) (*
 // Reserve the outer IP, UDP and WireGuard headers on each path before choosing
 // the smallest usable inner MTU. An unknown endpoint may later use IPv6.
 func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
+	if inputs.markMayChange && !inputs.routesMayDisappear {
+		unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
+		ipv4, ipv6 := unknown, unknown
+		for _, endpoint := range inputs.endpoints {
+			ipv4 = ipv4 || endpoint.Addr().Is4()
+			ipv6 = ipv6 || endpoint.Addr().Is6()
+		}
+		marks, err := policy.SocketMarks(ipv4, ipv6)
+		if err != nil {
+			return 0, fmt.Errorf("read socket marks for MTU detection: %w", err)
+		}
+		if marks != nil {
+			// Each candidate goes through the same endpoint lookup and fallback
+			// as the replacement socket, including its UDP port and scope.
+			inputs.markMayChange = false
+			var smallest int
+			for _, mark := range marks {
+				inputs.firewallMark = int(mark)
+				mtu, err := inputs.detectPaths(name, disableIPv6)
+				if err != nil {
+					return 0, err
+				}
+				if smallest == 0 || mtu < smallest {
+					smallest = mtu
+				}
+			}
+			return smallest, nil
+		}
+	}
+	return inputs.detectPaths(name, disableIPv6)
+}
+
+func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) {
 	links, err := netlink.LinkList()
 	if err != nil {
 		return 0, err
 	}
 	underlays := make(map[int]*netlink.LinkAttrs, len(links))
 	vrfs := make(map[int]uint32)
-	userspace := false
 	for _, link := range links {
 		if vrf, ok := link.(*netlink.Vrf); ok {
 			vrfs[vrf.Index] = vrf.Table
 		}
 		if link.Attrs().Name == name {
-			_, userspace = link.(*netlink.Tuntap)
 			continue
 		}
 		underlays[link.Attrs().Index] = link.Attrs()
@@ -134,25 +166,20 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 		}
 	}
 	unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
+	uncertainPaths := inputs.routesMayDisappear || inputs.markMayChange
 	fallback := make(map[int][]mtuEndpoint)
 	for _, endpoint := range inputs.endpoints {
 		family, headers := unix.AF_INET6, ipv6Overhead
 		if endpoint.Addr().Is4() {
 			family, headers = unix.AF_INET, ipv4Overhead
 		}
-		addr := endpoint.Addr()
-		if userspace && addr.Zone() != "" && !requiresIPv6Scope(addr) {
-			// UDP sendmsg ignores a scope ID on a global destination.
-			addr = addr.WithZone("")
-			endpoint = netip.AddrPortFrom(addr, endpoint.Port())
-		}
 		route := inputs.lookup(endpoint, 0)
 		path := pathMTU(underlays[route.index], route.mtu)
 		if path != 0 {
 			consider(path, headers)
 		}
-		if path == 0 || inputs.routesMayDisappear {
-			fallback[family] = append(fallback[family], fallbackEndpoint(addr, vrfs, underlays))
+		if path == 0 || uncertainPaths {
+			fallback[family] = append(fallback[family], fallbackEndpoint(inputs.socketAddress(endpoint.Addr()), vrfs, underlays))
 		}
 	}
 	var unknownDefault int
@@ -163,18 +190,22 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 		if !known && !unknown {
 			continue
 		}
-		defaultEndpoints := endpoints
-		if unknown {
-			// A roaming peer can use any default, including one outside
-			// the scope of all configured endpoints.
-			defaultEndpoints = nil
+		mark := new(uint32(inputs.firewallMark))
+		if inputs.markMayChange {
+			mark = nil
 		}
-		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)))
+		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)), mark)
 		if ipv6 && !known && errors.Is(err, unix.EAFNOSUPPORT) {
 			continue
 		}
 		if err != nil {
 			return 0, fmt.Errorf("read routing policy for MTU detection: %w", err)
+		}
+		defaultEndpoints := endpoints
+		if unknown {
+			// A roaming peer can use any default, including one outside
+			// the scope of all configured endpoints.
+			defaultEndpoints = nil
 		}
 		path, err := smallestRouteMTU(underlays, family, tables, defaultEndpoints, true)
 		if err != nil {
@@ -189,7 +220,7 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 				headers = ipv6Overhead
 			}
 			path = cmp.Or(path, 1500)
-			if inputs.routesMayDisappear {
+			if uncertainPaths {
 				// Without a surviving default the replacement starts at 1500.
 				path = min(path, 1500)
 				alternate, err := smallestRouteMTU(underlays, family, tables, endpoints, false)
@@ -205,7 +236,7 @@ func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
 	}
 	if unknown {
 		path := cmp.Or(unknownDefault, 1500)
-		if inputs.routesMayDisappear {
+		if uncertainPaths {
 			path = min(path, 1500)
 		}
 		consider(path, ipv6Overhead)
