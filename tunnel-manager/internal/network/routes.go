@@ -39,8 +39,9 @@ type tableSetting struct {
 	automatic bool
 }
 
+const mainTable = 254 // Linux RT_TABLE_MAIN.
+
 func parseRoutingTable(setting string) (tableSetting, error) {
-	const mainTable = 254 // Linux RT_TABLE_MAIN.
 	switch setting {
 	case "off":
 		return tableSetting{}, nil
@@ -256,14 +257,10 @@ func (link managedLink) inheritEndpoints(device *vpn.DeviceStats) map[wgtypes.Ke
 
 // An uplink exception can disappear between generations. Remember each passive
 // endpoint covered by a proposed site or pool even while that exception exists.
-func (p *routePlan) durableHints(peers []vpn.PeerStat, keep map[wgtypes.Key]netip.AddrPort) map[wgtypes.Key]netip.AddrPort {
-	hints := make(map[wgtypes.Key]netip.AddrPort, len(keep))
-	maps.Copy(hints, keep)
+func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.AddrPort {
+	hints := make(map[wgtypes.Key]netip.AddrPort)
 	for _, peer := range peers {
-		if peer.Endpoint == nil {
-			continue
-		}
-		if _, saved := keep[peer.PublicKey]; saved || (p.passive[peer.PublicKey] && p.coversEndpoint(peer.Endpoint.Addr().WithZone(""))) {
+		if peer.Endpoint != nil && p.passive[peer.PublicKey] && p.coversEndpoint(peer.Endpoint.Addr().WithZone("")) {
 			hints[peer.PublicKey] = *peer.Endpoint
 		}
 	}
@@ -276,8 +273,8 @@ func (p *routePlan) coversEndpoint(addr netip.Addr) bool {
 			return true
 		}
 	}
-	prefixes := p.entries[routeTable{p.table.id, addr.Is6()}]
-	if !p.table.automatic || len(prefixes) == 0 {
+	prefixes := p.entries[routeTable{mainTable, addr.Is6()}]
+	if len(prefixes) == 0 {
 		return false
 	}
 	for bits := addr.BitLen(); bits > 0; bits-- {
@@ -288,20 +285,28 @@ func (p *routePlan) coversEndpoint(addr netip.Addr) bool {
 	return false
 }
 
-// Peers may roam after the last settings update. Capture their final transport
-// addresses before a clean shutdown, including any needed by a prepared restart.
+// The next startup may use a pool that was staged only in the database. Keep
+// all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	r := m.tunnels[name].record
 	if r == nil || link.hintRoutes == nil || (len(link.hintRoutes.passive) == 0 && len(link.savedLearned) == 0) {
 		return nil
 	}
-	device, err := m.deviceStats(name)
+	device, err := m.routingStats(name)
 	if err != nil {
 		// If the device is already gone, teardown still uses the saved hints.
 		slog.Warn("could not refresh endpoint hints before shutdown", "interface", name, "error", err)
 		return nil
 	}
-	hints := link.hintRoutes.durableHints(device.Peers, link.savedLearned)
+	hints := make(map[wgtypes.Key]netip.AddrPort, len(link.savedLearned))
+	maps.Copy(hints, link.savedLearned)
+	for _, peer := range device.Peers {
+		// A prepared restart may also need a currently configured endpoint.
+		_, prepared := link.savedLearned[peer.PublicKey]
+		if peer.Endpoint != nil && (prepared || link.hintRoutes.passive[peer.PublicKey]) {
+			hints[peer.PublicKey] = *peer.Endpoint
+		}
+	}
 	if maps.Equal(hints, link.savedLearned) {
 		return nil
 	}
@@ -321,16 +326,17 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 	var paths routeEndpoints
 	current := m.active[name]
 	var inherited, durable map[wgtypes.Key]netip.AddrPort
-	// A site in the automatic main table or a connected pool can capture a
+	// A site in the main table or a connected pool can capture a
 	// peer's transport. A save can also remove the last inherited hint.
-	if len(desired.passive) > 0 || len(current.learned) > 0 || (desired.table.automatic && len(desired.entries) > 0) {
+	checkSites := desired.table.id == mainTable && len(desired.entries) > 0
+	if len(desired.passive) > 0 || len(current.learned) > 0 || checkSites {
 		device, err := m.deviceStats(name)
 		if err != nil {
 			return nil, err
 		}
 		inherited = current.inheritEndpoints(device)
-		durable = desired.durableHints(device.Peers, nil)
-		if desired.table.automatic {
+		durable = desired.durableHints(device.Peers)
+		if checkSites {
 			paths = m.deviceEndpoints(name, device)
 		}
 	}

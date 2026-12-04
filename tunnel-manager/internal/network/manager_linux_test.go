@@ -192,6 +192,61 @@ func TestRecoverUnmarkedWireGuardByName(t *testing.T) {
 	}
 }
 
+func TestRecoverPreservesUntrackedTUNWithPublicSocket(t *testing.T) {
+	enterNetworkNamespace(t)
+	name := "wg" + rand.Text()[:10]
+	socket := filepath.Join("/var/run/wireguard", name+".sock")
+	if err := os.MkdirAll(filepath.Dir(socket), 0755); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, listener)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var request [7]byte
+			if _, err := io.ReadFull(conn, request[:]); err == nil && string(request[:]) == "get=1\n\n" {
+				_, _ = io.WriteString(conn, "errno=0\n\n")
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	// The socket remains visible after entering a different network namespace.
+	enterNetworkNamespace(t)
+	if _, err := vpn.ProbeUserspace(socket); err != nil {
+		t.Fatal(err)
+	}
+	m := testManager(t, t.TempDir())
+	for _, mode := range []netlink.TuntapMode{netlink.TUNTAP_MODE_TUN, netlink.TUNTAP_MODE_TAP} {
+		link := &netlink.Tuntap{Name: name, Mode: mode}
+		if err := netlink.LinkAdd(link); err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODEV) {
+				t.Skip("requires /dev/net/tun")
+			}
+			t.Fatal(err)
+		}
+		status, err := m.Status(name)
+		if err != nil || status == nil || status.Owned {
+			t.Fatalf("status of untracked %s: %+v, %v", mode, status, err)
+		}
+		for _, manual := range []bool{false, true} {
+			if err := m.Recover(name, manual); !errors.Is(err, network.ErrForeignLink) {
+				t.Fatalf("recovery of untracked %s (manual %t): %v", mode, manual, err)
+			}
+		}
+		if err := netlink.LinkDel(link); err != nil {
+			t.Fatalf("untracked %s was disturbed: %v", mode, err)
+		}
+	}
+}
+
 func TestRecoverLegacyWildcardName(t *testing.T) {
 	enterNetworkNamespace(t)
 	const old = "wg-old+"

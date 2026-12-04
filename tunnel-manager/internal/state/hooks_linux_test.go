@@ -3,12 +3,15 @@ package state
 import (
 	"errors"
 	"io"
+	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func cleanupCloser(t *testing.T, resource io.Closer) {
@@ -18,6 +21,53 @@ func cleanupCloser(t *testing.T, resource io.Closer) {
 			t.Error(err)
 		}
 	})
+}
+
+func TestRestoreLearnedAfterCleanRename(t *testing.T) {
+	o := &Owner{Dir: t.TempDir()}
+	if _, err := o.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	cleanupCloser(t, o)
+	j, err := o.OpenHookJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Release()
+	const ns = "local"
+	latest := map[string]netip.AddrPort{"peer": netip.MustParseAddrPort("192.0.2.3:51820")}
+	older := map[string]netip.AddrPort{"peer": netip.MustParseAddrPort("192.0.2.1:51820")}
+	save := func(name, namespace string, peers map[string]netip.AddrPort, sec int64) {
+		t.Helper()
+		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: namespace, Peers: peers}); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Unix(sec, 0)
+		if err := os.Chtimes(filepath.Join(j.path, learnedPrefix+name), when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("wg-old", ns, latest, 2)
+	save("wg-new", ns, older, 1)
+	save("wg-foreign", "other", older, 3)
+	save("wg-held", ns, older, 3)
+	if err := j.Save(&HookRecord{Name: "wg-held", Namespace: ns, Index: 42, Failed: "PreDown"}, HookHeld); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := j.RestoreLearned("wg-new", ns); err != nil || !maps.Equal(got, latest) {
+		t.Fatalf("restored %v, want the latest local observation (%v)", got, err)
+	}
+	for _, entry := range []struct{ name, namespace string }{{"wg-foreign", "other"}, {"wg-held", ns}} {
+		if got, err := j.ReadLearned(entry.name, entry.namespace); err != nil || !maps.Equal(got, older) {
+			t.Fatalf("changed separate observation %s: %v (%v)", entry.name, got, err)
+		}
+	}
+	if err := j.SaveLearned("wg-new", LearnedEndpoints{Namespace: ns}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := j.RestoreLearned("wg-old", ns); err != nil || len(got) > 0 {
+		t.Fatalf("resurrected a superseded observation: %v (%v)", got, err)
+	}
 }
 
 func TestOwnerRejectsSymlinkedLease(t *testing.T) {

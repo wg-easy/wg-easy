@@ -184,10 +184,13 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		}
 
 		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
-		if !partial && beforePeers == nil {
-			// This unfiltered link has no guards while a device setting or
-			// endpoint blocks the save. Enforce access on its retained peers.
-			return errors.Join(applyErr, m.applyPeerAccess(r.Name, s, nil, true))
+		if beforePeers == nil {
+			// An unfiltered link has no packet guards. A failed peer write can
+			// leave the old key or source prefixes active, even with Table=off.
+			accessErr := m.applyPeerAccess(r.Name, s, nil, true)
+			if accessErr != nil || !partial {
+				return errors.Join(applyErr, accessErr)
+			}
 		}
 		filtering := r.Filtering && *s.Firewall.Enabled
 		_, invalid := errors.AsType[vpn.PeerConfigError](applyErr)

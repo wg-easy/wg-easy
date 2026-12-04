@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,77 @@ func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 		addr, err := peers[0].endpointAddress(hosts)
 		if err != nil || addr != netip.AddrPortFrom(answers[0], 51820) {
 			t.Fatalf("resolve %v: got %v, %v", answers, addr, err)
+		}
+	}
+}
+
+func TestEndpointResolutionRetries(t *testing.T) {
+	addr := netip.MustParseAddr("192.0.2.1")
+	temporary := &net.DNSError{Name: "peer.test", Err: "server misbehaving", IsTemporary: true}
+	missing := &net.DNSError{Name: "peer.test", Err: "no such host", IsNotFound: true}
+	for _, tc := range []struct {
+		name, setting string
+		failure       error
+		wantCalls     int
+		wantErr       error
+	}{
+		{"default", "unset", temporary, 3, nil},
+		{"two retries", "2", temporary, 3, nil},
+		{"one retry", "1", temporary, 2, temporary},
+		{"no retries", "0", temporary, 1, temporary},
+		{"unlimited retries", "infinity", temporary, 3, nil},
+		{"permanent failure", "infinity", missing, 1, missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", tc.setting)
+			if tc.setting == "unset" {
+				if err := os.Unsetenv("WG_ENDPOINT_RESOLUTION_RETRIES"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				peers := []Peer{{Endpoint: new("peer.test:53")}, {Endpoint: new("peer.test:51820")}}
+				answers := lookupEndpointHosts(t.Context(), peers, func(context.Context, string, string) ([]netip.Addr, error) {
+					calls++
+					if calls < 3 {
+						return nil, tc.failure
+					}
+					return []netip.Addr{addr}, nil
+				})
+				got := answers["peer.test"]
+				if calls != tc.wantCalls || !errors.Is(got.err, tc.wantErr) || (tc.wantErr == nil && got.addr != addr) {
+					t.Fatalf("got %d calls, address %s, error %v", calls, got.addr, got.err)
+				}
+			})
+		})
+	}
+}
+
+func TestEndpointRetryBudget(t *testing.T) {
+	t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", "infinity")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		answers := lookupEndpointHosts(t.Context(), []Peer{{Endpoint: new("peer.test:53")}}, func(context.Context, string, string) ([]netip.Addr, error) {
+			calls++
+			return nil, &net.DNSError{IsTemporary: true}
+		})
+		if calls < 2 || time.Since(start) != endpointResolutionTimeout || !errors.Is(answers["peer.test"].err, context.DeadlineExceeded) {
+			t.Fatalf("unlimited retries took %s, calls %d, error %v", time.Since(start), calls, answers["peer.test"].err)
+		}
+	})
+}
+
+func TestInvalidEndpointRetrySetting(t *testing.T) {
+	for _, invalid := range []string{"-1", "3s", "2147483648"} {
+		t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", invalid)
+		answers := lookupEndpointHosts(t.Context(), []Peer{{Endpoint: new("peer.test:53")}}, func(context.Context, string, string) ([]netip.Addr, error) {
+			t.Fatal("looked up a host with an invalid retry count")
+			return nil, nil
+		})
+		if err := answers["peer.test"].err; err == nil || !strings.Contains(err.Error(), "WG_ENDPOINT_RESOLUTION_RETRIES") {
+			t.Fatalf("invalid setting %q produced %v", invalid, err)
 		}
 	}
 }
@@ -182,7 +254,7 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 }
 
 func TestSavedServiceEndpoint(t *testing.T) {
-	const endpoint = " [192.0.2.10] : domain "
+	const endpoint = " [192.0.2.10] : domain # office "
 	want := netip.MustParseAddrPort("192.0.2.10:53")
 	peers := []Peer{{PublicKey: (wgtypes.Key{1}).String(), AllowedIPs: []netip.Prefix{}, Endpoint: new(endpoint)}}
 	if err := ValidatePeers(peers); err != nil {

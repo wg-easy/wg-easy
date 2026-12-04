@@ -186,6 +186,32 @@ func TestDefaultOnlyDaemonLiveReset(t *testing.T) {
 	}
 }
 
+func TestSavedAmneziaEqualJunkSizes(t *testing.T) {
+	for _, syntax := range []UserspacePacketSyntax{PacketSyntaxLegacy15, PacketSyntaxLegacy20, PacketSyntaxModern} {
+		for _, size := range []*int{nil, new(0), new(30)} {
+			minSize := effective(size, 0)
+			live := &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20,
+				Jc: 4, Jmin: minSize, Jmax: minSize + 1}
+			if syntax == PacketSyntaxModern {
+				live.AmneziaVersion = wgtypes.AWG31
+			}
+			settings := AmneziaSettings{Jc: new(4), Jmin: size, Jmax: size}
+			var cfg wgtypes.Config
+			restart, err := settings.savedChanges(&cfg, live, syntax)
+			if err != nil || restart {
+				t.Fatalf("syntax %v, equal bounds %d: restart %t, error %v", syntax, minSize, restart, err)
+			}
+			if syntax.legacy() {
+				if !reflect.ValueOf(cfg).IsZero() {
+					t.Errorf("legacy syntax %v, equal bounds %d: unexpected device change", syntax, minSize)
+				}
+			} else if cfg.Jmax == nil || *cfg.Jmax != minSize {
+				t.Errorf("modern syntax, equal bounds %d: lost the requested change", minSize)
+			}
+		}
+	}
+}
+
 func TestAmbiguousUserspacePacketSupport(t *testing.T) {
 	for _, spec := range []string{"<c>", "<wt 100>", "<b 0x1>", "<rc 8>", "<d>"} {
 		s := AmneziaSettings{I1: &spec, PacketFormats: map[string][]string{"I1": {"legacy15"}}}

@@ -225,7 +225,7 @@ function endpointSchema(saved: boolean) {
       // wg(8) removed ASCII spaces and accepted UDP service names in old files.
       // Validate the effective endpoint while retaining the exact saved value.
       const match = /^(\[[^\]]+\]|[^:\s]+):([^:\s]+)$/.exec(
-        saved ? value.replaceAll(' ', '') : value
+        saved ? value.split('#', 1)[0]!.replaceAll(' ', '') : value
       );
       if (!match) {
         return false;
