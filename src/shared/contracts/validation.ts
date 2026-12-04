@@ -216,29 +216,52 @@ export const AddressSchema = z
   .pipe(safeStringRefine)
   .pipe(controlStringRefine);
 
-/** WireGuard endpoints require a host and a numeric UDP port. */
-function endpointSchema(hostLabel: RegExp) {
+function endpointSchema(saved: boolean) {
+  const hostLabel = saved
+    ? /^[a-z\d_](?:[a-z\d_-]{0,61}[a-z\d_])?$/i
+    : /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
   return AddressSchema.refine(
     (value) => {
-      const match = /^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/.exec(value);
+      // wg(8) removed ASCII spaces and accepted UDP service names in old files.
+      // Validate the effective endpoint while retaining the exact saved value.
+      const match = /^(\[[^\]]+\]|[^:\s]+):([^:\s]+)$/.exec(
+        saved ? value.replaceAll(' ', '') : value
+      );
       if (!match) {
         return false;
       }
-      const host = match[1]!;
-      const port = Number(match[2]);
-      if (port < 1 || port > 65535) {
+      let host = match[1]!;
+      const port = match[2]!;
+      if (/^\d+$/.test(port)) {
+        if (
+          (!saved && port.length > 5) ||
+          Number(port) < 1 ||
+          Number(port) > 65535
+        ) {
+          return false;
+        }
+      } else if (
+        !saved ||
+        !/^[a-z\d][a-z\d._-]*$/i.test(port) ||
+        !/[a-z]/i.test(port)
+      ) {
         return false;
       }
       if (host.startsWith('[')) {
-        const literal = host.slice(1, -1);
-        const separator = literal.indexOf('%');
-        if (separator === -1) {
-          return isIPv6(literal);
+        host = host.slice(1, -1);
+        const separator = host.indexOf('%');
+        if (separator !== -1) {
+          const zone = host.slice(separator + 1);
+          return (
+            isIPv6(host.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
+          );
         }
-        const zone = literal.slice(separator + 1);
-        return (
-          isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
-        );
+        if (isIPv6(host)) {
+          return true;
+        }
+        if (!saved) {
+          return false;
+        }
       }
       if (isIPv4(host)) {
         return true;
@@ -256,13 +279,9 @@ function endpointSchema(hostLabel: RegExp) {
   );
 }
 
-export const EndpointSchema = endpointSchema(
-  /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i
-);
+export const EndpointSchema = endpointSchema(false);
 // Existing peers may use Docker or hosts-file aliases containing underscores.
-export const SavedEndpointSchema = endpointSchema(
-  /^[a-z\d_](?:[a-z\d_-]{0,61}[a-z\d_])?$/i
-);
+export const SavedEndpointSchema = endpointSchema(true);
 
 export const DnsSchema = z.array(AddressSchema, {
   message: t('validation.dns'),

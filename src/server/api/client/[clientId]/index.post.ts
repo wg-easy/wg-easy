@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 import * as clients from '#server/features/vpn/clients';
 import {
-  withoutIpv6Entries,
+  savedSiteRoutes,
   withoutIpv6FirewallRules,
 } from '#server/features/vpn/tunnelSettings';
 import { WG_ENV } from '#server/utils/config';
@@ -47,11 +47,12 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
         event
       )(data.serverEndpoint);
     }
-    const sites =
-      WG_ENV.DISABLE_IPV6 &&
-      isDeepStrictEqual(data.serverAllowedIps, saved.serverAllowedIps)
-        ? withoutIpv6Entries(data.serverAllowedIps)
-        : data.serverAllowedIps;
+    const sites = isDeepStrictEqual(
+      data.serverAllowedIps,
+      saved.serverAllowedIps
+    )
+      ? savedSiteRoutes(data.serverAllowedIps, !WG_ENV.DISABLE_IPV6)
+      : data.serverAllowedIps;
     await validateZod(
       clientUpdateSchemas.wireguard.shape.serverAllowedIps,
       event

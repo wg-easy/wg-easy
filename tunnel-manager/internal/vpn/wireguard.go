@@ -42,9 +42,6 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err != nil {
 		return false, err
 	}
-	if err := d.restoreEndpointZones(name, desired); err != nil {
-		return false, err
-	}
 	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
 	if err := d.applyPeers(desired, hosts); err != nil {
 		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, err)

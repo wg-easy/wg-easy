@@ -8,6 +8,55 @@ const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
 
 test.use({ keepNamespace: true, ipv6: true });
 
+test('a second server cannot consume an expiry from the serving tunnel', async ({
+  app,
+  api: { create, json },
+}) => {
+  test.slow();
+  const url = await create('Expiring client');
+  const client = await json(url);
+  expect(await app.peers()).toContain(client.publicKey);
+  const owner = await app.read('/tmp/e2e-node.pid');
+  // Keep the serving process from running its maintenance until the second
+  // process has had a chance to open the shared database.
+  await app.execServer(['kill', '-STOP', owner]);
+  try {
+    await app.execServer([
+      'node',
+      '-e',
+      `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+       db.prepare('UPDATE clients_table SET expires_at = ? WHERE id = ?').run('2020-01-01', Number(process.argv[1]));`,
+      String(client.id),
+    ]);
+    await expect(
+      app.execServer([
+        'timeout',
+        '8',
+        'env',
+        'PORT=51822',
+        'WG_INTERFACE=wg1',
+        'node',
+        'server/index.mjs',
+      ])
+    ).rejects.toThrow('Only one wg-easy server can use a configuration volume');
+    expect(
+      await app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+         console.log(db.prepare('SELECT enabled FROM clients_table WHERE interface_id = ? AND id = ?').get('wg0', Number(process.argv[1]))?.enabled);`,
+        String(client.id),
+      ])
+    ).toBe('1');
+  } finally {
+    await app.execServer(['kill', '-CONT', owner]);
+  }
+  await expect
+    .poll(app.peers, { timeout: 75_000, intervals: [1000] })
+    .not.toContain(client.publicKey);
+  expect((await json(url)).enabled).toBe(false);
+});
+
 test('an administrator can repair a saved endpoint from the client editor after startup fails', async ({
   app,
   page,
@@ -77,6 +126,43 @@ function expectRestartRequired(
     expect((await json(iface)).restartRequired).toBe(required);
   }).toPass({ timeout: 10_000 });
 }
+
+test('starts an IPv4-only tunnel with a saved scoped IPv6 pool', async ({
+  app,
+  api: { create, json, post },
+}) => {
+  const url = await create('Existing client');
+  const peer = await json(url);
+  await post('/api/admin/hooks', {
+    preUp: 'echo {{ipv6Cidr}} >/tmp/hook-pool',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  await app.stopProcess('TERM');
+  await app.execServer([
+    'node',
+    '-e',
+    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+     db.prepare('UPDATE interfaces_table SET ipv6_cidr = ?').run('fe80::1%eth0/64');
+     db.prepare('UPDATE clients_table SET ipv6_address = ? WHERE id = ?').run('fe80::42', Number(process.argv[1]));`,
+    String(peer.id),
+  ]);
+  await app.startProcess(true);
+  await expect(async () => {
+    expect(await app.read('/tmp/hook-pool')).toBe('fe80::/64');
+    expect((await json(iface)).restartRequired).toBe(false);
+  }).toPass({ timeout: 10_000 });
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  expect((await json(iface)).ipv6Cidr).toBe('fe80::1%eth0/64');
+  expect((await json(url)).ipv6Address).toBe('fe80::42');
+
+  await app.stopProcess('TERM');
+  await app.startProcess(false);
+  await expect(async () => {
+    expect((await json(iface)).restartReason).toContain('ipv6Cidr');
+  }).toPass({ timeout: 10_000 });
+});
 
 for (const backend of ['wg', 'awg'] as const) {
   test.describe(backend, () => {

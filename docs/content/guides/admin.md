@@ -58,7 +58,9 @@ If a new pool includes a peer's public endpoint, keep a more-specific uplink rou
 
 ### Routing through a client
 
-Add a network to the client's **Server Allowed IPs** to reach it through that client. Changes to ordinary network routes take effect live. Adding, removing or moving a default route (`0.0.0.0/0` or `::/0`) restarts the tunnel and briefly disconnects clients. [Server Allowed IPs](./clients.md#server-allowed-ips)
+Add a network to the client's **Server Allowed IPs** to reach it through that client. With **Routing Table** set to `off`, peer changes take effect live and you manage the host routes yourself. [Server Allowed IPs](./clients.md#server-allowed-ips)
+
+With `auto` or a numeric table, adding the first or removing the last gateway for IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`) restarts the tunnel and briefly disconnects clients. Changing the routing table for an existing default also restarts the tunnel. Switching peers while the same default remains in the same table takes effect live, as do changes to ordinary network routes.
 
 If you use `auto` with a default route and custom Linux routing rules, check the two priorities immediately before the unconditional main table lookup for that address family. For example, if `from all lookup main` has priority `32766`, wg-easy needs `32764` and `32765` free to start the tunnel. Higher-priority rules can send matching traffic outside the VPN. **Admin Panel → Interface** shows the affected rule if there is a conflict.
 

@@ -553,6 +553,11 @@ func TestPostUpRechecksFilteredSources(t *testing.T) {
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("filtered link survived failed ownership check: %+v (%v)", link, err)
 	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if rules := runCommand(t, tool, "-t", "raw", "-S", "PREROUTING"); strings.Contains(rules, name) {
+			t.Fatalf("%s left a startup guard after failed verification: %s", tool, rules)
+		}
+	}
 }
 
 func TestPostUpKeepsFilterGuards(t *testing.T) {
@@ -565,18 +570,54 @@ func TestPostUpKeepsFilterGuards(t *testing.T) {
 		for chain in INPUT FORWARD; do
 			"$tool" -S "$chain" 1 | grep -F -- "wg-easy rebuild $INTERFACE" | grep -F -- "-j DROP"
 			"$tool" -C "$chain" -i "$INTERFACE" -j "WG_CLIENTS_$INTERFACE"
+			"$tool" -I "$chain" 1 -i "$INTERFACE" -j ACCEPT
 		done
+		"$tool" -t raw -S PREROUTING 1 | grep -F -- "-i $INTERFACE " | grep -F -- "-j DROP"
 	done`
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	for _, tool := range []string{"iptables", "ip6tables"} {
+		if rules := runCommand(t, tool, "-t", "raw", "-S", "PREROUTING"); strings.Contains(rules, name) {
+			t.Fatalf("%s left a startup guard after successful PostUp: %s", tool, rules)
+		}
 		for _, chain := range []string{"INPUT", "FORWARD"} {
 			rules := runCommand(t, tool, "-S", chain)
-			if strings.Contains(rules, "wg-easy rebuild") || !strings.Contains(rules, "-i "+name+" -j WG_CLIENTS_"+name) {
+			first := runCommand(t, tool, "-S", chain, "1")
+			if first != "-A "+chain+" -i "+name+" -j WG_CLIENTS_"+name || strings.Contains(rules, "wg-easy rebuild") || !strings.Contains(rules, "-i "+name+" -j ACCEPT") {
 				t.Fatalf("%s %s after successful PostUp: %s", tool, chain, rules)
 			}
 		}
+	}
+}
+
+func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-post-check"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := exec.LookPath("ip6tables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$3 $4\" = '-t raw' ]; then exit 3; fi\nexec \"$REAL_IP6TABLES\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_IP6TABLES", binary)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	s.Hooks.PostUp = "true"
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t raw") {
+		t.Fatalf("preflight with missing IPv6 raw table: %v", err)
+	}
+	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !serving.Up {
+		t.Fatalf("preflight no longer serves the previous generation: %+v (%v)", serving, err)
 	}
 }
 

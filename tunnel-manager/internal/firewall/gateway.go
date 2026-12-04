@@ -26,6 +26,7 @@ const (
 	MarkListener   = "listener"
 	SaveMark       = "save-mark"
 	RestoreMark    = "restore-tunnel-mark"
+	blockPostUp    = "block-post-up"
 )
 
 func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]string, error) {
@@ -33,6 +34,10 @@ func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]strin
 	var table, chain string
 	var match, target []string
 	switch r.Kind {
+	case blockPostUp:
+		table, chain = "raw", "PREROUTING"
+		match = []string{"-i", name}
+		target = []string{"DROP"}
 	case ProtectAddress:
 		table, chain = "raw", "PREROUTING"
 		match = []string{"!", "-i", name, "-d", r.Address, "-m", "addrtype", "!", "--src-type", "LOCAL"}

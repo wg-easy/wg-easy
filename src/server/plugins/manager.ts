@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
+
 import { defineNitroPlugin } from 'nitropack/runtime';
 
 import { connect } from '#db/sqlite';
@@ -7,7 +10,7 @@ import { initialize } from '#server/features/setup';
 import { startMaintenance } from '#server/jobs/maintenance';
 import { RELEASE, OLD_ENV, WG_ENV, WG_INITIAL_ENV } from '#server/utils/config';
 
-export default defineNitroPlugin(async (nitroApp) => {
+export default defineNitroPlugin((nitroApp) => {
   console.log(`
 ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃   wg-easy - https://github.com/wg-easy/wg-easy   ┃
@@ -23,6 +26,40 @@ export default defineNitroPlugin(async (nitroApp) => {
       'You are using an invalid Configuration for wg-easy. Please follow https://wg-easy.github.io/wg-easy/latest/advanced/migrate/from-14-to-15/ to migrate.'
     );
   }
+  // Hold the volume through manager restarts and offline repairs. A second
+  // server must not migrate SQLite or consume the serving tunnel's expiries.
+  const volume = openSync('/etc/wireguard', 'r');
+  try {
+    // Nuxt starts the next dev worker while the old worker runs its down hooks.
+    // Give that handover time to release the shared open file description.
+    execFileSync('flock', import.meta.dev ? ['3'] : ['-n', '3'], {
+      stdio: ['ignore', 'ignore', 'inherit', volume],
+      timeout: import.meta.dev ? 60_000 : undefined,
+    });
+  } catch (cause) {
+    closeSync(volume);
+    throw new Error(
+      'Could not lock /etc/wireguard. Only one wg-easy server can use a configuration volume at a time.',
+      { cause }
+    );
+  }
+  const startup = startServer().catch((error) => {
+    closeSync(volume);
+    throw error;
+  });
+  // Nitro can shut down a worker while its startup hooks are still running.
+  nitroApp.hooks.hook('close', async () => {
+    const stopServer = await startup;
+    try {
+      await stopServer();
+    } finally {
+      closeSync(volume);
+    }
+  });
+  return startup;
+});
+
+async function startServer() {
   const database = await connect({
     interfaceName: WG_ENV.WG_INTERFACE,
     disableIpv6: WG_ENV.DISABLE_IPV6,
@@ -48,7 +85,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     throw error;
   }
   const stopMaintenance = startMaintenance(vpn.maintain);
-  nitroApp.hooks.hook('close', async () => {
+  return async () => {
     console.log('Shutting down');
     await stopMaintenance();
     try {
@@ -56,5 +93,5 @@ export default defineNitroPlugin(async (nitroApp) => {
     } finally {
       database.close();
     }
-  });
-});
+  };
+}

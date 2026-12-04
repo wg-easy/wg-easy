@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,14 +21,18 @@ const (
 )
 
 func splitEndpoint(endpoint string) (string, uint16, error) {
-	host, port, err := net.SplitHostPort(endpoint)
+	if strings.ContainsFunc(endpoint, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "", 0, errors.New("invalid endpoint")
+	}
+	host, port, err := net.SplitHostPort(strings.ReplaceAll(endpoint, " ", ""))
 	if err != nil {
 		return "", 0, err
 	}
-	if host == "" || strings.ContainsAny(host, "\x00\r\n") {
+	if host == "" {
 		return "", 0, errors.New("invalid endpoint host")
 	}
-	n, err := strconv.ParseUint(port, 10, 16)
+	// Legacy wg(8) configurations can name a UDP service from /etc/services.
+	n, err := net.LookupPort("udp", port)
 	if err != nil {
 		return "", 0, err
 	}

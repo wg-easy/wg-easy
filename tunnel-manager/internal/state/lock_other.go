@@ -11,8 +11,8 @@ const ownerOpenFlags = 0
 
 var errClaimUnsupported = errors.New("claiming a tunnel configuration volume requires Linux")
 
-func openOwnerFile(string) (*os.File, error) {
-	return nil, errClaimUnsupported
+func (o *Owner) claim() (string, error) {
+	return "", errClaimUnsupported
 }
 
 func lockFile(*os.File) error {

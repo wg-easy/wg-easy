@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
 // SetHookContext scopes lifecycle hooks to the current IPC session. Close runs
@@ -49,6 +52,7 @@ type teardownMode int
 
 const (
 	automaticTeardown teardownMode = iota
+	automaticOtherNameTeardown
 	manualTeardown
 	manualOtherNameTeardown
 	resumeRecordedTeardown
@@ -114,18 +118,88 @@ func (m *Manager) Recover(name string, manual bool) error {
 	clear(m.configured)
 	for _, old := range names {
 		mode := automaticTeardown
+		if old != name {
+			mode = automaticOtherNameTeardown
+		}
 		if manual {
 			mode = manualTeardown
 			if old != name {
 				mode = manualOtherNameTeardown
 			}
 		}
-		teardownErr = errors.Join(teardownErr, m.stop(old, mode))
+		teardownErr = errors.Join(teardownErr, m.teardown(old, mode, name))
 	}
 	if legacy && teardownErr == nil {
 		return j.ClearLegacyHook()
 	}
 	return teardownErr
+}
+
+// A kernel link can outlive its manager. Snapshot its transport addresses while
+// the journal still describes a ready generation, before a down hook can change them.
+func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
+	raw, err := lookupIndex(r.Index)
+	if err != nil || raw == nil || raw.Name != r.Name || !vpn.ValidKind(raw.Kind) || !raw.hasRecordMarker(r) {
+		return nil, err
+	}
+	device := peerDevice{link: *raw}
+	stats, err := device.control().Stats(r.Name)
+	if err != nil {
+		return nil, err
+	}
+	if link, _, err := m.linkForTeardown(r); err != nil || link == nil {
+		return nil, err
+	}
+	return stats.Peers, nil
+}
+
+// Keep durable hints through every phase of teardown, including a retry that
+// starts with the link already gone and a different replacement name.
+func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string) error {
+	var peers []vpn.PeerStat
+	if link != nil && r.Phase == state.HookReady && m.active[r.Name].index == 0 {
+		var err error
+		peers, err = m.recoveredPeers(r)
+		if err != nil {
+			return err
+		}
+	}
+	if len(peers) == 0 && r.Name == replacement {
+		return nil
+	}
+	hints, err := j.ReadLearned(r.Name, r.Namespace)
+	if err != nil {
+		return err
+	}
+	if len(peers) > 0 {
+		if hints == nil {
+			hints = make(map[string]netip.AddrPort)
+		}
+		for _, peer := range peers {
+			if peer.Endpoint != nil {
+				hints[peer.PublicKey.String()] = *peer.Endpoint
+			}
+		}
+		// If recovery is interrupted, the original journal must still point
+		// to the latest observation even when its link has since disappeared.
+		if len(hints) > 0 {
+			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
+				return err
+			}
+		}
+	}
+	if r.Name == replacement || len(hints) == 0 {
+		return nil
+	}
+	existing, err := j.ReadLearned(replacement, r.Namespace)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		maps.Copy(existing, hints)
+		hints = existing
+	}
+	return j.SaveLearned(replacement, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
 }
 
 func (m *Manager) Stop(name string) error {
@@ -142,7 +216,11 @@ func (m *Manager) journalFailure(name string, cause error) error {
 	return errors.Join(cause, m.suspendGeneration(name, nil))
 }
 
-func (m *Manager) stop(name string, mode teardownMode) (err error) {
+func (m *Manager) stop(name string, mode teardownMode) error {
+	return m.teardown(name, mode, "")
+}
+
+func (m *Manager) teardown(name string, mode teardownMode, replacement string) (err error) {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -192,6 +270,15 @@ func (m *Manager) stop(name string, mode teardownMode) (err error) {
 	}
 	link, sameNamespace, err := m.linkForTeardown(record)
 	if err != nil {
+		if record.Phase == state.HookCreating && errors.Is(err, ErrForeignLink) &&
+			(mode == automaticOtherNameTeardown || mode == manualOtherNameTeardown) {
+			// Creation may have lost a race for the old name. The replacement
+			// uses another name, so leave the foreign link there.
+			if err := recoverSockets(name, socketID(owner, name)); err != nil {
+				return err
+			}
+			return journal.Remove(name)
+		}
 		return err
 	}
 	manual := mode == manualTeardown || mode == manualOtherNameTeardown
@@ -216,6 +303,20 @@ func (m *Manager) stop(name string, mode teardownMode) (err error) {
 				return err
 			}
 		}
+	}
+	if sameNamespace && replacement != "" {
+		if err := m.saveRecoveredEndpoints(journal, record, link, replacement); err != nil {
+			if link != nil && record.Index > 0 {
+				return errors.Join(err, m.suspendGeneration(name, record))
+			}
+			return err
+		}
+	}
+	if sameNamespace && record.Phase == state.HookCreating {
+		if err := m.stopLink(name, owner, record); err != nil {
+			return err
+		}
+		return journal.Remove(name)
 	}
 	if link != nil && record.Filtering && record.Phase == state.HookReady {
 		if err := m.guardBeforeTeardown(record); err != nil {
@@ -303,6 +404,16 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
+	if record.Phase == state.HookCreating {
+		want := vpn.WireGuard
+		if record.Env.Amnezia {
+			want = vpn.AmneziaWG
+		}
+		if link != nil && (!link.Owned || link.Kind != want || !link.hasRecordMarker(record)) {
+			return nil, false, fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		return link, true, nil
+	}
 	if link != nil && (!link.Owned || link.Index != record.Index || !link.hasRecordMarker(record)) {
 		return nil, false, fmt.Errorf("%s: %w", name, ErrForeignLink)
 	}
@@ -333,7 +444,7 @@ func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
 // was already in flight when its manager disappeared.
 func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool, configDir string) error {
 	switch record.Phase {
-	case state.HookHeld, state.HookDeleting:
+	case state.HookCreating, state.HookHeld, state.HookDeleting:
 		return nil
 	case state.HookStarting:
 		record.PostDown = ""
@@ -387,6 +498,9 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 		if err := m.checkLinkGone(name, "firewall cleanup"); err != nil {
 			return err
 		}
+		if err := releasePostUpGuard(journal, record); err != nil {
+			return err
+		}
 		if err := firewall.Remove(context.Background(), name, !record.Env.DisableIPv6, record.FilterID); err != nil {
 			return err
 		}
@@ -416,6 +530,17 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 	}
 	record.PostDown = ""
 	return journal.Save(record, state.HookDeleting)
+}
+
+func releasePostUpGuard(journal *state.HookJournal, record *state.HookRecord) error {
+	if !record.PostUpGuard {
+		return nil
+	}
+	if err := firewall.RemovePostUpGuard(record.Name, !record.Env.DisableIPv6, record.FilterID); err != nil {
+		return err
+	}
+	record.PostUpGuard = false
+	return journal.Save(record, record.Phase)
 }
 
 // Another process can reuse the interface name between teardown steps.

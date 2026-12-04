@@ -226,6 +226,7 @@ describe('client mutation sequencing', () => {
       data: { committed: true, result: 2 },
     });
     expect(inspect(failure, { depth: null })).not.toContain('192.0.2.44');
+    expect(manager.peerStats).toHaveBeenCalledWith('wg0', 'fresh');
     expect((await clients.get(1))?.enabled).toBe(false);
     expect((await clients.get(2))?.enabled).toBe(false);
   });
@@ -733,33 +734,43 @@ describe('client creation and settings', () => {
     );
   });
 
-  test('keeps a saved local endpoint alias through startup, editing and access reconciliation', async () => {
-    await stop();
-    const serverEndpoint = 'vpn_peer:51820';
-    await clients.update(1, { serverEndpoint });
-    await start();
-    const peer = expect.objectContaining({ id: 1, serverEndpoint });
-    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(peer);
+  test.each([
+    ['vpn_peer:51820', 'new_peer:51820'],
+    [' 192.0.2.10:domain ', '192.0.2.11:domain'],
+    [' [2001:db8::1]:51820 ', ' [2001:db8::2]:51820 '],
+  ])(
+    'keeps saved endpoint %s through startup, editing and access reconciliation',
+    async (serverEndpoint, changedEndpoint) => {
+      await stop();
+      await clients.update(1, { serverEndpoint });
+      await start();
+      const peer = expect.objectContaining({ id: 1, serverEndpoint });
+      expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+        peer
+      );
 
-    const form = await settings();
-    await updateClient(clientEvent(1, form));
-    expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(peer);
-    await expect(
-      updateClient(
-        clientEvent(1, { ...form, serverEndpoint: 'new_peer:51820' })
-      )
-    ).rejects.toMatchObject({ status: 400 });
-    expect((await clients.get(1))?.serverEndpoint).toBe(serverEndpoint);
+      const form = await settings();
+      await updateClient(clientEvent(1, form));
+      expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(
+        peer
+      );
+      await expect(
+        updateClient(
+          clientEvent(1, { ...form, serverEndpoint: changedEndpoint })
+        )
+      ).rejects.toMatchObject({ status: 400 });
+      expect((await clients.get(1))?.serverEndpoint).toBe(serverEndpoint);
 
-    // A broken peer triggers access-only reconciliation during a revocation.
-    await clients.update(2, { serverEndpoint: 'missing-port' });
-    await disableClient(clientEvent(3));
-    const access = manager.reconcileAccess.mock.lastCall?.[0];
-    expect(access?.settings.clients).toContainEqual(peer);
-    expect(access?.exportFields).toEqual({
-      2: { endpoint: 'missing-port', invalidSites: [] },
-    });
-  });
+      // A broken peer triggers access-only reconciliation during a revocation.
+      await clients.update(2, { serverEndpoint: 'missing-port' });
+      await disableClient(clientEvent(3));
+      const access = manager.reconcileAccess.mock.lastCall?.[0];
+      expect(access?.settings.clients).toContainEqual(peer);
+      expect(access?.exportFields).toEqual({
+        2: { endpoint: 'missing-port', invalidSites: [] },
+      });
+    }
+  );
 
   test('lets the owner edit settings without changing keys', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });

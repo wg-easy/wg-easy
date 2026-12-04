@@ -67,10 +67,17 @@ const polls = [];
 const probes = [];
 let ready = true;
 const reply = (id, result) => console.log(JSON.stringify({ id, result }));
+const stats = (id) => [{ publicKey: 'key', endpoint: null, latestHandshakeAt: null, transferRx: id, transferTx: 0 }];
+let failOnce = true;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (method === 'tunnel.peerStats') {
-    polls.push(id);
+    if (params.name === 'wg-retry' && failOnce) {
+      failOnce = false;
+      console.log(JSON.stringify({ id, error: 'Peer dump failed' }));
+    } else {
+      polls.push(id);
+    }
   } else if (method === 'tunnel.ready') {
     if (params.name === 'wg0') {
       reply(id, ready);
@@ -78,9 +85,15 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
       probes.push(id);
     }
+  } else if (method === 'tunnel.recover') {
+    reply(id, true);
+  } else if (method === 'tunnel.check') {
+    const first = polls.shift();
+    reply(first, stats(first));
+    reply(id, true);
   } else {
     reply(id, 'pong');
-    for (const id of polls.splice(0)) reply(id, []);
+    for (const id of polls.splice(0)) reply(id, stats(id));
     for (const id of probes.splice(0)) reply(id, true);
   }
 }
@@ -92,8 +105,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     await manager.close();
     await rm(dir, { recursive: true, force: true });
   });
-  const reads = Array.from({ length: 8 }, () => manager.peerStats('wg0'));
-  await expect(manager.peerStats('wg0')).rejects.toMatchObject({ status: 503 });
+  const reads = Promise.allSettled(
+    Array.from({ length: 16 }, () => manager.peerStats('wg0'))
+  );
+  const otherReads = Promise.allSettled(
+    Array.from({ length: 7 }, (_, i) => manager.peerStats('wg' + (i + 1)))
+  );
+  await expect(manager.peerStats('wg8')).rejects.toMatchObject({ status: 503 });
   const concurrent = Array.from({ length: 16 }, () => manager.ready('wg0'));
   await expect(Promise.all(concurrent)).resolves.toEqual(Array(16).fill(true));
   await expect(manager.ready('wg0')).resolves.toBe(false);
@@ -106,10 +124,33 @@ for await (const line of createInterface({ input: process.stdin })) {
   await expect(Promise.all([...probes, duplicate])).resolves.toEqual(
     Array(9).fill(true)
   );
-  await expect(Promise.all(reads)).resolves.toHaveLength(8);
-  const next = manager.peerStats('wg0');
+  const results = await reads;
+  expect(results[0]).toMatchObject({ status: 'fulfilled' });
+  expect(results).toEqual(Array(16).fill(results[0]));
+  expect((await otherReads).every((r) => r.status === 'fulfilled')).toBe(true);
+
+  const before = manager.peerStats('wg0');
+  await manager.recover('wg0');
+  const after = manager.peerStats('wg0');
+  await manager.check('wg0', {});
+  await before;
+  const sameGeneration = manager.peerStats('wg0');
+  const verification = manager.peerStats('wg0', 'fresh');
   await manager.ping();
-  await expect(next).resolves.toEqual([]);
+  expect(await after).not.toEqual(await before);
+  expect(await sameGeneration).toEqual(await after);
+  expect(await verification).not.toEqual(await after);
+
+  const retries = await Promise.allSettled([
+    manager.peerStats('wg-retry'),
+    manager.peerStats('wg-retry'),
+  ]);
+  expect(retries).toEqual(
+    Array(2).fill({ status: 'rejected', reason: new Error('Peer dump failed') })
+  );
+  const retried = manager.peerStats('wg-retry');
+  await manager.ping();
+  await expect(retried).resolves.toHaveLength(1);
 });
 
 test('recovers before applying the latest saved subnet and hooks after a manager crash', async () => {

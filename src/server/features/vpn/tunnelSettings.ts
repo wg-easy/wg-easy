@@ -8,6 +8,7 @@ import type { Repositories } from '#db/store';
 import {
   AllowedIpEntrySchema,
   SavedEndpointSchema,
+  controlStringRefine,
   matchesFirewallDestination,
   minimumIpv6Mtu,
 } from '#shared/contracts/validation';
@@ -49,6 +50,29 @@ export function withoutIpv6FirewallRules(rules: string[]) {
   );
 }
 
+// wg-quick read all the comma-separated prefixes in a saved form row.
+export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
+  if (!Array.isArray(rows)) {
+    return rows;
+  }
+  return rows.flatMap((row) => {
+    // Validate before trimming so a line break cannot become a valid separator.
+    if (!controlStringRefine.safeParse(row).success) {
+      return [row];
+    }
+    const prefixes = row.split(',').map((site) => site.trim());
+    const sites = enableIpv6 ? prefixes : withoutIpv6Entries(prefixes);
+    // A malformed list grants no partial routes during access reconciliation.
+    if (
+      prefixes.length > 1 &&
+      !sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)
+    ) {
+      return [row];
+    }
+    return sites;
+  });
+}
+
 export function activeClients(
   clients: Saved['clients'],
   now: number,
@@ -57,15 +81,22 @@ export function activeClients(
   const active = clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)
   );
-  return enableIpv6
-    ? active
-    : active.map((client) => ({
-        ...client,
-        serverAllowedIps: withoutIpv6Entries(client.serverAllowedIps),
-      }));
+  return active.map((client) => ({
+    ...client,
+    serverAllowedIps: savedSiteRoutes(client.serverAllowedIps, enableIpv6),
+  }));
 }
 
 export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
+  const { ipv6Cidr } = saved.network;
+  if (!enableIpv6 && ipv6Cidr.includes('%') && isCidr.v6(ipv6Cidr)) {
+    // Older versions accepted a zone on the saved pool. Hooks still expand
+    // its network prefix on IPv4-only servers.
+    saved = {
+      ...saved,
+      network: { ...saved.network, ipv6Cidr: ipv6Cidr.replace(/%[^/]+/, '') },
+    };
+  }
   const clients = activeClients(saved.clients, now, enableIpv6);
   if (enableIpv6 || !saved.network.firewallEnabled) {
     return { ...saved, clients };

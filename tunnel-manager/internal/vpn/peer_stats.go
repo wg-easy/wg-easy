@@ -1,9 +1,7 @@
 package vpn
 
 import (
-	"net"
 	"net/netip"
-	"slices"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
@@ -60,30 +58,4 @@ func publicStats(device *wgtypes.Device) *DeviceStats {
 		stats.Peers = append(stats.Peers, peer)
 	}
 	return &stats
-}
-
-// wgctrl drops kernel scope IDs. Consult the scope-aware dump once when a
-// saved endpoint will be compared with a live IPv6 endpoint.
-func (d *Device) restoreEndpointZones(name string, desired *desiredPeerSet) error {
-	if d.control.Userspace || !slices.ContainsFunc(desired.ordered, func(p desiredPeer) bool {
-		return p.endpoint != nil && p.live != nil && p.live.Endpoint != nil && len(p.live.Endpoint.IP) == net.IPv6len
-	}) {
-		return nil
-	}
-	stats, err := d.control.kernelStats(name)
-	if err != nil {
-		return err
-	}
-	for _, stat := range stats.Peers {
-		want := desired.byKey[stat.PublicKey]
-		if want == nil || want.live == nil {
-			continue
-		}
-		peer := want.live
-		peer.Endpoint = nil
-		if stat.Endpoint != nil {
-			peer.Endpoint = net.UDPAddrFromAddrPort(*stat.Endpoint)
-		}
-	}
-	return nil
 }
