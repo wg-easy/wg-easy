@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
-import { restrictDatabaseFile } from '#db/sqlite';
+import { restrictDatabaseFile } from '#db/file';
 
 describe('restrictDatabaseFile', () => {
   let dir: string;
@@ -35,5 +35,17 @@ describe('restrictDatabaseFile', () => {
 
     expect(await modeOf(path)).toBe(0o600);
     expect(await readFile(path, 'utf8')).toBe('existing data');
+  });
+
+  test('tightens sidecar files left by an earlier run', async () => {
+    const path = join(dir, 'wg-easy.db');
+    await writeFile(path, '', { mode: 0o644 });
+    await writeFile(path + '-journal', '', { mode: 0o644 });
+    await writeFile(path + '-wal', '', { mode: 0o644 });
+
+    await restrictDatabaseFile(path);
+
+    expect(await modeOf(path + '-journal')).toBe(0o600);
+    expect(await modeOf(path + '-wal')).toBe(0o600);
   });
 });
