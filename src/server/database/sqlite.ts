@@ -1,3 +1,5 @@
+import { open } from 'node:fs/promises';
+
 import { drizzle } from 'drizzle-orm/libsql';
 import { migrate as drizzleMigrate } from 'drizzle-orm/libsql/migrator';
 import { createClient } from '@libsql/client';
@@ -10,11 +12,25 @@ import type { DBType } from '#db/types';
 
 const DB_DEBUG = createDebug('Database');
 
+const DB_PATH = '/etc/wireguard/wg-easy.db';
+
+// The database holds private keys, so keep it owner-only like wg0.conf.
+// SQLite gives its -wal and -shm files the database file's mode.
+export async function restrictDatabaseFile(path: string): Promise<void> {
+  const file = await open(path, 'a', 0o600);
+  try {
+    await file.chmod(0o600);
+  } finally {
+    await file.close();
+  }
+}
+
 export async function connect(options: {
   interfaceName: string;
   disableIpv6: boolean;
 }) {
-  const client = createClient({ url: 'file:/etc/wireguard/wg-easy.db' });
+  await restrictDatabaseFile(DB_PATH);
+  const client = createClient({ url: `file:${DB_PATH}` });
   const db = drizzle({ client, schema });
   try {
     await migrate(db);
