@@ -12,6 +12,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
@@ -135,7 +136,6 @@ func create(name, kind, control string, group uint32, crashes chan<- error) (*su
 
 func setMTU(index, mtu int) error { return netlink.LinkSetMTU(&netlink.Device{Index: index}, mtu) }
 func bringUp(index int) error     { return netlink.LinkSetUp(&netlink.Device{Index: index}) }
-func suspend(index int) error     { return netlink.LinkSetDown(&netlink.Device{Index: index}) }
 
 // Select the candidate by name and attach a one-use tag in one kernel
 // operation, before inspecting its ownership. This also covers old links
@@ -156,18 +156,29 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 			return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
 		}
 	}
-	tag := "wg-easy-delete-" + rand.Text()
-	if err := deletionTag(unix.RTM_NEWLINKPROP, unix.IFLA_IFNAME, name, tag); err != nil {
+	return changeTaggedLink(candidate, inspect, unix.RTM_DELLINK)
+}
+
+// Kernel backends support alternate names. Recheck the generation after
+// tagging and select only the tag for the final DOWN or DELETE operation.
+func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int) (err error) {
+	name := candidate.Name
+	var index int
+	if op == unix.RTM_SETLINK {
+		index = candidate.Index // Follow the tracked link across a concurrent rename.
+	}
+	tag := "wg-easy-link-" + rand.Text()
+	if err := changeLinkTag(unix.RTM_NEWLINKPROP, index, unix.IFLA_IFNAME, name, tag); err != nil {
 		current, inspectErr := inspect()
 		if inspectErr != nil || current == nil {
 			return inspectErr
 		}
-		return fmt.Errorf("mark %s for deletion: %w", name, err)
+		return fmt.Errorf("mark interface %s: %w", name, err)
 	}
 	deleted := false
 	defer func() {
 		if !deleted {
-			cleanup := deletionTag(unix.RTM_DELLINKPROP, unix.IFLA_ALT_IFNAME, tag, tag)
+			cleanup := changeLinkTag(unix.RTM_DELLINKPROP, 0, unix.IFLA_ALT_IFNAME, tag, tag)
 			if cleanup != nil && !errors.Is(cleanup, unix.ENOENT) && !errors.Is(cleanup, unix.ENODEV) {
 				err = errors.Join(err, cleanup)
 			}
@@ -177,11 +188,23 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 	if err != nil || checked == nil {
 		return err
 	}
-	if !slices.Contains(checked.altNames, tag) {
-		return fmt.Errorf("%s changed before deletion: %w", name, ErrForeignLink)
+	unconfirmed := func() error {
+		if op == unix.RTM_DELLINK {
+			return fmt.Errorf("%s changed during deletion: %w", name, ErrForeignLink)
+		}
+		// Inspection still recognizes the generation. Retry its firewall
+		// fallback if another process removed only the temporary tag.
+		return fmt.Errorf("could not confirm suspension of %s", name)
 	}
-	req := nl.NewNetlinkRequest(unix.RTM_DELLINK, unix.NLM_F_ACK)
-	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	if !slices.Contains(checked.altNames, tag) {
+		return unconfirmed()
+	}
+	req := nl.NewNetlinkRequest(op, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	if op == unix.RTM_SETLINK {
+		msg.Change = unix.IFF_UP
+	}
+	req.AddData(msg)
 	req.AddData(nl.NewRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag)))
 	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
 	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EINVAL) {
@@ -192,18 +215,83 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 			return inspectErr
 		}
 		if !slices.Contains(current.altNames, tag) {
-			return fmt.Errorf("%s changed during deletion: %w", name, ErrForeignLink)
+			return unconfirmed()
 		}
 	}
-	deleted = err == nil
+	deleted = err == nil && op == unix.RTM_DELLINK
 	return err
 }
 
-// Neither tagging nor removing the temporary tag should follow a reused ifindex.
-func deletionTag(op, selector int, lookupName, tag string) error {
+// Suspend even if the primary name lookup failed. A reused index must still
+// match the tracked generation and backend, both before and after tagging.
+func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error {
+	if !m.owner.Held() {
+		return fmt.Errorf("interface %s is not running under this manager", name)
+	}
+	expected := m.configured[name].kind
+	if record == nil {
+		tracked := m.active[name]
+		if tracked.index == 0 || tracked.group == 0 {
+			return fmt.Errorf("no tracked generation for %s", name)
+		}
+		record = &state.HookRecord{Name: name, Index: tracked.index, LinkGroup: tracked.group}
+	} else {
+		namespace, err := networkNamespace()
+		if err != nil {
+			return err
+		}
+		if record.Namespace != namespace || record.Name != name {
+			return fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		expected = vpn.WireGuard
+		if record.Env.Amnezia {
+			expected = vpn.AmneziaWG
+		}
+	}
+	daemon := m.tunnels[name].daemon
+	inspect := func() (*Status, error) {
+		current, err := lookupIndex(record.Index)
+		if err != nil || current == nil {
+			return nil, err
+		}
+		if !current.hasRecordMarker(record) {
+			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		kind := current.Kind
+		if kind == "tuntap" {
+			if daemon != nil {
+				kind = daemon.Kind
+			} else {
+				kind, err = vpn.UserspaceKind(current.Name)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if !vpn.ValidKind(kind) || (expected != "" && kind != expected) {
+			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+		}
+		return current, nil
+	}
+	link, err := inspect()
+	if err == nil && link != nil && link.Up {
+		err = changeTaggedLink(link, inspect, unix.RTM_SETLINK)
+	}
+	if err != nil && daemon != nil && !errors.Is(err, ErrForeignLink) {
+		// Its TUN is fd-owned, including on kernels without alternate names.
+		return errors.Join(err, daemon.Stop())
+	}
+	return err
+}
+
+func changeLinkTag(op, index, selector int, lookupName, tag string) error {
 	req := nl.NewNetlinkRequest(op, unix.NLM_F_ACK)
-	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
-	req.AddData(nl.NewRtAttr(selector, nl.ZeroTerminated(lookupName)))
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(index)
+	req.AddData(msg)
+	if index == 0 {
+		req.AddData(nl.NewRtAttr(selector, nl.ZeroTerminated(lookupName)))
+	}
 	props := nl.NewRtAttr(unix.IFLA_PROP_LIST|unix.NLA_F_NESTED, nil)
 	props.AddRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag))
 	req.AddData(props)

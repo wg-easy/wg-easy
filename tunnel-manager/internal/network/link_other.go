@@ -15,31 +15,33 @@ var errLinuxRequired = errors.New("kernel tunnel interfaces require Linux")
 
 type mtuInputs struct{}
 
+func (m *Manager) watchHookRoutes(string) func() { return func() {} }
+
 func lookup(string) (*Status, error)   { return nil, errLinuxRequired }
 func lookupIndex(int) (*Status, error) { return nil, errLinuxRequired }
 func create(string, string, string, uint32, chan<- error) (*supervisor.Process, error) {
 	return nil, errLinuxRequired
 }
-func recoverLegacyStagedLink(string, string) error            { return errLinuxRequired }
-func recoverSockets(string, string) error                     { return errLinuxRequired }
-func suspend(int) error                                       { return errLinuxRequired }
-func bringUp(int) error                                       { return errLinuxRequired }
-func setMTU(int, int) error                                   { return errLinuxRequired }
-func removeCheckedLink(string, func() (*Status, error)) error { return errLinuxRequired }
+func recoverLegacyStagedLink(string, string) error                 { return errLinuxRequired }
+func recoverSockets(string, string) error                          { return errLinuxRequired }
+func (*Manager) suspendGeneration(string, *state.HookRecord) error { return errLinuxRequired }
+func bringUp(int) error                                            { return errLinuxRequired }
+func setMTU(int, int) error                                        { return errLinuxRequired }
+func removeCheckedLink(string, func() (*Status, error)) error      { return errLinuxRequired }
 
 func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
 func (*routePlan) syncRoutes(int, routeState, routeState, routeEndpoints) (error, error) {
 	return nil, errLinuxRequired
 }
 func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
-func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, uint32, []vpn.PeerStat) error {
+func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpoints, []vpn.PeerStat, hookRouteChanges) error {
 	return errLinuxRequired
 }
 func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
 	return errLinuxRequired
 }
 func (m *Manager) checkLiveEndpoints(string, tunnelConfig) error { return errLinuxRequired }
-func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, uint32) error {
+func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired
 }
 func (m *Manager) configureMTU(string, int, bool, *mtuInputs) (*mtuInputs, error) {

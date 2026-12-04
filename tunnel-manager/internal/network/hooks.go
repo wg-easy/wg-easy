@@ -25,6 +25,10 @@ func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, co
 	if err := lifetime.Err(); err != nil {
 		return errors.Join(hooks.ErrNotStarted, err)
 	}
+	if record.HasDownHooks() && (record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+		finish := m.watchHookRoutes(record.Name)
+		defer finish()
+	}
 	return record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
 }
 
@@ -46,6 +50,7 @@ type teardownMode int
 const (
 	automaticTeardown teardownMode = iota
 	manualTeardown
+	manualOtherNameTeardown
 	resumeRecordedTeardown
 )
 
@@ -107,11 +112,14 @@ func (m *Manager) Recover(name string, manual bool) error {
 	}
 	var teardownErr error
 	clear(m.configured)
-	mode := automaticTeardown
-	if manual {
-		mode = manualTeardown
-	}
 	for _, old := range names {
+		mode := automaticTeardown
+		if manual {
+			mode = manualTeardown
+			if old != name {
+				mode = manualOtherNameTeardown
+			}
+		}
 		teardownErr = errors.Join(teardownErr, m.stop(old, mode))
 	}
 	if legacy && teardownErr == nil {
@@ -131,11 +139,7 @@ func (m *Manager) journalFailure(name string, cause error) error {
 	if m.active[name].index == 0 {
 		return cause
 	}
-	link, err := m.activeLink(name)
-	if err != nil {
-		return errors.Join(cause, err)
-	}
-	return errors.Join(cause, suspend(link.Index))
+	return errors.Join(cause, m.suspendGeneration(name, nil))
 }
 
 func (m *Manager) stop(name string, mode teardownMode) error {
@@ -149,6 +153,9 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	// Once teardown starts, retries recover from the journal. The live stats
 	// and saved settings used for preflight may already have been removed.
 	if runtime := m.tunnels[name]; runtime.record != nil {
+		if runtime.record.Filtering {
+			runtime.stoppingFilter = runtime.record
+		}
 		runtime.record = nil
 		m.tunnels[name] = runtime
 	}
@@ -177,16 +184,31 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if err != nil {
 		return err
 	}
-	if !sameNamespace && mode != manualTeardown && record.Phase != state.HookHeld {
-		return fmt.Errorf("teardown for %s belongs to network namespace %s. Recover there or inspect its resources before choosing Restart Interface", name, record.Namespace)
-	}
-	if !sameNamespace && mode == manualTeardown && record.Phase != state.HookHeld {
-		if err := journal.ArchiveTeardown(record); err != nil {
-			return err
+	manual := mode == manualTeardown || mode == manualOtherNameTeardown
+	if !sameNamespace {
+		if !manual {
+			if record.Phase == state.HookHeld {
+				return hookHold(record)
+			}
+			return fmt.Errorf("teardown for %s belongs to network namespace %s. Recover there or inspect its resources before choosing Restart Interface", name, record.Namespace)
+		}
+		if mode == manualTeardown {
+			// This is also the requested name for startup. A journal from
+			// elsewhere cannot establish ownership of a local collision.
+			if local, err := lookup(name); err != nil {
+				return err
+			} else if local != nil {
+				return fmt.Errorf("%s: %w", name, ErrForeignLink)
+			}
+		}
+		if record.Phase != state.HookHeld {
+			if err := journal.ArchiveTeardown(record); err != nil {
+				return err
+			}
 		}
 	}
 	if link != nil && record.Filtering && record.Phase == state.HookReady {
-		if err := m.guardBeforeTeardown(link, record); err != nil {
+		if err := m.guardBeforeTeardown(record); err != nil {
 			return err
 		}
 	}
@@ -195,36 +217,39 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	if sameNamespace && record.HasDownHooks() {
 		configDir, err = journal.DownConfigDir(name)
 		if err != nil {
-			return m.journalFailure(name, err)
+			return errors.Join(err, m.suspendGeneration(name, record))
 		}
 	}
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
 	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
 		if err := journal.MarkLegacyHook(record); err != nil {
-			return m.journalFailure(name, err)
+			if link != nil {
+				return errors.Join(err, m.suspendGeneration(name, record))
+			}
+			return err
 		}
 	}
 	if err := m.beforeDelete(journal, record, sameNamespace, configDir); err != nil {
 		// The command was never launched without its marker. Keep the journal
 		// for retry, but suspend the verified link while teardown is incomplete.
 		if link != nil {
-			return errors.Join(err, suspend(link.Index))
+			return errors.Join(err, m.suspendGeneration(name, record))
 		}
 		return err
 	}
-	if link != nil {
-		m.trackLink(name, link)
-	}
-	if err := m.stopLink(name, owner, record); err != nil {
-		return err
-	}
 	if sameNamespace {
+		if link != nil {
+			m.trackLink(name, link)
+		}
+		if err := m.stopLink(name, owner, record); err != nil {
+			return err
+		}
 		if err := m.afterDelete(journal, record, configDir); err != nil {
 			return err
 		}
 	}
-	if record.Failed == "" || (mode == manualTeardown && alreadyHeld) {
+	if record.Failed == "" || (manual && alreadyHeld) {
 		if ours, err := journal.OwnsLegacyHook(record); err != nil {
 			return err
 		} else if ours {
@@ -252,6 +277,10 @@ func hookHold(record *state.HookRecord) error {
 
 // Down hooks and host rules belong to the network namespace in the journal.
 func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, error) {
+	namespace, err := networkNamespace()
+	if err != nil || namespace != record.Namespace {
+		return nil, false, err
+	}
 	name := record.Name
 	link, err := m.status(name)
 	if err != nil {
@@ -260,15 +289,7 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 	if link != nil && (!link.Owned || link.Index != record.Index || !link.hasRecordMarker(record)) {
 		return nil, false, fmt.Errorf("%s: %w", name, ErrForeignLink)
 	}
-	namespace, err := networkNamespace()
-	if err != nil {
-		return nil, false, err
-	}
-	sameNamespace := namespace == record.Namespace
-	if link != nil && !sameNamespace {
-		return nil, false, fmt.Errorf("hook record for %s belongs to another network namespace", name)
-	}
-	if link == nil && sameNamespace {
+	if link == nil {
 		byIndex, err := lookupIndex(record.Index)
 		if err != nil {
 			return nil, false, err
@@ -277,16 +298,16 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 			return nil, false, fmt.Errorf("recorded interface %s is still present as %s: %w", name, byIndex.Name, ErrForeignLink)
 		}
 	}
-	return link, sameNamespace, nil
+	return link, true, nil
 }
 
-func (m *Manager) guardBeforeTeardown(link *Status, record *state.HookRecord) error {
+func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
 	if !validName(record.Name) {
 		// An iptables guard on a legacy wildcard would affect other links.
-		return suspend(link.Index)
+		return m.suspendGeneration(record.Name, record)
 	}
 	if err := firewall.Guard(m.lifetime(record.Name), record.Name, !record.Env.DisableIPv6); err != nil {
-		return errors.Join(err, suspend(link.Index))
+		return errors.Join(err, m.suspendGeneration(record.Name, record))
 	}
 	return nil
 }
@@ -320,7 +341,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 				if errors.Is(err, hooks.ErrUnconfirmedGroup) {
 					return err
 				}
-				if errors.Is(err, hooks.ErrNotStarted) {
+				if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
 					return errors.Join(err, journal.Save(record, state.HookReady))
 				}
 				record.Failed = string(record.Phase)
@@ -367,7 +388,7 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 		if errors.Is(err, hooks.ErrUnconfirmedGroup) {
 			return err
 		}
-		if errors.Is(err, hooks.ErrNotStarted) {
+		if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
 			// A fresh session can safely retry this command after link removal.
 			return errors.Join(err, journal.Save(record, state.HookDeleting))
 		}

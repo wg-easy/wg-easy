@@ -218,10 +218,14 @@ func (p *routePlan) routesFor(gateway *policy.Gateway) (routeState, error) {
 type routeEndpoints struct {
 	endpoints                []netip.AddrPort
 	listenPort, firewallMark int
+	userspace                bool
 }
 
-func deviceEndpoints(device *vpn.DeviceStats) routeEndpoints {
-	return routeEndpoints{endpoints: device.Endpoints(), listenPort: device.ListenPort, firewallMark: device.FirewallMark}
+func (m *Manager) deviceEndpoints(name string, device *vpn.DeviceStats) routeEndpoints {
+	return routeEndpoints{
+		endpoints: device.Endpoints(), listenPort: device.ListenPort, firewallMark: device.FirewallMark,
+		userspace: m.tunnels[name].daemon != nil,
+	}
 }
 
 // A replacement has no learned socket addresses until its peers contact it.
@@ -327,25 +331,27 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 		inherited = current.inheritEndpoints(device)
 		durable = desired.durableHints(device.Peers, nil)
 		if desired.table.automatic {
-			paths = deviceEndpoints(device)
+			paths = m.deviceEndpoints(name, device)
 		}
 	}
 	pending, err = desired.syncRoutes(link.Index, current.routes, entries, paths)
 	if err != nil {
 		return pending, err
 	}
-	if r := m.tunnels[name].record; r != nil && !maps.Equal(durable, current.savedLearned) {
-		if err := m.rememberLearned(r, durable); err != nil {
-			return pending, err
-		}
-	}
+	// The kernel is already serving these routes, even if persisting their hints fails.
 	maps.Copy(inherited, durable)
-	current.learned, current.savedLearned = inherited, durable
-	current.hintRoutes = desired
-	m.active[name] = current
+	current.learned, current.hintRoutes = inherited, desired
 	if base, ok := m.configured[name]; ok {
 		base.table = desired.table
 		m.configured[name] = base
 	}
-	return pending, err
+	r := m.tunnels[name].record
+	if r == nil {
+		current.savedLearned = durable // Startup publishes these with its open journal.
+	}
+	m.active[name] = current
+	if r != nil && !maps.Equal(durable, current.savedLearned) {
+		return pending, m.rememberLearned(r, durable)
+	}
+	return pending, nil
 }

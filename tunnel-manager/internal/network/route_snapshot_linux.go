@@ -55,6 +55,55 @@ func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, erro
 // Drain notifications without waiting. An overflow, truncated datagram or busy
 // producer falls back to ordinary dumps for the rest of this withdrawal batch.
 func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
+	return readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
+		updated := make(routeSnapshot)
+		if err := updated.record(msg.Data, t, index, true); err != nil {
+			return false
+		}
+		for prefix := range updated {
+			changed[prefix] = true
+		}
+		return true
+	})
+}
+
+// Listen during each startup hook, including when it deletes and re-adds
+// a route with identical attributes. A snapshot before and after would miss it.
+func (m *Manager) watchHookRoutes(name string) func() {
+	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE)
+	return func() {
+		link := m.active[name]
+		if err != nil {
+			link.hookRoutes.unknown = true
+			m.active[name] = link
+			return
+		}
+		defer watch.Close()
+		added := make(routeSnapshot)
+		complete := readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
+			if msg.Header.Type == unix.RTM_DELROUTE {
+				return true
+			}
+			if len(msg.Data) < unix.SizeofRtMsg {
+				return false
+			}
+			table := routeTable{unix.RT_TABLE_MAIN, msg.Data[0] == unix.AF_INET6}
+			return added.record(msg.Data, table, link.index, true) == nil
+		})
+		link.hookRoutes.unknown = link.hookRoutes.unknown || !complete
+		if len(added) != 0 && link.hookRoutes.changed == nil {
+			link.hookRoutes.changed = make(map[routePriority]bool)
+		}
+		for prefix, entries := range added {
+			for _, entry := range entries {
+				link.hookRoutes.changed[routePriority{prefix, entry.metric}] = true
+			}
+		}
+		m.active[name] = link
+	}
+}
+
+func readRouteChanges(watch *nl.NetlinkSocket, visit func(syscall.NetlinkMessage) bool) bool {
 	var buf [8192]byte
 	for range 64 {
 		n, from, err := unix.Recvfrom(watch.GetFd(), buf[:], unix.MSG_DONTWAIT|unix.MSG_TRUNC)
@@ -69,17 +118,13 @@ func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, chan
 		if err != nil {
 			return false
 		}
-		updated := make(routeSnapshot)
 		for _, msg := range msgs {
 			if msg.Header.Type != unix.RTM_NEWROUTE && msg.Header.Type != unix.RTM_DELROUTE {
 				return false
 			}
-			if err := updated.record(msg.Data, t, index, true); err != nil {
+			if !visit(msg) {
 				return false
 			}
-		}
-		for prefix := range updated {
-			changed[prefix] = true
 		}
 	}
 	return false

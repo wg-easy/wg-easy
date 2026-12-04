@@ -266,13 +266,7 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 	if command == "" {
 		return 0, nil
 	}
-	if err := journal.Save(record, state.HookPreUp); err != nil {
-		return 0, err
-	}
-	if err := m.runHook(ctx, record, command, configDir, journal); err != nil {
-		if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
-			return 0, errors.Join(err, journal.Save(record, state.HookStarting))
-		}
+	if err := m.runStartupHook(ctx, journal, record, state.HookPreUp, command, configDir); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -308,16 +302,25 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 		}
 		mtuBeforeHook = link.MTU
 	}
-	if err := journal.Save(record, state.HookPostUp); err != nil {
-		return 0, err
-	}
-	if err := m.runHook(m.lifetime(record.Name), record, command, configDir, journal); err != nil {
+	if err := m.runStartupHook(m.lifetime(record.Name), journal, record, state.HookPostUp, command, configDir); err != nil {
 		return 0, err
 	}
 	if err := journal.Save(record, state.HookReady); err != nil {
 		return 0, err
 	}
 	return mtuBeforeHook, nil
+}
+
+// A confirmed launch failure leaves no hook effects to inspect during rollback.
+func (m *Manager) runStartupHook(ctx context.Context, journal *state.HookJournal, record *state.HookRecord, phase state.HookPhase, command, configDir string) error {
+	if err := journal.Save(record, phase); err != nil {
+		return err
+	}
+	err := m.runHook(ctx, record, command, configDir, journal)
+	if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+		return errors.Join(err, journal.Save(record, state.HookStarting))
+	}
+	return err
 }
 
 // PostUp can replace the link or reassign a source prefix or preshared key.

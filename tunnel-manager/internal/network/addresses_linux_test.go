@@ -305,6 +305,95 @@ func TestRestartPoolWithHookManagedRule(t *testing.T) {
 	}
 }
 
+func TestPoolUsesTransportEndpointScope(t *testing.T) {
+	for _, kind := range []string{"wireguard", "amneziawg"} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wan")
+			const name = "wg-pool-zone"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.MTU = 1400
+			s.RoutingTable = "off"
+			s.Network.IPv6CIDR = "2001:db8:5::/64"
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].IPv6Address = "2001:db8:5::2"
+			if _, err := m.StartTunnel(name, kind, s); err != nil {
+				t.Fatal(err)
+			}
+			link, err := netlink.LinkByName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, userspace := link.(*netlink.Tuntap)
+			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%wan]:51821")
+			check := func(err error) {
+				t.Helper()
+				if userspace && !errors.Is(err, network.ErrRouteConflict) || !userspace && err != nil {
+					t.Fatalf("global endpoint with uplink zone (userspace %t): %v", userspace, err)
+				}
+			}
+			check(m.ApplySettings(name, s))
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			_, err = m.StartTunnel(name, kind, s)
+			check(err)
+		})
+	}
+}
+
+func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-host-route"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "198.51.100.99/32", "dev", "wan", "metric", "10")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t))
+	endpoint := "198.51.100.99:51821"
+	s.Clients[0].ServerEndpoint = &endpoint
+	s.Hooks.PostUp = "ip route del 198.51.100.99/32 dev wan metric 10 && ip route add 198.51.100.99/32 dev wan metric 10"
+	s.Hooks.PostDown = "ip route del 198.51.100.99/32 dev wan metric 10"
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedNetwork := *s.Network
+	savedNetwork.IPv4CIDR = "198.51.100.0/24"
+	s.Network = &savedNetwork
+	s.Clients[0].IPv4Address = "198.51.100.2"
+	s.Hooks.PostUp, s.Hooks.PostDown = "", ""
+	for _, saved := range []*string{&endpoint, nil} {
+		s.Clients[0].ServerEndpoint = saved
+		if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+			t.Fatalf("replacement depended on the host route changed by PostUp: %v", err)
+		}
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("preflight disturbed the serving link: %+v (%v)", got, err)
+	}
+	runCommand(t, "ip", "route", "add", "198.51.100.99/32", "dev", "wan", "metric", "20")
+	checked, err := m.PrepareRestart(name, nil, s)
+	if err != nil {
+		t.Fatalf("independent backup host route: %v", err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	s.CheckedEndpoints = checked
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "route", "get", "198.51.100.99"); !strings.Contains(got, "dev wan") {
+		t.Fatal("replacement captured the endpoint:", got)
+	}
+}
+
 func TestLiveEndpointUsesRunningPool(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-live-pool"

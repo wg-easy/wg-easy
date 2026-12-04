@@ -30,3 +30,39 @@ func TestAvailableMark(t *testing.T) {
 		})
 	}
 }
+
+func TestRepresentativeMarks(t *testing.T) {
+	selectors := []markSelector{{1, 3}, {4, 6}, {0x80000000, 0x80000000}}
+	matches := func(mark uint32) int {
+		var matched int
+		for i, selector := range selectors {
+			if mark&selector.mask == selector.value {
+				matched |= 1 << i
+			}
+		}
+		return matched
+	}
+	want := make(map[int]bool)
+	for bitValue := range uint32(8) {
+		want[matches(bitValue)] = true
+		want[matches(bitValue|0x80000000)] = true
+	}
+	for _, mark := range representativeMarks(selectors) {
+		set := matches(mark)
+		if !want[set] {
+			t.Fatalf("duplicate class for mark %#x", mark)
+		}
+		delete(want, set)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing mark classes: %v", want)
+	}
+	var independent []markSelector
+	for i := range 7 {
+		bit := uint32(1) << i
+		independent = append(independent, markSelector{bit, bit})
+	}
+	if marks := representativeMarks(independent); marks != nil {
+		t.Fatalf("expected conservative fallback for 128 mark classes, got %v", marks)
+	}
+}

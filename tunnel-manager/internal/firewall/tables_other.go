@@ -11,6 +11,7 @@ var errLinuxRequired = errors.New("per-client filtering requires Linux")
 
 func Check(context.Context, string, bool, uint64) error                 { return errLinuxRequired }
 func Guard(context.Context, string, bool) error                         { return errLinuxRequired }
+func BlockOwned(context.Context, string, bool, uint64) error            { return errLinuxRequired }
 func Matches(context.Context, string, bool, uint64, *Config) bool       { return false }
 func Apply(context.Context, string, bool, uint64, *Config) error        { return errLinuxRequired }
 func ApplyGuarded(context.Context, string, bool, uint64, *Config) error { return errLinuxRequired }
