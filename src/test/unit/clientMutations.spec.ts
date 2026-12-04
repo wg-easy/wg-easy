@@ -1,3 +1,5 @@
+import { inspect } from 'node:util';
+
 import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -13,6 +15,8 @@ import {
 } from '../helpers/wireguardKeys';
 
 import { restart, start, stop } from '#server/features/vpn/lifecycle';
+import * as vpnInterface from '#server/features/vpn/interface';
+import { roles } from '#shared/utils/permissions';
 import * as schema from '#db/schema';
 import { ClientRepository } from '#db/repositories/client/repository';
 import bulkAction from '#server/api/client/bulk.post';
@@ -155,6 +159,77 @@ describe.each([
 });
 
 describe('client mutation sequencing', () => {
+  test.each(['edit', 'rotate', 'enable'] as const)(
+    'reports a saved owner %s without returning tunnel diagnostics',
+    async (operation) => {
+      getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+      const diagnostic = 'Site 192.0.2.0/24 conflicts with endpoint 192.0.2.44';
+      manager.applyTunnel.mockRejectedValueOnce(
+        Object.assign(new Error(diagnostic), {
+          status: 409,
+          data: { endpoint: '192.0.2.44' },
+        })
+      );
+      const result =
+        operation === 'edit'
+          ? updateClient(
+              clientEvent(1, { ...(await clients.get(1)), name: 'Edited' })
+            )
+          : operation === 'rotate'
+            ? rotateKeyPair(clientEvent())
+            : request('enable', [1, 2]);
+      const failure = await result.catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        status: 409,
+        message:
+          'Change saved. The tunnel could not apply the client settings.',
+        data: { committed: true },
+      });
+      expect(inspect(failure, { depth: null })).not.toContain('192.0.2.');
+      expect(
+        await vpnInterface.get({ id: 1, role: roles.ADMIN })
+      ).toMatchObject({
+        syncReason: diagnostic,
+      });
+    }
+  );
+
+  test('keeps global validation diagnostics private when an owner change rolls back', async () => {
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await clients.update(3, { serverEndpoint: 'invalid' });
+    const before = await clients.get(1);
+    const failure = await updateClient(
+      clientEvent(1, { ...before, name: 'Edited' })
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      status: 422,
+      message: 'The tunnel could not validate the client settings.',
+      data: undefined,
+    });
+    expect(inspect(failure, { depth: null })).not.toContain('client 3');
+    expect(await clients.get(1)).toEqual(before);
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+  });
+
+  test('reports pending owner revocations with the committed count', async () => {
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    manager.applyTunnel.mockRejectedValueOnce(
+      new Error('Other peer endpoint 192.0.2.44')
+    );
+    manager.peerStats.mockRejectedValueOnce(new Error('Peer dump unavailable'));
+    const failure = await request('disable', [1, 2]).catch(
+      (error: unknown) => error
+    );
+    expect(failure).toMatchObject({
+      status: 503,
+      message: 'Change saved. Live access removal is pending.',
+      data: { committed: true, result: 2 },
+    });
+    expect(inspect(failure, { depth: null })).not.toContain('192.0.2.44');
+    expect((await clients.get(1))?.enabled).toBe(false);
+    expect((await clients.get(2))?.enabled).toBe(false);
+  });
+
   test.each(['single', 'bulk'] as const)(
     'rejects expired %s enables before any effects',
     async (mode) => {

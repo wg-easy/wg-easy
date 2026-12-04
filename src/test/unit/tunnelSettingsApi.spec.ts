@@ -58,6 +58,52 @@ test('a stale client form cannot undo a newer repair and the owner check runs fi
   });
 });
 
+test.each(['wireguard', 'amneziawg'] as const)(
+  '%s ignores inactive saved firewall overrides and checks them before enabling filtering',
+  async (kind) => {
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    WG_ENV.WG_KIND = kind;
+    const { store, manager } = await vpnFixture();
+    const legacy = ['fe80::1%eth0'];
+    await store.clients.update(1, { firewallIps: legacy });
+    await start();
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    expect(
+      manager.startTunnel.mock.lastCall?.[0].clients[0]
+    ).not.toHaveProperty('firewallIps');
+
+    const form = (await store.clients.getPublic(1))!;
+    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    await updateClient(post('client/1', { ...form, name: 'Renamed' }));
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      name: 'Renamed',
+      firewallIps: legacy,
+    });
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    const enable = { ...(await store.interfaces.get()), firewallEnabled: true };
+    await expect(
+      updateInterface(post('admin/interface', enable))
+    ).rejects.toMatchObject({
+      status: 422,
+      message: expect.stringContaining('firewallIps'),
+    });
+    expect((await store.interfaces.get()).firewallEnabled).toBe(false);
+    await expect(
+      updateClient(post('client/1', { ...form, firewallIps: ['fe80::2%eth0'] }))
+    ).rejects.toMatchObject({ status: 400 });
+    const repaired = ['192.0.2.1:443/tcp'];
+    await updateClient(post('client/1', { ...form, firewallIps: repaired }));
+    await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+      status: 400,
+    });
+    await updateInterface(post('admin/interface', enable));
+    expect(
+      manager.applyTunnel.mock.lastCall?.[0].clients[0]?.firewallIps
+    ).toEqual(repaired);
+  }
+);
+
 test.each(['full', 'common-only'] as const)(
   'WireGuard %s edits preserve dormant AmneziaWG fields from an older database',
   async (form) => {

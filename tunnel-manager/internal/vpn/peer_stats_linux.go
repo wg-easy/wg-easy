@@ -16,9 +16,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// AmneziaWG generic netlink attribute WGDEVICE_A_S4.
-const awgDeviceS4 = 20
-
 // wgctrl drops the scope ID from kernel IPv6 endpoints. Read the public peer
 // fields from one device dump so even a roaming endpoint is one observation.
 func (c Control) kernelStats(name string) (*DeviceStats, error) {

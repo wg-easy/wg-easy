@@ -414,6 +414,7 @@ for (const [evidence, reason] of [
 ] as const) {
   test(`refuses a collision with ${evidence} before changing the namespace`, async ({
     app,
+    request,
     api: { json, post },
   }) => {
     const link = await app.execServer([
@@ -485,6 +486,9 @@ for (const [evidence, reason] of [
         restartReason: expect.stringContaining(reason),
       });
     }).toPass({ timeout: 10_000 });
+    const health = await request.get('/api/health');
+    expect(health.status()).toBe(503);
+    expect(await health.text()).toBe('');
     expect(await inspect()).toEqual(before);
     if (witness === 'lo') {
       await expectTunnelGone();
@@ -523,6 +527,9 @@ for (const phase of ['PostUp', 'PreDown', 'PostDown'] as const) {
         ])
       )
       .toBe('paused');
+    expect((await request.get('/api/health', { timeout: 5000 })).status()).toBe(
+      503
+    );
     await app.stopProcess('KILL');
     await cutover;
     await app.startProcess();

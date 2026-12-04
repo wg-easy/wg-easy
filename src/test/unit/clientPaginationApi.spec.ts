@@ -315,6 +315,33 @@ describe('paginated client API', () => {
     expect((await request('?status=offline')).total).toBe(0);
   });
 
+  test('shows an expired, enabled client as offline only while the tunnel still reports it', async () => {
+    await clients.update(1, { expiresAt: '2000-01-01' });
+    peerStats.mockResolvedValue([
+      {
+        publicKey: 'public-1',
+        latestHandshakeAt: null,
+        endpoint: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    expect(await request('?status=offline')).toMatchObject({
+      total: 1,
+      clients: [{ id: 1, connectionStatus: 'offline' }],
+    });
+
+    peerStats.mockResolvedValue([]);
+    expect(await request('?status=offline')).toMatchObject({
+      total: 0,
+      clients: [],
+    });
+    expect(await request('?status=enabled&expiry=expired')).toMatchObject({
+      total: 1,
+      clients: [{ id: 1, connectionStatus: 'expired', statsAvailable: true }],
+    });
+  });
+
   test('handles expiry boundaries and timezone offsets', async () => {
     const now = new Date('2026-10-27T12:00:00Z').getTime();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now);

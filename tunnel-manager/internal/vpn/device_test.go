@@ -17,7 +17,7 @@ type removalClient struct {
 	busy  wgtypes.Key
 }
 
-func (c *removalClient) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+func (c *removalClient) configure(cfg wgtypes.Config) error {
 	for _, peer := range cfg.Peers {
 		if !peer.Remove {
 			return fmt.Errorf("unexpected update to %s", peer.PublicKey)
@@ -30,12 +30,10 @@ func (c *removalClient) ConfigureDevice(_ string, cfg wgtypes.Config) error {
 	return nil
 }
 
-func (*removalClient) Close() error { return nil }
-
 func TestRejectedRemovalStillRevokesOtherPeers(t *testing.T) {
 	first, busy, last, keep := wgtypes.Key{1}, wgtypes.Key{2}, wgtypes.Key{3}, wgtypes.Key{4}
 	client := &removalClient{peers: map[wgtypes.Key]bool{first: true, busy: true, last: true, keep: true}, busy: busy}
-	d := &Device{client: client, Device: &wgtypes.Device{Peers: []wgtypes.Peer{
+	d := &Device{configure: client.configure, Device: &wgtypes.Device{Peers: []wgtypes.Peer{
 		{PublicKey: first}, {PublicKey: busy}, {PublicKey: last}, {PublicKey: keep},
 	}}}
 
@@ -53,15 +51,14 @@ type markClient struct {
 	err   error
 }
 
-func (c *markClient) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+func (c *markClient) configure(cfg wgtypes.Config) error {
 	c.marks = append(c.marks, *cfg.FirewallMark)
 	return c.err
 }
-func (*markClient) Close() error { return nil }
 
 func TestSetMarkOnReusedDevice(t *testing.T) {
 	client := &markClient{}
-	d := &Device{Device: &wgtypes.Device{}, client: client}
+	d := &Device{Device: &wgtypes.Device{}, configure: client.configure}
 	if err := d.SetMark(100); err != nil {
 		t.Fatal(err)
 	}

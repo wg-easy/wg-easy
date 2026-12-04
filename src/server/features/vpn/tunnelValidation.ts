@@ -59,12 +59,12 @@ const peerFields = z.object({
   ipv6Address: peer.ipv6Address,
   serverAllowedIps: peer.serverAllowedIps,
   serverEndpoint: peer.serverEndpoint,
-  firewallIps: peer.firewallIps,
   publicKey: nonzeroKey,
   preSharedKey: KeySchema,
   // An empty saved list explicitly grants no firewall destinations.
   allowedIps: z.array(AllowedIpEntrySchema).nullable(),
 });
+const filteredPeerFields = peerFields.extend({ firewallIps: peer.firewallIps });
 const prefixes = z.array(AllowedIpEntrySchema);
 
 function invalid(message: string) {
@@ -147,14 +147,18 @@ export function* savedValidationProblems(
       }
     }
   }
-  yield* peerValidationErrors(network.publicKey, clients);
+  yield* peerValidationErrors(network, clients);
 }
 
-function* peerValidationErrors(publicKey: string, clients: Saved['clients']) {
-  const keys = new Set([publicKey]);
+function* peerValidationErrors(
+  network: InterfaceType,
+  clients: Saved['clients']
+) {
+  const fields = network.firewallEnabled ? filteredPeerFields : peerFields;
+  const keys = new Set([network.publicKey]);
   const addresses = new Set<string>();
   for (const client of clients) {
-    const result = peerFields.safeParse(client);
+    const result = fields.safeParse(client);
     const invalidFields = new Set(
       result.error?.issues.map((issue) => issue.path[0])
     );

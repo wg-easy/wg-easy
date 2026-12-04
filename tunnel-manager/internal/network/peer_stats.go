@@ -6,7 +6,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-// PeerStats uses an immutable generation published before PreUp. It never
+// PeerStats uses a generation published before PreUp. It never
 // takes the lifecycle lease or touches maps owned by the lifecycle goroutine.
 func (m *Manager) PeerStats(name string) ([]vpn.PeerStat, error) {
 	stats, err := m.deviceStats(name)
@@ -14,6 +14,35 @@ func (m *Manager) PeerStats(name string) ([]vpn.PeerStat, error) {
 		return nil, err
 	}
 	return stats.Peers, nil
+}
+
+// Ready requires completed startup and a live, up link of the same generation.
+func (m *Manager) Ready(name string) bool {
+	generation, ok := m.peerDevices.Load(name)
+	if !ok {
+		return false
+	}
+	device := generation.(*peerDevice)
+	if !device.ready.Load() || (device.daemon != nil && device.daemon.Lifetime().Err() != nil) {
+		return false
+	}
+	link, err := device.currentLink()
+	return err == nil && link.Up && device.ready.Load()
+}
+
+func (d *peerDevice) currentLink() (*Status, error) {
+	link, err := lookup(d.link.Name)
+	if err != nil {
+		return nil, err
+	}
+	kind := d.link.Kind
+	if d.daemon != nil {
+		kind = "tuntap"
+	}
+	if link == nil || link.Name != d.link.Name || link.Index != d.link.Index || link.group != d.link.group || link.Kind != kind {
+		return nil, fmt.Errorf("%s: %w", d.link.Name, ErrForeignLink)
+	}
+	return link, nil
 }
 
 func (m *Manager) deviceStats(name string) (*vpn.DeviceStats, error) {
@@ -25,24 +54,14 @@ func (m *Manager) deviceStats(name string) (*vpn.DeviceStats, error) {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	device := generation.(*peerDevice)
-	checkOwner := func() error {
-		owner, err := lookup(name)
-		if err != nil {
-			return err
-		}
-		if owner == nil || owner.Index != device.link.Index || owner.Name != name || owner.group != device.link.group {
-			return fmt.Errorf("%s: %w", name, ErrForeignLink)
-		}
-		return nil
-	}
-	if err := checkOwner(); err != nil {
+	if _, err := device.currentLink(); err != nil {
 		return nil, err
 	}
 	stats, err := device.control().Stats(name)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkOwner(); err != nil {
+	if _, err := device.currentLink(); err != nil {
 		return nil, err
 	}
 	if current, _ := m.peerDevices.Load(name); current != generation {

@@ -7,8 +7,8 @@ import (
 )
 
 type completedRequest struct {
-	reply     response
-	peerStats bool
+	reply response
+	read  bool
 }
 
 type requestQueue struct {
@@ -51,7 +51,7 @@ func dispatch(inputs <-chan readResult, commands, stats chan<- *request, replies
 			}
 			if req := r.req; req != nil {
 				switch {
-				case req.Method != peerStatsMethod:
+				case !req.concurrentRead():
 					lifecycle.pending = append(lifecycle.pending, req)
 					outstanding++
 				case len(reads.pending) < maxQueuedStats:
@@ -84,7 +84,7 @@ func dispatch(inputs <-chan readResult, commands, stats chan<- *request, replies
 			reading = true
 			reads.sent()
 		case completed := <-replies:
-			if completed.peerStats {
+			if completed.read {
 				reading = false
 			}
 			select {

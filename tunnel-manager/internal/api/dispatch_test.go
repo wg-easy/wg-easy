@@ -9,13 +9,13 @@ import (
 )
 
 func completion(req *request, result any) completedRequest {
-	return completedRequest{reply: response{ID: req.ID, Result: result}, peerStats: req.Method == peerStatsMethod}
+	return completedRequest{reply: response{ID: req.ID, Result: result}, read: req.concurrentRead()}
 }
 
 func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		input := make(chan readResult, 5)
-		for i, method := range []string{"tunnel.start", "tunnel.apply", "tunnel.peerStats", "tunnel.peerStats"} {
+		for i, method := range []string{"tunnel.start", "tunnel.apply", "tunnel.ready", "tunnel.peerStats"} {
 			input <- readResult{req: &request{ID: uint64(i + 1), Method: method}}
 		}
 		commands, reads := make(chan *request), make(chan *request)
