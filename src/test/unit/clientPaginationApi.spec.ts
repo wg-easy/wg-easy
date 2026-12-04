@@ -158,6 +158,26 @@ describe('paginated client API', () => {
     });
   });
 
+  test.each([{ enabled: false }, { expiresAt: '2000-01-01' }])(
+    'reports a known disconnected endpoint for an inactive peer (%j)',
+    async (settings) => {
+      await clients.update(1, settings);
+      const event = requestEvent('http://localhost/api/client/1');
+      event.context.params = { clientId: '1' };
+      expect((await request()).clients[0]).toMatchObject({
+        statsAvailable: true,
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: null,
+        transferTx: null,
+      });
+      expect(await getClient(event)).toMatchObject({ statsAvailable: true });
+      peerStats.mockRejectedValue(new Error('Interface unavailable'));
+      expect((await request()).clients[0]?.statsAvailable).toBe(false);
+      expect((await getClient(event)).statsAvailable).toBe(false);
+    }
+  );
+
   test('applies ownership to both rows and counts before pagination', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
     const result = await request('?page=2');

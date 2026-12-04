@@ -10,6 +10,47 @@ import { vpnFixture } from '../helpers/vpn';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as ipc from '#server/features/vpn/tunnelManager';
 
+test('a stalled request rejects pending calls and exits the failed manager', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
+  const executable = join(dir, 'manager.mjs');
+  await writeFile(
+    executable,
+    `#!${process.execPath}
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method } = JSON.parse(line);
+  if (method === 'ping') console.log(JSON.stringify({ id, result: 'pong' }));
+}
+`,
+    { mode: 0o700 }
+  );
+  const manager = ipc.startTunnelManager(executable);
+  onTestFinished(async () => {
+    vi.useRealTimers();
+    await manager.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  await expect(manager.ping()).resolves.toBe('pong');
+  vi.runAllTimers();
+  await expect(manager.ping()).resolves.toBe('pong');
+  const requests = Promise.allSettled([
+    manager.recover('wg0'),
+    manager.peerStats('wg0'),
+  ]);
+  vi.runAllTimers();
+  for (const result of await requests) {
+    expect(result).toMatchObject({
+      status: 'rejected',
+      reason: new Error('Tunnel manager request timed out (tunnel.recover)'),
+    });
+  }
+  await expect(manager.ping()).rejects.toThrow('timed out');
+  expect(await manager.exited).toMatchObject({
+    message: 'Tunnel manager request timed out (tunnel.recover)',
+  });
+});
+
 test('bounds pending stats reads while lifecycle commands can still complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
   const executable = join(dir, 'manager.mjs');
@@ -302,7 +343,13 @@ test('removes revoked access before a startup retry can fail preflight', async (
     );
     throw new Error('restart blocked');
   });
-  await lifecycle.commit((tx) => tx.clients.setEnabled([1], false), 'revoke');
+  await lifecycle.commitClientAccess(
+    async (tx) => ({
+      result: await tx.clients.setEnabled([1], false),
+      keys: [testKey(31)],
+    }),
+    'revoke'
+  );
   expect(manager.reconcileAccess).toHaveBeenCalledOnce();
   expect(manager.peerStats).not.toHaveBeenCalled();
   expect(
@@ -373,7 +420,13 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
     serverAllowedIps: ['bad', '192.0.2.0/24'],
   });
   await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
-  await lifecycle.commit((tx) => tx.clients.setEnabled([2], false), 'revoke');
+  await lifecycle.commitClientAccess(
+    async (tx) => ({
+      result: await tx.clients.setEnabled([2], false),
+      keys: [testKey(32)],
+    }),
+    'revoke'
+  );
   expect(manager.reconcileAccess.mock.lastCall?.[0]).toMatchObject({
     settings: {
       clients: [
@@ -457,13 +510,13 @@ test.each(['disable', 'delete'])(
       ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
     });
     await lifecycle.start();
-    const count = await lifecycle.commit(async (tx) => {
+    const count = await lifecycle.commitClientAccess(async (tx) => {
       if (action === 'delete') {
         await tx.clients.deleteMany([2]);
       } else {
         await tx.clients.setEnabled([2], false);
       }
-      return 1;
+      return { result: 1, keys: [testKey(32)] };
     }, 'revoke');
     expect(count).toBe(1);
     expect(manager.startTunnel).not.toHaveBeenCalled();

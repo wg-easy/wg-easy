@@ -97,6 +97,10 @@ export class ClientRepository {
     return this.db.$count(client);
   }
 
+  getPublicKeys() {
+    return this.db.select({ publicKey: client.publicKey }).from(client);
+  }
+
   getEnabledRoutes() {
     return this.db.query.client.findMany({
       columns: {
@@ -242,7 +246,7 @@ export class ClientRepository {
   async findByIds(ids: number[]) {
     return this.db.query.client.findMany({
       where: inArray(client.id, ids),
-      columns: { id: true, userId: true, expiresAt: true },
+      columns: { id: true, userId: true, publicKey: true, expiresAt: true },
     });
   }
 

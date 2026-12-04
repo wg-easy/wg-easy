@@ -333,11 +333,11 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferTxCurrent).toBe(20);
   });
 
-  test('starts with zero traffic for a new client without live status', async () => {
+  test('starts counting traffic when a new peer has reported zero counters', async () => {
     const store = useClientsStore();
     data.value = page(1, 1);
-    data.value.clients[0]!.transferRx = null;
-    data.value.clients[0]!.transferTx = null;
+    data.value.clients[0]!.transferRx = 0;
+    data.value.clients[0]!.transferTx = 0;
     await store.refresh();
     expect(store.clients![0]!.transferRxCurrent).toBe(0);
     expect(store.clients![0]!.transferRxSeries).toEqual([]);
@@ -347,27 +347,30 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferTxCurrent).toBe(200);
   });
 
-  test('resumes traffic sampling after an unavailable observation without counting an entire session', async () => {
-    const store = useClientsStore();
-    data.value = page(1, 1);
-    await store.refresh();
-    Object.assign(data.value.clients[0]!, {
-      statsAvailable: false,
-      transferRx: null,
-      transferTx: null,
-    });
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(0);
-    data.value = page(1, 1);
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(0);
-    expect(store.clients![0]!.transferTxCurrent).toBe(0);
-    data.value.clients[0]!.transferRx = 125;
-    data.value.clients[0]!.transferTx = 260;
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(25);
-    expect(store.clients![0]!.transferTxCurrent).toBe(60);
-  });
+  test.each([true, false])(
+    'resumes without counting an entire session after absent counters (status available: %s)',
+    async (statsAvailable) => {
+      const store = useClientsStore();
+      data.value = page(1, 1);
+      await store.refresh();
+      Object.assign(data.value.clients[0]!, {
+        statsAvailable,
+        transferRx: null,
+        transferTx: null,
+      });
+      await store.refresh({ updateCharts: true });
+      expect(store.clients![0]!.transferRxCurrent).toBe(0);
+      data.value = page(1, 1);
+      await store.refresh({ updateCharts: true });
+      expect(store.clients![0]!.transferRxCurrent).toBe(0);
+      expect(store.clients![0]!.transferTxCurrent).toBe(0);
+      data.value.clients[0]!.transferRx = 125;
+      data.value.clients[0]!.transferTx = 260;
+      await store.refresh({ updateCharts: true });
+      expect(store.clients![0]!.transferRxCurrent).toBe(25);
+      expect(store.clients![0]!.transferTxCurrent).toBe(60);
+    }
+  );
 
   test.each(['throw', 'error ref'])(
     'preserves the displayed page on fetch failure (%s) and allows retry',

@@ -17,33 +17,33 @@ export type LocalClient = ApiClient & {
 };
 
 function trafficBaseline(client: ApiClient, previous?: LocalClient) {
-  if (!previous?.statsAvailable) {
+  if (
+    !previous ||
+    previous.transferRx === null ||
+    previous.transferTx === null
+  ) {
     return;
   }
   // WireGuard resets both counters when it recreates a peer.
   if (
     client.publicKey !== previous.publicKey ||
-    (client.transferRx !== null &&
-      client.transferRx < (previous.transferRx ?? 0)) ||
-    (client.transferTx !== null &&
-      client.transferTx < (previous.transferTx ?? 0))
+    (client.transferRx !== null && client.transferRx < previous.transferRx) ||
+    (client.transferTx !== null && client.transferTx < previous.transferTx)
   ) {
     return { transferRx: 0, transferTx: 0 };
   }
-  return previous;
+  return { transferRx: previous.transferRx, transferTx: previous.transferTx };
 }
 
 function sampleTraffic(
   name: string,
   total: number | null,
-  previousTotal: number | null | undefined,
+  previousTotal: number | undefined,
   previousSeries: TrafficSeries = [],
   updateCharts: boolean
 ) {
   const current =
-    total === null || previousTotal === undefined
-      ? 0
-      : total - (previousTotal ?? 0);
+    total === null || previousTotal === undefined ? 0 : total - previousTotal;
   if (!updateCharts) {
     return { current, series: previousSeries };
   }
