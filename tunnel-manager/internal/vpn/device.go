@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 
-	"github.com/Jipok/wgctrl-go"
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
 
@@ -20,9 +19,12 @@ func ValidKind(kind string) bool {
 	return kind == WireGuard || kind == AmneziaWG
 }
 
+var errDeviceChanged = errors.New("WireGuard device ownership changed")
+
 type Control struct {
 	Name         string
 	Index        int
+	Group        uint32
 	Kind         string
 	Userspace    bool
 	PacketSyntax UserspacePacketSyntax
@@ -31,13 +33,9 @@ type Control struct {
 
 type Device struct {
 	*wgtypes.Device
-	client  deviceClient
-	control Control
-}
-
-type deviceClient interface {
-	io.Closer
-	ConfigureDevice(string, wgtypes.Config) error
+	client    io.Closer
+	configure func(wgtypes.Config) error
+	control   Control
 }
 
 func OpenDevice(manager Controller, name string) (*Device, error) {
@@ -55,21 +53,11 @@ func (c Control) Open(name string) (*Device, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Device{Device: live, control: c}, nil
+		return &Device{Device: live, control: c, configure: func(cfg wgtypes.Config) error {
+			return c.socket().request(userspaceConfig(cfg), nil)
+		}}, nil
 	}
-	client, err := wgctrl.New()
-	if err != nil {
-		return nil, err
-	}
-	live, err := client.Device(c.Name)
-	if err == nil && (live.Type != wgtypes.LinuxKernel || live.Name != name || live.IsAmnezia != (c.Kind == AmneziaWG)) {
-		err = errors.New("WireGuard device ownership changed")
-	}
-	if err != nil {
-		return nil, errors.Join(err, client.Close())
-	}
-
-	return &Device{Device: live, client: client, control: c}, nil
+	return c.openKernel(name)
 }
 
 func (d *Device) Close() error {
@@ -89,13 +77,6 @@ func releaseControl(c io.Closer, name string) {
 	if err := c.Close(); err != nil {
 		slog.Warn("close WireGuard control", "name", name, "error", err)
 	}
-}
-
-func (d *Device) configure(cfg wgtypes.Config) error {
-	if d.control.Userspace {
-		return d.control.socket().request(userspaceConfig(cfg), nil)
-	}
-	return d.client.ConfigureDevice(d.control.Name, cfg)
 }
 
 // Match retained peers to the device snapshot and collect the keys to revoke.

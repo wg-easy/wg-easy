@@ -14,7 +14,7 @@ const checkedEndpoints = z
   .nullable();
 
 // Leave the command pipe available to lifecycle operations when device reads stall.
-const maxPendingStats = 8;
+const maxPendingReads = 8;
 // Lifecycle calls can include administrator hooks. Allow time for them to finish.
 const requestTimeoutMs = 5 * 60 * 1000;
 
@@ -26,6 +26,7 @@ const reply = z.union([
     error: z.string(),
     status: z.int().optional(),
     routingRestart: z.boolean().optional(),
+    rebuildRequired: z.boolean().optional(),
   }),
 ]);
 const interfaceStatus = z.object({
@@ -67,7 +68,7 @@ export function startTunnelManager(executable: string) {
     }
   >();
   let lastId = 0;
-  let pendingStats = 0;
+  let pendingReads = 0;
   let closing = false;
   let failure: Error | undefined;
 
@@ -102,12 +103,15 @@ export function startTunnelManager(executable: string) {
       clearTimeout(request.timer);
       if ('error' in message) {
         request.reject(
-          message.status
-            ? Object.assign(
-                createError({ status: message.status, message: message.error }),
-                { routingRestart: message.routingRestart }
-              )
-            : new Error(message.error)
+          Object.assign(
+            message.status
+              ? createError({ status: message.status, message: message.error })
+              : new Error(message.error),
+            {
+              routingRestart: message.routingRestart,
+              rebuildRequired: message.rebuildRequired,
+            }
+          )
         );
       } else {
         request.resolve(message.result);
@@ -149,21 +153,28 @@ export function startTunnelManager(executable: string) {
     return request.promise;
   }
 
+  async function read<T>(method: string, name: string, schema: z.ZodType<T>) {
+    if (pendingReads >= maxPendingReads) {
+      throw createError({ status: 503, message: 'Tunnel manager is busy' });
+    }
+    pendingReads++;
+    try {
+      return await call(method, { name }, schema);
+    } finally {
+      pendingReads--;
+    }
+  }
+
   return {
     exited,
     ping() {
       return call('ping', {}, z.literal('pong'));
     },
-    async peerStats(name: string) {
-      if (pendingStats >= maxPendingStats) {
-        throw createError({ status: 503, message: 'Peer statistics are busy' });
-      }
-      pendingStats++;
-      try {
-        return await call('tunnel.peerStats', { name }, peerStats);
-      } finally {
-        pendingStats--;
-      }
+    ready(name: string) {
+      return read('tunnel.ready', name, z.boolean());
+    },
+    peerStats(name: string) {
+      return read('tunnel.peerStats', name, peerStats);
     },
     prepareRestart(
       settings: Settings,

@@ -3,9 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
-import type { CheckSavedSettings } from './tunnelSettings';
 import {
-  commit,
+  commitClient,
   commitClientAccess,
   isRepairingSavedSettings,
   runningSettings,
@@ -105,7 +104,7 @@ export async function create(actor: Actor, data: ClientCreateType) {
   const preSharedKey = config.defaultGeneratePreSharedKey
     ? await wg.generatePreSharedKey()
     : null;
-  return commit(async (tx) => {
+  return commitClient(actor, async (tx) => {
     assertClientEnabled(true, data.expiresAt);
     const saved = await tx.interfaces.get();
     const network = runningSettings(saved);
@@ -136,7 +135,7 @@ export async function replacePublicKey(
   clientId: number,
   { currentPublicKey, publicKey }: ClientPublicKeyChange
 ) {
-  await commit(async (tx) => {
+  await commitClient(actor, async (tx) => {
     const client = await clientForUpdate(tx, actor, clientId);
     if (client.hasPrivateKey) {
       throw createError({
@@ -176,7 +175,7 @@ async function setManagedKeys(
   }
   const keys =
     converting && before.hasPrivateKey ? null : await wg.generateKeyPair();
-  return commit(async (tx) => {
+  return commitClient(actor, async (tx) => {
     const client = await clientForUpdate(tx, actor, clientId);
     if (converting && client.hasPrivateKey) {
       return unchanged;
@@ -203,7 +202,7 @@ export function setKeyMode(
   if (change.mode === 'managed') {
     return setManagedKeys(actor, clientId, change.currentPublicKey);
   }
-  return commit(async (tx) => {
+  return commitClient(actor, async (tx) => {
     const client = await clientForUpdate(tx, actor, clientId);
     if (!client.hasPrivateKey && client.publicKey === change.publicKey) {
       return unchanged;
@@ -229,9 +228,13 @@ export async function update(
   actor: Actor,
   clientId: number,
   data: UpdateClientType,
-  checkSaved?: CheckSavedSettings
+  checkSaved?: (
+    saved: Record<string, unknown>,
+    firewallEnabled: boolean
+  ) => Promise<void>
 ) {
   await commitClientAccess(
+    actor,
     async (tx) => {
       const client = await clientForUpdate(tx, actor, clientId);
       // Full forms also send unchanged settings. Compare with the current row
@@ -255,12 +258,13 @@ export async function update(
       ) {
         authorize(actor, 'admin', 'any');
       }
-      await checkSaved?.(client);
+      const network = await tx.interfaces.get();
+      await checkSaved?.(client, network.firewallEnabled);
       assertClientEnabled(data.enabled, data.expiresAt);
       const addresses = assertClientAddresses(
         data,
         client,
-        runningSettings(await tx.interfaces.get()),
+        runningSettings(network),
         (await tx.clients.getAll()).filter((client) => client.id !== clientId),
         isRepairingSavedSettings()
       );
@@ -293,7 +297,7 @@ export async function apply(
       throw new Error('Failed to generate preshared key');
     }
   }
-  await commit(async (tx) => {
+  await commitClient(actor, async (tx) => {
     await clientForUpdate(tx, actor, clientId);
     await tx.clients.update(clientId, { preSharedKey });
   });
@@ -305,6 +309,7 @@ export function bulk(actor: Actor, data: ClientBulkType) {
 
 function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
   return commitClientAccess(
+    actor,
     async (tx) => {
       const clients = await tx.clients.findByIds(data.clientIds);
       const permission = data.action === 'delete' ? 'delete' : 'update';

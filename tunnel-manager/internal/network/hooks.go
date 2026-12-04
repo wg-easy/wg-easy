@@ -152,6 +152,9 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	}
 	// Once teardown starts, retries recover from the journal. The live stats
 	// and saved settings used for preflight may already have been removed.
+	if device, ok := m.peerDevices.Load(name); ok {
+		device.(*peerDevice).ready.Store(false)
+	}
 	if runtime := m.tunnels[name]; runtime.record != nil {
 		if runtime.record.Filtering {
 			runtime.stoppingFilter = runtime.record
@@ -222,7 +225,8 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	}
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
-	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+	startupHookEffects := record.Phase == state.HookPreUp || record.Phase == state.HookPreUpDone || record.Phase == state.HookPostUp
+	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
 		if err := journal.MarkLegacyHook(record); err != nil {
 			if link != nil {
 				return errors.Join(err, m.suspendGeneration(name, record))
@@ -320,6 +324,9 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 		return nil
 	case state.HookStarting:
 		record.PostDown = ""
+	case state.HookPreUpDone:
+		// PreUp effects may outlive the link, and the down hooks only run after PostUp.
+		record.Failed, record.PostDown = "startup after PreUp", ""
 	case state.HookPreUp, state.HookPostUp:
 		record.Failed, record.PostDown = string(record.Phase), ""
 	case state.HookPreDown:

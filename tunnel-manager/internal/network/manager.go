@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -164,19 +165,21 @@ func (m *Manager) WireGuardControl(name string) (vpn.Control, error) {
 	if err != nil {
 		return vpn.Control{}, err
 	}
-	return (peerDevice{*link, m.tunnels[name].daemon}).control(), nil
+	device := peerDevice{link: *link, daemon: m.tunnels[name].daemon}
+	return device.control(), nil
 }
 
 type peerDevice struct {
 	link   Status
 	daemon *supervisor.Process
+	ready  atomic.Bool
 }
 
-func (d peerDevice) control() vpn.Control {
+func (d *peerDevice) control() vpn.Control {
 	if d.daemon != nil {
 		return vpn.Control{Name: d.daemon.ControlName, Kind: d.link.Kind, Userspace: true, PacketSyntax: d.daemon.PacketSyntax, HeaderRanges: d.daemon.HeaderRanges}
 	}
-	return vpn.Control{Name: d.link.Name, Index: d.link.Index, Kind: d.link.Kind}
+	return vpn.Control{Name: d.link.Name, Index: d.link.Index, Group: d.link.group, Kind: d.link.Kind}
 }
 
 // SetMTU applies the selected MTU to the owned link.
@@ -271,7 +274,7 @@ func (m *Manager) createDown(name, kind string) error {
 		return errors.Join(err, m.stopLink(name, owner, nil))
 	}
 	m.trackLink(name, current)
-	m.peerDevices.Store(name, &peerDevice{*current, process})
+	m.peerDevices.Store(name, &peerDevice{link: *current, daemon: process})
 	return nil
 }
 

@@ -49,7 +49,8 @@ FROM docker.io/library/node:lithium-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6
 WORKDIR /app
 COPY --from=build-manager /out/tunnel-manager /usr/local/bin/tunnel-manager
 
-HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD /usr/bin/wg show "${WG_INTERFACE:-wg0}" public-key >/dev/null 2>&1 || /usr/bin/awg show "${WG_INTERFACE:-wg0}" public-key >/dev/null
+COPY docker/healthcheck.mjs /usr/local/lib/healthcheck.mjs
+HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD ["node", "/usr/local/lib/healthcheck.mjs"]
 
 # Copy build
 COPY --from=build /app/.output /app

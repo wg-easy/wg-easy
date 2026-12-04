@@ -35,14 +35,20 @@ type request struct {
 }
 
 type response struct {
-	ID             uint64 `json:"id,omitempty"`
-	Result         any    `json:"result,omitempty"`
-	Status         int    `json:"status,omitempty"`
-	Error          string `json:"error,omitempty"`
-	RoutingRestart bool   `json:"routingRestart,omitempty"`
+	ID              uint64 `json:"id,omitempty"`
+	Result          any    `json:"result,omitempty"`
+	Status          int    `json:"status,omitempty"`
+	Error           string `json:"error,omitempty"`
+	RoutingRestart  bool   `json:"routingRestart,omitempty"`
+	RebuildRequired bool   `json:"rebuildRequired,omitempty"`
 }
 
 const peerStatsMethod = "tunnel.peerStats"
+const readyMethod = "tunnel.ready"
+
+func (req *request) concurrentRead() bool {
+	return req.Method == peerStatsMethod || req.Method == readyMethod
+}
 
 func handle(req *request, manager *network.Manager) response {
 	result, err := req.execute(manager)
@@ -62,6 +68,8 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 		return "pong", nil
 	case peerStatsMethod:
 		return readPeerStats(manager, p.Name)
+	case readyMethod:
+		return manager.Ready(p.Name), nil
 	case "tunnel.start":
 		link, err := manager.StartTunnel(p.Name, p.Kind, p.Startup)
 		if err != nil {
@@ -95,17 +103,18 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 func errorResponse(req *request, manager *network.Manager, err error) response {
 	_, policyConflict := errors.AsType[policy.AllocationError](err)
 	reply := response{
-		ID:             req.ID,
-		Error:          err.Error(),
-		RoutingRestart: policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
+		ID:              req.ID,
+		Error:           err.Error(),
+		RoutingRestart:  policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
+		RebuildRequired: errors.Is(err, network.ErrRebuildRequired),
 	}
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)
 	switch {
-	case errors.Is(err, firewall.ErrMissingTool):
-		reply.Status = http.StatusBadRequest
 	case errors.Is(err, network.ErrHookHold), errors.Is(err, hooks.ErrUnconfirmedGroup):
 		reply.Status = http.StatusServiceUnavailable
+	case errors.Is(err, firewall.ErrMissingTool):
+		reply.Status = http.StatusBadRequest
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),
 		errors.Is(err, network.ErrForeignLink), errors.Is(err, network.ErrLinkExists), errors.Is(err, state.ErrConfigBusy):
 		reply.Status = http.StatusConflict
@@ -159,7 +168,7 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 }
 
 // Serve keeps lifecycle operations in input order on the caller's OS thread.
-// A second worker reads peer statistics in the same network namespace.
+// A second worker reads readiness and peer statistics in the same network namespace.
 // Serve closes input when the session ends. Callers that reuse the process
 // must supply a stream whose Close interrupts a pending Read.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
@@ -179,7 +188,7 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 			case req := <-jobs:
 				reply := handle(req, manager)
 				select {
-				case replies <- completedRequest{reply: reply, peerStats: req.Method == peerStatsMethod}:
+				case replies <- completedRequest{reply: reply, read: req.concurrentRead()}:
 				case <-done:
 					return
 				}

@@ -164,8 +164,7 @@ func TestLegacyDaemonPacketPreflight(t *testing.T) {
 
 type timingProbe struct{ err error }
 
-func (p timingProbe) Close() error { return nil }
-func (p timingProbe) ConfigureDevice(_ string, cfg wgtypes.Config) error {
+func (p timingProbe) configure(cfg wgtypes.Config) error {
 	if !reflect.DeepEqual(cfg, wgtypes.Config{RekeyTimeout: &wgtypes.UintRange{}}) {
 		return errors.New("expected only the default timing probe")
 	}
@@ -178,7 +177,7 @@ func TestDefaultOnlyDaemonLiveReset(t *testing.T) {
 		if rejected {
 			probe.err = errUserspaceRejected
 		}
-		d := &Device{client: probe, Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20, Jc: 4}}
+		d := &Device{configure: probe.configure, Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20, Jc: 4}}
 		var cfg wgtypes.Config
 		restart, err := d.savedAmneziaChanges(AmneziaSettings{}, &cfg)
 		if err != nil || restart != rejected || (!restart && (cfg.Jc == nil || *cfg.Jc != 0)) {
@@ -214,7 +213,7 @@ func TestLegacyUserspaceHeaderRangesBeforeRebuild(t *testing.T) {
 	for _, version := range []string{"(devel)", "v0.2.13-beta-awg-1.5-fix6", "v0.2.14-beta-awg-1.5-1"} {
 		info := &debug.BuildInfo{Main: debug.Module{Path: "github.com/amnezia-vpn/amneziawg-go", Version: version}}
 		syntax := DetectPacketSyntax(false, info)
-		d := &Device{client: &timingProbe{}, Device: &wgtypes.Device{IsAmnezia: true, Type: wgtypes.Userspace, AmneziaVersion: wgtypes.AWG20, Jc: 4},
+		d := &Device{configure: timingProbe{}.configure, Device: &wgtypes.Device{IsAmnezia: true, Type: wgtypes.Userspace, AmneziaVersion: wgtypes.AWG20, Jc: 4},
 			control: Control{PacketSyntax: syntax, HeaderRanges: SupportsHeaderRanges(syntax, info)}}
 		for _, h := range []string{"10", "10-12"} {
 			err := d.CheckSavedAmnezia(AmneziaSettings{H1: &h})

@@ -21,14 +21,15 @@ import (
 type HookPhase string
 
 const (
-	HookStarting HookPhase = "starting"
-	HookPreUp    HookPhase = "PreUp"
-	HookPostUp   HookPhase = "PostUp"
-	HookReady    HookPhase = "ready"
-	HookPreDown  HookPhase = "PreDown"
-	HookDeleting HookPhase = "deleting"
-	HookPostDown HookPhase = "PostDown"
-	HookHeld     HookPhase = "held"
+	HookStarting  HookPhase = "starting"
+	HookPreUp     HookPhase = "PreUp"
+	HookPreUpDone HookPhase = "pre-up-done"
+	HookPostUp    HookPhase = "PostUp"
+	HookReady     HookPhase = "ready"
+	HookPreDown   HookPhase = "PreDown"
+	HookDeleting  HookPhase = "deleting"
+	HookPostDown  HookPhase = "PostDown"
+	HookHeld      HookPhase = "held"
 )
 
 type HookRecord struct {
@@ -307,7 +308,7 @@ func (r *HookRecord) validate(name, owner string) error {
 		return fmt.Errorf("invalid hook record for %s", name)
 	}
 	switch r.Phase {
-	case HookStarting, HookPreUp, HookPostUp, HookReady, HookPreDown, HookDeleting, HookPostDown:
+	case HookStarting, HookPreUp, HookPreUpDone, HookPostUp, HookReady, HookPreDown, HookDeleting, HookPostDown:
 	case HookHeld:
 		if r.Failed == "" || r.HasDownHooks() {
 			return fmt.Errorf("invalid held hook record for %s", name)

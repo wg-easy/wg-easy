@@ -48,3 +48,19 @@ func TestPendingRestartKeepsRouteConflict(t *testing.T) {
 		t.Errorf("response = %+v, want %+v", reply, want)
 	}
 }
+
+func TestRebuildErrorPreservesHookHold(t *testing.T) {
+	manager := network.NewManager(t.TempDir())
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{network.ErrRebuildRequired, 0},
+		{errors.Join(firewall.ErrMissingTool, network.ErrHookHold, network.ErrRebuildRequired), 503},
+	} {
+		reply := errorResponse(&request{ID: 7}, manager, tc.err)
+		if !reply.RebuildRequired || reply.Status != tc.status {
+			t.Errorf("rebuild error = %+v, want status %d and rebuild flag", reply, tc.status)
+		}
+	}
+}

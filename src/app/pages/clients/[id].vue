@@ -114,7 +114,12 @@
               name="serverAllowedIps"
             />
           </FormGroup>
-          <FormGroup v-if="globalStore.information?.firewallEnabled">
+          <FormGroup
+            v-if="
+              globalStore.information?.firewallEnabled ||
+              savedClient?.firewallIps?.length
+            "
+          >
             <FormHeading
               :description="$t('clients.fields.firewallIps.description')"
             >
@@ -334,19 +339,22 @@ const canEditAccess = computed(
 const route = useRoute();
 const id = Number(route.params.id);
 
-const { data: _data, refresh } = await useFetch(`/api/client/${id}`, {
+const { data: savedClient, refresh } = await useFetch(`/api/client/${id}`, {
   method: 'get',
 });
-const data = toRef(_data.value);
+function savedForm() {
+  return savedClient.value && { ...savedClient.value };
+}
+const data = ref(savedForm());
 
 async function refreshKeys() {
   await refresh();
-  if (data.value && _data.value) {
-    data.value.publicKey = _data.value.publicKey;
-    data.value.hasPrivateKey = _data.value.hasPrivateKey;
-    data.value.hasPreSharedKey = _data.value.hasPreSharedKey;
-    data.value.endpoint = _data.value.endpoint;
-    data.value.statsAvailable = _data.value.statsAvailable;
+  if (data.value && savedClient.value) {
+    data.value.publicKey = savedClient.value.publicKey;
+    data.value.hasPrivateKey = savedClient.value.hasPrivateKey;
+    data.value.hasPreSharedKey = savedClient.value.hasPreSharedKey;
+    data.value.endpoint = savedClient.value.endpoint;
+    data.value.statsAvailable = savedClient.value.statsAvailable;
   }
 }
 
@@ -373,7 +381,7 @@ function submit() {
 
 async function revert() {
   await refresh();
-  data.value = toRef(_data.value).value;
+  data.value = savedForm();
 }
 
 const _deleteClient = useSubmit(

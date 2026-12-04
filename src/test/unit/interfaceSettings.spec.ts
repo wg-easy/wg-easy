@@ -92,6 +92,38 @@ describe('interface settings', () => {
     }
   );
 
+  test('allows transaction reads during endpoint checks and rejects a changed peer', async () => {
+    const { store, manager } = await settingsFixture();
+    const kind = WG_ENV.WG_KIND;
+    WG_ENV.WG_KIND = 'amneziawg';
+    onTestFinished(() => {
+      WG_ENV.WG_KIND = kind;
+    });
+    const before = await store.interfaces.get();
+    await store.clients.update(1, { serverEndpoint: 'first.example:51820' });
+    const data = InterfaceUpdateSchema.parse({ ...before, mtu: 1400 });
+    manager.check.mockImplementationOnce(async (_name, check) => {
+      expect(check.clients?.[0]?.serverEndpoint).toBe('first.example:51820');
+      expect(await store.transaction((tx) => tx.interfaces.get())).toEqual(
+        before
+      );
+      await store.clients.update(1, { serverEndpoint: 'next.example:51820' });
+      return true;
+    });
+
+    await expect(settings.update(admin, data)).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(await store.interfaces.get()).toEqual(before);
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+
+    await settings.update(admin, data);
+    expect(manager.check.mock.lastCall?.[1].clients?.[0]?.serverEndpoint).toBe(
+      'next.example:51820'
+    );
+    expect((await store.interfaces.get()).mtu).toBe(1400);
+  });
+
   test('validates numeric routing tables with the kernel parser before saving', () => {
     const schema = InterfaceUpdateSchema.shape.routingTable;
     for (const [value, id] of [

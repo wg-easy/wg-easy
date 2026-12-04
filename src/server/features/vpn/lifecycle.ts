@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { createError } from 'nuxt/server';
 
-import { expiryTime, isExpired } from './policies';
+import { expiryTime, isExpired, type Actor } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
@@ -18,6 +20,7 @@ import type { InterfaceType } from '#db/repositories/interface/types';
 import {
   InterfaceCidrUpdateSchema,
   type InterfaceCidrUpdateType,
+  type InterfaceUpdateType,
 } from '#shared/contracts/interface';
 import {
   AllowedIpEntrySchema,
@@ -31,6 +34,7 @@ import {
 } from '#server/utils/ip';
 import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
+import { hasPermissions } from '#shared/utils/permissions';
 
 type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
 type Host = {
@@ -136,6 +140,13 @@ function connection(database: DatabaseStore) {
     host.timer.unref();
   });
   return { host, manager };
+}
+
+export async function tunnelReady() {
+  const manager = hosts.get(getDatabase())?.manager;
+  return (
+    (await manager?.ready(WG_ENV.WG_INTERFACE).catch(() => false)) ?? false
+  );
 }
 
 export function peerStats(name: string) {
@@ -433,6 +444,16 @@ async function apply(
       } catch (cause) {
         console.error('Could not export held VPN settings', cause);
       }
+    } else if (
+      host.activeNetwork &&
+      host.retry !== 'start' &&
+      error instanceof Error &&
+      'rebuildRequired' in error &&
+      error.rebuildRequired === true
+    ) {
+      // Rejected preflight can stop the link while enforcing peer access.
+      // A live apply rebuilds it with the previous port and address pools.
+      host.retry = 'sync';
     }
     const routing =
       error instanceof Error &&
@@ -506,24 +527,37 @@ function savedReplyFamilies(
 
 export const unchanged = Symbol('unchanged');
 
+function mayReadTunnelErrors(actor: Actor | undefined) {
+  return actor === undefined || hasPermissions(actor, 'admin', 'any');
+}
+
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'interface' | 'restart' | 'peer'
+  mode?: { interface: InterfaceUpdateType } | 'restart' | 'peer',
+  actor?: Actor
 ) {
+  let phase: 'validation' | 'change' | 'apply' = 'validation';
   return enqueue(async () => {
     const database = getDatabase();
     let committed: Saved | undefined;
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
+    const update = typeof mode === 'object' ? mode.interface : undefined;
+    const now = Date.now();
+    const checked =
+      update && WG_ENV.WG_KIND === 'amneziawg'
+        ? await preflightAmnezia(database, update, now)
+        : undefined;
     const result = await database.transaction(async (tx) => {
-      const now = Date.now();
       const previous = isRepairingSavedSettings()
         ? repairState(await readSettings(tx), now)
         : undefined;
       const before = previous
         ? savedReplyFamilies(previous.preview, now)
         : await requiredReplyFamilies(tx, now);
+      phase = 'change';
       const value = await change(tx);
+      phase = 'validation';
       if (value !== unchanged) {
         committed = await readSettings(tx);
         if (previous) {
@@ -543,11 +577,15 @@ export function commit<T>(
         }
         if (!remainingProblems) {
           const settings = tunnelSettings(committed, options(), now);
-          if (mode === 'interface') {
-            await checkInterface(database, settings);
+          if (update && !isDeepStrictEqual(checked, amneziaCheck(settings))) {
+            throw createError({
+              status: 409,
+              message:
+                'Tunnel settings changed during validation. Retry the save.',
+            });
           }
         }
-        if (mode === 'interface' && committed.network.firewallEnabled) {
+        if (update && committed.network.firewallEnabled) {
           await connection(database).manager.check(committed.network.name, {
             filterTables: true,
             disableIpv6: WG_ENV.DISABLE_IPV6,
@@ -569,24 +607,52 @@ export function commit<T>(
       return result;
     }
     if (result !== unchanged || hosts.get(database)?.retry) {
+      phase = 'apply';
       await apply(database, { restart: mode === 'restart', committed });
     }
     return result;
+  }).catch((error: unknown) => {
+    // The change callback reports errors for the caller's own input and access.
+    // Tunnel validation and synchronization can identify unrelated peers.
+    if (phase === 'change' || mayReadTunnelErrors(actor)) {
+      throw error;
+    }
+    const saved = phase === 'apply';
+    throw createError({
+      status:
+        error instanceof Error &&
+        'status' in error &&
+        typeof error.status === 'number'
+          ? error.status
+          : 500,
+      message: saved
+        ? 'Change saved. The tunnel could not apply the client settings.'
+        : 'The tunnel could not validate the client settings.',
+      data: saved ? { committed: true } : undefined,
+    });
   });
 }
 
+export function commitClient<T>(
+  actor: Actor,
+  change: (tx: Repositories) => Promise<T>
+) {
+  return commit(change, 'peer', actor);
+}
+
 export function commitClientAccess<T>(
+  actor: Actor,
   change: (tx: Repositories) => Promise<{ result: T; peers: PeerIdentity[] }>,
   mode: 'peer' | 'revoke'
 ) {
   if (mode === 'peer') {
-    return commit(async (tx) => (await change(tx)).result, mode);
+    return commitClient(actor, async (tx) => (await change(tx)).result);
   }
   // Removing access must succeed even if a different saved row needs repair.
   return enqueue(async () => {
     const database = getDatabase();
     const { result, peers } = await database.transaction(change);
-    await applyRevocation(database, result, peers);
+    await applyRevocation(database, result, peers, actor);
     return result;
   });
 }
@@ -633,7 +699,8 @@ async function trackPeerUpdate<T>(
 async function applyRevocation<T>(
   database: DatabaseStore,
   result: T,
-  peers: PeerIdentity[]
+  peers: PeerIdentity[],
+  actor: Actor
 ) {
   const before = hosts.get(database)?.requestedKeys;
   let accessApplied = false;
@@ -681,29 +748,57 @@ async function applyRevocation<T>(
         // A failed dump leaves live access unconfirmed.
       }
     }
+    const pending = 'Change saved. Live access removal is pending.';
+    const detailed = mayReadTunnelErrors(actor);
     throw createError({
       status: 503,
-      message: `Change saved. Live access removal is pending. ${cause instanceof Error ? cause.message : String(cause)}`,
+      message: detailed
+        ? `${pending} ${cause instanceof Error ? cause.message : String(cause)}`
+        : pending,
       data: { committed: true, result },
-      cause,
+      cause: detailed ? cause : undefined,
     });
   }
 }
 
-async function checkInterface(
+async function preflightAmnezia(
   database: DatabaseStore,
-  settings: ReturnType<typeof tunnelSettings>
+  update: InterfaceUpdateType,
+  now: number
 ) {
+  // Endpoint DNS can take seconds. Release SQLite before asking the manager.
+  let saved = await database.transaction(async (tx) =>
+    readSettings(tx, { ...(await tx.interfaces.get()), ...update })
+  );
+  if (isRepairingSavedSettings()) {
+    const { preview, blockers } = repairState(saved, now);
+    if (blockers.size) {
+      // The write transaction decides whether this is a partial repair.
+      return;
+    }
+    saved = preview;
+  }
+  const check = amneziaCheck(tunnelSettings(saved, options(), now));
+  if (check) {
+    await connection(database).manager.check(check.name, check.options);
+  }
+  return check;
+}
+
+function amneziaCheck(settings: ReturnType<typeof tunnelSettings>) {
   const { name, device, clients, mtu } = settings;
   if (device.amnezia) {
-    await connection(database).manager.check(name, {
-      device: { amnezia: device.amnezia },
-      mtu,
-      clients: clients.map(({ publicKey, serverEndpoint }) => ({
-        publicKey,
-        serverEndpoint,
-      })),
-    });
+    return {
+      name,
+      options: {
+        device: { amnezia: device.amnezia },
+        mtu,
+        clients: clients.map(({ publicKey, serverEndpoint }) => ({
+          publicKey,
+          serverEndpoint,
+        })),
+      },
+    };
   }
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 )
 
 func TestReadUserspaceStats(t *testing.T) {
@@ -84,7 +85,7 @@ errno=0
 		len(d.Peers[0].AllowedIPs) != 1 || len(d.Peers[1].AllowedIPs) != 1 {
 		t.Fatal("peer configuration fields did not survive the dump")
 	}
-	if bits, width := d.Peers[0].AllowedIPs[0].Mask.Size(); bits != 128 || width != 128 || !isMappedIPv6(d.Peers[0].AllowedIPs[0]) {
+	if bits, width := d.Peers[0].AllowedIPs[0].Mask.Size(); bits != 128 || width != 128 || !iputil.PrefixFromIPNet(d.Peers[0].AllowedIPs[0]).Addr().Is4In6() {
 		t.Fatal("userspace dump changed the mapped prefix family")
 	}
 	for _, tc := range []struct {

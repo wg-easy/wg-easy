@@ -232,6 +232,8 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		return nil, err
 	}
 	m.configured[name] = base
+	device, _ := m.peerDevices.Load(name)
+	device.(*peerDevice).ready.Store(true)
 	return link, nil
 }
 
@@ -269,10 +271,10 @@ func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord,
 	if err := m.runStartupHook(ctx, journal, record, state.HookPreUp, command, configDir); err != nil {
 		return 0, err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := journal.Save(record, state.HookPreUpDone); err != nil {
 		return 0, err
 	}
-	if err := journal.Save(record, state.HookStarting); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if record.Filtering {
@@ -311,14 +313,15 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 	return mtuBeforeHook, nil
 }
 
-// A confirmed launch failure leaves no hook effects to inspect during rollback.
+// A confirmed launch failure leaves only the previous phase's effects to inspect.
 func (m *Manager) runStartupHook(ctx context.Context, journal *state.HookJournal, record *state.HookRecord, phase state.HookPhase, command, configDir string) error {
+	previous := record.Phase
 	if err := journal.Save(record, phase); err != nil {
 		return err
 	}
 	err := m.runHook(ctx, record, command, configDir, journal)
 	if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
-		return errors.Join(err, journal.Save(record, state.HookStarting))
+		return errors.Join(err, journal.Save(record, previous))
 	}
 	return err
 }

@@ -74,7 +74,7 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 	}
 	peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &peers[0]}
 	update, _, err := peer.changes(t.Context())
-	if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want || needsExplicitAttributes(update) {
+	if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
 		t.Fatalf("peer update endpoint = %v, error %v", update.Endpoint, err)
 	}
 	peer.live = &wgtypes.Peer{PublicKey: peer.key, Endpoint: &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 51820}}

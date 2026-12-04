@@ -107,6 +107,8 @@ Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$
 
 ### If a hook fails
 
+If startup fails after `PreUp` succeeds and before `PostUp` runs, wg-easy removes the incomplete tunnel and pauses automatic retries. Check for changes `PreUp` made outside the tunnel, such as a host firewall rule. Undo those changes, correct the startup error, and select **Restart Interface** to run `PreUp` again.
+
 If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`. When the manager exits, shutdown hooks share an eight-second deadline. If it expires during a hook, inspect and undo any partial changes. A `PostDown` that never started stays pending for the next recovery.
 
 The app waits up to five minutes for each tunnel-manager request, including time spent running hooks. If a request times out, the app ends the manager process and starts recovery from the saved settings. A hook interrupted by the timeout may require manual recovery.

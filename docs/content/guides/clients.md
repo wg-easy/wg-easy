@@ -11,6 +11,7 @@ Each client card shows its name, VPN address, connection status, last handshake,
 - **Enabled** means the client is allowed to connect. The switch on the card saves immediately.
 - **Online** means an enabled client has completed a handshake within the last 10 minutes. This is based on handshake activity, not a continuous connectivity check.
 - **Offline** means the running tunnel reports the enabled peer and its last handshake was at least 10 minutes ago, or it has never completed a handshake.
+- **Expired** appears when the tunnel has removed an expired peer and wg-easy still shows its switch as enabled. Maintenance then disables the client.
 - **Live status unavailable** means wg-easy could not read statistics for the enabled client. This can happen while the tunnel is down or while a peer is waiting for its endpoint to resolve.
 
 ### Search, Filter, and Sort
@@ -93,7 +94,7 @@ Clients can change these routes on their own devices. To restrict access on the 
 
 ### Firewall Allowed IPs
 
-Enable **Per-Client Firewall** under **Admin Panel → Interface** to show this field. Its rules control which destinations the client can reach even if the client edits its local routes.
+Enable **Per-Client Firewall** under **Admin Panel → Interface** to enforce these rules. They control which destinations the client can reach even if the client edits its local routes. You can edit an existing firewall override while filtering is off.
 
 **Supported Formats:**
 

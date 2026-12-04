@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -611,6 +612,55 @@ func TestFailedPreUpRequiresInspection(t *testing.T) {
 	}
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStartupFailureAfterPreUpRequiresInspection(t *testing.T) {
+	for _, failure := range []string{"occupied port", "unstarted PostUp"} {
+		t.Run(failure, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			const name = "wg-after-pre"
+			s := testStartup(t)
+			s.Hooks = hooks.Commands{
+				PreUp:    `echo PreUp >> "$CONFIG_FILE.log"`,
+				PostUp:   `echo PostUp >> "$CONFIG_FILE.log"`,
+				PreDown:  `echo PreDown >> "$CONFIG_FILE.log"`,
+				PostDown: `echo PostDown >> "$CONFIG_FILE.log"`,
+			}
+			if failure == "occupied port" {
+				listener, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 51821})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer closeTestResource(t, listener)
+				s.Device.ListenPort = 51821
+			} else {
+				s.Hooks.PostUp += "\x00"
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "startup after PreUp") {
+				t.Fatalf("expected inspection of completed PreUp: %v", err)
+			}
+			if link, err := m.Status(name); err != nil || link != nil {
+				t.Fatalf("incomplete tunnel survived: %+v (%v)", link, err)
+			}
+			if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+				t.Fatalf("automatic recovery bypassed inspection: %v", err)
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
+				t.Fatalf("startup bypassed inspection: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "PreUp\n" {
+				t.Fatalf("hook effects before acknowledgement: %q (%v)", got, err)
+			}
+			if err := m.Recover(name, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel(name, "wireguard", testStartup(t)); err != nil {
+				t.Fatalf("corrected startup after acknowledgement: %v", err)
+			}
+		})
 	}
 }
 

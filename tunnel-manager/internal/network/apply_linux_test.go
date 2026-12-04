@@ -366,6 +366,55 @@ func TestDownHookAutomaticMTU(t *testing.T) {
 	}
 }
 
+func TestRejectedLiveDeviceAppliesRetainedPeerAccess(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-live-access"
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Clients = testClients(testKey(t), "192.0.2.0/24")
+	s.Clients[0].PreSharedKey = new(testKey(t).String())
+	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.Clients[0].PreSharedKey = new(testKey(t).String())
+	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/25"}
+	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
+	next := testClients(testKey(t))[0]
+	next.ID, next.IPv4Address = 2, "10.8.0.3"
+	s.Clients = append(s.Clients, next)
+	private := s.Device.PrivateKey
+	s.Device.PrivateKey = "invalid"
+	for range 2 {
+		if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "invalid WireGuard private key") {
+			t.Fatalf("apply with invalid device settings: %v", err)
+		}
+		if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+			t.Fatalf("serving generation after rejected update: %+v (%v)", got, err)
+		}
+		peer := s.Clients[0]
+		if got := runCommand(t, "wg", "show", name, "preshared-keys"); got != peer.PublicKey+"\t"+*peer.PreSharedKey {
+			t.Fatal("expected only the retained peer with its rotated preshared key")
+		}
+		if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "192.0.2.0/25") || strings.Contains(got, "192.0.2.0/24") {
+			t.Fatalf("retained peer routes after rejected update: %s", got)
+		}
+		if got := runCommand(t, "wg", "show", name, "endpoints"); got != peer.PublicKey+"\t198.51.100.1:51820" {
+			t.Fatalf("serving endpoint after rejected update: %s", got)
+		}
+	}
+	s.Device.PrivateKey = private
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); !strings.Contains(got, next.PublicKey) {
+		t.Fatal("corrected save did not add the new peer")
+	}
+}
+
 func TestPartialPeerRoutes(t *testing.T) {
 	resolver := net.DefaultResolver
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
