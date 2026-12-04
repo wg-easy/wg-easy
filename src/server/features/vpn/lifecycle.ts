@@ -9,6 +9,7 @@ import {
   activeClients,
   activeSettings,
   readSettings,
+  savedSiteRoutes,
   tunnelSettings,
   peerAccessSettings,
   type CheckSavedSettings,
@@ -188,14 +189,17 @@ function replyFamilies(
     if (!Array.isArray(client.serverAllowedIps)) {
       continue;
     }
-    for (const prefix of client.serverAllowedIps) {
+    for (const prefix of savedSiteRoutes(
+      client.serverAllowedIps,
+      !WG_ENV.DISABLE_IPV6
+    )) {
       // A corrupt saved site grants no route. It must not block a revocation.
       if (!AllowedIpEntrySchema.safeParse(prefix).success) {
         continue;
       }
       const ipv6 = prefix.includes(':');
       const address = ipv6 ? client.ipv6Address : client.ipv4Address;
-      if (!(ipv6 && WG_ENV.DISABLE_IPV6) && normalizeStoredAddress(address)) {
+      if (normalizeStoredAddress(address)) {
         const site = normalizePrefix(prefix);
         siteExpiries.set(
           site,
@@ -728,7 +732,8 @@ async function applyRevocation<T>(
       // The manager checks the serving generation when reading its peers.
       try {
         const live = await host.manager.peerStats(
-          host.servingInterface.network.name
+          host.servingInterface.network.name,
+          'fresh'
         );
         if (live.length === 0) {
           return;

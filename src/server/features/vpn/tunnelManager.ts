@@ -69,6 +69,7 @@ export function startTunnelManager(executable: string) {
   >();
   let lastId = 0;
   let pendingStats = 0;
+  const observations = new Map<string, Promise<z.infer<typeof peerStats>>>();
   const pendingProbes = new Map<string, Promise<boolean>>();
   let closing = false;
   let failure: Error | undefined;
@@ -158,6 +159,22 @@ export function startTunnelManager(executable: string) {
     return request.promise;
   }
 
+  function changePeers<T>(
+    method: string,
+    params: Record<string, unknown> & { name: string },
+    schema: z.ZodType<T>
+  ) {
+    return call(method, params, schema).finally(() => {
+      // Failed operations can also change the peer set. Recovery may remove
+      // a previous generation under a different interface name.
+      if (method === 'tunnel.recover') {
+        observations.clear();
+      } else {
+        observations.delete(params.name);
+      }
+    });
+  }
+
   return {
     exited,
     ping() {
@@ -178,23 +195,31 @@ export function startTunnelManager(executable: string) {
       pendingProbes.set(name, probe);
       return probe;
     },
-    async peerStats(name: string) {
+    async peerStats(name: string, mode: 'observe' | 'fresh' = 'observe') {
+      ensureOpen();
+      const active = observations.get(name);
+      if (mode === 'observe' && active) {
+        return active;
+      }
       if (pendingStats >= maxPendingReads) {
         throw createError({ status: 503, message: 'Tunnel manager is busy' });
       }
       pendingStats++;
-      try {
-        return await call('tunnel.peerStats', { name }, peerStats);
-      } finally {
+      const read = call('tunnel.peerStats', { name }, peerStats).finally(() => {
         pendingStats--;
-      }
+        if (observations.get(name) === read) {
+          observations.delete(name);
+        }
+      });
+      observations.set(name, read);
+      return read;
     },
     prepareRestart(
       settings: Settings,
       replyFamilies: string[],
       replacementClients?: Settings['clients']
     ) {
-      return call(
+      return changePeers(
         'tunnel.prepareRestart',
         { ...settings, replyFamilies, replacementClients },
         checkedEndpoints
@@ -205,16 +230,16 @@ export function startTunnelManager(executable: string) {
         checkedEndpoints?: z.infer<typeof checkedEndpoints>;
       }
     ) {
-      return call('tunnel.start', settings, interfaceStatus);
+      return changePeers('tunnel.start', settings, interfaceStatus);
     },
     applyTunnel(settings: Settings) {
-      return call('tunnel.apply', settings, z.literal(true));
+      return changePeers('tunnel.apply', settings, z.literal(true));
     },
     reconcileAccess({
       settings,
       exportFields,
     }: ReturnType<typeof peerAccessSettings>) {
-      return call(
+      return changePeers(
         'tunnel.reconcileAccess',
         { ...settings, exportFields },
         z.literal(true)
@@ -224,7 +249,11 @@ export function startTunnelManager(executable: string) {
       return call('tunnel.saveHeldConfig', settings, z.literal(true));
     },
     recover(name: string, manualRestart = false) {
-      return call('tunnel.recover', { name, manualRestart }, z.literal(true));
+      return changePeers(
+        'tunnel.recover',
+        { name, manualRestart },
+        z.literal(true)
+      );
     },
     check(
       name: string,

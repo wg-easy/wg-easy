@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Jipok/wgctrl-go"
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
@@ -13,26 +12,18 @@ import (
 )
 
 func (c Control) openKernel(name string) (*Device, error) {
-	reader, err := wgctrl.New()
-	if err != nil {
-		return nil, err
-	}
-	defer releaseControl(reader, c.Name)
-	live, err := reader.Device(c.Name)
-	if err != nil {
-		return nil, err
-	}
-	if live.Type != wgtypes.LinuxKernel || live.Name != name || live.IsAmnezia != (c.Kind == AmneziaWG) {
-		return nil, errDeviceChanged
-	}
-	if err := c.verifyKernelLink(); err != nil {
-		return nil, err
-	}
 	conn, err := genetlink.Dial(nil)
 	if err != nil {
 		return nil, err
 	}
 	family, err := conn.GetFamily(c.Kind)
+	if err != nil {
+		return nil, errors.Join(err, conn.Close())
+	}
+	live, err := c.readKernelDevice(name, family.ID, family.Version, true)
+	if err == nil {
+		err = c.verifyKernelLink()
+	}
 	if err != nil {
 		return nil, errors.Join(err, conn.Close())
 	}
@@ -186,4 +177,52 @@ func encodeKernelAmnezia(attrs *netlink.AttributeEncoder, version uint8, cfg wgt
 		}
 	}
 	return nil
+}
+
+// Decode the version-specific attributes from the same complete snapshot as its peers.
+func (dump *kernelDump) decodeAmnezia(field *netlink.AttributeDecoder) error {
+	d := &dump.device
+	attr := field.Type()
+	switch {
+	case attr >= awgDeviceJc && attr < awgDeviceH1:
+		values := [...]*int{&d.Jc, &d.Jmin, &d.Jmax, &d.S1, &d.S2}
+		*values[attr-awgDeviceJc] = int(field.Uint16())
+	case attr >= awgDeviceH1 && attr < awgDeviceH1+4:
+		headers := [...]*wgtypes.UintRange{&d.H1, &d.H2, &d.H3, &d.H4}
+		r := headers[attr-awgDeviceH1]
+		switch dump.version {
+		case 1:
+			r.Lo = field.Uint32()
+			r.Hi = r.Lo
+		case 2:
+			parsed, err := wgtypes.ParseUintRange(field.String())
+			if err != nil {
+				return err
+			}
+			*r = parsed
+		default:
+			v := field.Uint64()
+			r.Lo, r.Hi = uint32(v), uint32(v>>32)
+		}
+	case attr == awgDeviceS3:
+		d.S3 = int(field.Uint16())
+	case attr >= awgDeviceI1 && attr < awgDeviceI1+5:
+		packets := [...]*string{&d.I1, &d.I2, &d.I3, &d.I4, &d.I5}
+		*packets[attr-awgDeviceI1] = field.String()
+	case attr == awgDeviceHeaderProtection:
+		var key wgtypes.Key
+		field.Do(readKernelKey(&key))
+		d.HeaderProtectionKey = (*[32]byte)(&key)
+	case attr >= awgDeviceContentPadding && attr < awgDeviceRandomTrailers:
+		ranges := [...]**wgtypes.UintRange{&d.ContentPaddingAddition, &d.RekeyAfterTime, &d.RekeyTimeout, &d.RejectAfterTime, &d.KeepaliveTimeout, &d.MaxHandshakeAttempts}
+		v := field.Uint32()
+		*ranges[attr-awgDeviceContentPadding] = &wgtypes.UintRange{Lo: uint32(uint16(v)), Hi: v >> 16}
+	case attr == awgDeviceRandomTrailers:
+		d.RandomTrailers = field.Uint8() != 0
+		d.SawRandomTrailers = true
+		d.AmneziaVersion = wgtypes.AWG31
+	case attr == awgDeviceRandomTrailers+1:
+		d.DisableCookies = field.Uint8() != 0
+	}
+	return field.Err()
 }

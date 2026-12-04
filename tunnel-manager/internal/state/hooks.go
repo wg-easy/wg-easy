@@ -21,6 +21,7 @@ import (
 type HookPhase string
 
 const (
+	HookCreating  HookPhase = "creating"
 	HookStarting  HookPhase = "starting"
 	HookPreUp     HookPhase = "PreUp"
 	HookPreUpDone HookPhase = "pre-up-done"
@@ -33,19 +34,20 @@ const (
 )
 
 type HookRecord struct {
-	Name      string            `json:"name"`
-	Owner     string            `json:"owner"`
-	Index     int               `json:"index"`
-	LinkGroup uint32            `json:"linkGroup,omitempty"`
-	Namespace string            `json:"namespace"`
-	Filtering bool              `json:"filtering,omitempty"`
-	FilterID  uint64            `json:"filterId,omitempty,string"`
-	Gateway   *policy.Gateway   `json:"gateway,omitempty"`
-	Phase     HookPhase         `json:"phase"`
-	Failed    string            `json:"failed,omitempty"`
-	PreDown   string            `json:"preDown"`
-	PostDown  string            `json:"postDown"`
-	Env       hooks.Environment `json:"environment"`
+	Name        string            `json:"name"`
+	Owner       string            `json:"owner"`
+	Index       int               `json:"index"`
+	LinkGroup   uint32            `json:"linkGroup,omitempty"`
+	Namespace   string            `json:"namespace"`
+	Filtering   bool              `json:"filtering,omitempty"`
+	FilterID    uint64            `json:"filterId,omitempty,string"`
+	PostUpGuard bool              `json:"postUpGuard,omitempty"`
+	Gateway     *policy.Gateway   `json:"gateway,omitempty"`
+	Phase       HookPhase         `json:"phase"`
+	Failed      string            `json:"failed,omitempty"`
+	PreDown     string            `json:"preDown"`
+	PostDown    string            `json:"postDown"`
+	Env         hooks.Environment `json:"environment"`
 }
 
 // HasDownHooks reports whether a generation has a command to run during teardown.
@@ -257,7 +259,7 @@ func (j *HookJournal) writeRollbackMarker(r *HookRecord, retired bool) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(j.File, legacyHookMarker, io.NopCloser(bytes.NewReader(data)))
+	return writeAtomic(j.File, j.owner, legacyHookMarker, io.NopCloser(bytes.NewReader(data)))
 }
 
 func (j *HookJournal) Names() ([]string, error) {
@@ -304,7 +306,19 @@ func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
 }
 
 func (r *HookRecord) validate(name, owner string) error {
-	if r.Name != name || r.Owner != owner || r.Index <= 0 || r.Namespace == "" {
+	if r.Name != name || r.Owner != owner || r.Namespace == "" {
+		return fmt.Errorf("invalid hook record for %s", name)
+	}
+	if r.Phase == HookCreating {
+		// The kernel chooses the index when the link is created. This intent
+		// can only authorize removal of a link with the recorded group.
+		if r.Index != 0 || r.LinkGroup == 0 || r.Filtering || r.FilterID != 0 || r.PostUpGuard ||
+			r.Gateway != nil || r.HasDownHooks() || r.Failed != "" {
+			return fmt.Errorf("invalid link creation record for %s", name)
+		}
+		return nil
+	}
+	if r.Index <= 0 {
 		return fmt.Errorf("invalid hook record for %s", name)
 	}
 	switch r.Phase {
@@ -329,7 +343,7 @@ func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
 	if err != nil {
 		return err
 	}
-	if err := writeAtomic(j.File, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data))); err != nil {
+	if err := writeAtomic(j.File, j.owner, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data))); err != nil {
 		return err
 	}
 	*r = next
@@ -350,6 +364,10 @@ func (j *HookJournal) Remove(name string) error {
 // outside its network namespace. A subsequent generation can reuse its name.
 func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	archive := "retired-" + j.generation(r)
+	if r.Phase == HookCreating {
+		// Startup may have ended before it wrote a configuration file.
+		return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
+	}
 	// Publish the saved input before the journal. Removal can then clear the
 	// live copy without stranding a retired hook that read CONFIG_FILE.
 	if err := j.PreserveDownConfig(r.Name); err != nil {
@@ -378,5 +396,5 @@ func (j *HookJournal) archiveFile(source, archive string) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(j.File, archive, f)
+	return writeAtomic(j.File, j.owner, archive, f)
 }

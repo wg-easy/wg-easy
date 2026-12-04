@@ -40,16 +40,34 @@ describe('client server endpoint validation', () => {
       `vpn_${'x'.repeat(60)}:1`,
       'vpn_peer:0',
       'vpn_peer:65536',
+      'vpn_peer:53\n',
+      '\rvpn_peer:domain',
+      'vpn_peer:domain #comment',
       'vpn_peer/office:1',
-      'vpn_peer office:1',
+      'vpn_peer\toffice:1',
       '999.1.1.1:51820',
-      '[vpn_peer]:1',
+      '[bad/host]:1',
     ]) {
       expect(SavedEndpointSchema.safeParse(endpoint).success, endpoint).toBe(
         false
       );
     }
   });
+
+  test.each([
+    '127.0.0.1 :domain',
+    '127.0.0.1: domain',
+    '[127.0.0.1]:53',
+    '127.0.0.1:0000053',
+    '[localhost]:53',
+    'vpn_peer office:1',
+  ])(
+    'preserves legacy wg(8) spelling only for stored endpoints: %s',
+    (endpoint) => {
+      expect(SavedEndpointSchema.parse(endpoint)).toBe(endpoint);
+      expect(schema.safeParse(endpoint).success).toBe(false);
+    }
+  );
 
   test.each([
     null,

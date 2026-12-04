@@ -69,6 +69,11 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 }
 
 func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePlan) (_ *Status, err error) {
+	// A legacy endpoint's UDP service may be unknown on this host. Report
+	// invalid peers before creating a link or running its startup hooks.
+	if err := vpn.ValidatePeers(s.peers); err != nil {
+		return nil, err
+	}
 	if err := m.createDown(name, kind); err != nil {
 		return nil, err
 	}
@@ -135,6 +140,11 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		if err := firewall.Check(m.lifetime(name), name, !record.Env.DisableIPv6, record.FilterID); err != nil {
 			return nil, err
 		}
+		if s.Hooks.PostUp != "" {
+			if err := firewall.CheckPostUpGuard(m.lifetime(name), !s.DisableIPv6); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := journal.Save(record, state.HookStarting); err != nil {
 		return nil, err
@@ -170,6 +180,15 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if record.Filtering {
 		apply := firewall.Apply
 		if s.Hooks.PostUp != "" {
+			// A hook can prepend ACCEPT rules ahead of INPUT and FORWARD.
+			// Keep an earlier drop until its changes have been reconciled.
+			err := firewall.InstallPostUpGuard(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, func() error {
+				record.PostUpGuard = true
+				return journal.Save(record, record.Phase)
+			})
+			if err != nil {
+				return nil, err
+			}
 			apply = firewall.ApplyGuarded
 		}
 		if err := apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
@@ -229,6 +248,9 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		base.preUpFile = s.preUpFile()
 	}
 	if err := saveLearned(journal, record, m.active[name].savedLearned); err != nil {
+		return nil, err
+	}
+	if err := releasePostUpGuard(journal, record); err != nil {
 		return nil, err
 	}
 	m.configured[name] = base

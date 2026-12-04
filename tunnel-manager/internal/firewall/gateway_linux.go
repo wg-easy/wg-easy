@@ -3,6 +3,7 @@ package firewall
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"slices"
 	"strings"
@@ -74,4 +75,35 @@ func (g *GatewayFilter) Remove(name string) error {
 		}
 	}
 	return nil
+}
+
+// Keep incoming packets out of the filter table while PostUp may be
+// inserting rules above the manager's INPUT and FORWARD guards.
+func postUpGuard(id uint64, ipv6 bool) *GatewayFilter {
+	g := &GatewayFilter{
+		Tag:     fmt.Sprintf("wg-easy-post-up-%016x", id),
+		Filters: []GatewayRule{{Kind: blockPostUp}},
+	}
+	if ipv6 {
+		g.Filters = append(g.Filters, GatewayRule{Kind: blockPostUp, IPv6: true})
+	}
+	return g
+}
+
+func CheckPostUpGuard(ctx context.Context, ipv6 bool) error {
+	for _, t := range tables("", ipv6) {
+		if _, err := t.run(ctx, "-t", "raw", "-S", "PREROUTING"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func InstallPostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64, save func() error) error {
+	g := postUpGuard(id, ipv6)
+	return g.Install(ctx, name, g.Filters, save)
+}
+
+func RemovePostUpGuard(name string, ipv6 bool, id uint64) error {
+	return postUpGuard(id, ipv6).Remove(name)
 }

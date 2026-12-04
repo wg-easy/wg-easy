@@ -11,20 +11,39 @@ import (
 
 const ownerOpenFlags = unix.O_NOFOLLOW | unix.O_NONBLOCK
 
-func openOwnerFile(dir string) (*os.File, error) {
-	path := filepath.Join(dir, stateDir)
+var errUnsafeHookFile = errors.New("unsafe hook recovery file or directory")
+
+func (o *Owner) claim() (string, error) {
+	root, err := os.Open(o.Dir)
+	if err != nil {
+		return "", err
+	}
+	defer closeDirectory(root)
+	path := filepath.Join(fdPath(root), stateDir)
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+		return "", err
 	}
 	d, err := openPrivate(path, true)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer closeDirectory(d)
 	if err := checkNodeTeardown(d); err != nil {
-		return nil, err
+		return "", err
 	}
-	return os.OpenFile(filepath.Join(fdPath(d), ownerFile), os.O_CREATE|os.O_RDWR|ownerOpenFlags, 0600)
+	f, err := os.OpenFile(filepath.Join(fdPath(d), ownerFile), os.O_CREATE|os.O_RDWR|ownerOpenFlags, 0600)
+	if err != nil {
+		return "", err
+	}
+	id, err := loadOrClaimOwnerID(f)
+	if err == nil {
+		err = removeAbandonedWrites(root, d, id)
+	}
+	if err != nil {
+		return "", errors.Join(err, f.Close())
+	}
+	o.id, o.file = id, f
+	return id, nil
 }
 
 func lockFile(f *os.File) error {
@@ -43,7 +62,7 @@ func checkHookFile(f *os.File, directory bool) error {
 	s := st.Sys().(*syscall.Stat_t)
 	if (s.Uid != 0 && s.Uid != uint32(os.Geteuid())) || st.Mode().Perm()&0077 != 0 ||
 		(directory && !st.IsDir()) || (!directory && (!st.Mode().IsRegular() || s.Nlink != 1)) {
-		return errors.New("unsafe hook recovery file or directory")
+		return errUnsafeHookFile
 	}
 	return nil
 }
