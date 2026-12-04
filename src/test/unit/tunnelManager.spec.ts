@@ -8,7 +8,11 @@ import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
+import * as interfaces from '#server/features/vpn/interface';
 import * as ipc from '#server/features/vpn/tunnelManager';
+import { roles } from '#shared/utils/permissions';
+
+const admin = { id: 1, role: roles.ADMIN };
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
@@ -262,6 +266,30 @@ test('preflights reply families using replacement addresses while preserving the
   expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(replacement);
 });
 
+test('maintenance rebuilds the previous network when a rejected restart stops it', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  const network = await store.interfaces.get();
+  await lifecycle.stageCidrs({
+    ipv4Cidr: '10.9.0.1/24',
+    ipv6Cidr: network.ipv6Cidr,
+  });
+  manager.prepareRestart.mockRejectedValueOnce(
+    Object.assign(new Error('access update failed'), { rebuildRequired: true })
+  );
+  await expect(lifecycle.restart()).rejects.toThrow('access update failed');
+  await lifecycle.maintain();
+  expect(manager.applyTunnel).toHaveBeenCalledOnce();
+  expect(manager.recover).toHaveBeenCalledOnce();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(lifecycle.runningSettings(await store.interfaces.get()).ipv4Cidr).toBe(
+    network.ipv4Cidr
+  );
+  expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
+  await lifecycle.maintain();
+  expect(manager.applyTunnel).toHaveBeenCalledOnce();
+});
+
 test('cold start omits reply probes for gateways that expire during recovery', async () => {
   const { store, manager } = await vpnFixture();
   const now = Date.now();
@@ -288,10 +316,11 @@ test('checks filter tables before committing a partial interface repair', async 
   await lifecycle.start();
   manager.check.mockRejectedValueOnce(new Error('iptables unavailable'));
   await expect(
-    lifecycle.commit(
-      (tx) => tx.interfaces.update({ mtu: 1400, firewallEnabled: true }),
-      'interface'
-    )
+    interfaces.update(admin, {
+      ...(await store.interfaces.get()),
+      mtu: 1400,
+      firewallEnabled: true,
+    })
   ).rejects.toThrow('iptables unavailable');
   expect(manager.check).toHaveBeenCalledWith(
     (await store.interfaces.get()).name,
@@ -311,11 +340,11 @@ test.each(['peer', 'interface'])(
     await store.interfaces.update({ mtu: 1280.5 });
     await store.clients.update(1, { serverEndpoint: 'no-port' });
     await lifecycle.start();
-    const repairInterface = () =>
-      lifecycle.commit(
-        (tx) => tx.interfaces.update({ mtu: 1400 }),
-        'interface'
-      );
+    const repairInterface = async () =>
+      interfaces.update(admin, {
+        ...(await store.interfaces.get()),
+        mtu: 1400,
+      });
     const repairPeer = () =>
       lifecycle.commit(
         (tx) => tx.clients.update(1, { serverEndpoint: null }),
@@ -344,6 +373,7 @@ test('removes revoked access before a startup retry can fail preflight', async (
     throw new Error('restart blocked');
   });
   await lifecycle.commitClientAccess(
+    admin,
     async (tx) => ({
       result: await tx.clients.setEnabled([1], false),
       peers: [{ id: 1, publicKey: testKey(31) }],
@@ -380,6 +410,7 @@ test('starts with the preflighted peers when an endpoint expires during teardown
 
 test('rolls back invalid settings before any host preflight or apply', async () => {
   const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ firewallEnabled: true });
   await lifecycle.start();
   for (const value of [
     { serverEndpoint: 'missing-port' },
@@ -421,6 +452,7 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
   });
   await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
   await lifecycle.commitClientAccess(
+    admin,
     async (tx) => ({
       result: await tx.clients.setEnabled([2], false),
       peers: [{ id: 2, publicKey: testKey(32) }],
@@ -510,14 +542,18 @@ test.each(['disable', 'delete'])(
       ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
     });
     await lifecycle.start();
-    const count = await lifecycle.commitClientAccess(async (tx) => {
-      if (action === 'delete') {
-        await tx.clients.deleteMany([2]);
-      } else {
-        await tx.clients.setEnabled([2], false);
-      }
-      return { result: 1, peers: [{ id: 2, publicKey: testKey(32) }] };
-    }, 'revoke');
+    const count = await lifecycle.commitClientAccess(
+      admin,
+      async (tx) => {
+        if (action === 'delete') {
+          await tx.clients.deleteMany([2]);
+        } else {
+          await tx.clients.setEnabled([2], false);
+        }
+        return { result: 1, peers: [{ id: 2, publicKey: testKey(32) }] };
+      },
+      'revoke'
+    );
     expect(count).toBe(1);
     expect(manager.startTunnel).not.toHaveBeenCalled();
     expect(
@@ -530,7 +566,10 @@ test('a hook hold during a live rebuild waits for an explicit restart', async ()
   const { store, manager } = await vpnFixture();
   await lifecycle.start();
   manager.applyTunnel.mockRejectedValueOnce(
-    Object.assign(new Error('PostDown failed'), { status: 503 })
+    Object.assign(new Error('PostDown failed'), {
+      status: 503,
+      rebuildRequired: true,
+    })
   );
   await expect(
     lifecycle.commit((tx) => tx.clients.update(1, { name: 'new name' }))

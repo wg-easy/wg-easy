@@ -136,6 +136,7 @@ test('keeps peers online with an automatic default while maintenance retries a s
   });
   expect(restart.status()).toBe(409);
   expect((await restart.json()).message).toContain(siteSubnet);
+  expect((await request.get('/api/health')).status()).toBe(204);
   expect((await json('/api/admin/interface')).restartRequired).toBe(false);
 
   const siteRoute = () =>

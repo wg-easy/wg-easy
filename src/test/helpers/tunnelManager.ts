@@ -6,6 +6,7 @@ export function mockTunnelManager() {
   type Manager = ReturnType<typeof ipc.startTunnelManager>;
   const manager = {
     exited: new Promise<Error | undefined>(() => {}),
+    ready: vi.fn<Manager['ready']>().mockResolvedValue(true),
     peerStats: vi.fn<Manager['peerStats']>().mockResolvedValue([]),
     ping: vi.fn<Manager['ping']>().mockResolvedValue('pong'),
     reconcileAccess: vi

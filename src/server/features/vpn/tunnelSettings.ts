@@ -2,14 +2,15 @@ import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
 import { isExpired } from './policies';
 
 import type { Repositories } from '#db/store';
+import type { InterfaceType } from '#db/repositories/interface/types';
 import {
   AllowedIpEntrySchema,
   EndpointSchema,
   minimumIpv6Mtu,
 } from '#shared/contracts/validation';
 
-export async function readSettings(tx: Repositories) {
-  const network = await tx.interfaces.get();
+export async function readSettings(tx: Repositories, proposed?: InterfaceType) {
+  const network = proposed ?? (await tx.interfaces.get());
   const clients = await tx.clients.getAll();
   const defaultAllowedIps = network.firewallEnabled
     ? (await tx.userConfigs.get()).defaultAllowedIps
@@ -71,7 +72,7 @@ export function tunnelSettings(
       ipv6Address: client.ipv6Address,
       serverAllowedIps: client.serverAllowedIps,
       allowedIps: client.allowedIps,
-      firewallIps: client.firewallIps,
+      ...(network.firewallEnabled && { firewallIps: client.firewallIps }),
     })),
     firewall: network.firewallEnabled
       ? { enabled: true as const, defaultAllowedIps: saved.defaultAllowedIps }

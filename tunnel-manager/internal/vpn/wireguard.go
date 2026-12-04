@@ -140,23 +140,13 @@ func (d *Device) preparePeers(peers []Peer, scope peerScope, beforePeers func(bo
 	return desired, validationErr
 }
 
-func needsExplicitAttributes(update wgtypes.PeerConfig) bool {
-	return (update.Endpoint != nil && update.Endpoint.Zone != "") || slices.ContainsFunc(update.AllowedIPs, isMappedIPv6)
-}
-
-func isMappedIPv6(ip net.IPNet) bool {
-	return iputil.PrefixFromIPNet(ip).Addr().Is4In6()
-}
-
-// wgctrl reads the device to select its netlink family before each write.
-// Submit ordinary peer changes together to avoid a full dump per peer.
 func (d *Device) configurePeerBatch(batch []wgtypes.PeerConfig) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	err := d.writePeers(batch)
-	if err == nil {
-		return nil
+	err := d.configure(wgtypes.Config{Peers: batch})
+	if err == nil || errors.Is(err, errDeviceChanged) {
+		return err
 	}
 	if len(batch) == 1 {
 		return fmt.Errorf("configure peer %s: %w", batch[0].PublicKey, err)
@@ -168,9 +158,9 @@ func (d *Device) configurePeerBatch(batch []wgtypes.PeerConfig) error {
 	// idempotent; retry individually so a rejected peer cannot block the rest.
 	var failures []error
 	for _, peer := range batch {
-		if err := d.writePeers([]wgtypes.PeerConfig{peer}); err != nil {
+		if err := d.configure(wgtypes.Config{Peers: []wgtypes.PeerConfig{peer}}); err != nil {
 			failures = append(failures, fmt.Errorf("configure peer %s: %w", peer.PublicKey, err))
-			if d.control.Userspace && !errors.Is(err, errUserspaceRejected) {
+			if errors.Is(err, errDeviceChanged) || (d.control.Userspace && !errors.Is(err, errUserspaceRejected)) {
 				break
 			}
 		}
@@ -178,14 +168,7 @@ func (d *Device) configurePeerBatch(batch []wgtypes.PeerConfig) error {
 	return errors.Join(failures...)
 }
 
-func (d *Device) writePeers(peers []wgtypes.PeerConfig) error {
-	if !d.control.Userspace && slices.ContainsFunc(peers, needsExplicitAttributes) {
-		return d.configureExplicitPeers(peers)
-	}
-	return d.configure(wgtypes.Config{Peers: peers})
-}
-
-func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, error) {
+func (p *desiredPeer) accessChanges() (wgtypes.PeerConfig, bool) {
 	update := wgtypes.PeerConfig{PublicKey: p.key}
 	live := p.live
 	if live == nil {
@@ -200,7 +183,11 @@ func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, er
 			update.AllowedIPs = append(update.AllowedIPs, iputil.IPNetFromPrefix(prefix))
 		}
 	}
-	changed := p.live == nil || update.PresharedKey != nil || update.ReplaceAllowedIPs
+	return update, p.live == nil || update.PresharedKey != nil || update.ReplaceAllowedIPs
+}
+
+func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, error) {
+	update, changed := p.accessChanges()
 	if p.endpoint != nil {
 		endpoint, err := p.endpoint.endpointAddress(ctx)
 		if err != nil {
@@ -208,7 +195,7 @@ func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, er
 			// peer must wait for a usable endpoint.
 			return update, p.live != nil && changed, err
 		}
-		if !sameEndpoint(live.Endpoint, endpoint) {
+		if p.live == nil || !sameEndpoint(p.live.Endpoint, endpoint) {
 			update.Endpoint = net.UDPAddrFromAddrPort(endpoint)
 			changed = true
 		}
@@ -217,16 +204,27 @@ func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, er
 }
 
 // ApplyPeerAccess publishes the saved keys and source ownership while a
-// restart is blocked. It leaves the running device and its endpoints alone.
-func (d *Device) ApplyPeerAccess(ctx context.Context, peers []Peer, beforePeers func(bool) error) error {
+// restart is blocked. A rejected live update only changes retained peers.
+func (d *Device) ApplyPeerAccess(peers []Peer, beforePeers func(bool) error, retainedOnly bool) error {
 	desired, err := d.preparePeers(peers, peerAccessOnly, beforePeers)
 	if err != nil {
 		return err
 	}
-	if desired.byKey[d.PublicKey] != nil {
+	if self := desired.byKey[d.PublicKey]; self != nil && (!retainedOnly || self.live != nil) {
 		return errors.New("device public key cannot be a peer")
 	}
-	return d.applyPeers(ctx, desired)
+	var batch []wgtypes.PeerConfig
+	for i := range desired.ordered {
+		p := &desired.ordered[i]
+		if retainedOnly && p.live == nil {
+			continue
+		}
+		if update, changed := p.accessChanges(); changed {
+			update.UpdateOnly = retainedOnly
+			batch = append(batch, update)
+		}
+	}
+	return d.configurePeerBatch(batch)
 }
 
 func (p *desiredPeer) matchesAllowedIPs(ips []net.IPNet) bool {

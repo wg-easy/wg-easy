@@ -21,19 +21,25 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 		return cause
 	}
 	err := m.UpdatePeers(name, s.Firewall, func(beforePeers func(bool) error) error {
-		device, err := vpn.OpenDevice(m, name)
-		if err != nil {
-			return err
-		}
-		defer device.Release()
-		return device.ApplyPeerAccess(m.lifetime(name), s.peers, beforePeers)
+		return m.applyPeerAccess(name, s, beforePeers, false)
 	})
-	if err != nil && !r.Filtering && m.tunnels[name].record != nil {
-		// An unfiltered device has no packet guards if its control write fails.
-		err = errors.Join(err, m.suspendGeneration(name, nil), m.stopForRebuild(name))
-	}
 	return errors.Join(cause, err)
 }
+
+func (m *Manager) applyPeerAccess(name string, s tunnelConfig, beforePeers func(bool) error, retainedOnly bool) error {
+	device, err := vpn.OpenDevice(m, name)
+	if err == nil {
+		err = device.ApplyPeerAccess(s.peers, beforePeers, retainedOnly)
+		device.Release()
+	}
+	if err != nil && beforePeers == nil && m.tunnels[name].record != nil {
+		// An unfiltered device has no packet guards if its control write fails.
+		return errors.Join(err, m.suspendGeneration(name, nil), m.stopForRebuild(name))
+	}
+	return err
+}
+
+var ErrRebuildRequired = errors.New("tunnel requires a rebuild with its previous network settings")
 
 // Fail closed while retaining the running settings for the next valid apply.
 func (m *Manager) stopForRebuild(name string) error {
@@ -42,6 +48,7 @@ func (m *Manager) stopForRebuild(name string) error {
 	if ok {
 		base.rebuild = true
 		m.configured[name] = base
+		return errors.Join(err, ErrRebuildRequired)
 	}
 	return err
 }

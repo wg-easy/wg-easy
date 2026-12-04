@@ -42,7 +42,7 @@ fi`
 		t.Fatal(err)
 	}
 	runCommand(t, "wg", "set", name, "private-key", path)
-	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, syscall.ENOTEMPTY) {
+	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, syscall.ENOTEMPTY) || !errors.Is(err, network.ErrRebuildRequired) {
 		t.Fatalf("expected unfinished teardown after peer access failure: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
@@ -61,6 +61,29 @@ fi`
 	}
 	if got := runCommand(t, "wg", "show", name, "peers"); got != key.PublicKey().String() {
 		t.Fatal("missing peer after rebuild")
+	}
+
+	// Explicit restart rejects the occupied staged port. Losing access control
+	// during that rejection must request the same rebuild on the original port.
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, listener)
+	servingPort := runCommand(t, "wg", "show", name, "listen-port")
+	s.Device.ListenPort = listener.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, network.ErrRebuildRequired) {
+		t.Fatalf("ordinary preflight rejection: %v", err)
+	}
+	runCommand(t, "wg", "set", name, "private-key", path)
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, syscall.EADDRINUSE) || !errors.Is(err, network.ErrRebuildRequired) {
+		t.Fatalf("rejected preflight with failed access reconciliation: %v", err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "wg", "show", name, "listen-port"); got != servingPort {
+		t.Fatalf("rebuilt on port %s, want %s", got, servingPort)
 	}
 }
 
