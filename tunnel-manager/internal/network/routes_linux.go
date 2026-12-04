@@ -149,6 +149,14 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 		}
 	}
 	failures := t.removeStaleRoutes(index, live, owned, wanted)
+	pending, err = t.addRoutes(index, live, owned, wanted, plan)
+	return errors.Join(append(conflicts, pending)...), errors.Join(append(failures, err)...)
+}
+
+func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan) (pending, err error) {
+	var added []netip.Prefix
+	blocked := make(map[netip.Prefix]bool)
+	var conflicts, failures []error
 	for _, prefix := range sortedPrefixes(wanted) {
 		match, entries := live.match(prefix, plan.table.automatic)
 		viaTunnel, metric := preferred(entries)
@@ -166,18 +174,35 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 		switch {
 		case err == nil:
 			owned[prefix] = true
+			added = append(added, prefix)
 			live[prefix] = append(live[prefix], liveRoute{metric: t.metric(), direct: true, managed: true})
 		case errors.Is(err, unix.EEXIST):
-			conflict := routeInstallConflict{prefix, fmt.Sprintf("in table %d", t.id)}
-			if prefix.Bits() == 0 {
-				// Both automatic rules and a numeric table's PostUp can
-				// direct traffic here as soon as startup continues.
-				failures = append(failures, conflict)
-			} else {
-				conflicts = append(conflicts, conflict)
-			}
+			blocked[prefix] = true
 		default:
 			failures = append(failures, fmt.Errorf("add %s in table %d: %w", prefix, t.id, err))
+		}
+	}
+	if len(added) != 0 {
+		// Exclusive adds can coexist with a concurrent route at another metric.
+		// Check the winners in one dump and keep ownership of every successful add.
+		current, err := t.read(index, false)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("verify added routes in table %d: %w", t.id, err))
+		} else {
+			for _, prefix := range added {
+				if direct, _ := preferred(current[prefix]); !direct {
+					blocked[prefix] = true
+				}
+			}
+		}
+	}
+	for _, prefix := range sortedPrefixes(blocked) {
+		conflict := routeInstallConflict{prefix, fmt.Sprintf("in table %d", t.id)}
+		if prefix.Bits() == 0 {
+			// Automatic rules and numeric-table hooks can direct traffic here immediately.
+			failures = append(failures, conflict)
+		} else {
+			conflicts = append(conflicts, conflict)
 		}
 	}
 	return errors.Join(conflicts...), errors.Join(failures...)
@@ -383,7 +408,7 @@ func (s routeSnapshot) onlyUplinkRoutes(addr netip.Addr) bool {
 
 // A fresh device has no learned endpoints. Keep the serving link when losing
 // one would let a connected prefix or an automatic site capture its transport.
-func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark uint32, livePeers []vpn.PeerStat) error {
+func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, paths routeEndpoints, livePeers []vpn.PeerStat, hookRoutes hookRouteChanges) error {
 	keys := make(map[wgtypes.Key]bool)
 	for _, peer := range s.peers {
 		if peer.Endpoint == nil || *peer.Endpoint == "" {
@@ -395,7 +420,6 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	if len(keys) == 0 {
 		return nil
 	}
-	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: int(mark)}
 	for _, peer := range livePeers {
 		if peer.Endpoint != nil && keys[peer.PublicKey] {
 			if p.learned == nil {
@@ -410,7 +434,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, mark
 	}
 	hasHooks := s.hasRestartHooks(r)
 	paths = paths.beforeRestart(hasHooks)
-	if err := checkPoolRoutes(r.Index, s.addresses, paths, hasHooks); err != nil {
+	if err := checkPoolRoutes(r.Index, s.addresses, paths, hasHooks, hookRoutes); err != nil {
 		return err
 	}
 	if !p.table.automatic {

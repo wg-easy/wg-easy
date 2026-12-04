@@ -217,6 +217,48 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	}
 }
 
+func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
+	EnterNetworkNamespace(t)
+	link := &netlink.Dummy{Name: "routes"}
+	uplink := &netlink.Dummy{Name: "wan"}
+	for _, dev := range []*netlink.Dummy{link, uplink} {
+		if err := netlink.LinkAdd(dev); err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkSetUp(dev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64", "0.0.0.0/0"} {
+		prefix := netip.MustParsePrefix(cidr)
+		table := routeTable{id: 100, ipv6: prefix.Addr().Is6()}
+		live, err := table.read(link.Index, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := iputil.IPNetFromPrefix(prefix)
+		other := netlink.Route{Dst: &dst, Table: int(table.id), LinkIndex: uplink.Index, Scope: netlink.SCOPE_LINK}
+		if table.ipv6 {
+			other.Priority = 100
+		}
+		if err := netlink.RouteAdd(&other); err != nil {
+			t.Fatal(err)
+		}
+		owned := make(map[netip.Prefix]bool)
+		pending, fatal := table.addRoutes(link.Index, live, owned, map[netip.Prefix]bool{prefix: true}, &routePlan{})
+		if !owned[prefix] || errors.Is(pending, ErrRouteConflict) != (prefix.Bits() != 0) || errors.Is(fatal, ErrRouteConflict) != (prefix.Bits() == 0) {
+			t.Fatalf("%s: owned %v, pending %v, fatal %v", prefix, owned, pending, fatal)
+		}
+		if _, err := table.sync(link.Index, owned, nil, &routePlan{}, routeEndpoints{}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := table.read(link.Index, false)
+		if err != nil || len(current[prefix]) != 1 || !current[prefix][0].uplink {
+			t.Fatalf("withdrawing %s changed the uplink route: %v (%v)", prefix, current[prefix], err)
+		}
+	}
+}
+
 func TestLinkDownRouteCannotProtectEndpoint(t *testing.T) {
 	EnterNetworkNamespace(t)
 	uplink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "uplink"}, PeerName: "carrier"}

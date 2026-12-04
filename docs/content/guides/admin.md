@@ -46,11 +46,15 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
 - **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
+With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path.
+
 ### Change the VPN address range
 
 Use **Change CIDR** to save a new address range. For example, `10.8.0.0/24` gives the server the address `10.8.0.1`. To use a different server address in that range, enter it directly, such as `10.8.0.15/24`. The same rule applies to IPv6. An IPv4 `/32` or IPv6 `/128` pool assigns its only address to the server. Choose a larger pool to add clients.
 
 Select **Restart Interface** to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.
+
+If a new pool includes a peer's public endpoint, keep a more-specific uplink route in place across the restart. When the running tunnel has shutdown hooks, wg-easy excludes main-table routes that Linux reported as added or changed during its startup hooks. It identifies each route by prefix and metric. If a startup command finds an identical route already in place, Linux may leave it untouched. Make sure your shutdown hooks preserve any existing uplink route the replacement needs.
 
 ### Routing through a client
 
@@ -104,6 +108,8 @@ Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$
 ### If a hook fails
 
 If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`. When the manager exits, shutdown hooks share an eight-second deadline. If it expires during a hook, inspect and undo any partial changes. A `PostDown` that never started stays pending for the next recovery.
+
+The app waits up to five minutes for each tunnel-manager request, including time spent running hooks. If a request times out, the app ends the manager process and starts recovery from the saved settings. A hook interrupted by the timeout may require manual recovery.
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 

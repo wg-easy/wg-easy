@@ -191,10 +191,11 @@ func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *rout
 			return err
 		}
 	}
-	if err := routes.checkLearnedRoutes(r, s, mark, live.Peers); err != nil {
+	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: m.tunnels[r.Name].daemon != nil}
+	if err := routes.checkLearnedRoutes(r, s, paths, live.Peers, m.active[r.Name].hookRoutes); err != nil {
 		return err
 	}
-	return m.checkRestartEndpoints(r, s, mark)
+	return m.checkRestartEndpoints(r, s, paths)
 }
 
 func probeListenPort(name string, port uint16) error {

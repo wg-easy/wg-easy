@@ -42,6 +42,7 @@ type Status struct {
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
+	hookRoutes   hookRouteChanges
 	hintRoutes   *routePlan
 	index        int
 	group        uint32
@@ -50,10 +51,24 @@ type managedLink struct {
 	savedLearned map[wgtypes.Key]netip.AddrPort // Only addresses covered by this generation's sites or pools.
 }
 
+// A down hook may withdraw the main-table routes its generation's up hooks
+// installed. A separate metric for the same prefix can still protect a peer.
+type routePriority struct {
+	prefix netip.Prefix
+	metric uint32
+}
+
+type hookRouteChanges struct {
+	changed map[routePriority]bool
+	unknown bool
+}
+
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
 	daemon *supervisor.Process
 	record *state.HookRecord
+	// Keep the serving filter's identity until stopLink removes this generation.
+	stoppingFilter *state.HookRecord
 }
 
 type Manager struct {

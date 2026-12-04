@@ -25,7 +25,7 @@ func TestHookRejectsEmbeddedNUL(t *testing.T) {
 	}
 	defer journal.Close()
 	err = (Environment{}).Run(t.Context(), "PreUp", "exit 0\x00exit 1", "wg0", dir, journal)
-	if err == nil || !strings.Contains(err.Error(), "NUL") {
+	if !errors.Is(err, ErrInvalidCommand) || !errors.Is(err, ErrNotStarted) {
 		t.Fatalf("expected a NUL validation error, got %v", err)
 	}
 }

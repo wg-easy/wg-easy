@@ -441,6 +441,60 @@ func TestRestartMTUBeforePostUpRule(t *testing.T) {
 	}
 }
 
+func TestRestartMTUWithUnknownHookMark(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "1370", "table", "600")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "table", "600")
+	m := testManager(t, t.TempDir())
+	const name = "wg-mark-check"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	link, err := m.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(40)}
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("unmarked replacement unexpectedly used table 600: %v", err)
+	}
+	s.Hooks.PreUp = "awg set %i fwmark 77"
+	for _, endpoint := range []*string{nil, new("192.0.2.2:51821")} {
+		s.Clients[0].ServerEndpoint = endpoint
+		if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+			t.Fatalf("preflight missed the hook-selected default: %v", err)
+		}
+	}
+	runCommand(t, "ip", "rule", "del", "pref", "100")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "ipproto", "tcp", "table", "600")
+	runCommand(t, "ip", "route", "replace", "default", "dev", "wan", "mtu", "1370")
+	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wan")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("the mark cannot redirect the UDP endpoint from its host route: %v", err)
+	}
+	runCommand(t, "ip", "rule", "del", "pref", "100")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "ipproto", "udp", "to", "198.51.100.0/24", "table", "600")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("a marked rule for another destination constrained the endpoint: %v", err)
+	}
+	runCommand(t, "ip", "rule", "del", "pref", "100")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "table", "600")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "9000")
+	runCommand(t, "ip", "route", "del", "192.0.2.2/32")
+	runCommand(t, "ip", "route", "replace", "default", "dev", "wan", "mtu", "9000")
+	runCommand(t, "ip", "route", "replace", "default", "dev", "wan", "mtu", "9000", "table", "600")
+	s.Device.Amnezia.S4 = new(256)
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("all possible marks select jumbo defaults: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || got.MTU != link.MTU {
+		t.Fatalf("preflight disturbed the serving tunnel: %+v (%v)", got, err)
+	}
+}
+
 func TestRestartMTUAfterHookRemovesHostRoute(t *testing.T) {
 	enterNetworkNamespace(t)
 	for _, dev := range []struct{ name, mtu string }{{"wide", "1500"}, {"narrow", "1340"}} {
