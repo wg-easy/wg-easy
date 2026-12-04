@@ -78,18 +78,21 @@ type Manager struct {
 	owner       state.Owner
 	active      map[string]managedLink
 	tunnels     map[string]tunnelRuntime
-	configured  map[string]configuredTunnel
-	crashes     chan error
+	// Link removal can finish before the generation's firewall, PostDown and journal.
+	pendingCleanup map[string]*state.HookRecord
+	configured     map[string]configuredTunnel
+	crashes        chan error
 }
 
 func NewManager(configDir string) *Manager {
 	return &Manager{
-		hookContext: context.Background(),
-		owner:       state.Owner{Dir: configDir},
-		active:      make(map[string]managedLink),
-		tunnels:     make(map[string]tunnelRuntime),
-		configured:  make(map[string]configuredTunnel),
-		crashes:     make(chan error, 1),
+		hookContext:    context.Background(),
+		owner:          state.Owner{Dir: configDir},
+		active:         make(map[string]managedLink),
+		tunnels:        make(map[string]tunnelRuntime),
+		pendingCleanup: make(map[string]*state.HookRecord),
+		configured:     make(map[string]configuredTunnel),
+		crashes:        make(chan error, 1),
 	}
 }
 
@@ -265,6 +268,7 @@ func (m *Manager) createDown(name, kind string) error {
 		return fmt.Errorf("create %s: %w", name, err)
 	}
 	m.tunnels[name] = tunnelRuntime{daemon: process}
+	delete(m.pendingCleanup, name)
 	m.active[name] = managedLink{group: group}
 	current, err = m.status(name)
 	if err == nil && (current == nil || !current.Owned || current.Kind != kind) {
@@ -316,7 +320,7 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	return nil
 }
 
-// Close tears down the links started through this manager and releases its lease.
+// Close finishes pending teardown, stops active links and releases the volume lease.
 func (m *Manager) Close() error {
 	defer m.peerDevices.Clear()
 	clear(m.configured)
@@ -329,9 +333,13 @@ func (m *Manager) Close() error {
 	m.hookContext = ctx
 	defer m.SetHookContext(parent)
 	var err error
+	for name := range m.pendingCleanup {
+		err = errors.Join(err, m.stop(name, resumeRecordedTeardown))
+	}
 	for name, link := range m.active {
 		err = errors.Join(err, m.saveShutdownHints(name, link), m.Stop(name))
 	}
 	clear(m.active)
+	clear(m.pendingCleanup)
 	return errors.Join(err, m.owner.Close())
 }

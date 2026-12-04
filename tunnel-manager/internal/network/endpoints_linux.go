@@ -14,7 +14,8 @@ import (
 
 type socketRoute struct {
 	index, mtu             int
-	table                  uint32
+	table, metric          uint32
+	prefixBits             int
 	unicast, localDelivery bool
 }
 
@@ -62,8 +63,12 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 		return socketRoute{}
 	}
 	reply := nl.DeserializeRtMsg(messages[0])
+	if flags&unix.RTM_F_FIB_MATCH != 0 && reply.Flags&unix.RTM_F_CLONED != 0 {
+		return socketRoute{} // A cloned host result cannot prove the underlying prefix.
+	}
 	route := socketRoute{
 		table:         uint32(reply.Table),
+		prefixBits:    int(reply.Dst_len),
 		unicast:       reply.Type == unix.RTN_UNICAST,
 		localDelivery: reply.Type == unix.RTN_LOCAL || reply.Type == unix.RTN_BROADCAST || reply.Type == unix.RTN_ANYCAST,
 	}
@@ -72,6 +77,10 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 		case unix.RTA_TABLE:
 			if len(attr.Value) == 4 {
 				route.table = nl.NativeEndian().Uint32(attr.Value)
+			}
+		case unix.RTA_PRIORITY:
+			if len(attr.Value) == 4 {
+				route.metric = nl.NativeEndian().Uint32(attr.Value)
 			}
 		case unix.RTA_OIF:
 			if len(attr.Value) == 4 {

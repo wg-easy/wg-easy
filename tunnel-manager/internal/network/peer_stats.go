@@ -16,8 +16,14 @@ func (m *Manager) PeerStats(name string) ([]vpn.PeerStat, error) {
 	return stats.Peers, nil
 }
 
-// Ready requires completed startup, a responsive daemon for userspace tunnels,
-// and an up link of the same generation.
+func (m *Manager) setReady(name string, ready bool) {
+	if generation, ok := m.peerDevices.Load(name); ok {
+		generation.(*peerDevice).ready.Store(ready)
+	}
+}
+
+// Ready requires completed startup, released packet guards, a responsive daemon
+// for userspace tunnels, and an up link of the same generation.
 func (m *Manager) Ready(name string) bool {
 	generation, ok := m.peerDevices.Load(name)
 	if !ok {

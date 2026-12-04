@@ -93,6 +93,25 @@ export class ClientRepository {
     return result.map(withTimestamps);
   }
 
+  getTunnelPeers() {
+    return this.db.query.client.findMany({
+      columns: {
+        id: true,
+        name: true,
+        enabled: true,
+        expiresAt: true,
+        publicKey: true,
+        preSharedKey: true,
+        serverEndpoint: true,
+        ipv4Address: true,
+        ipv6Address: true,
+        serverAllowedIps: true,
+        allowedIps: true,
+        firewallIps: true,
+      },
+    });
+  }
+
   count() {
     return this.db.$count(client);
   }

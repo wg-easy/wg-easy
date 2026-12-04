@@ -13,6 +13,8 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
+var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation")
+
 // A rejected restart still commits the saved access policy to the serving
 // generation. Port, route and endpoint checks do not participate in this write.
 func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause error) error {
@@ -23,7 +25,11 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 	err := m.UpdatePeers(name, s.Firewall, func(beforePeers func(bool) error) error {
 		return m.applyPeerAccess(name, s, beforePeers, false)
 	})
-	return errors.Join(cause, err)
+	if err != nil {
+		// The serving link can retain packet guards until a live apply succeeds.
+		return errors.Join(cause, err, ErrAccessPending)
+	}
+	return cause
 }
 
 func (m *Manager) applyPeerAccess(name string, s tunnelConfig, beforePeers func(bool) error, retainedOnly bool) error {
@@ -135,6 +141,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		return apply(nil)
 	}
 	stop := func(cause error) error {
+		m.setReady(name, false)
 		return errors.Join(cause, m.suspendPeerAccess(name, r), m.stopForRebuild(name))
 	}
 	ctx := m.lifetime(name)
@@ -162,6 +169,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 			return nil
 		}
 		guarded = true
+		m.setReady(name, false)
 		if err := firewall.Guard(ctx, name, ipv6); err != nil {
 			// A missing tool or an xtables lock can leave just one family guarded.
 			guardErr = stop(err)
@@ -181,24 +189,27 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 	if !guarded && (!matched || applyErr != nil) {
 		guardErr = beforePeers(false)
 	}
-	if applyErr != nil || guardErr != nil || !guarded {
+	if applyErr != nil || guardErr != nil {
 		return errors.Join(applyErr, guardErr)
 	}
-	if enabled {
-		err = firewall.Apply(ctx, name, ipv6, r.FilterID, cfg)
-	} else {
-		err = firewall.Remove(ctx, name, ipv6, r.FilterID)
-	}
-	if err != nil {
-		// A failure releasing the last guards must also fail closed.
-		if guardErr := firewall.Guard(ctx, name, ipv6); guardErr != nil {
-			return stop(errors.Join(err, guardErr))
+	if guarded {
+		if enabled {
+			err = firewall.Apply(ctx, name, ipv6, r.FilterID, cfg)
+		} else {
+			err = firewall.Remove(ctx, name, ipv6, r.FilterID)
 		}
-		return err
+		if err != nil {
+			// A failure releasing the last guards must also fail closed.
+			if guardErr := firewall.Guard(ctx, name, ipv6); guardErr != nil {
+				return stop(errors.Join(err, guardErr))
+			}
+			return err
+		}
+		if err := m.recordFiltering(r, enabled); err != nil {
+			return stop(err)
+		}
 	}
-	if err := m.recordFiltering(r, enabled); err != nil {
-		return stop(err)
-	}
+	m.setReady(name, true)
 	return nil
 }
 

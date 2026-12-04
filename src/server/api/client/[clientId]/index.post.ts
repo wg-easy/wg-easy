@@ -4,23 +4,28 @@ import { readValidatedBody } from 'nuxt/server';
 import { z } from 'zod';
 
 import * as clients from '#server/features/vpn/clients';
-import { withoutIpv6Sites } from '#server/features/vpn/tunnelSettings';
+import {
+  withoutIpv6Entries,
+  withoutIpv6FirewallRules,
+} from '#server/features/vpn/tunnelSettings';
 import { WG_ENV } from '#server/utils/config';
 import { defineAuthenticatedEventHandler } from '#server/utils/handler';
 import { validateZod, getValidatedRouterParams } from '#server/http/validation';
 import { validateTunnelUpdate } from '#server/http/tunnelSettings';
 import { ClientGetSchema, clientUpdateSchemas } from '#shared/contracts/client';
+import { SavedEndpointSchema } from '#shared/contracts/validation';
 
-// A full form can echo routes or firewall rules saved by an older version.
+// A full form can echo endpoints, routes or rules saved by an older version.
 const submittedList = z.array(z.string());
-const submittedRules = {
+const submittedFields = {
+  serverEndpoint: SavedEndpointSchema.nullable(),
   allowedIps: submittedList.nullable(),
   firewallIps: submittedList.nullable(),
   serverAllowedIps: submittedList,
 };
 const clientFormSchemas = {
-  wireguard: clientUpdateSchemas.wireguard.extend(submittedRules),
-  amneziawg: clientUpdateSchemas.amneziawg.safeExtend(submittedRules),
+  wireguard: clientUpdateSchemas.wireguard.extend(submittedFields),
+  amneziawg: clientUpdateSchemas.amneziawg.safeExtend(submittedFields),
 };
 
 export default defineAuthenticatedEventHandler(async ({ event, user }) => {
@@ -36,10 +41,16 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
 
   await clients.update(user, clientId, data, async (saved, firewallEnabled) => {
     await checkSaved?.(saved);
+    if (data.serverEndpoint !== saved.serverEndpoint) {
+      await validateZod(
+        clientUpdateSchemas.wireguard.shape.serverEndpoint,
+        event
+      )(data.serverEndpoint);
+    }
     const sites =
       WG_ENV.DISABLE_IPV6 &&
       isDeepStrictEqual(data.serverAllowedIps, saved.serverAllowedIps)
-        ? withoutIpv6Sites(data.serverAllowedIps)
+        ? withoutIpv6Entries(data.serverAllowedIps)
         : data.serverAllowedIps;
     await validateZod(
       clientUpdateSchemas.wireguard.shape.serverAllowedIps,
@@ -51,14 +62,19 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
         event
       )(data.allowedIps);
     }
-    if (
-      firewallEnabled ||
-      !isDeepStrictEqual(data.firewallIps, saved.firewallIps)
-    ) {
+    const changedRules = !isDeepStrictEqual(
+      data.firewallIps,
+      saved.firewallIps
+    );
+    if (firewallEnabled || changedRules) {
+      const rules =
+        WG_ENV.DISABLE_IPV6 && !changedRules && data.firewallIps
+          ? withoutIpv6FirewallRules(data.firewallIps)
+          : data.firewallIps;
       await validateZod(
         clientUpdateSchemas.wireguard.shape.firewallIps,
         event
-      )(data.firewallIps);
+      )(rules);
     }
   });
 

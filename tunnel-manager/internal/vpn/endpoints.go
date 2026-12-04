@@ -17,6 +17,7 @@ import (
 
 const (
 	endpointResolutionTimeout = 15 * time.Second
+	endpointBatchTimeout      = time.Minute
 	maxEndpointLookups        = 8
 )
 
@@ -76,13 +77,11 @@ type hostAnswer struct {
 
 type endpointHosts map[string]*hostAnswer
 
-// Each distinct hostname gets a lookup window when a slot is available.
-// Scoped address and route checks stay on the caller's thread, and peers are
-// still compared and written in saved order.
+// Share the DNS budget among distinct hosts in saved order. This leaves time
+// for peer reconciliation and restart checks within the five-minute manager RPC.
 func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.Context, string, string) ([]netip.Addr, error)) endpointHosts {
 	answers := make(endpointHosts)
-	var workers sync.WaitGroup
-	slots := make(chan struct{}, maxEndpointLookups)
+	var pending []string
 	for _, p := range peers {
 		if p.Endpoint == nil || p.resolved != nil {
 			continue
@@ -94,16 +93,30 @@ func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.
 		if _, err := netip.ParseAddr(host); err == nil {
 			continue
 		}
-		answer := new(hostAnswer)
-		answers[host] = answer
+		answers[host] = new(hostAnswer)
+		pending = append(pending, host)
+	}
+	if len(pending) == 0 {
+		return answers
+	}
+	deadline := time.Now().Add(endpointBatchTimeout)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var workers sync.WaitGroup
+	slots := make(chan struct{}, maxEndpointLookups)
+	for i, host := range pending {
+		answer := answers[host]
 		slots <- struct{}{}
 		if answer.err = ctx.Err(); answer.err != nil {
 			<-slots
 			continue
 		}
+		// Reserve a window for hosts still waiting behind slow lookups.
+		waves := (len(pending) - i + maxEndpointLookups - 1) / maxEndpointLookups
+		window := min(endpointResolutionTimeout, time.Until(deadline)/time.Duration(waves))
 		workers.Go(func() {
 			defer func() { <-slots }()
-			query, cancel := context.WithTimeout(ctx, endpointResolutionTimeout)
+			query, cancel := context.WithTimeout(ctx, window)
 			defer cancel()
 			addrs, err := lookup(query, "ip", host)
 			switch {

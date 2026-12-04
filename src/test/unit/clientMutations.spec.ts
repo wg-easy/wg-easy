@@ -733,6 +733,34 @@ describe('client creation and settings', () => {
     );
   });
 
+  test('keeps a saved local endpoint alias through startup, editing and access reconciliation', async () => {
+    await stop();
+    const serverEndpoint = 'vpn_peer:51820';
+    await clients.update(1, { serverEndpoint });
+    await start();
+    const peer = expect.objectContaining({ id: 1, serverEndpoint });
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(peer);
+
+    const form = await settings();
+    await updateClient(clientEvent(1, form));
+    expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(peer);
+    await expect(
+      updateClient(
+        clientEvent(1, { ...form, serverEndpoint: 'new_peer:51820' })
+      )
+    ).rejects.toMatchObject({ status: 400 });
+    expect((await clients.get(1))?.serverEndpoint).toBe(serverEndpoint);
+
+    // A broken peer triggers access-only reconciliation during a revocation.
+    await clients.update(2, { serverEndpoint: 'missing-port' });
+    await disableClient(clientEvent(3));
+    const access = manager.reconcileAccess.mock.lastCall?.[0];
+    expect(access?.settings.clients).toContainEqual(peer);
+    expect(access?.exportFields).toEqual({
+      2: { endpoint: 'missing-port', invalidSites: [] },
+    });
+  });
+
   test('lets the owner edit settings without changing keys', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
     expect(

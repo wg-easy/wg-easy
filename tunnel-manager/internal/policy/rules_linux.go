@@ -286,7 +286,7 @@ func TablesBefore(ipv6 bool, target uint32) map[uint32]bool {
 	}
 	tables := make(map[uint32]bool)
 	for table, priority := range latest {
-		if table != unix.RT_TABLE_LOCAL && priority < boundary {
+		if priority < boundary {
 			tables[table] = true
 		}
 	}

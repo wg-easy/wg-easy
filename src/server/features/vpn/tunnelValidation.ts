@@ -15,6 +15,7 @@ import {
   AllowedIpEntrySchema,
   KeySchema,
   rangeSchema,
+  SavedEndpointSchema,
 } from '#shared/contracts/validation';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { normalizeAddress } from '#server/utils/ip';
@@ -60,7 +61,7 @@ const peerFields = z.object({
   ipv4Address: peer.ipv4Address,
   ipv6Address: peer.ipv6Address,
   serverAllowedIps: peer.serverAllowedIps,
-  serverEndpoint: peer.serverEndpoint,
+  serverEndpoint: SavedEndpointSchema.nullable(),
   publicKey: nonzeroKey,
   preSharedKey: KeySchema,
   allowedIps: strings.nullable(),
@@ -105,18 +106,14 @@ export function serverAmnezia(network: InterfaceType) {
   return { ...settings, packetFormats: formats };
 }
 
-export function validateTunnelSettings(
-  saved: Saved,
-  clients: Saved['clients']
-) {
-  for (const problem of savedValidationProblems(saved, clients, false)) {
+export function validateTunnelSettings(saved: Saved) {
+  for (const problem of savedValidationProblems(saved, false)) {
     throw invalid(problem);
   }
 }
 
 export function* savedValidationProblems(
-  { network, hooks, defaultAllowedIps }: Saved,
-  clients: Saved['clients'],
+  { network, hooks, clients, defaultAllowedIps }: Saved,
   amnezia: boolean
 ) {
   const usesDefaults =

@@ -15,7 +15,7 @@ export async function changeCidr(
 ) {
   await tx.interfaces.update(cidrs);
   const clients = await tx.clients.getAll();
-  await renumberClients(tx, clients, cidrs);
+  await renumberClients(tx, clients, replacementAddresses(clients, cidrs));
   return clients;
 }
 
@@ -52,9 +52,8 @@ export function replacementAddresses(
 export async function renumberClients(
   tx: Repositories,
   clients: PeerAddress[],
-  cidrs: InterfaceCidrUpdateType
+  changes: ReturnType<typeof replacementAddresses>
 ) {
-  const changes = replacementAddresses(clients, cidrs);
   for (const client of clients) {
     const update = changes.get(client.id);
     if (update) {

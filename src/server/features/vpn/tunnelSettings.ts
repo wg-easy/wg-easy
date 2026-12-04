@@ -5,19 +5,20 @@ import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
 import { isExpired } from './policies';
 
 import type { Repositories } from '#db/store';
-import type { InterfaceType } from '#db/repositories/interface/types';
 import {
   AllowedIpEntrySchema,
-  EndpointSchema,
+  SavedEndpointSchema,
+  matchesFirewallDestination,
   minimumIpv6Mtu,
 } from '#shared/contracts/validation';
 
-export async function readSettings(tx: Repositories, proposed?: InterfaceType) {
-  const network = proposed ?? (await tx.interfaces.get());
-  const clients = await tx.clients.getAll();
-  const defaultAllowedIps = network.firewallEnabled
-    ? (await tx.userConfigs.get()).defaultAllowedIps
-    : [];
+export async function readSettings(tx: Repositories, enablingFirewall = false) {
+  const network = await tx.interfaces.get();
+  const clients = await tx.clients.getTunnelPeers();
+  const defaultAllowedIps =
+    network.firewallEnabled || enablingFirewall
+      ? (await tx.userConfigs.get()).defaultAllowedIps
+      : [];
   return { network, clients, defaultAllowedIps, hooks: await tx.hooks.get() };
 }
 
@@ -27,14 +28,24 @@ export type CheckSavedSettings = (
   saved: Record<string, unknown>
 ) => Promise<void>;
 
-// Older versions accepted scoped IPv6 sites. Only omit recognized IPv6
-// addresses and prefixes so malformed IPv4 sites still reach validation.
-export function withoutIpv6Sites(sites: string[]) {
-  if (!Array.isArray(sites)) {
-    return sites;
+// Older versions accepted scoped IPv6 prefixes. Only omit recognized IPv6
+// entries so malformed IPv4 destinations still reach validation.
+function isIpv6Prefix(value: string) {
+  return isIPv6(value) || isCidr.v6(value);
+}
+
+export function withoutIpv6Entries(entries: string[], matches = isIpv6Prefix) {
+  if (!Array.isArray(entries)) {
+    return entries;
   }
-  return sites.filter(
-    (site) => !(typeof site === 'string' && (isIPv6(site) || isCidr.v6(site)))
+  return entries.filter(
+    (entry) => !(typeof entry === 'string' && matches(entry))
+  );
+}
+
+export function withoutIpv6FirewallRules(rules: string[]) {
+  return withoutIpv6Entries(rules, (rule) =>
+    matchesFirewallDestination(rule, isIpv6Prefix)
   );
 }
 
@@ -50,8 +61,35 @@ export function activeClients(
     ? active
     : active.map((client) => ({
         ...client,
-        serverAllowedIps: withoutIpv6Sites(client.serverAllowedIps),
+        serverAllowedIps: withoutIpv6Entries(client.serverAllowedIps),
       }));
+}
+
+export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
+  const clients = activeClients(saved.clients, now, enableIpv6);
+  if (enableIpv6 || !saved.network.firewallEnabled) {
+    return { ...saved, clients };
+  }
+  return {
+    ...saved,
+    defaultAllowedIps: withoutIpv6Entries(saved.defaultAllowedIps),
+    clients: clients.map((client) => {
+      if (client.firewallIps?.length) {
+        const firewallIps = withoutIpv6FirewallRules(client.firewallIps);
+        // An explicit IPv6-only override grants no IPv4 access. An empty
+        // override on its own would fall through to the client's routes.
+        return {
+          ...client,
+          firewallIps,
+          allowedIps: firewallIps.length ? client.allowedIps : [],
+        };
+      }
+      return {
+        ...client,
+        allowedIps: client.allowedIps && withoutIpv6Entries(client.allowedIps),
+      };
+    }),
+  };
 }
 
 export function tunnelSettings(
@@ -63,10 +101,10 @@ export function tunnelSettings(
   },
   now = Date.now()
 ) {
-  const { network, hooks } = saved;
   const { kind, enableIpv6, uiPort } = options;
-  const clients = activeClients(saved.clients, now, enableIpv6);
-  validateTunnelSettings(saved, clients);
+  const active = activeSettings(saved, now, enableIpv6);
+  validateTunnelSettings(active);
+  const { network, hooks, clients, defaultAllowedIps } = active;
   const savedMtu = network.mtu;
   const mtu =
     enableIpv6 && savedMtu !== null
@@ -99,7 +137,7 @@ export function tunnelSettings(
       ...(network.firewallEnabled && { firewallIps: client.firewallIps }),
     })),
     firewall: network.firewallEnabled
-      ? { enabled: true as const, defaultAllowedIps: saved.defaultAllowedIps }
+      ? { enabled: true as const, defaultAllowedIps }
       : { enabled: false as const },
     mtu,
     routingTable: network.routingTable,
@@ -137,7 +175,7 @@ export function peerAccessSettings(
       }
       const invalidEndpoint =
         client.serverEndpoint !== null &&
-        !EndpointSchema.safeParse(client.serverEndpoint).success;
+        !SavedEndpointSchema.safeParse(client.serverEndpoint).success;
       if (invalidEndpoint || invalidSites.length) {
         exportFields[client.id] = {
           endpoint: invalidEndpoint ? client.serverEndpoint! : undefined,

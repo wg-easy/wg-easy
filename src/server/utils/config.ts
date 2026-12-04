@@ -152,11 +152,13 @@ Auto launch OAuth provider: ${WG_ENV.OAUTH_AUTO_LAUNCH ?? 'None'}
 `);
 }
 
+const initialDns = process.env.INIT_DNS;
+
 export const WG_INITIAL_ENV = {
   ENABLED: process.env.INIT_ENABLED === 'true',
   USERNAME: process.env.INIT_USERNAME,
   PASSWORD: readSecret('INIT_PASSWORD'),
-  DNS: process.env.INIT_DNS?.split(',').map((x) => x.trim()),
+  DNS: initialDns === '' ? [] : initialDns?.split(',').map((x) => x.trim()),
   IPV4_CIDR: process.env.INIT_IPV4_CIDR,
   IPV6_CIDR: process.env.INIT_IPV6_CIDR,
   ALLOWED_IPS: process.env.INIT_ALLOWED_IPS?.split(',').map((x) => x.trim()),

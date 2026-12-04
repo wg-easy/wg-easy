@@ -354,6 +354,98 @@ describe('interface settings', () => {
     });
   });
 
+  test('allows other transactions through every firewall probe when an interface save starts the tunnel', async () => {
+    const { store, manager } = await settingsFixture();
+    const before = await store.interfaces.get();
+    await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+    const probes: { check: unknown; enabled: boolean }[] = [];
+    manager.check.mockImplementation(async (_name, check) => {
+      const current = await store.transaction(async (tx) => {
+        const network = await tx.interfaces.get();
+        if (check.filterTables) {
+          await tx.oneTimeLinks.save(
+            1,
+            'profile',
+            new Date(Date.now() + 60_000).toISOString()
+          );
+        } else if (network.firewallEnabled) {
+          await tx.oneTimeLinks.delete(1);
+        }
+        await tx.clients.update(1, {
+          dns: ['192.0.2.53'],
+          updatedAt: '2026-01-01',
+        });
+        return network;
+      });
+      probes.push({ check, enabled: current.firewallEnabled });
+      return true;
+    });
+
+    await settings.update(
+      admin,
+      InterfaceUpdateSchema.parse({ ...before, firewallEnabled: true })
+    );
+    expect(probes).toEqual([
+      { check: { filterTables: true, disableIpv6: false }, enabled: false },
+      { check: { replyFamilies: ['IPv4'] }, enabled: false },
+      { check: { replyFamilies: ['IPv4'] }, enabled: true },
+    ]);
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+  });
+
+  test('rejects an interface save when the required reply family changes during its probe', async () => {
+    const { store, manager } = await settingsFixture();
+    const before = await store.interfaces.get();
+    await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+    await vpn.start();
+    manager.check
+      .mockResolvedValueOnce(true)
+      .mockImplementationOnce(async (_name, check) => {
+        expect(check.replyFamilies).toEqual(['IPv4']);
+        await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
+        return true;
+      });
+    const data = InterfaceUpdateSchema.parse({
+      ...before,
+      firewallEnabled: true,
+    });
+
+    await expect(settings.update(admin, data)).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(await store.interfaces.get()).toEqual(before);
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    await settings.update(admin, data);
+    expect(manager.check.mock.lastCall?.[1].replyFamilies).toEqual(['IPv6']);
+    expect((await store.interfaces.get()).firewallEnabled).toBe(true);
+  });
+
+  test('keeps the saved addresses when a peer changes during a cold-start reply probe', async () => {
+    const { store, manager } = await settingsFixture();
+    await store.interfaces.update({
+      firewallEnabled: true,
+      ipv4Cidr: '10.9.0.1/24',
+    });
+    await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+    manager.check.mockImplementationOnce(async (_name, check) => {
+      expect(check.replyFamilies).toEqual(['IPv4']);
+      await store.clients.update(1, { enabled: false });
+      return true;
+    });
+
+    await expect(settings.restart(admin)).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(await store.clients.get(1)).toMatchObject({
+      ipv4Address: '10.8.0.2',
+      enabled: false,
+    });
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    await settings.restart(admin);
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
+  });
+
   test('can disable the firewall even when its tools are unavailable', async () => {
     const { store, manager } = await settingsFixture();
     await store.interfaces.update({ firewallEnabled: true });
