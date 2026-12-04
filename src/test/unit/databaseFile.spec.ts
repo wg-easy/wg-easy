@@ -48,4 +48,26 @@ describe('restrictDatabaseFile', () => {
     expect(await modeOf(path + '-journal')).toBe(0o600);
     expect(await modeOf(path + '-wal')).toBe(0o600);
   });
+
+  test('tightens a nonempty WAL and keeps its contents', async () => {
+    const path = join(dir, 'wg-easy.db');
+    await writeFile(path, '', { mode: 0o600 });
+    await writeFile(path + '-wal', 'uncheckpointed pages', { mode: 0o644 });
+
+    await restrictDatabaseFile(path);
+
+    expect(await modeOf(path + '-wal')).toBe(0o600);
+    expect(await readFile(path + '-wal', 'utf8')).toBe('uncheckpointed pages');
+  });
+
+  test('leaves files that are already private alone', async () => {
+    const path = join(dir, 'wg-easy.db');
+    await writeFile(path, '', { mode: 0o700 });
+    await writeFile(path + '-wal', '', { mode: 0o400 });
+
+    await restrictDatabaseFile(path);
+
+    expect(await modeOf(path)).toBe(0o700);
+    expect(await modeOf(path + '-wal')).toBe(0o400);
+  });
 });
