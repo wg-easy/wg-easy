@@ -1,3 +1,6 @@
+import { isIPv6 } from 'is-ip';
+import isCidr from 'is-cidr';
+
 import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
 import { isExpired } from './policies';
 
@@ -24,10 +27,31 @@ export type CheckSavedSettings = (
   saved: Record<string, unknown>
 ) => Promise<void>;
 
-export function activeClients(clients: Saved['clients'], now: number) {
-  return clients.filter(
+// Older versions accepted scoped IPv6 sites. Only omit recognized IPv6
+// addresses and prefixes so malformed IPv4 sites still reach validation.
+export function withoutIpv6Sites(sites: string[]) {
+  if (!Array.isArray(sites)) {
+    return sites;
+  }
+  return sites.filter(
+    (site) => !(typeof site === 'string' && (isIPv6(site) || isCidr.v6(site)))
+  );
+}
+
+export function activeClients(
+  clients: Saved['clients'],
+  now: number,
+  enableIpv6: boolean
+) {
+  const active = clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)
   );
+  return enableIpv6
+    ? active
+    : active.map((client) => ({
+        ...client,
+        serverAllowedIps: withoutIpv6Sites(client.serverAllowedIps),
+      }));
 }
 
 export function tunnelSettings(
@@ -40,9 +64,9 @@ export function tunnelSettings(
   now = Date.now()
 ) {
   const { network, hooks } = saved;
-  const clients = activeClients(saved.clients, now);
-  validateTunnelSettings(saved, clients);
   const { kind, enableIpv6, uiPort } = options;
+  const clients = activeClients(saved.clients, now, enableIpv6);
+  validateTunnelSettings(saved, clients);
   const savedMtu = network.mtu;
   const mtu =
     enableIpv6 && savedMtu !== null
@@ -100,9 +124,8 @@ export function peerAccessSettings(
     { endpoint?: string; invalidSites?: string[] }
   > = {};
   const now = Date.now();
-  const clients = saved.clients
-    .filter((client) => client.enabled && !isExpired(client.expiresAt, now))
-    .map((client) => {
+  const clients = activeClients(saved.clients, now, options.enableIpv6).map(
+    (client) => {
       const validSites: string[] = [];
       const invalidSites: string[] = [];
       for (const site of client.serverAllowedIps) {
@@ -126,9 +149,10 @@ export function peerAccessSettings(
         serverAllowedIps: validSites,
         serverEndpoint: invalidEndpoint ? null : client.serverEndpoint,
       };
-    });
+    }
+  );
   return {
-    settings: tunnelSettings({ ...saved, clients }, options),
+    settings: tunnelSettings({ ...saved, clients }, options, now),
     exportFields,
   };
 }

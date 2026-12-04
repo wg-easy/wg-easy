@@ -8,13 +8,17 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 )
 
-const endpointResolutionTimeout = 15 * time.Second
+const (
+	endpointResolutionTimeout = 15 * time.Second
+	maxEndpointLookups        = 8
+)
 
 func splitEndpoint(endpoint string) (string, uint16, error) {
 	host, port, err := net.SplitHostPort(endpoint)
@@ -65,11 +69,63 @@ func (p *Peer) UseCheckedEndpoint(checked CheckedEndpoint) error {
 	return nil
 }
 
-func (p *Peer) endpointAddress(ctx context.Context) (netip.AddrPort, error) {
+type hostAnswer struct {
+	addr netip.Addr
+	err  error
+}
+
+type endpointHosts map[string]*hostAnswer
+
+// Each distinct hostname gets a lookup window when a slot is available.
+// Scoped address and route checks stay on the caller's thread, and peers are
+// still compared and written in saved order.
+func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.Context, string, string) ([]netip.Addr, error)) endpointHosts {
+	answers := make(endpointHosts)
+	var workers sync.WaitGroup
+	slots := make(chan struct{}, maxEndpointLookups)
+	for _, p := range peers {
+		if p.Endpoint == nil || p.resolved != nil {
+			continue
+		}
+		host, _, err := splitEndpoint(*p.Endpoint)
+		if err != nil || answers[host] != nil {
+			continue
+		}
+		if _, err := netip.ParseAddr(host); err == nil {
+			continue
+		}
+		answer := new(hostAnswer)
+		answers[host] = answer
+		slots <- struct{}{}
+		if answer.err = ctx.Err(); answer.err != nil {
+			<-slots
+			continue
+		}
+		workers.Go(func() {
+			defer func() { <-slots }()
+			query, cancel := context.WithTimeout(ctx, endpointResolutionTimeout)
+			defer cancel()
+			addrs, err := lookup(query, "ip", host)
+			switch {
+			case err != nil:
+				answer.err = err
+			case len(addrs) == 0:
+				answer.err = &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}
+			default:
+				// Take the resolver's first address, as wg(8) does.
+				answer.addr = addrs[0]
+			}
+		})
+	}
+	workers.Wait()
+	return answers
+}
+
+func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
 	if r := p.resolved; r != nil {
 		return r.addr, r.err
 	}
-	addr, err := resolveEndpoint(ctx, *p.Endpoint, net.DefaultResolver.LookupNetIP)
+	addr, err := resolveEndpoint(*p.Endpoint, hosts)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("resolve endpoint: %w", err)
 	}
@@ -81,8 +137,7 @@ func (p *Peer) endpointAddress(ctx context.Context) (netip.AddrPort, error) {
 // if its saved endpoint is absent or fails resolution or path validation. Errors
 // are also returned because a replacement link cannot use that fallback.
 func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) ([]netip.AddrPort, error) {
-	ctx, cancel := context.WithTimeout(ctx, endpointResolutionTimeout)
-	defer cancel()
+	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
 	learned := make(map[wgtypes.Key]netip.AddrPort, len(live))
 	for _, p := range live {
 		if p.Endpoint != nil {
@@ -94,7 +149,7 @@ func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, check
 	for i := range peers {
 		p := &peers[i]
 		if p.Endpoint != nil {
-			addr, err := p.endpointAddress(ctx)
+			addr, err := p.endpointAddress(hosts)
 			if err == nil && checkPath != nil {
 				err = checkPath(addr)
 			}
@@ -117,22 +172,21 @@ func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, check
 	return endpoints, errors.Join(failures...)
 }
 
-// Take the resolver's first address, as wg(8) does for a dual-stack host.
-func resolveEndpoint(ctx context.Context, endpoint string, lookup func(context.Context, string, string) ([]netip.Addr, error)) (netip.AddrPort, error) {
+func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, error) {
 	host, port, err := splitEndpoint(endpoint)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		addrs, err := lookup(ctx, "ip", host)
-		if err != nil {
-			return netip.AddrPort{}, err
+		answer := hosts[host]
+		if answer == nil {
+			return netip.AddrPort{}, fmt.Errorf("missing DNS result for %q", host)
 		}
-		if len(addrs) == 0 {
-			return netip.AddrPort{}, &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}
+		if answer.err != nil {
+			return netip.AddrPort{}, answer.err
 		}
-		addr = addrs[0]
+		addr = answer.addr
 	}
 	if _, err := iputil.ZoneIndex(addr.Zone()); err != nil {
 		return netip.AddrPort{}, fmt.Errorf("IPv6 zone %q: %w", addr.Zone(), err)

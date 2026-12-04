@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { requestEvent } from '../helpers/request';
 import { vpnFixture } from '../helpers/vpn';
@@ -6,7 +6,7 @@ import { vpnFixture } from '../helpers/vpn';
 import updateInterface from '#server/api/admin/interface/index.post';
 import updateDefaults from '#server/api/admin/userconfig.post';
 import updateClient from '#server/api/client/[clientId]/index.post';
-import { start } from '#server/features/vpn/lifecycle';
+import { interfaceStatus, start } from '#server/features/vpn/lifecycle';
 import { WG_ENV } from '#server/utils/config';
 import { clientUpdateSchemas } from '#shared/contracts/client';
 import { dualStackInterfaceUpdateSchemas } from '#shared/contracts/interface';
@@ -57,6 +57,63 @@ test('a stale client form cannot undo a newer repair and the owner check runs fi
     jMax: 30,
   });
 });
+
+test.each([true, false])(
+  'handles saved scoped site routes with IPv6 disabled=%s',
+  async (disableIpv6) => {
+    const previous = WG_ENV.DISABLE_IPV6;
+    WG_ENV.DISABLE_IPV6 = disableIpv6;
+    onTestFinished(() => {
+      WG_ENV.DISABLE_IPV6 = previous;
+    });
+    WG_ENV.WG_KIND = 'wireguard';
+    const { store, manager } = await vpnFixture();
+    const ipv4 = '192.0.2.0/24';
+    const ipv6 = '2001:db8::/64';
+    const legacy = [ipv4, ipv6, 'fe80::1%eth0', 'fe80::2%eth0/64'];
+    await store.clients.update(1, { serverAllowedIps: legacy });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await start();
+    const form = (await store.clients.getPublic(1))!;
+    if (disableIpv6) {
+      expect(
+        manager.startTunnel.mock.lastCall?.[0].clients[0]?.serverAllowedIps
+      ).toEqual([ipv4]);
+      getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+      await updateClient(post('client/1', { ...form, name: 'Renamed' }));
+      expect(
+        manager.applyTunnel.mock.lastCall?.[0].clients[0]?.serverAllowedIps
+      ).toEqual([ipv4]);
+      expect((await store.clients.get(1))?.serverAllowedIps).toEqual(legacy);
+    } else {
+      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(
+        interfaceStatus(await store.interfaces.get()).restartReason
+      ).toContain('invalid allowed IP');
+    }
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    for (const invalid of ['fe80::3%eth0', '192.0.2.1:443']) {
+      await expect(
+        updateClient(post('client/1', { ...form, serverAllowedIps: [invalid] }))
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    const invalidIpv4 = ['192.0.2.1:443'];
+    await store.clients.update(1, { serverAllowedIps: invalidIpv4 });
+    await expect(
+      updateClient(post('client/1', { ...form, serverAllowedIps: invalidIpv4 }))
+    ).rejects.toMatchObject({ status: 400 });
+    await updateClient(
+      post('client/1', { ...form, serverAllowedIps: [ipv4, ipv6] })
+    );
+    expect(
+      manager.startTunnel.mock.lastCall?.[0].clients[0]?.serverAllowedIps
+    ).toEqual(disableIpv6 ? [ipv4] : [ipv4, ipv6]);
+    await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+      status: 400,
+    });
+  }
+);
 
 test.each(['wireguard', 'amneziawg'] as const)(
   '%s ignores inactive saved firewall overrides and checks them before enabling filtering',
@@ -152,6 +209,89 @@ test.each(['full', 'common-only'] as const)(
     });
   }
 );
+
+test.each([false, true])(
+  'preserves unused saved client routes with filtering enabled=%s',
+  async (firewallEnabled) => {
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    WG_ENV.WG_KIND = 'wireguard';
+    const { store, manager } = await vpnFixture();
+    const legacy = ['fe80::1%eth0'];
+    const firewallIps = firewallEnabled ? ['192.0.2.1:443/tcp'] : null;
+    await store.interfaces.update({ firewallEnabled });
+    await store.clients.update(1, { allowedIps: legacy, firewallIps });
+    await start();
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+
+    const form = (await store.clients.getPublic(1))!;
+    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    await updateClient(post('client/1', { ...form, name: 'Renamed' }));
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      name: 'Renamed',
+      allowedIps: legacy,
+    });
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    const activate = firewallEnabled
+      ? updateClient(post('client/1', { ...form, firewallIps: [] }))
+      : updateInterface(
+          post('admin/interface', {
+            ...(await store.interfaces.get()),
+            firewallEnabled: true,
+          })
+        );
+    await expect(activate).rejects.toMatchObject({ status: 422 });
+    await expect(
+      updateClient(post('client/1', { ...form, allowedIps: ['fe80::2%eth0'] }))
+    ).rejects.toMatchObject({ status: 400 });
+    await updateClient(post('client/1', { ...form, allowedIps: ['::/0'] }));
+    await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+      status: 400,
+    });
+  }
+);
+
+test('validates saved defaults when an enabled client inherits them', async () => {
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  WG_ENV.WG_KIND = 'wireguard';
+  const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ firewallEnabled: true });
+  const legacy = ['fe80::1%eth0'];
+  await store.userConfigs.update({
+    host: 'vpn.example',
+    defaultAllowedIps: legacy,
+  });
+  await store.clients.update(1, { allowedIps: [] });
+  await start();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  const defaults = await store.userConfigs.get();
+  await updateDefaults(post('admin/userconfig', { ...defaults, port: 51900 }));
+  await expect(
+    updateDefaults(
+      post('admin/userconfig', {
+        ...defaults,
+        defaultAllowedIps: ['fe80::2%eth0'],
+      })
+    )
+  ).rejects.toMatchObject({ status: 400 });
+
+  const form = (await store.clients.getPublic(1))!;
+  await updateClient(
+    post('client/1', { ...form, allowedIps: null, enabled: false })
+  );
+  expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  await expect(
+    updateClient(post('client/1', { ...form, allowedIps: null, enabled: true }))
+  ).rejects.toMatchObject({
+    status: 422,
+    message: expect.stringContaining('firewall defaults'),
+  });
+  expect((await store.clients.get(1))?.enabled).toBe(false);
+  expect(await store.userConfigs.get()).toMatchObject({
+    port: 51900,
+    defaultAllowedIps: legacy,
+  });
+});
 
 test.each(['wireguard', 'amneziawg'] as const)(
   '%s validates shared fields and enforces the IPv6 MTU minimum in dual-stack mode',

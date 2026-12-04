@@ -37,6 +37,13 @@ func (c Control) socket() userspaceSocket {
 	return userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), controlTimeout}
 }
 
+// UserspaceReady waits for the daemon to acknowledge an empty UAPI update.
+// It changes no settings and its cost is independent of the number of peers.
+func (c Control) UserspaceReady() bool {
+	socket := userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), time.Second}
+	return socket.request("set=1\n\n", nil) == nil
+}
+
 // UserspaceKind recognizes an existing TUN through its public WireGuard control socket.
 func UserspaceKind(name string) (string, error) {
 	for _, kind := range []string{WireGuard, AmneziaWG} {
