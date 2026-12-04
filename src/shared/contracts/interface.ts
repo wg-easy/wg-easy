@@ -1,5 +1,6 @@
 import z from 'zod';
 import isCidr from 'is-cidr';
+import { parseIp } from 'ip-bigint';
 
 import {
   AwgRangeSchema,
@@ -15,9 +16,12 @@ import {
   PortSchema,
   RoutingTableSchema,
   SSchema,
+  checkHeaderRanges,
+  checkJunkSizes,
   safeStringRefine,
   t,
 } from '#shared/contracts/validation';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 
 const device = z
   .string({ message: t('validation.interface.device') })
@@ -27,7 +31,7 @@ const device = z
 const cidr4 = z
   .string({ message: t('validation.interface.cidr') })
   .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v4(value), {
+  .refine((value) => isCidr.v4(value) && value !== '0.0.0.0/32', {
     message: t('validation.interface.cidrValid'),
   })
   .pipe(safeStringRefine);
@@ -35,9 +39,15 @@ const cidr4 = z
 const cidr6 = z
   .string({ message: t('validation.interface.cidr') })
   .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v6(value), {
-    message: t('validation.interface.cidrValid'),
-  })
+  .refine(
+    (value) =>
+      !value.includes('%') &&
+      isCidr.v6(value) &&
+      (!value.endsWith('/128') || parseIp(value.slice(0, -4)).number !== 0n),
+    {
+      message: t('validation.interface.cidrValid'),
+    }
+  )
   .pipe(safeStringRefine);
 
 /**
@@ -46,12 +56,17 @@ const cidr6 = z
  */
 const HEADER_PROTECTION_MIN_JUNK_SIZE = 12;
 
-export const InterfaceUpdateSchema = z
-  .object({
-    device: device,
-    port: PortSchema,
-    mtu: MtuSchema,
-    routingTable: RoutingTableSchema,
+const wireGuardInterfaceUpdateSchema = z.object({
+  device: device,
+  port: PortSchema,
+  mtu: MtuSchema,
+  routingTable: RoutingTableSchema,
+  enabled: EnabledSchema,
+  firewallEnabled: EnabledSchema,
+});
+
+export const InterfaceUpdateSchema = wireGuardInterfaceUpdateSchema
+  .extend({
     jC: JcSchema,
     jMin: JminSchema,
     jMax: JmaxSchema,
@@ -68,7 +83,10 @@ export const InterfaceUpdateSchema = z
     i3: ISchema,
     i4: ISchema,
     i5: ISchema,
-    headerProtectionKey: KeySchema,
+    headerProtectionKey: KeySchema.refine(
+      (key) => key !== zeroWireGuardKey,
+      t('validation.interface.headerProtectionZeroKey')
+    ),
     contentPaddingAddition: AwgRangeSchema,
     rekeyAfterTime: AwgRangeSchema,
     rekeyTimeout: AwgRangeSchema,
@@ -77,11 +95,10 @@ export const InterfaceUpdateSchema = z
     maxHandshakeAttempts: AwgRangeSchema,
     randomTrailers: z.boolean().nullable(),
     disableCookies: z.boolean().nullable(),
-
-    enabled: EnabledSchema,
-    firewallEnabled: EnabledSchema,
   })
   .superRefine((data, ctx) => {
+    checkJunkSizes(data.jMin, data.jMax, ctx);
+    checkHeaderRanges([data.h1, data.h2, data.h3, data.h4], ctx);
     if (data.headerProtectionKey === null) {
       return;
     }
@@ -108,6 +125,20 @@ export const DualStackInterfaceUpdateSchema = InterfaceUpdateSchema.safeExtend({
   mtu: Ipv6MtuSchema,
 });
 
-export type InterfaceUpdateType = z.infer<typeof InterfaceUpdateSchema>;
+export const interfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema,
+  amneziawg: InterfaceUpdateSchema,
+};
+
+export const dualStackInterfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema.extend({
+    mtu: Ipv6MtuSchema,
+  }),
+  amneziawg: DualStackInterfaceUpdateSchema,
+};
+
+export type InterfaceUpdateType = z.infer<
+  typeof wireGuardInterfaceUpdateSchema | typeof InterfaceUpdateSchema
+>;
 
 export type InterfaceCidrUpdateType = z.infer<typeof InterfaceCidrUpdateSchema>;

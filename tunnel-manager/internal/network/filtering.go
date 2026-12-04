@@ -1,0 +1,249 @@
+package network
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"net/netip"
+	"slices"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+// A rejected restart still commits the saved access policy to the serving
+// generation. Port, route and endpoint checks do not participate in this write.
+func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause error) error {
+	r := m.tunnels[name].record
+	if r == nil {
+		return cause
+	}
+	err := m.UpdatePeers(name, s.Firewall, func(beforePeers func(bool) error) error {
+		device, err := vpn.OpenDevice(m, name)
+		if err != nil {
+			return err
+		}
+		defer device.Release()
+		return device.ApplyPeerAccess(m.lifetime(name), s.peers, beforePeers)
+	})
+	if err != nil && !r.Filtering && m.tunnels[name].record != nil {
+		// An unfiltered device has no packet guards if its control write fails.
+		err = errors.Join(err, m.suspendGeneration(name, nil), m.stopForRebuild(name))
+	}
+	return errors.Join(cause, err)
+}
+
+// Fail closed while retaining the running settings for the next valid apply.
+func (m *Manager) stopForRebuild(name string) error {
+	base, ok := m.configured[name]
+	err := m.Stop(name)
+	if ok {
+		base.rebuild = true
+		m.configured[name] = base
+	}
+	return err
+}
+
+// Teardown can fail before the link is removed and after the live record is
+// cleared. Retry the original filter even when its link still cannot be read.
+func (m *Manager) suspendPendingAccess(name string) error {
+	r := m.tunnels[name].stoppingFilter
+	if r == nil {
+		return m.suspendGeneration(name, nil)
+	}
+	namespace, err := networkNamespace()
+	if err != nil {
+		return err
+	}
+	generation := m.active[name]
+	if !m.owner.Held() || namespace != r.Namespace || r.Name != name ||
+		generation.index == 0 || generation.index != r.Index || generation.group == 0 || generation.group != r.LinkGroup {
+		return ErrForeignLink
+	}
+	return m.suspendPeerAccess(name, r)
+}
+
+func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
+	err := m.suspendGeneration(name, nil)
+	if err != nil && r.Filtering && !errors.Is(err, ErrForeignLink) {
+		// The firewall outlives a failed userspace daemon. Its private anchor
+		// can still close traffic when the link cannot be identified. A renamed
+		// link and a replacement at its old primary name are separate devices.
+		if named, _ := lookup(name); named != nil && (named.Name != name || named.Index != r.Index || !named.hasRecordMarker(r)) {
+			return errors.Join(err, ErrForeignLink)
+		}
+		err = errors.Join(err, firewall.BlockOwned(context.Background(), name, !r.Env.DisableIPv6, r.FilterID))
+	}
+	return err
+}
+
+// ReconcileAccess enforces revocations when the application rejects saved
+// settings. It never applies a device configuration or starts a new generation.
+func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
+	if m.tunnels[name].record == nil {
+		// A previous recovery may have started teardown while the app still
+		// remembers this generation. Its access is gone once the link is gone
+		// or the remaining, verified link is suspended.
+		if m.active[name].index != 0 {
+			return m.suspendPendingAccess(name)
+		}
+		link, err := m.Status(name)
+		if err != nil || link == nil {
+			return err
+		}
+		return ErrForeignLink
+	}
+	saved, err := input.configWithExport(rejected)
+	if err != nil {
+		return err
+	}
+	s, err := m.prepareUpdate(name, saved)
+	if err != nil {
+		return err
+	}
+	return m.rejectSettings(name, s, nil)
+}
+
+// Publish the saved configuration and enforce its peer revocations even when
+// the proposed settings cannot run.
+func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
+	return errors.Join(m.reconcileRejectedUpdate(name, s, cause), m.exportUpdate(name, s, nil))
+}
+
+// UpdatePeers guards source-address reassignment and filtering as one IPC
+// operation. When filtering is involved, apply must call beforePeers before
+// its first write and whenever partial verification reduces the saved policy.
+func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(beforePeers func(ownershipMatches bool) error) error) error {
+	r := m.tunnels[name].record
+	enabled, err := cfg.Filtering()
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		return errors.New("use tunnel.start before enabling per-client filtering")
+	}
+	if !enabled && !r.Filtering {
+		return apply(nil)
+	}
+	stop := func(cause error) error {
+		return errors.Join(cause, m.suspendPeerAccess(name, r), m.stopForRebuild(name))
+	}
+	ctx := m.lifetime(name)
+	ipv6 := !r.Env.DisableIPv6
+	if _, err := m.activeLink(name); err != nil {
+		return stop(err)
+	}
+	wasFiltering := r.Filtering
+	if !wasFiltering {
+		if err := firewall.Check(ctx, name, ipv6, 0); err != nil {
+			return stop(err)
+		}
+		if err := m.recordFiltering(r, true); err != nil {
+			return stop(err)
+		}
+	}
+	var guarded, matched bool
+	var guardErr error
+	beforePeers := func(ownershipMatches bool) error {
+		if guarded {
+			return guardErr
+		}
+		if ownershipMatches {
+			matched = true
+			return nil
+		}
+		guarded = true
+		if err := firewall.Guard(ctx, name, ipv6); err != nil {
+			// A missing tool or an xtables lock can leave just one family guarded.
+			guardErr = stop(err)
+		}
+		return guardErr
+	}
+	// A known policy change or an interrupted rebuild needs guards even if
+	// the device inspection that follows is slow or unavailable.
+	if !wasFiltering || !enabled || !firewall.Matches(ctx, name, ipv6, r.FilterID, cfg) {
+		if err := beforePeers(false); err != nil {
+			return err
+		}
+	}
+	applyErr := apply(beforePeers)
+	// Device inspection can fail before the peer callback runs. Keep the
+	// tunnel guarded whenever we cannot prove its active permissions.
+	if !guarded && (!matched || applyErr != nil) {
+		guardErr = beforePeers(false)
+	}
+	if applyErr != nil || guardErr != nil || !guarded {
+		return errors.Join(applyErr, guardErr)
+	}
+	if enabled {
+		err = firewall.Apply(ctx, name, ipv6, r.FilterID, cfg)
+	} else {
+		err = firewall.Remove(ctx, name, ipv6, r.FilterID)
+	}
+	if err != nil {
+		// A failure releasing the last guards must also fail closed.
+		if guardErr := firewall.Guard(ctx, name, ipv6); guardErr != nil {
+			return stop(errors.Join(err, guardErr))
+		}
+		return err
+	}
+	if err := m.recordFiltering(r, enabled); err != nil {
+		return stop(err)
+	}
+	return nil
+}
+
+func (m *Manager) recordFiltering(r *state.HookRecord, enabled bool) error {
+	if r.Filtering == enabled {
+		return nil
+	}
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	next := *r
+	next.Filtering = enabled
+	if enabled {
+		next.FilterID = rand.Uint64() | 1
+	} else {
+		next.FilterID = 0
+	}
+	if err := j.Save(&next, r.Phase); err != nil {
+		return err
+	}
+	*r = next
+	if enabled {
+		return j.MarkLegacyHook(r)
+	}
+	return nil
+}
+
+// Retain only permissions backed by authenticated live WireGuard sources.
+func verifiedClients(clients []firewall.Client, verified vpn.SourceOwners) ([]firewall.Client, bool) {
+	var reduced bool
+	var allowed []firewall.Client
+	for _, c := range clients {
+		owns := verified.ForPeer(c.PublicKey)
+		if c.IPv4Address != "" && !owns(iputil.HostPrefix(c.IPv4Address, false)) {
+			reduced = true
+			c.IPv4Address = ""
+		}
+		if c.IPv6Address != "" && !owns(iputil.HostPrefix(c.IPv6Address, true)) {
+			reduced = true
+			c.IPv6Address = ""
+		}
+		if c.IPv4Address == "" && c.IPv6Address == "" {
+			continue
+		}
+		sites := slices.DeleteFunc(slices.Clone(c.SitePrefixes), func(site netip.Prefix) bool {
+			return !owns(site)
+		})
+		reduced = reduced || len(sites) != len(c.SitePrefixes)
+		c.SitePrefixes = sites
+		allowed = append(allowed, c)
+	}
+	return allowed, reduced
+}

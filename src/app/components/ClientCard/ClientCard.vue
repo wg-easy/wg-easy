@@ -24,9 +24,11 @@
                 $t(
                   !client.enabled
                     ? 'clients.status.disabled'
-                    : connected
-                      ? 'clients.status.online'
-                      : 'clients.status.offline'
+                    : !client.statsAvailable
+                      ? 'clients.status.unavailable'
+                      : connected
+                        ? 'clients.status.online'
+                        : 'clients.status.offline'
                 )
               }}
             </span>
@@ -35,8 +37,10 @@
           <div
             class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-subtle"
           >
-            <ClientCardLastSeen :client="client" />
-            <span aria-hidden="true">·</span>
+            <template v-if="client.statsAvailable">
+              <ClientCardLastSeen :client="client" />
+              <span aria-hidden="true">·</span>
+            </template>
             <ClientCardExpireDate :client="client" />
           </div>
         </div>

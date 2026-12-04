@@ -23,6 +23,7 @@ import {
   JminSchema,
   MtuSchema,
   PersistentKeepaliveSchema,
+  checkJunkSizes,
   controlStringRefine,
   safeStringRefine,
   t,
@@ -53,7 +54,7 @@ const address6 = z
   .min(1, { message: t('validation.client.address6') })
   .pipe(safeStringRefine)
   .pipe(controlStringRefine)
-  .refine((v) => isIPv6(v));
+  .refine((v) => !v.includes('%') && isIPv6(v));
 
 const serverAllowedIps = z.array(AllowedIpEntrySchema, {
   message: t('validation.client.serverAllowedIps'),
@@ -117,7 +118,7 @@ export const ClientBulkSchema = z.object({
 
 export type ClientBulkType = z.infer<typeof ClientBulkSchema>;
 
-export const ClientUpdateSchema = z.object({
+const wireGuardClientUpdateSchema = z.object({
   name: name,
   enabled: EnabledSchema,
   expiresAt: expiresAt,
@@ -131,25 +132,30 @@ export const ClientUpdateSchema = z.object({
   serverAllowedIps: serverAllowedIps,
   firewallIps: FirewallIpsSchema.nullable(),
   mtu: MtuSchema,
-  jC: JcSchema,
-  jMin: JminSchema,
-  jMax: JmaxSchema,
-  i1: ISchema,
-  i2: ISchema,
-  i3: ISchema,
-  i4: ISchema,
-  i5: ISchema,
-  contentPaddingAddition: AwgRangeSchema,
-  rekeyAfterTime: AwgRangeSchema,
-  rekeyTimeout: AwgRangeSchema,
-  rejectAfterTime: AwgRangeSchema,
-  keepaliveTimeout: AwgRangeSchema,
-  maxHandshakeAttempts: AwgRangeSchema,
-  disableCookies: z.boolean().nullable(),
   persistentKeepalive: PersistentKeepaliveSchema,
   serverEndpoint: EndpointSchema.nullable(),
   dns: DnsSchema.nullable(),
 });
+
+export const ClientUpdateSchema = wireGuardClientUpdateSchema
+  .extend({
+    jC: JcSchema,
+    jMin: JminSchema,
+    jMax: JmaxSchema,
+    i1: ISchema,
+    i2: ISchema,
+    i3: ISchema,
+    i4: ISchema,
+    i5: ISchema,
+    contentPaddingAddition: AwgRangeSchema,
+    rekeyAfterTime: AwgRangeSchema,
+    rekeyTimeout: AwgRangeSchema,
+    rejectAfterTime: AwgRangeSchema,
+    keepaliveTimeout: AwgRangeSchema,
+    maxHandshakeAttempts: AwgRangeSchema,
+    disableCookies: z.boolean().nullable(),
+  })
+  .superRefine(({ jMin, jMax }, ctx) => checkJunkSizes(jMin, jMax, ctx));
 
 const clientId = z.coerce.number({ message: t('validation.client.id') });
 
@@ -157,4 +163,11 @@ export const ClientGetSchema = z.object({
   clientId: clientId,
 });
 
-export type UpdateClientType = z.infer<typeof ClientUpdateSchema>;
+export const clientUpdateSchemas = {
+  wireguard: wireGuardClientUpdateSchema,
+  amneziawg: ClientUpdateSchema,
+};
+
+export type UpdateClientType = z.infer<
+  typeof wireGuardClientUpdateSchema | typeof ClientUpdateSchema
+>;

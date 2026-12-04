@@ -45,7 +45,7 @@ async function configuration(tx: Repositories, client: ClientType) {
     isTemplate,
     contents: generateClientConfig(network, defaults, client, {
       enableIpv6: !WG_ENV.DISABLE_IPV6,
-      amnezia: WG_ENV.WG_EXECUTABLE === 'awg',
+      amnezia: WG_ENV.WG_KIND === 'amneziawg',
     }),
   };
 }

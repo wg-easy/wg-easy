@@ -1,7 +1,16 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
-import { commit, runningSettings, unchanged } from './lifecycle';
+import type { CheckSavedSettings } from './tunnelSettings';
+import {
+  commit,
+  commitClientAccess,
+  isRepairingSavedSettings,
+  runningSettings,
+  unchanged,
+} from './lifecycle';
 import {
   authorize,
   authorizeClient,
@@ -22,7 +31,12 @@ import type {
   UpdateClientType,
 } from '#shared/contracts/client';
 import type { UserConfigType } from '#db/repositories/userConfig/types';
-import { assertSubnetCapacity, nextIP } from '#server/utils/ip';
+import {
+  assertSubnetCapacity,
+  nextIP,
+  normalizeAddress,
+  normalizeStoredAddress,
+} from '#server/utils/ip';
 
 type ClientAction =
   | ClientBulkType['action']
@@ -214,19 +228,47 @@ export function setKeyMode(
 export async function update(
   actor: Actor,
   clientId: number,
-  data: UpdateClientType
+  data: UpdateClientType,
+  checkSaved?: CheckSavedSettings
 ) {
-  await commit(async (tx) => {
-    await clientForUpdate(tx, actor, clientId);
-    // TODO: Require admin approval for changes to serverAllowedIps because they affect host routing.
-    assertClientEnabled(data.enabled, data.expiresAt);
-    const addresses = assertClientAddresses(
-      data,
-      runningSettings(await tx.interfaces.get()),
-      (await tx.clients.getAll()).filter((client) => client.id !== clientId)
-    );
-    await tx.clients.update(clientId, { ...data, ...addresses });
-  });
+  await commitClientAccess(
+    async (tx) => {
+      const client = await clientForUpdate(tx, actor, clientId);
+      // Full forms also send unchanged settings. Compare with the current row
+      // inside the transaction so an owner cannot revert a newer admin policy.
+      const accessFields = [
+        'firewallIps',
+        'serverAllowedIps',
+        'serverEndpoint',
+        'expiresAt',
+      ] as const;
+      if (
+        normalizeStoredAddress(client.ipv4Address) !==
+          normalizeAddress(data.ipv4Address) ||
+        normalizeStoredAddress(client.ipv6Address) !==
+          normalizeAddress(data.ipv6Address) ||
+        accessFields.some(
+          (key) => !isDeepStrictEqual(client[key], data[key])
+        ) ||
+        (!client.firewallIps?.length &&
+          !isDeepStrictEqual(client.allowedIps, data.allowedIps))
+      ) {
+        authorize(actor, 'admin', 'any');
+      }
+      await checkSaved?.(client);
+      assertClientEnabled(data.enabled, data.expiresAt);
+      const addresses = assertClientAddresses(
+        data,
+        client,
+        runningSettings(await tx.interfaces.get()),
+        (await tx.clients.getAll()).filter((client) => client.id !== clientId),
+        isRepairingSavedSettings()
+      );
+      await tx.clients.update(clientId, { ...data, ...addresses });
+      return { peers: [client], result: undefined };
+    },
+    data.enabled ? 'peer' : 'revoke'
+  );
 }
 
 export async function apply(
@@ -262,42 +304,45 @@ export function bulk(actor: Actor, data: ClientBulkType) {
 }
 
 function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
-  return commit(async (tx) => {
-    const clients = await tx.clients.findByIds(data.clientIds);
-    const permission = data.action === 'delete' ? 'delete' : 'update';
-    if (single) {
-      authorizeClient(actor, permission, clients[0]);
-    } else {
-      for (const client of clients) {
-        authorize(actor, 'clients', permission, client);
+  return commitClientAccess(
+    async (tx) => {
+      const clients = await tx.clients.findByIds(data.clientIds);
+      const permission = data.action === 'delete' ? 'delete' : 'update';
+      if (single) {
+        authorizeClient(actor, permission, clients[0]);
+      } else {
+        for (const client of clients) {
+          authorize(actor, 'clients', permission, client);
+        }
       }
-    }
-    if (clients.length !== data.clientIds.length) {
-      throw createError({
-        status: 404,
-        message:
-          'Some selected clients no longer exist. Refresh and try again.',
-      });
-    }
-    const now = Date.now();
-    if (
-      data.action === 'enable' &&
-      clients.some((client) => isExpired(client.expiresAt, now))
-    ) {
-      const message = single
-        ? 'Client is expired. Please update the expiration date first.'
-        : 'Some selected clients are expired. Update their expiration dates before enabling them.';
-      throw createError({
-        status: 422,
-        message,
-        statusText: single ? message : undefined,
-      });
-    }
-    if (data.action === 'delete') {
-      await tx.clients.deleteMany(data.clientIds);
-    } else {
-      await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
-    }
-    return clients.length;
-  });
+      if (clients.length !== data.clientIds.length) {
+        throw createError({
+          status: 404,
+          message:
+            'Some selected clients no longer exist. Refresh and try again.',
+        });
+      }
+      const now = Date.now();
+      if (
+        data.action === 'enable' &&
+        clients.some((client) => isExpired(client.expiresAt, now))
+      ) {
+        const message = single
+          ? 'Client is expired. Please update the expiration date first.'
+          : 'Some selected clients are expired. Update their expiration dates before enabling them.';
+        throw createError({
+          status: 422,
+          message,
+          statusText: single ? message : undefined,
+        });
+      }
+      if (data.action === 'delete') {
+        await tx.clients.deleteMany(data.clientIds);
+      } else {
+        await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
+      }
+      return { result: clients.length, peers: clients };
+    },
+    data.action === 'enable' ? 'peer' : 'revoke'
+  );
 }

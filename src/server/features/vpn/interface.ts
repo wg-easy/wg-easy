@@ -1,15 +1,12 @@
-import { createError } from 'nuxt/server';
-
 import {
   commit,
   restart as restartVpn,
-  restartRequired,
+  interfaceStatus,
   stageCidrs,
 } from './lifecycle';
 import { authorize, type Actor } from './policies';
+import type { CheckSavedSettings } from './tunnelSettings';
 
-import { firewall } from '#server/utils/firewall';
-import { WG_ENV } from '#server/utils/config';
 import { getDatabase } from '#db';
 import type {
   InterfaceCidrUpdateType,
@@ -23,26 +20,23 @@ export async function get(actor: Actor) {
   const network = await getDatabase().interfaces.get();
   return {
     ...network,
-    restartRequired: restartRequired(network),
+    ...interfaceStatus(network),
     privateKey: undefined,
   };
 }
 
-export async function update(actor: Actor, data: InterfaceUpdateType) {
+export async function update(
+  actor: Actor,
+  data: InterfaceUpdateType,
+  checkSaved?: CheckSavedSettings
+) {
   authorize(actor, 'admin', 'any');
-  if (data.firewallEnabled) {
-    firewall.clearAvailabilityCache();
-    if (!(await firewall.isAvailable(!WG_ENV.DISABLE_IPV6))) {
-      const tools = !WG_ENV.DISABLE_IPV6
-        ? 'iptables and ip6tables'
-        : 'iptables';
-      throw createError({
-        status: 400,
-        statusText: `Per-Client Firewall requires ${tools} to be installed on the host system. Please install ${tools} before enabling this feature.`,
-      });
+  await commit(async (tx) => {
+    if (checkSaved) {
+      await checkSaved(await tx.interfaces.get());
     }
-  }
-  await commit((tx) => tx.interfaces.update(data));
+    await tx.interfaces.update(data);
+  }, 'interface');
 }
 
 export async function updateCidr(actor: Actor, data: InterfaceCidrUpdateType) {
@@ -65,9 +59,18 @@ export function getDefaults(actor: Actor) {
   return getDatabase().userConfigs.get();
 }
 
-export async function updateDefaults(actor: Actor, data: UserConfigUpdateType) {
+export async function updateDefaults(
+  actor: Actor,
+  data: UserConfigUpdateType,
+  checkSaved?: CheckSavedSettings
+) {
   authorize(actor, 'admin', 'any');
-  await commit((tx) => tx.userConfigs.update(data));
+  await commit(async (tx) => {
+    if (checkSaved) {
+      await checkSaved(await tx.userConfigs.get());
+    }
+    await tx.userConfigs.update(data);
+  });
 }
 
 export function restart(actor: Actor) {

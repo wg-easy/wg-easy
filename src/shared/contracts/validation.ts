@@ -2,6 +2,7 @@ import z from 'zod';
 import { isIP, isIPv4, isIPv6 } from 'is-ip';
 import isCidr from 'is-cidr';
 
+import { packetFormats } from '#shared/utils/packetDescription';
 import { wireGuardKeyPattern } from '#shared/utils/wireguard';
 import { parseRoutingTableId } from '#shared/utils/routingTable';
 
@@ -47,13 +48,28 @@ export const Ipv6MtuSchema = MtuSchema.refine(
   { message: t('validation.ipv6Mtu') }
 );
 
-export const JcSchema = z.number().min(1).max(128).nullable();
+export const JcSchema = z.int().min(1).max(128).nullable();
 
-export const JminSchema = z.number().max(1279).nullable();
+export const JminSchema = z.int().min(0).max(1279).nullable();
 
-export const JmaxSchema = z.number().max(1280).nullable();
+export const JmaxSchema = z.int().min(0).max(1280).nullable();
 
-export const SSchema = z.number().max(1132).nullable();
+export const SSchema = z.int().min(0).max(1132).nullable();
+
+export function checkJunkSizes(
+  min: number | null,
+  max: number | null,
+  ctx: z.RefinementCtx,
+  maxField = 'jMax'
+) {
+  if ((min ?? 0) > (max ?? 0)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: [maxField],
+      message: t('validation.junkSizeBounds'),
+    });
+  }
+}
 
 const RANGE_REGEX = /^(\d+)(?:-(\d+))?$/;
 
@@ -79,7 +95,7 @@ function parseRange(value: string) {
  * in amneziawg-tools). Values outside of `[min, max]` are silently truncated by
  * the parser, so they are rejected here instead.
  */
-function rangeSchema(min: number, max: number) {
+export function rangeSchema(min: number, max: number) {
   return z
     .string()
     .transform((v) => v.replace(/\s+/g, ''))
@@ -118,6 +134,32 @@ const H_MAX = 2 ** 31 - 1;
 /** H1-H4 packet header types, parsed as a uint32 range */
 export const HSchema = rangeSchema(H_MIN, H_MAX);
 
+export function checkHeaderRanges(
+  headers: (string | null)[],
+  ctx: z.RefinementCtx
+) {
+  const ranges = headers.map((header, i) =>
+    parseRange(header ?? String(i + 1))
+  );
+  for (const [i, range] of ranges.entries()) {
+    if (
+      range &&
+      ranges
+        .slice(0, i)
+        .some(
+          (other) =>
+            other && range.lower <= other.upper && other.lower <= range.upper
+        )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [`h${i + 1}`],
+        message: t('validation.interface.headerOverlap'),
+      });
+    }
+  }
+}
+
 /**
  * AmneziaWG 3.0+ parameters that are parsed as a uint16 range:
  * ContentPaddingAddition, RekeyAfterTime, RekeyTimeout, RejectAfterTime,
@@ -143,6 +185,10 @@ export const ISchema = z
   .string()
   .pipe(safeStringRefine)
   .pipe(controlStringRefine)
+  .refine(
+    (spec) => spec === '' || packetFormats(spec).length > 0,
+    t('validation.messages.validPacketDescription')
+  )
   .nullable();
 
 export const PortSchema = z
@@ -160,7 +206,7 @@ export const RoutingTableSchema = z
   );
 
 export const PersistentKeepaliveSchema = z
-  .number({ message: t('validation.persistentKeepalive') })
+  .int({ message: t('validation.persistentKeepalive') })
   .min(0, t('validation.persistentKeepalive'))
   .max(65535, t('validation.persistentKeepalive'));
 
@@ -183,7 +229,15 @@ export const EndpointSchema = AddressSchema.refine(
       return false;
     }
     if (host.startsWith('[')) {
-      return isIPv6(host.slice(1, -1));
+      const literal = host.slice(1, -1);
+      const separator = literal.indexOf('%');
+      if (separator === -1) {
+        return isIPv6(literal);
+      }
+      const zone = literal.slice(separator + 1);
+      return (
+        isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
+      );
     }
     if (isIPv4(host)) {
       return true;
@@ -208,10 +262,13 @@ export const DnsSchema = z.array(AddressSchema, {
 
 // Each entry is a single IP or CIDR, anything else breaks the generated
 // WireGuard config and the per-client firewall rules
-export const AllowedIpEntrySchema = AddressSchema.refine(
-  (v) => isIP(v) || isCidr(v) !== 0,
-  { message: t('validation.allowedIpsInvalid') }
-);
+function isPrefix(value: string) {
+  return !value.includes('%') && (isIP(value) || isCidr(value) !== 0);
+}
+
+export const AllowedIpEntrySchema = AddressSchema.refine(isPrefix, {
+  message: t('validation.allowedIpsInvalid'),
+});
 
 export const AllowedIpsSchema = z
   .array(AllowedIpEntrySchema, { message: t('validation.allowedIps') })
@@ -223,52 +280,19 @@ const FirewallIpEntrySchema = z
   .min(1, { message: t('validation.client.firewallIps') })
   .refine(
     (entry) => {
-      // Check if protocol suffix is present
-      const hasProto = /\/(tcp|udp)$/i.test(entry);
-      const entryWithoutProto = entry.replace(/\/(tcp|udp)$/i, '');
-
-      // If protocol was specified without a port, it's invalid
-      if (hasProto) {
-        // Protocol requires port, so check for IP:port format
-        const portMatch = entryWithoutProto.match(/^(.+):(\d+)$/);
-        if (!portMatch) {
-          return false;
+      const address = entry.replace(/\/(tcp|udp)$/i, '');
+      if (address === entry) {
+        const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
+        if (isPrefix(bare)) {
+          return true;
         }
-        const [, ipPart, portPart] = portMatch;
-        const port = parseInt(portPart!, 10);
-        const cleanIp = ipPart!.replace(/^\[|\]$/g, '');
-        if (cleanIp.includes(':') && !/^\[.+\]$/.test(ipPart!)) {
-          return false;
-        }
-        return (isIP(cleanIp) || isCidr(cleanIp)) && port >= 1 && port <= 65535;
       }
-
-      // Check if it's just IP or CIDR first (handles IPv6 addresses)
-      if (isIP(entryWithoutProto) || isCidr(entryWithoutProto)) {
-        return true;
+      const match = /^(?:\[([^\]]+)\]|([^:\]]+)):(\d+)$/.exec(address);
+      if (!match) {
+        return false;
       }
-
-      // Check if it's bracketed IPv6 without port: [::1]
-      const bracketedMatch = entryWithoutProto.match(/^\[(.+)\]$/);
-      if (bracketedMatch) {
-        const innerIp = bracketedMatch[1];
-        return isIP(innerIp!) || isCidr(innerIp!);
-      }
-
-      // Check if it's IP:port format (IPv4:port or [IPv6]:port)
-      const portMatch = entryWithoutProto.match(/^(.+):(\d+)$/);
-      if (portMatch) {
-        const [, ipPart, portPart] = portMatch;
-        const port = parseInt(portPart!, 10);
-
-        // Remove IPv6 brackets if present
-        const cleanIp = ipPart!.replace(/^\[|\]$/g, '');
-
-        // Validate IP and port
-        return (isIP(cleanIp) || isCidr(cleanIp)) && port >= 1 && port <= 65535;
-      }
-
-      return false;
+      const port = Number(match[3]);
+      return port > 0 && port <= 65535 && isPrefix((match[1] ?? match[2])!);
     },
     {
       message: t('validation.client.firewallIpsInvalid'),

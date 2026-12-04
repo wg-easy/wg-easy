@@ -87,7 +87,8 @@ export function validateZod<T>(schema: ZodType<T>, event: RequestEvent) {
               }
               if (
                 !newMessage &&
-                v.message === 'validation.messages.validNumberRange'
+                (v.message === 'validation.messages.validNumberRange' ||
+                  v.message === 'validation.messages.validPacketDescription')
               ) {
                 newMessage = t(v.message, { field: v.path.join('.') });
               }

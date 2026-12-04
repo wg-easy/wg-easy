@@ -66,7 +66,7 @@ export default defineCommand({
 
     const clientConfig = generateClientConfig(wgInterface, userConfig, client, {
       enableIpv6,
-      amnezia: WG_ENV.WG_EXECUTABLE === 'awg',
+      amnezia: WG_ENV.WG_KIND === 'amneziawg',
     });
 
     consola.log(encodeQRCodeTerm(clientConfig));

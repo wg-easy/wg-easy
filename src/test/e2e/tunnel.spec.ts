@@ -1,7 +1,7 @@
 import type { Page } from '@playwright/test';
 
 import { expect, test } from './fixtures';
-import { createClient, downloadConfiguration, login } from './helpers';
+import { createClient, downloadConfiguration, goto, login } from './helpers';
 
 const siteSubnet = '192.168.120.0/22';
 
@@ -91,9 +91,17 @@ test('reports a route conflict and withdraws the site route after a restart', as
       .getByText(`Settings saved. Could not install ${siteSubnet}`)
   ).toBeVisible();
   expect(await readRoute()).toContain('dev eth0');
+  const admin = await page.context().newPage();
+  await goto(admin, '/admin/interface');
+  const pending = admin
+    .getByRole('status')
+    .filter({ hasText: 'Retrying saved changes' });
+  await expect(pending).toContainText(siteSubnet);
   await app.execServer(['ip', 'route', 'del', siteSubnet, 'dev', 'eth0']);
   await save.click();
   await expect.poll(readRoute).toContain('dev wg0');
+  await expect(pending).toBeHidden();
+  await admin.close();
 
   await page.goto('about:blank');
   const url = await app.restart();
@@ -102,6 +110,52 @@ test('reports a route conflict and withdraws the site route after a restart', as
   expect(await readRoute()).toContain('dev wg0');
   await card.getByRole('switch', { name: 'Disable Client' }).click();
   await expect.poll(readRoute).toBe('');
+});
+
+test('keeps peers online with an automatic default while maintenance retries a site route', async ({
+  api: { create, download, headers, json, post },
+  app,
+  request,
+}) => {
+  test.slow(); // Wait for the real maintenance timer.
+  const healthy = await create('Healthy peer');
+  const gateway = await create('Site gateway');
+  await post(gateway, {
+    ...(await json(gateway)),
+    serverAllowedIps: ['0.0.0.0/0', siteSubnet],
+  });
+  const hookLog = '/tmp/site-conflict-hooks';
+  await post('/api/admin/hooks', {
+    preUp: `ip route add ${siteSubnet} dev eth0`,
+    postUp: `echo PostUp >> ${hookLog}`,
+    preDown: '',
+    postDown: '',
+  });
+  const restart = await request.post('/api/admin/interface/restart', {
+    headers,
+  });
+  expect(restart.status()).toBe(409);
+  expect((await restart.json()).message).toContain(siteSubnet);
+  expect((await json('/api/admin/interface')).restartRequired).toBe(false);
+
+  const siteRoute = () =>
+    app.execServer(['ip', 'route', 'show', 'exact', siteSubnet]);
+  expect(await siteRoute()).toContain('dev eth0');
+  expect(await app.execServer(['ip', 'route', 'get', '203.0.113.1'])).toContain(
+    'dev wg0'
+  );
+  const ifindex = await app.read('/sys/class/net/wg0/ifindex');
+  expect(await app.read(hookLog)).toBe('PostUp');
+  await app.connectClient(await download(healthy));
+  await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
+
+  await app.execServer(['ip', 'route', 'del', siteSubnet, 'dev', 'eth0']);
+  await expect
+    .poll(siteRoute, { timeout: 75_000, intervals: [1000] })
+    .toContain('dev wg0');
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(ifindex);
+  expect(await app.read(hookLog)).toBe('PostUp');
+  expect(await app.pingFromClient('10.8.0.1')).toBe(true);
 });
 
 for (const backend of ['wg', 'awg'] as const) {
@@ -174,7 +228,10 @@ for (const backend of ['wg', 'awg'] as const) {
           'test "$CONFIG_FILE" = /etc/wireguard/wg0.conf',
           `grep '^AllowedIPs = .*${siteSubnet}' "$CONFIG_FILE"`,
           'test "$INTERFACE" = {{interface}}',
+          'test "$TABLE" = "{{table}}"',
           'test "$TABLE" = auto',
+          'test "$MTU" = "{{mtu}}"',
+          `cmd ${backend} set %i fwmark 0x42; get_fwmark mark; test "$mark" = 66`,
           `ping -c 1 -W 4 ${siteHost}`,
           `ip route add ${hookRoute} dev %i`,
           `cmd echo office#lan "hq #1" >> ${attempts} # trailing comment`,
@@ -214,15 +271,16 @@ for (const backend of ['wg', 'awg'] as const) {
       await post(hooksUrl, {
         ...fixed,
         postUp: [
-          `ping -c 1 -W 4 ${peer.ipv4Address}`,
+          'iptables -C INPUT -i %i -m comment --comment "wg-easy rebuild %i" -j DROP',
           `ip route add ${hookRoute} dev %i`,
-          'iptables -I INPUT 1 -i %i -m comment --comment site-hook -j ACCEPT',
+          'iptables -I INPUT 2 -i %i -m comment --comment site-hook -j ACCEPT',
           'iptables -D FORWARD -i %i -j WG_CLIENTS_%i',
           'iptables -F WG_CLIENTS_%i',
         ].join('; '),
       });
       await post(restartUrl);
 
+      await app.execServer(['ping', '-c', '1', '-W', '4', peer.ipv4Address]);
       expect(await app.pingFromClient('10.8.0.1')).toBe(true);
       expect(await app.pingFromClient(localTarget)).toBe(false);
       expect(await app.execServer(['iptables', '-S', 'INPUT'])).toContain(

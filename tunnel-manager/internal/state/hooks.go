@@ -1,0 +1,381 @@
+package state
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+)
+
+// HookPhase is persisted before a transition so recovery can avoid replaying commands.
+type HookPhase string
+
+const (
+	HookStarting HookPhase = "starting"
+	HookPreUp    HookPhase = "PreUp"
+	HookPostUp   HookPhase = "PostUp"
+	HookReady    HookPhase = "ready"
+	HookPreDown  HookPhase = "PreDown"
+	HookDeleting HookPhase = "deleting"
+	HookPostDown HookPhase = "PostDown"
+	HookHeld     HookPhase = "held"
+)
+
+type HookRecord struct {
+	Name      string            `json:"name"`
+	Owner     string            `json:"owner"`
+	Index     int               `json:"index"`
+	LinkGroup uint32            `json:"linkGroup,omitempty"`
+	Namespace string            `json:"namespace"`
+	Filtering bool              `json:"filtering,omitempty"`
+	FilterID  uint64            `json:"filterId,omitempty,string"`
+	Gateway   *policy.Gateway   `json:"gateway,omitempty"`
+	Phase     HookPhase         `json:"phase"`
+	Failed    string            `json:"failed,omitempty"`
+	PreDown   string            `json:"preDown"`
+	PostDown  string            `json:"postDown"`
+	Env       hooks.Environment `json:"environment"`
+}
+
+// HasDownHooks reports whether a generation has a command to run during teardown.
+func (r *HookRecord) HasDownHooks() bool {
+	return r != nil && (r.PreDown != "" || r.PostDown != "")
+}
+
+const hookPrefix = "go-hooks-"
+
+type HookJournal struct {
+	*os.File
+	path  string
+	owner string
+}
+
+// Release unpins the journal directory after a lifecycle operation. Mutations
+// sync the directory before returning, so a close failure cannot undo them.
+func (j *HookJournal) Release() { closeDirectory(j.File) }
+
+func closeDirectory(dir io.Closer) {
+	if err := dir.Close(); err != nil {
+		slog.Warn("close state directory", "error", err)
+	}
+}
+
+func (o *Owner) OpenHookJournal() (*HookJournal, error) {
+	return o.OpenRecoveryJournal(false)
+}
+
+func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
+	if !o.Held() {
+		return nil, errors.New("reading hook state requires the volume lease")
+	}
+	// Pin the private directory while operating on its entries.
+	d, err := openPrivate(filepath.Join(o.Dir, stateDir), true)
+	if err != nil {
+		return nil, err
+	}
+	// A previous manager can die while its hook supervisor is still reaping
+	// the foreground group. Wait before reading or advancing the journal.
+	if err := hooks.WaitForHook(d, acknowledge); err != nil {
+		return nil, errors.Join(err, d.Close())
+	}
+	return &HookJournal{File: d, path: fdPath(d), owner: o.id}, nil
+}
+
+func openPrivate(path string, directory bool) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|ownerOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkHookFile(f, directory); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
+// The previous Node manager used one volume-wide marker. An empty marker
+// means it cleared the failure by truncating the file instead of unlinking it.
+const legacyHookMarker = "failed-post-up"
+
+type rollbackMarker struct {
+	Name       string `json:"name"`
+	Generation string `json:"generation"`
+	DownHook   string `json:"failedDownHook,omitempty"`
+	Retired    bool   `json:"retired,omitempty"` // The Node manager still treats this as a hold.
+}
+
+// The Node manager removed its per-interface JSON file only after teardown.
+// Its policy tags and link ownership cannot be inferred from a Go journal.
+func checkNodeTeardown(dir *os.File) error {
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || entry.IsDir() {
+			continue
+		}
+		file, err := openPrivate(filepath.Join(fdPath(dir), entry.Name()), false)
+		if err != nil {
+			return err
+		}
+		var record struct {
+			Version int
+			Name    string
+		}
+		err = json.NewDecoder(file).Decode(&record)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
+		}
+		if record.Version == 1 && record.Name == name {
+			return fmt.Errorf("unfinished Node tunnel teardown for %s: use the previous development image in its original network namespace to finish cleanup before upgrading", name)
+		}
+	}
+	return nil
+}
+
+func (j *HookJournal) LegacyHookPending() (bool, error) {
+	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Older Go managers already archived foreign teardowns without
+		// leaving a marker for Node.
+		_, err := j.restoreRetiredMarker()
+		return false, err
+	}
+	if err != nil {
+		return false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 4096))
+	if err := errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		_, err := j.restoreRetiredMarker()
+		return false, err
+	}
+	var marker rollbackMarker
+	if json.Unmarshal(data, &marker) != nil || !marker.Retired || filepath.Base(marker.Generation) != marker.Generation {
+		return true, nil
+	}
+	r, err := j.readRecord("retired-"+marker.Generation, marker.Name)
+	if err != nil || r == nil {
+		// Once the operator removes the archive, Restart Interface can clear
+		// its final rollback marker.
+		return true, err
+	}
+	return marker.Name != r.Name || j.generation(r) != marker.Generation, nil
+}
+
+func (j *HookJournal) ClearLegacyHook() error {
+	if restored, err := j.restoreRetiredMarker(); restored || err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(j.path, legacyHookMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return j.Sync()
+}
+
+func (j *HookJournal) restoreRetiredMarker() (bool, error) {
+	// A Go generation may finish while another generation's resources in a
+	// different namespace are still awaiting operator cleanup. Restore its
+	// rollback hold atomically in place of the completed generation's marker.
+	entries, err := os.ReadDir(j.path)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "retired-wg-easy-") || strings.HasSuffix(name, ".conf") {
+			continue
+		}
+		r, err := j.readRecord(name, "")
+		if err != nil {
+			return false, err
+		}
+		if r == nil {
+			continue
+		}
+		if name != "retired-"+j.generation(r) {
+			return false, fmt.Errorf("invalid retired generation in %s", name)
+		}
+		return true, j.writeRollbackMarker(r, true)
+	}
+	return false, nil
+}
+
+func (j *HookJournal) generation(r *HookRecord) string {
+	id := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", j.owner, r.Namespace, r.Name, r.Index, r.LinkGroup))
+	return fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16])
+}
+
+// Only the matching Go journal can finish teardown under a rollback marker.
+func (j *HookJournal) OwnsLegacyHook(r *HookRecord) (bool, error) {
+	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var marker rollbackMarker
+	decodeErr := json.NewDecoder(io.LimitReader(file, 4096)).Decode(&marker)
+	err = file.Close()
+	return decodeErr == nil && !marker.Retired && marker.Name == r.Name && marker.Generation == j.generation(r), err
+}
+
+// Keep the previous Node manager's volume-wide inspection hold on rollback.
+func (j *HookJournal) MarkLegacyHook(r *HookRecord) error {
+	if pending, err := j.LegacyHookPending(); err != nil {
+		return err
+	} else if pending {
+		if ours, err := j.OwnsLegacyHook(r); err != nil || !ours {
+			return err
+		}
+	}
+	return j.writeRollbackMarker(r, false)
+}
+
+func (j *HookJournal) writeRollbackMarker(r *HookRecord, retired bool) error {
+	marker := rollbackMarker{Name: r.Name, Generation: j.generation(r), Retired: retired}
+	switch r.Failed {
+	case "PreDown", "PostDown", "PreDown and PostDown":
+		marker.DownHook = r.Failed
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, legacyHookMarker, io.NopCloser(bytes.NewReader(data)))
+}
+
+func (j *HookJournal) Names() ([]string, error) {
+	entries, err := os.ReadDir(j.path)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, entry := range entries {
+		if name, ok := strings.CutPrefix(entry.Name(), hookPrefix); ok {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+func (j *HookJournal) Read(name string) (*HookRecord, error) {
+	return j.readRecord(hookPrefix+name, name)
+}
+
+func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
+	f, err := openPrivate(filepath.Join(j.path, filename), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r HookRecord
+	data, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("decode hook record %s: %w", filename, err)
+	}
+	if name == "" {
+		name = r.Name
+	}
+	if err := r.validate(name, j.owner); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (r *HookRecord) validate(name, owner string) error {
+	if r.Name != name || r.Owner != owner || r.Index <= 0 || r.Namespace == "" {
+		return fmt.Errorf("invalid hook record for %s", name)
+	}
+	switch r.Phase {
+	case HookStarting, HookPreUp, HookPostUp, HookReady, HookPreDown, HookDeleting, HookPostDown:
+	case HookHeld:
+		if r.Failed == "" || r.HasDownHooks() {
+			return fmt.Errorf("invalid held hook record for %s", name)
+		}
+	default:
+		return fmt.Errorf("invalid hook phase %q for %s", r.Phase, name)
+	}
+	return nil
+}
+
+func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
+	next := *r
+	next.Phase, next.Owner = phase, j.owner
+	if err := next.validate(r.Name, j.owner); err != nil {
+		return err
+	}
+	data, err := json.Marshal(&next)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(j.File, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data))); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
+func (j *HookJournal) Remove(name string) error {
+	if err := j.ClearDownConfig(name); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(j.path, hookPrefix+name)); err != nil {
+		return err
+	}
+	return j.Sync()
+}
+
+// Keep the original teardown instructions when an operator retires a record
+// outside its network namespace. A subsequent generation can reuse its name.
+func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
+	archive := "retired-" + j.generation(r)
+	// Publish the saved input before the journal. Removal can then clear the
+	// live copy without stranding a retired hook that read CONFIG_FILE.
+	if err := j.PreserveDownConfig(r.Name); err != nil {
+		return err
+	}
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	if err := j.archiveFile(filepath.Join(fdPath(dir), r.Name+".conf"), archive+".conf"); err != nil {
+		return err
+	}
+	return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
+}
+
+func (j *HookJournal) archiveFile(source, archive string) error {
+	f, err := openPrivate(filepath.Join(j.path, archive), false)
+	if err == nil {
+		return f.Close() // A retry must retain the original instructions.
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err = openPrivate(source, false)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, archive, f)
+}

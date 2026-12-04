@@ -48,8 +48,10 @@ test('stages the listener and uplink until restart and replaces their hook-insta
   expect(await download(witness)).toContain(
     'Endpoint = vpn.example.test:51820'
   );
-  expect(await app.read('/etc/wireguard/wg0.conf')).toContain(
-    'ListenPort = 51830'
+  const exported = await app.read('/etc/wireguard/wg0.conf');
+  expect(exported).toContain('ListenPort = 51830');
+  expect(exported).toContain(
+    'PreDown = iptables -D INPUT -i lo -p udp --dport 51830 -m comment --comment cutover-new -j ACCEPT'
   );
 
   await post(iface + '/restart');
@@ -85,6 +87,9 @@ test('reloads saved settings and shows Restart required until they match the run
   await expect(port).toHaveValue('51830');
   await expect(device).toHaveValue('lo');
   await expect(notice).toBeVisible();
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Restart required' })
+  ).toContainText('Port and Device');
   await port.fill('51820');
   await device.fill('eth0');
   await save.click();

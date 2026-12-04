@@ -1,0 +1,449 @@
+package network
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+)
+
+// SetHookContext scopes lifecycle hooks to the current IPC session. Close runs
+// ordinary shutdown hooks after Serve has released the session.
+func (m *Manager) SetHookContext(ctx context.Context) { m.hookContext = ctx }
+
+func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command, configDir string, journal *state.HookJournal) error {
+	ctx, cancel := context.WithCancel(m.hookContext)
+	defer cancel()
+	stop := context.AfterFunc(lifetime, cancel)
+	defer stop()
+	if err := lifetime.Err(); err != nil {
+		return errors.Join(hooks.ErrNotStarted, err)
+	}
+	if record.HasDownHooks() && (record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+		finish := m.watchHookRoutes(record.Name)
+		defer finish()
+	}
+	return record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
+}
+
+func networkNamespace() (string, error) {
+	ns, err := os.Readlink("/proc/thread-self/ns/net")
+	if err != nil {
+		return "", err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(boot)) + "/" + ns, err
+}
+
+var ErrHookHold = errors.New("VPN hook needs inspection")
+
+var legacyHookHold = fmt.Errorf("the configuration volume has a hook failure marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
+
+type teardownMode int
+
+const (
+	automaticTeardown teardownMode = iota
+	manualTeardown
+	manualOtherNameTeardown
+	resumeRecordedTeardown
+)
+
+// Recover also finds the previous generation when the saved interface name changed.
+// Only an explicit admin restart may acknowledge an already recorded hook failure.
+func (m *Manager) Recover(name string, manual bool) error {
+	if !validName(name) {
+		return errInvalidName
+	}
+	if _, err := m.owner.Claim(); err != nil {
+		return err
+	}
+	j, err := m.owner.OpenRecoveryJournal(manual)
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	legacy, err := j.LegacyHookPending()
+	if err != nil {
+		return err
+	}
+	names, err := j.Names()
+	if err != nil {
+		return err
+	}
+	if legacy && !manual {
+		ownedMarker := false
+		for _, old := range names {
+			r, err := j.Read(old)
+			if err != nil {
+				return err
+			}
+			if r != nil {
+				if r.Phase == state.HookHeld {
+					return hookHold(r)
+				}
+				matches, err := j.OwnsLegacyHook(r)
+				if err != nil {
+					return err
+				}
+				ownedMarker = ownedMarker || matches
+			}
+		}
+		if !ownedMarker {
+			// A missing journal can leave both a rollback marker and a foreign
+			// interface. The operator needs to address both before restarting.
+			link, err := m.Status(name)
+			if err != nil {
+				return errors.Join(err, legacyHookHold)
+			}
+			if link != nil && !link.Owned {
+				return errors.Join(fmt.Errorf("%s: %w", name, ErrForeignLink), legacyHookHold)
+			}
+			return legacyHookHold
+		}
+	}
+	if !slices.Contains(names, name) {
+		names = append(names, name)
+	}
+	var teardownErr error
+	clear(m.configured)
+	for _, old := range names {
+		mode := automaticTeardown
+		if manual {
+			mode = manualTeardown
+			if old != name {
+				mode = manualOtherNameTeardown
+			}
+		}
+		teardownErr = errors.Join(teardownErr, m.stop(old, mode))
+	}
+	if legacy && teardownErr == nil {
+		return j.ClearLegacyHook()
+	}
+	return teardownErr
+}
+
+func (m *Manager) Stop(name string) error {
+	delete(m.configured, name)
+	return m.stop(name, automaticTeardown)
+}
+
+// An unreadable journal cannot authorize touching a prior generation. If this
+// process already verified the running link, keep it down until repair.
+func (m *Manager) journalFailure(name string, cause error) error {
+	if m.active[name].index == 0 {
+		return cause
+	}
+	return errors.Join(cause, m.suspendGeneration(name, nil))
+}
+
+func (m *Manager) stop(name string, mode teardownMode) error {
+	if !validStoredName(name) {
+		return errInvalidName
+	}
+	owner, err := m.owner.Claim()
+	if err != nil {
+		return err
+	}
+	// Once teardown starts, retries recover from the journal. The live stats
+	// and saved settings used for preflight may already have been removed.
+	if runtime := m.tunnels[name]; runtime.record != nil {
+		if runtime.record.Filtering {
+			runtime.stoppingFilter = runtime.record
+		}
+		runtime.record = nil
+		m.tunnels[name] = runtime
+	}
+	journal, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return m.journalFailure(name, err)
+	}
+	defer journal.Release()
+	record, err := journal.Read(name)
+	if err != nil {
+		return m.journalFailure(name, err)
+	}
+	if record == nil {
+		if _, tracked := m.active[name]; mode == resumeRecordedTeardown && !tracked {
+			return nil
+		}
+		if err := m.stopLink(name, owner, nil); err != nil {
+			return err
+		}
+		if err := recoverLegacyStagedLink(owner, name); err != nil {
+			return err
+		}
+		return journal.ClearDownConfig(name)
+	}
+	link, sameNamespace, err := m.linkForTeardown(record)
+	if err != nil {
+		return err
+	}
+	manual := mode == manualTeardown || mode == manualOtherNameTeardown
+	if !sameNamespace {
+		if !manual {
+			if record.Phase == state.HookHeld {
+				return hookHold(record)
+			}
+			return fmt.Errorf("teardown for %s belongs to network namespace %s. Recover there or inspect its resources before choosing Restart Interface", name, record.Namespace)
+		}
+		if mode == manualTeardown {
+			// This is also the requested name for startup. A journal from
+			// elsewhere cannot establish ownership of a local collision.
+			if local, err := lookup(name); err != nil {
+				return err
+			} else if local != nil {
+				return fmt.Errorf("%s: %w", name, ErrForeignLink)
+			}
+		}
+		if record.Phase != state.HookHeld {
+			if err := journal.ArchiveTeardown(record); err != nil {
+				return err
+			}
+		}
+	}
+	if link != nil && record.Filtering && record.Phase == state.HookReady {
+		if err := m.guardBeforeTeardown(record); err != nil {
+			return err
+		}
+	}
+	alreadyHeld := record.Phase == state.HookHeld
+	configDir := m.owner.Dir
+	if sameNamespace && record.HasDownHooks() {
+		configDir, err = journal.DownConfigDir(name)
+		if err != nil {
+			return errors.Join(err, m.suspendGeneration(name, record))
+		}
+	}
+	// Protect image-only rollback before either a down hook or link removal
+	// can leave partial effects that the previous manager cannot recover.
+	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
+		if err := journal.MarkLegacyHook(record); err != nil {
+			if link != nil {
+				return errors.Join(err, m.suspendGeneration(name, record))
+			}
+			return err
+		}
+	}
+	if err := m.beforeDelete(journal, record, sameNamespace, configDir); err != nil {
+		// The command was never launched without its marker. Keep the journal
+		// for retry, but suspend the verified link while teardown is incomplete.
+		if link != nil {
+			return errors.Join(err, m.suspendGeneration(name, record))
+		}
+		return err
+	}
+	if sameNamespace {
+		if link != nil {
+			m.trackLink(name, link)
+		}
+		if err := m.stopLink(name, owner, record); err != nil {
+			return err
+		}
+		if err := m.afterDelete(journal, record, configDir); err != nil {
+			return err
+		}
+	}
+	if record.Failed == "" || (manual && alreadyHeld) {
+		if ours, err := journal.OwnsLegacyHook(record); err != nil {
+			return err
+		} else if ours {
+			if err := journal.ClearLegacyHook(); err != nil {
+				return err
+			}
+		}
+		return journal.Remove(name)
+	}
+	if err := journal.MarkLegacyHook(record); err != nil {
+		return err
+	}
+	if !alreadyHeld {
+		record.PreDown, record.PostDown = "", ""
+		if err := journal.Save(record, state.HookHeld); err != nil {
+			return err
+		}
+	}
+	return errors.Join(hookHold(record), journal.ClearDownConfig(name))
+}
+
+func hookHold(record *state.HookRecord) error {
+	return fmt.Errorf("%s failed for %s. Check the hook's effects and explicitly restart the tunnel: %w", record.Failed, record.Name, ErrHookHold)
+}
+
+// Down hooks and host rules belong to the network namespace in the journal.
+func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, error) {
+	namespace, err := networkNamespace()
+	if err != nil || namespace != record.Namespace {
+		return nil, false, err
+	}
+	name := record.Name
+	link, err := m.status(name)
+	if err != nil {
+		return nil, false, err
+	}
+	if link != nil && (!link.Owned || link.Index != record.Index || !link.hasRecordMarker(record)) {
+		return nil, false, fmt.Errorf("%s: %w", name, ErrForeignLink)
+	}
+	if link == nil {
+		byIndex, err := lookupIndex(record.Index)
+		if err != nil {
+			return nil, false, err
+		}
+		if byIndex != nil && (record.LinkGroup == 0 || byIndex.hasRecordMarker(record)) {
+			return nil, false, fmt.Errorf("recorded interface %s is still present as %s: %w", name, byIndex.Name, ErrForeignLink)
+		}
+	}
+	return link, true, nil
+}
+
+func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
+	if !validName(record.Name) {
+		// An iptables guard on a legacy wildcard would affect other links.
+		return m.suspendGeneration(record.Name, record)
+	}
+	if err := firewall.Guard(m.lifetime(record.Name), record.Name, !record.Env.DisableIPv6); err != nil {
+		return errors.Join(err, m.suspendGeneration(record.Name, record))
+	}
+	return nil
+}
+
+// Only a successful PostUp arms the down hooks. Never replay a command that
+// was already in flight when its manager disappeared.
+func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool, configDir string) error {
+	switch record.Phase {
+	case state.HookHeld, state.HookDeleting:
+		return nil
+	case state.HookStarting:
+		record.PostDown = ""
+	case state.HookPreUp, state.HookPostUp:
+		record.Failed, record.PostDown = string(record.Phase), ""
+	case state.HookPreDown:
+		record.Failed = string(record.Phase)
+	case state.HookPostDown:
+		record.Failed, record.PostDown = joinFailure(record.Failed, string(record.Phase)), ""
+	case state.HookReady:
+		// A dead userspace daemon removes its TUN in the same namespace.
+		// Its recorded firewall rules still need to be withdrawn.
+		if sameNamespace && record.PreDown != "" {
+			if err := journal.Save(record, state.HookPreDown); err != nil {
+				return err
+			}
+			ctx := m.lifetime(record.Name)
+			if ctx.Err() != nil {
+				ctx = context.Background()
+			}
+			if err := m.runHook(ctx, record, record.PreDown, configDir, journal); err != nil {
+				if errors.Is(err, hooks.ErrUnconfirmedGroup) {
+					return err
+				}
+				if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
+					return errors.Join(err, journal.Save(record, state.HookReady))
+				}
+				record.Failed = string(record.Phase)
+			}
+		}
+	}
+	record.PreDown = ""
+	return journal.Save(record, state.HookDeleting)
+}
+
+func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookRecord, configDir string) error {
+	name := record.Name
+	if record.Gateway != nil {
+		if err := record.Gateway.Remove(name, func() error { return journal.Save(record, record.Phase) }); err != nil {
+			return err
+		}
+		record.Gateway = nil
+		if err := journal.Save(record, record.Phase); err != nil {
+			return err
+		}
+	}
+	if record.Filtering {
+		if err := m.checkLinkGone(name, "firewall cleanup"); err != nil {
+			return err
+		}
+		if err := firewall.Remove(context.Background(), name, !record.Env.DisableIPv6, record.FilterID); err != nil {
+			return err
+		}
+		record.Filtering = false
+		if err := journal.Save(record, record.Phase); err != nil {
+			return err
+		}
+	}
+	if record.PostDown == "" {
+		return nil
+	}
+	if err := m.checkLinkGone(name, "PostDown"); err != nil {
+		return err
+	}
+	if err := journal.Save(record, state.HookPostDown); err != nil {
+		return err
+	}
+	if err := m.runHook(context.Background(), record, record.PostDown, configDir, journal); err != nil {
+		if errors.Is(err, hooks.ErrUnconfirmedGroup) {
+			return err
+		}
+		if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
+			// A fresh session can safely retry this command after link removal.
+			return errors.Join(err, journal.Save(record, state.HookDeleting))
+		}
+		record.Failed = joinFailure(record.Failed, string(record.Phase))
+	}
+	record.PostDown = ""
+	return journal.Save(record, state.HookDeleting)
+}
+
+// Another process can reuse the interface name between teardown steps.
+func (m *Manager) checkLinkGone(name, step string) error {
+	link, err := m.status(name)
+	if err != nil {
+		return err
+	}
+	if link != nil {
+		return fmt.Errorf("interface %s reappeared before %s", name, step)
+	}
+	return nil
+}
+
+func joinFailure(previous, hook string) string {
+	if previous != "" {
+		return previous + " and " + hook
+	}
+	return hook
+}
+
+// SaveHeldConfig updates the exported file during hook repair without executing
+// hooks or replacing a surviving interface.
+func (m *Manager) SaveHeldConfig(name string, input Startup) error {
+	if !validName(name) {
+		return errors.New("invalid held configuration")
+	}
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	r, err := j.Read(name)
+	if err != nil {
+		return err
+	}
+	if r == nil || r.Phase != state.HookHeld {
+		legacy, err := j.LegacyHookPending()
+		if err != nil {
+			return err
+		}
+		if !legacy {
+			return errors.New("interface is not held for hook repair")
+		}
+	}
+	s, err := input.startConfig(name)
+	if err != nil {
+		return err
+	}
+	return m.owner.WriteConfig(name, s.config)
+}

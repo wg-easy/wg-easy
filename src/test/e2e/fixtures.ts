@@ -27,7 +27,6 @@ type App = {
   shell: (script: string) => Promise<string>;
   read: (path: string) => Promise<string>;
   show: (field: string) => Promise<string>;
-  overrideIp: (script: string) => Promise<string>;
   pingFromClient: (address: string, index?: number) => Promise<boolean>;
 };
 
@@ -59,27 +58,18 @@ export const test = base.extend<{
   app: App;
   initialized: boolean;
   keepNamespace: boolean;
-  userspace: boolean;
   strictReversePath: boolean;
   ipv6: boolean;
   backend: 'wg' | 'awg';
 }>({
   strictReversePath: [false, { option: true }],
-  userspace: [false, { option: true }],
   keepNamespace: [false, { option: true }],
   initialized: [true, { option: true }],
   ipv6: [false, { option: true }],
   backend: ['wg', { option: true }],
   app: [
     async (
-      {
-        initialized,
-        ipv6,
-        backend,
-        keepNamespace,
-        strictReversePath,
-        userspace,
-      },
+      { initialized, ipv6, backend, keepNamespace, strictReversePath },
       use,
       testInfo
     ) => {
@@ -89,7 +79,7 @@ export const test = base.extend<{
       }
 
       const project = `wg-easy-e2e-${randomUUID()}`;
-      const profile = keepNamespace ? 'recovery' : userspace ? 'userspace' : '';
+      const profile = keepNamespace ? 'recovery' : '';
       const server = profile ? 'wg-easy-' + profile : 'wg-easy';
       // Fixture teardown can be skipped when startup is interrupted.
       const marker = `${runDir}/${project}`;
@@ -168,11 +158,6 @@ export const test = base.extend<{
           shell,
           read: (path) => execServer(['cat', path]),
           show,
-          overrideIp: (script) =>
-            shell(
-              'cat > /usr/local/bin/ip && chmod +x /usr/local/bin/ip',
-              `#!/bin/sh\n${script}\n`
-            ),
           startProcess,
           stopProcess: async (signal) => {
             await execServer([

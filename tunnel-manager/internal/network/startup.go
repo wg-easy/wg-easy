@@ -1,0 +1,343 @@
+package network
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"net/netip"
+
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+func (m *Manager) lifetime(name string) context.Context {
+	if p := m.tunnels[name].daemon; p != nil {
+		return p.Lifetime()
+	}
+	return context.Background()
+}
+
+func (s tunnelConfig) routePlan() (*routePlan, error) {
+	table, err := parseRoutingTable(s.RoutingTable)
+	var routes *routePlan
+	if err == nil {
+		routes, err = s.desiredRoutes(table, nil, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.DisableIPv6 && routes.defaults.automatic().IPv6 {
+		return nil, errors.New("IPv6 automatic default requested with IPv6 disabled")
+	}
+	return routes, nil
+}
+
+func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {
+	s, err := input.startConfig(name)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := s.routePlan()
+	if err != nil {
+		return nil, err
+	}
+	if s.CheckedEndpoints != nil {
+		for i := range s.peers {
+			peer := &s.peers[i]
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			checked := s.CheckedEndpoints[key.String()]
+			if peer.Endpoint != nil {
+				if err := peer.UseCheckedEndpoint(checked); err != nil {
+					return nil, err
+				}
+			} else if checked.Endpoint == "" && checked.Address.IsValid() {
+				if routes.learned == nil {
+					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+				}
+				routes.learned[key] = checked.Address
+			}
+		}
+	}
+	return m.startTunnel(name, kind, s, routes)
+}
+
+func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePlan) (_ *Status, err error) {
+	if err := m.createDown(name, kind); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, m.Stop(name))
+		}
+	}()
+	journal, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return nil, err
+	}
+	defer journal.Release()
+	configDir, err := m.writeStartupConfig(journal, name, s)
+	if err != nil {
+		return nil, err
+	}
+	namespace, err := networkNamespace()
+	if err != nil {
+		return nil, err
+	}
+	remembered, err := journal.ReadLearned(name, namespace)
+	if err != nil {
+		return nil, err
+	}
+	if len(remembered) > 0 {
+		for _, peer := range s.peers {
+			if peer.Endpoint != nil {
+				continue
+			}
+			key, err := wgtypes.ParseKey(peer.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			if addr, ok := remembered[key.String()]; ok && !routes.learned[key].IsValid() {
+				if routes.learned == nil {
+					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+				}
+				routes.learned[key] = addr
+			}
+		}
+	}
+	linkState := m.active[name]
+	linkState.learned = routes.learned
+	m.active[name] = linkState
+	record := &state.HookRecord{
+		Name:      name,
+		Index:     m.active[name].index,
+		LinkGroup: m.active[name].group,
+		Namespace: namespace,
+		Env: hooks.Environment{
+			Table:       s.RoutingTable,
+			MTU:         s.MTU,
+			Amnezia:     kind == vpn.AmneziaWG,
+			DisableIPv6: s.DisableIPv6,
+		},
+		Filtering: *s.Firewall.Enabled,
+		PreDown:   s.Hooks.PreDown,
+		PostDown:  s.Hooks.PostDown,
+	}
+
+	if record.Filtering {
+		record.FilterID = rand.Uint64() | 1
+		if err := firewall.Check(m.lifetime(name), name, !record.Env.DisableIPv6, record.FilterID); err != nil {
+			return nil, err
+		}
+	}
+	if err := journal.Save(record, state.HookStarting); err != nil {
+		return nil, err
+	}
+	if record.Filtering || routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
+		// The previous manager cannot recover host rules if this link disappears.
+		if err := journal.MarkLegacyHook(record); err != nil {
+			return nil, err
+		}
+	}
+	preUpMark, err := m.runPreUp(journal, record, s.Hooks.PreUp, configDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.configureNewLink(name, s); err != nil {
+		return nil, err
+	}
+	beforePostUp := *routes
+	if s.Hooks.PostUp != "" {
+		// An existing tunnel route can carry traffic while PostUp installs a
+		// more specific route. Reconcile all explicit sites after the hook.
+		beforePostUp.explicitSites = nil
+	}
+	pendingRoutes, err := m.startRoutes(&beforePostUp, record, journal)
+	if err != nil {
+		return nil, err
+	}
+	// Endpoint MTU detection uses the routes and socket mark installed above.
+	autoMTU, err := m.configureMTU(name, s.MTU, s.DisableIPv6, nil)
+	if err != nil {
+		return nil, err
+	}
+	if record.Filtering {
+		apply := firewall.Apply
+		if s.Hooks.PostUp != "" {
+			apply = firewall.ApplyGuarded
+		}
+		if err := apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
+			return nil, err
+		}
+	}
+
+	mtuBeforeHook, err := m.runPostUp(journal, record, s.Hooks.PostUp, configDir)
+	if err != nil {
+		return nil, err
+	}
+	if s.Hooks.PostUp != "" {
+		if err := m.checkPostUpSources(record, s); err != nil {
+			return nil, err
+		}
+		pendingRoutes, err = m.syncRoutePlan(name, routes, record.Gateway)
+		if err != nil {
+			return nil, err
+		}
+		if mtuBeforeHook != 0 {
+			autoMTU, err = m.refreshPostUpMTU(name, s.DisableIPv6, mtuBeforeHook)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if record.Filtering {
+			if err := firewall.Apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(s.peers) > 0 {
+		if err := m.checkStartedPools(name, s.addresses); err != nil {
+			return nil, err
+		}
+	}
+	tunnel := m.tunnels[name]
+	tunnel.record = record
+	m.tunnels[name] = tunnel
+	link, err := m.activeLink(name)
+	if err != nil {
+		return nil, err
+	}
+	link.PendingRoutes = pendingRoutes
+	base := configuredTunnel{
+		kind:      kind,
+		network:   s.Network,
+		addresses: s.addresses,
+		table:     routes.table,
+		port:      s.Device.ListenPort,
+		mtu:       s.MTU,
+		autoMTU:   autoMTU,
+		defaults:  routes.defaults,
+		preUpMark: preUpMark,
+	}
+	if preUpMark != 0 {
+		base.preUpFile = s.preUpFile()
+	}
+	if err := saveLearned(journal, record, m.active[name].savedLearned); err != nil {
+		return nil, err
+	}
+	m.configured[name] = base
+	return link, nil
+}
+
+func (m *Manager) configureNewLink(name string, s tunnelConfig) error {
+	restart, err := vpn.ApplySaved(m.lifetime(name), m, name, *s.Device, s.peers, nil, nil)
+	if err != nil {
+		return err
+	}
+	if restart {
+		return errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
+	}
+	if err := m.EnsureAddresses(name, s.addresses); err != nil {
+		return err
+	}
+	return m.raise(name)
+}
+
+func (m *Manager) guardStartingLink(record *state.HookRecord) error {
+	if _, err := m.activeLink(record.Name); err != nil {
+		return err
+	}
+	return firewall.Guard(m.lifetime(record.Name), record.Name, !record.Env.DisableIPv6)
+}
+
+func (m *Manager) runPreUp(journal *state.HookJournal, record *state.HookRecord, command, configDir string) (uint32, error) {
+	ctx := m.lifetime(record.Name)
+	if record.Filtering {
+		if err := m.guardStartingLink(record); err != nil {
+			return 0, err
+		}
+	}
+	if command == "" {
+		return 0, nil
+	}
+	if err := m.runStartupHook(ctx, journal, record, state.HookPreUp, command, configDir); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := journal.Save(record, state.HookStarting); err != nil {
+		return 0, err
+	}
+	if record.Filtering {
+		if err := m.guardStartingLink(record); err != nil {
+			return 0, err
+		}
+	}
+	// Restart preflight can reuse the mark supplied by an identical PreUp.
+	stats, err := m.deviceStats(record.Name)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(stats.FirewallMark), nil
+}
+
+// Capture the automatic MTU before the hook so a deliberate override survives.
+// A successful PostUp arms the down hooks before the route and firewall checks.
+func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord, command, configDir string) (int, error) {
+	if command == "" {
+		return 0, journal.Save(record, state.HookReady)
+	}
+	var mtuBeforeHook int
+	if record.Env.MTU == 0 {
+		link, err := m.activeLink(record.Name)
+		if err != nil {
+			return 0, err
+		}
+		mtuBeforeHook = link.MTU
+	}
+	if err := m.runStartupHook(m.lifetime(record.Name), journal, record, state.HookPostUp, command, configDir); err != nil {
+		return 0, err
+	}
+	if err := journal.Save(record, state.HookReady); err != nil {
+		return 0, err
+	}
+	return mtuBeforeHook, nil
+}
+
+// A confirmed launch failure leaves no hook effects to inspect during rollback.
+func (m *Manager) runStartupHook(ctx context.Context, journal *state.HookJournal, record *state.HookRecord, phase state.HookPhase, command, configDir string) error {
+	if err := journal.Save(record, phase); err != nil {
+		return err
+	}
+	err := m.runHook(ctx, record, command, configDir, journal)
+	if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+		return errors.Join(err, journal.Save(record, state.HookStarting))
+	}
+	return err
+}
+
+// PostUp can replace the link or reassign a source prefix or preshared key.
+// Keep packet guards in place until the saved grants have been verified.
+func (m *Manager) checkPostUpSources(record *state.HookRecord, s tunnelConfig) error {
+	if !record.Filtering {
+		return nil
+	}
+	if err := m.guardStartingLink(record); err != nil {
+		return err
+	}
+	verified, err := vpn.VerifiedSources(m, record.Name, s.peers)
+	if err != nil {
+		return err
+	}
+	if _, reduced := verifiedClients(s.Firewall.Clients, verified); reduced {
+		return errors.New("PostUp changed WireGuard source ownership required by the saved firewall policy")
+	}
+	return nil
+}

@@ -1,14 +1,17 @@
 import { expect, test, vi } from 'vitest';
 
+import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 import { resetCryptoMocks } from '../helpers/crypto';
 import { requestEvent } from '../helpers/request';
 
+import { start } from '#server/features/vpn/lifecycle';
 import jsonMetrics from '#server/routes/metrics/json.get';
 import prometheusMetrics from '#server/routes/metrics/prometheus.get';
 
 async function fixture() {
   const result = await vpnFixture();
+  await start();
   resetCryptoMocks();
   await result.store.general.update({
     metricsJson: true,
@@ -19,7 +22,7 @@ async function fixture() {
 }
 
 test('uses the same counts and peer status for both monitoring formats', async () => {
-  const { store, commands } = await fixture();
+  const { store, manager } = await fixture();
   const now = 1_800_000_000_000;
   vi.spyOn(Date, 'now').mockReturnValue(now);
   await store.clients.update(1, { name: 'home\\office\n"peer"' });
@@ -33,16 +36,13 @@ test('uses the same counts and peer status for both monitoring formats', async (
     ipv6Address: 'fd00::3',
   });
   const peer = {
-    publicKey: 'public',
-    preSharedKey: 'secret',
-    allowedIps: '',
-    persistentKeepalive: '0',
+    publicKey: testKey(31),
     endpoint: '192.0.2.1:50000',
     latestHandshakeAt: new Date(now - 30_000),
     transferRx: 12,
     transferTx: 34,
   };
-  commands.dump.mockResolvedValue([
+  manager.peerStats.mockResolvedValue([
     peer,
     { ...peer, publicKey: 'unknown', transferTx: 999 },
   ]);
@@ -54,7 +54,7 @@ test('uses the same counts and peer status for both monitoring formats', async (
     wireguard_connected_peers: 1,
   });
   expect(
-    json.clients.find((client) => client.publicKey === 'public')
+    json.clients.find((client) => client.publicKey === testKey(31))
   ).toMatchObject({
     transferRx: 12,
     transferTx: 34,
@@ -88,8 +88,8 @@ test('uses the same counts and peer status for both monitoring formats', async (
   expect(text).toContain('Seconds since the last handshake');
   expect(text).not.toContain('999');
   expect(text).not.toContain('secret');
-  expect(commands.dump).toHaveBeenNthCalledWith(1, 'wg0');
-  expect(commands.dump).toHaveBeenNthCalledWith(2, 'wg0');
+  expect(manager.peerStats).toHaveBeenNthCalledWith(1, 'wg0');
+  expect(manager.peerStats).toHaveBeenNthCalledWith(2, 'wg0');
 });
 
 test('renders empty monitoring output without inventing peers', async () => {
@@ -116,17 +116,17 @@ test.each([
 ] as const)(
   'authorizes %s before reading host state',
   async (format, handler) => {
-    const { store, commands } = await fixture();
+    const { store, manager } = await fixture();
     await store.general.update({ metricsPassword: 'hash:secret' });
     await expect(
       handler(requestEvent(`http://localhost/metrics/${format}`))
     ).rejects.toMatchObject({ status: 401 });
-    expect(commands.dump).not.toHaveBeenCalled();
+    expect(manager.peerStats).not.toHaveBeenCalled();
     await handler(
       requestEvent(`http://localhost/metrics/${format}`, {
         headers: { authorization: 'Bearer secret' },
       })
     );
-    expect(commands.dump).toHaveBeenCalledOnce();
+    expect(manager.peerStats).toHaveBeenCalledOnce();
   }
 );
