@@ -42,6 +42,24 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 	}
 }
 
+func TestServeFinishesFinalReadAtEOF(t *testing.T) {
+	for _, tt := range []struct{ method, want string }{
+		{"tunnel.ready", `{"id":1,"result":false}`},
+		{"tunnel.peerStats", `{"id":1,"error":"interface wg0 is not running under this manager"}`},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			input := strings.NewReader(`{"id":1,"method":"` + tt.method + `","params":{"name":"wg0"}}`)
+			var output bytes.Buffer
+			if err := api.Serve(io.NopCloser(input), &output, network.NewManager(t.TempDir())); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(output.String()); got != tt.want {
+				t.Fatalf("reply = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 type closedOutput struct{}
 
 func (closedOutput) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

@@ -7,7 +7,10 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
@@ -16,27 +19,89 @@ func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 	v4 := netip.MustParseAddr("192.0.2.1")
 	v6 := netip.MustParseAddr("2001:db8::1")
 	for _, answers := range [][]netip.Addr{{v6, v4}, {v4, v6}} {
-		addr, err := resolveEndpoint(t.Context(), "vpn.example:51820", func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		peers := []Peer{{Endpoint: new("vpn.example:51820")}}
+		hosts := lookupEndpointHosts(t.Context(), peers, func(_ context.Context, network, host string) ([]netip.Addr, error) {
 			if network != "ip" || host != "vpn.example" {
-				t.Fatalf("unexpected lookup %s %s", network, host)
+				t.Errorf("unexpected lookup %s %s", network, host)
 			}
 			return answers, nil
 		})
+		addr, err := peers[0].endpointAddress(hosts)
 		if err != nil || addr != netip.AddrPortFrom(answers[0], 51820) {
 			t.Fatalf("resolve %v: got %v, %v", answers, addr, err)
 		}
 	}
 }
 
-func TestResolveEndpointHonorsCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err := resolveEndpoint(ctx, "vpn.example:51820", func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
-		return nil, ctx.Err()
+func TestEndpointLookupWindows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const uniqueHosts = 2*maxEndpointLookups + 2
+		peers := make([]Peer, uniqueHosts)
+		for i := range peers {
+			peers[i].Endpoint = new("host" + strconv.Itoa(i) + ".example:51820")
+		}
+		peers = append(peers, Peer{Endpoint: new("host0.example:51821")})
+		addr := netip.MustParseAddr("192.0.2.1")
+		var calls, active atomic.Int32
+		start := time.Now()
+		hosts := lookupEndpointHosts(t.Context(), peers, func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			calls.Add(1)
+			if n := active.Add(1); n > maxEndpointLookups {
+				t.Errorf("started %d concurrent lookups", n)
+			}
+			defer active.Add(-1)
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) != endpointResolutionTimeout {
+				t.Errorf("lookup did not receive its full window: %v", deadline)
+			}
+			select {
+			case <-time.After(9 * time.Second):
+				return []netip.Addr{addr}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		if calls.Load() != uniqueHosts {
+			t.Fatalf("got %d DNS lookups for %d hosts", calls.Load(), uniqueHosts)
+		}
+		if elapsed := time.Since(start); elapsed != 27*time.Second {
+			t.Fatalf("lookup time = %s, want three 9s waves", elapsed)
+		}
+		for i := range peers {
+			got, err := peers[i].endpointAddress(hosts)
+			port := uint16(51820)
+			if i == uniqueHosts {
+				port = 51821
+			}
+			if err != nil || got != netip.AddrPortFrom(addr, port) {
+				t.Errorf("endpoint %d = %v, %v", i, got, err)
+			}
+		}
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("lookup after tunnel cancellation: %v", err)
-	}
+}
+
+func TestEndpointLookupsHonorCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		peers := make([]Peer, 2*maxEndpointLookups)
+		for i := range peers {
+			peers[i].Endpoint = new("host" + strconv.Itoa(i) + ".example:51820")
+		}
+		var calls atomic.Int32
+		hosts := lookupEndpointHosts(ctx, peers, func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if calls.Load() != maxEndpointLookups {
+			t.Fatalf("started %d lookups before cancellation", calls.Load())
+		}
+		for i := range peers {
+			if _, err := peers[i].endpointAddress(hosts); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("endpoint %d after cancellation: %v", i, err)
+			}
+		}
+	})
 }
 
 func TestScopedEndpointChanges(t *testing.T) {
@@ -58,7 +123,7 @@ func TestScopedEndpointChanges(t *testing.T) {
 		{"[fe80::1%" + index + "]:51821", true},
 	} {
 		want := desiredPeer{key: live.PublicKey, endpoint: &Peer{Endpoint: &tc.endpoint}, live: &live}
-		update, changed, err := want.changes(t.Context())
+		update, changed, err := want.changes(nil)
 		if err != nil || changed != tc.changed || (update.Endpoint != nil) != tc.changed {
 			t.Errorf("endpoint %q: changed %t, update %v, error %v", tc.endpoint, changed, update.Endpoint, err)
 		}
@@ -73,12 +138,12 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 		t.Fatalf("preflight endpoints = %v, error %v", paths, err)
 	}
 	peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &peers[0]}
-	update, _, err := peer.changes(t.Context())
+	update, _, err := peer.changes(nil)
 	if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
 		t.Fatalf("peer update endpoint = %v, error %v", update.Endpoint, err)
 	}
 	peer.live = &wgtypes.Peer{PublicKey: peer.key, Endpoint: &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 51820}}
-	if _, changed, err := peer.changes(t.Context()); err != nil || changed {
+	if _, changed, err := peer.changes(nil); err != nil || changed {
 		t.Fatalf("matching live IPv4 endpoint requested an update: changed %t, error %v", changed, err)
 	}
 }
@@ -106,7 +171,7 @@ func TestProposedEndpointPathFailure(t *testing.T) {
 		t.Fatalf("preflight returned %v, %v", paths, err)
 	}
 	p := desiredPeer{key: key, endpoint: &peers[0], live: &wgtypes.Peer{PublicKey: key}}
-	update, _, err := p.changes(t.Context())
+	update, _, err := p.changes(nil)
 	if update.Endpoint != nil || !errors.Is(err, blocked) || strings.Contains(err.Error(), "resolve endpoint") {
 		t.Fatalf("peer update returned %v, %v", update.Endpoint, err)
 	}
@@ -128,7 +193,7 @@ func TestPeerUpdatesAfterEndpointFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch, err := desired.peerUpdates(t.Context())
+	batch, err := desired.peerUpdates(nil)
 	if !errors.Is(err, lookupErr) || !strings.Contains(err.Error(), retained.String()) || !strings.Contains(err.Error(), missing.String()) {
 		t.Fatalf("expected endpoint errors for both peers, got %v", err)
 	}
@@ -167,10 +232,14 @@ func TestProposedEndpointsUseApplyDNSResult(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	// Reconciliation must retain the results even if its DNS budget expires.
+	// Reconciliation must retain the results even if its parent is canceled.
+	hosts := lookupEndpointHosts(ctx, peers, func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Error("queried DNS again after preflight")
+		return nil, context.Canceled
+	})
 	for i := range peers {
 		p := desiredPeer{endpoint: &peers[i]}
-		if update, _, err := p.changes(ctx); i == 0 && err == nil || i != 0 && (err != nil || update.Endpoint == nil) {
+		if update, _, err := p.changes(hosts); i == 0 && err == nil || i != 0 && (err != nil || update.Endpoint == nil) {
 			t.Fatalf("peer %d did not reuse its endpoint resolution: %+v (%v)", i, update, err)
 		}
 	}

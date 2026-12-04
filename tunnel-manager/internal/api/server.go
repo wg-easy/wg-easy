@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -45,10 +46,6 @@ type response struct {
 
 const peerStatsMethod = "tunnel.peerStats"
 const readyMethod = "tunnel.ready"
-
-func (req *request) concurrentRead() bool {
-	return req.Method == peerStatsMethod || req.Method == readyMethod
-}
 
 func handle(req *request, manager *network.Manager) response {
 	result, err := req.execute(manager)
@@ -168,7 +165,7 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 }
 
 // Serve keeps lifecycle operations in input order on the caller's OS thread.
-// A second worker reads readiness and peer statistics in the same network namespace.
+// Readiness and peer statistics each have a worker in the same network namespace.
 // Serve closes input when the session ends. Callers that reuse the process
 // must supply a stream whose Close interrupts a pending Read.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
@@ -178,7 +175,7 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	manager.SetHookContext(ctx)
 	defer manager.SetHookContext(context.Background())
 	done := make(chan struct{})
-	commands, stats := make(chan *request), make(chan *request)
+	commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
 	replies := make(chan completedRequest)
 	worker := func(jobs <-chan *request) {
 		for {
@@ -188,15 +185,26 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 			case req := <-jobs:
 				reply := handle(req, manager)
 				select {
-				case replies <- completedRequest{reply: reply, read: req.concurrentRead()}:
+				case replies <- completedRequest{reply: reply, method: req.Method}:
 				case <-done:
 					return
 				}
 			}
 		}
 	}
-	if err := startPeerReader(func() { worker(stats) }); err != nil {
-		return fmt.Errorf("start peer statistics reader: %w", err)
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	for _, jobs := range []chan *request{stats, probes} {
+		readers.Add(1)
+		err := startReadWorker(func() {
+			defer readers.Done()
+			worker(jobs)
+		})
+		if err != nil {
+			readers.Done()
+			close(done)
+			return fmt.Errorf("start tunnel read worker: %w", err)
+		}
 	}
 	inputs := make(chan readResult)
 	go func() {
@@ -205,7 +213,7 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	}()
 	finished := make(chan error, 1)
 	go func() {
-		finished <- dispatch(inputs, commands, stats, replies, json.NewEncoder(output), manager.Crashes())
+		finished <- dispatch(inputs, commands, stats, probes, replies, json.NewEncoder(output), manager.Crashes())
 		cancelHooks() // A failed reply or daemon exit ends the session even with stdin open.
 		close(done)
 	}()

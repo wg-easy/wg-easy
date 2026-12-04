@@ -9,84 +9,99 @@ import (
 )
 
 func completion(req *request, result any) completedRequest {
-	return completedRequest{reply: response{ID: req.ID, Result: result}, read: req.concurrentRead()}
+	return completedRequest{reply: response{ID: req.ID, Result: result}, method: req.Method}
 }
 
 func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		input := make(chan readResult, 5)
-		for i, method := range []string{"tunnel.start", "tunnel.apply", "tunnel.ready", "tunnel.peerStats"} {
+		for i, method := range []string{"tunnel.start", "tunnel.apply", peerStatsMethod, readyMethod} {
 			input <- readResult{req: &request{ID: uint64(i + 1), Method: method}}
 		}
-		commands, reads := make(chan *request), make(chan *request)
+		commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
 		replies := make(chan completedRequest)
 		var output bytes.Buffer
 		finished := make(chan error, 1)
 		go func() {
-			finished <- dispatch(input, commands, reads, replies, json.NewEncoder(&output), nil)
+			finished <- dispatch(input, commands, stats, probes, replies, json.NewEncoder(&output), nil)
 		}()
 
 		start := <-commands
-		first := <-reads
-		replies <- completion(first, nil)
-		second := <-reads
+		poll := <-stats
+		probe := <-probes
+		replies <- completion(probe, true)
 		replies <- completion(start, nil)
 		apply := <-commands
 		replies <- completion(apply, nil)
-		replies <- completion(second, nil)
+		replies <- completion(poll, nil)
 		input <- readResult{err: io.EOF}
 		if err := <-finished; err != nil {
 			t.Fatal(err)
 		}
-		if got := output.String(); got != "{\"id\":3}\n{\"id\":1}\n{\"id\":2}\n{\"id\":4}\n" {
+		if got := output.String(); got != "{\"id\":4,\"result\":true}\n{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n" {
 			t.Fatalf("unexpected reply order: %s", got)
 		}
 	})
 }
 
-func TestBusyStatsDoNotBlockCommandsOrShutdown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		input := make(chan readResult)
-		commands, reads := make(chan *request), make(chan *request)
-		replies := make(chan completedRequest)
-		finished := make(chan error, 1)
-		var output bytes.Buffer
-		go func() {
-			finished <- dispatch(input, commands, reads, replies, json.NewEncoder(&output), nil)
-		}()
-		input <- readResult{req: &request{ID: 1, Method: "tunnel.peerStats"}}
-		active := <-reads
-		for i := range maxQueuedStats + 1 {
-			input <- readResult{req: &request{ID: uint64(i + 2), Method: "tunnel.peerStats"}}
-		}
-		// The client's reused ID must not let a ping mark the active read as finished.
-		input <- readResult{req: &request{ID: active.ID, Method: "ping"}}
-		ping := <-commands
-		replies <- completion(ping, "pong")
-		input <- readResult{err: io.EOF}
-		replies <- completion(active, true)
-		if err := <-finished; err != nil {
-			t.Fatal(err)
-		}
-		decoder := json.NewDecoder(&output)
-		for _, want := range []response{
-			{ID: maxQueuedStats + 2, Status: 503, Error: "peer statistics are busy"},
-			{ID: ping.ID, Result: "pong"},
-		} {
-			var got response
-			if err := decoder.Decode(&got); err != nil || got != want {
-				t.Fatalf("reply = %+v, %v; want %+v", got, err, want)
-			}
-		}
-		for i := range maxQueuedStats {
-			var got response
-			if err := decoder.Decode(&got); err != nil || got.ID != uint64(i+2) || got.Status != 503 {
-				t.Fatalf("queued poll %d: %+v, %v", i, got, err)
-			}
-		}
+func TestBusyReadsDoNotBlockOtherWorkersOrShutdown(t *testing.T) {
+	for _, busyMethod := range []string{peerStatsMethod, readyMethod} {
+		t.Run(busyMethod, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testBusyReader(t, busyMethod)
+			})
+		})
+	}
+}
+
+func testBusyReader(t *testing.T, busyMethod string) {
+	input := make(chan readResult)
+	commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
+	replies := make(chan completedRequest)
+	finished := make(chan error, 1)
+	var output bytes.Buffer
+	go func() {
+		finished <- dispatch(input, commands, stats, probes, replies, json.NewEncoder(&output), nil)
+	}()
+	busy, other, otherMethod, busyError := stats, probes, readyMethod, "peer statistics are busy"
+	if busyMethod == readyMethod {
+		busy, other, otherMethod, busyError = probes, stats, peerStatsMethod, "tunnel readiness is busy"
+	}
+	input <- readResult{req: &request{ID: 1, Method: busyMethod}}
+	active := <-busy
+	for i := range maxQueuedReads + 1 {
+		input <- readResult{req: &request{ID: uint64(i + 2), Method: busyMethod}}
+	}
+	// An unrelated completion with a reused ID must not release the active reader.
+	input <- readResult{req: &request{ID: active.ID, Method: otherMethod}}
+	replies <- completion(<-other, true)
+	input <- readResult{req: &request{ID: active.ID, Method: "ping"}}
+	ping := <-commands
+	replies <- completion(ping, "pong")
+	input <- readResult{err: io.EOF}
+	replies <- completion(active, true)
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(&output)
+	for _, want := range []response{
+		{ID: maxQueuedReads + 2, Status: 503, Error: busyError},
+		{ID: active.ID, Result: true},
+		{ID: ping.ID, Result: "pong"},
+	} {
 		var got response
-		if err := decoder.Decode(&got); err != nil || got.ID != active.ID || got.Result != true {
-			t.Fatalf("active poll: %+v, %v", got, err)
+		if err := decoder.Decode(&got); err != nil || got != want {
+			t.Fatalf("reply = %+v, %v; want %+v", got, err, want)
 		}
-	})
+	}
+	for i := range maxQueuedReads {
+		var got response
+		if err := decoder.Decode(&got); err != nil || got.ID != uint64(i+2) || got.Status != 503 {
+			t.Fatalf("queued poll %d: %+v, %v", i, got, err)
+		}
+	}
+	var got response
+	if err := decoder.Decode(&got); err != nil || got.ID != active.ID || got.Result != true {
+		t.Fatalf("active poll: %+v, %v", got, err)
+	}
 }

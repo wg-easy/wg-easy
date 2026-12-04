@@ -478,7 +478,7 @@ function validationProblems(saved: Saved, now: number) {
   return new Set(
     savedValidationProblems(
       saved,
-      activeClients(saved.clients, now),
+      activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6),
       WG_ENV.WG_KIND === 'amneziawg'
     )
   );
@@ -517,7 +517,7 @@ function savedReplyFamilies(
   if (!saved.network.firewallEnabled) {
     return new Set<string>();
   }
-  const clients = activeClients(saved.clients, now);
+  const clients = activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6);
   return replyFamilies(
     changes?.size
       ? clients.map((client) => ({ ...client, ...changes.get(client.id) }))
