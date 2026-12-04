@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { formatEndpoint } from '#server/utils/endpoint';
 import { ClientUpdateSchema } from '#shared/contracts/client';
 import { InterfaceUpdateSchema } from '#shared/contracts/interface';
+import { SavedEndpointSchema } from '#shared/contracts/validation';
 import {
   UserConfigSetupSchema,
   UserConfigUpdateSchema,
@@ -28,6 +29,27 @@ describe.each([
 
 describe('client server endpoint validation', () => {
   const schema = ClientUpdateSchema.shape.serverEndpoint;
+
+  test('allows resolver aliases in stored hostnames with the usual label and port bounds', () => {
+    expect(SavedEndpointSchema.parse('vpn_peer.office.:51820')).toBe(
+      'vpn_peer.office.:51820'
+    );
+    for (const endpoint of [
+      'vpn_peer..office:1',
+      'vpn_peer-:1',
+      `vpn_${'x'.repeat(60)}:1`,
+      'vpn_peer:0',
+      'vpn_peer:65536',
+      'vpn_peer/office:1',
+      'vpn_peer office:1',
+      '999.1.1.1:51820',
+      '[vpn_peer]:1',
+    ]) {
+      expect(SavedEndpointSchema.safeParse(endpoint).success, endpoint).toBe(
+        false
+      );
+    }
+  });
 
   test.each([
     null,

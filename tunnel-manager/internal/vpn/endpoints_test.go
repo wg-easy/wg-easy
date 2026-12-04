@@ -19,9 +19,9 @@ func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 	v4 := netip.MustParseAddr("192.0.2.1")
 	v6 := netip.MustParseAddr("2001:db8::1")
 	for _, answers := range [][]netip.Addr{{v6, v4}, {v4, v6}} {
-		peers := []Peer{{Endpoint: new("vpn.example:51820")}}
+		peers := []Peer{{Endpoint: new("vpn_peer:51820")}}
 		hosts := lookupEndpointHosts(t.Context(), peers, func(_ context.Context, network, host string) ([]netip.Addr, error) {
-			if network != "ip" || host != "vpn.example" {
+			if network != "ip" || host != "vpn_peer" {
 				t.Errorf("unexpected lookup %s %s", network, host)
 			}
 			return answers, nil
@@ -99,6 +99,39 @@ func TestEndpointLookupsHonorCancellation(t *testing.T) {
 		for i := range peers {
 			if _, err := peers[i].endpointAddress(hosts); !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("endpoint %d after cancellation: %v", i, err)
+			}
+		}
+	})
+}
+
+func TestLargeEndpointBatchLeavesTimeForReconciliation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slowHosts = 161
+		peers := make([]Peer, slowHosts)
+		for i := range peers {
+			peers[i].Endpoint = new("slow" + strconv.Itoa(i) + ".example:51820")
+		}
+		peers = append(peers, Peer{Endpoint: new("ready.example:51820")}, Peer{Endpoint: new("192.0.2.1:51820")})
+		ready := netip.MustParseAddrPort("192.0.2.1:51820")
+		start := time.Now()
+		hosts := lookupEndpointHosts(t.Context(), peers, func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "ready.example" {
+				return []netip.Addr{ready.Addr()}, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if elapsed := time.Since(start); elapsed > time.Minute {
+			t.Errorf("DNS took %v for %d unresponsive hosts", elapsed, slowHosts)
+		}
+		for i := range peers {
+			got, err := peers[i].endpointAddress(hosts)
+			if i < slowHosts {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("endpoint %d returned %v", i, err)
+				}
+			} else if err != nil || got != ready {
+				t.Errorf("ready endpoint %d = %v, %v", i, got, err)
 			}
 		}
 	})

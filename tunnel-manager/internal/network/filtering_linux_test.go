@@ -15,7 +15,65 @@ import (
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-guard-retry"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	s.DisableIPv6 = true
+	s.Clients = testClients(testKey(t))
+	link, err := m.StartTunnel(name, vpn.AmneziaWG, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !control.Userspace {
+		t.Skip("requires a userspace daemon")
+	}
+	// Temporarily make the private control socket unavailable to both the
+	// restart checks and the access reconciliation following their rejection.
+	socket := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	if err := os.Rename(socket, socket+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	servingPort := s.Device.ListenPort
+	s.Device.ListenPort++
+	_, preflightErr := m.PrepareRestart(name, nil, s)
+	if err := os.Rename(socket+".offline", socket); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(preflightErr, network.ErrAccessPending) || errors.Is(preflightErr, network.ErrRebuildRequired) {
+		t.Fatalf("rejected preflight with guarded access: %v", preflightErr)
+	}
+	guard := "wg-easy rebuild " + name
+	if !strings.Contains(runCommand(t, "iptables", "-S", "INPUT"), guard) {
+		t.Fatal("unverified access left unguarded")
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(runCommand(t, "iptables", "-S"), guard) {
+		t.Fatal("guard remained after live reconciliation")
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index {
+		t.Fatalf("live reconciliation replaced the serving link: %+v (%v)", current, err)
+	}
+	device, err := control.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Release()
+	if device.ListenPort != int(servingPort) {
+		t.Fatalf("live reconciliation changed the serving port to %d", device.ListenPort)
+	}
+}
 
 func TestAccessFailureCanRebuildOnNextApply(t *testing.T) {
 	enterNetworkNamespace(t)
@@ -72,7 +130,7 @@ fi`
 	defer closeTestResource(t, listener)
 	servingPort := runCommand(t, "wg", "show", name, "listen-port")
 	s.Device.ListenPort = listener.LocalAddr().(*net.UDPAddr).AddrPort().Port()
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, network.ErrRebuildRequired) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, network.ErrRebuildRequired) || errors.Is(err, network.ErrAccessPending) {
 		t.Fatalf("ordinary preflight rejection: %v", err)
 	}
 	runCommand(t, "wg", "set", name, "private-key", path)
@@ -279,8 +337,20 @@ func TestFilteredPeerUpdates(t *testing.T) {
 				}
 			}
 		}
+		if got := m.Ready(name); got == guarded {
+			t.Errorf("readiness with packet guards installed=%t: got %t", guarded, got)
+		}
 	}
 	check(false)
+	if err := m.UpdatePeers(name, &cfg, func(beforePeers func(bool) error) error {
+		if err := beforePeers(true); err != nil {
+			return err
+		}
+		check(false)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	apply := func(beforePeers func(bool) error) error {
 		if err := beforePeers(false); err != nil {
 			return err
@@ -326,6 +396,9 @@ func TestFilteredPeerUpdates(t *testing.T) {
 	check(false)
 	if err := m.UpdatePeers(name, &firewall.Config{Enabled: new(false)}, apply); err != nil {
 		t.Fatal(err)
+	}
+	if !m.Ready(name) {
+		t.Error("disabling the firewall left the tunnel unready")
 	}
 	for _, tool := range tools {
 		out, err := exec.Command(tool, "-S").CombinedOutput()

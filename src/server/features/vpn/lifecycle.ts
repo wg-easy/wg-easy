@@ -7,9 +7,11 @@ import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
   activeClients,
+  activeSettings,
   readSettings,
   tunnelSettings,
   peerAccessSettings,
+  type CheckSavedSettings,
   type Saved,
 } from './tunnelSettings';
 import { savedValidationProblems } from './tunnelValidation';
@@ -357,23 +359,31 @@ async function startSavedTunnel(
       message: 'Correct the saved MTU or routing table in the admin panel.',
     });
   }
-  const { next, settings } = await database.transaction(async (tx) => {
-    const next = saved ?? (await readSettings(tx));
-    assertSubnetCapacity(next.network, next.clients.length);
-    await renumberClients(tx, next.clients, next.network);
-    let settings;
-    const now = preflighted ? checkedAt : Date.now();
-    try {
-      settings = tunnelSettings(next, options(), now);
-    } catch (error) {
-      host.retry = 'repair';
-      throw error;
-    }
-    if (!preflighted && settings.firewall.enabled) {
-      await checkReplies(manager, network.name, savedReplyFamilies(next, now));
-    }
-    return { next, settings };
-  });
+  const original =
+    saved ?? (await database.transaction((tx) => readSettings(tx)));
+  assertSubnetCapacity(original.network, original.clients.length);
+  const changes = replacementAddresses(original.clients, original.network);
+  const next = withReplacementAddresses(original, changes);
+  const now = preflighted ? checkedAt : Date.now();
+  let settings;
+  try {
+    settings = tunnelSettings(next, options(), now);
+  } catch (error) {
+    host.retry = 'repair';
+    throw error;
+  }
+  const families = preflighted
+    ? new Set<string>()
+    : savedReplyFamilies(next, now);
+  await checkReplies(manager, network.name, families);
+  if (changes.size || families.size) {
+    await database.transaction(async (tx) => {
+      if (!saved) {
+        assertSameSnapshot(original, await readSettings(tx));
+      }
+      await renumberClients(tx, original.clients, changes);
+    });
+  }
   const link = await trackPeerUpdate(
     host,
     settings.clients,
@@ -448,11 +458,11 @@ async function apply(
       host.activeNetwork &&
       host.retry !== 'start' &&
       error instanceof Error &&
-      'rebuildRequired' in error &&
-      error.rebuildRequired === true
+      'syncRequired' in error &&
+      error.syncRequired === true
     ) {
-      // Rejected preflight can stop the link while enforcing peer access.
-      // A live apply rebuilds it with the previous port and address pools.
+      // Rejected preflight can leave the link guarded or stopped. A live
+      // apply restores access with the serving port and address pools.
       host.retry = 'sync';
     }
     const routing =
@@ -477,27 +487,35 @@ async function apply(
 function validationProblems(saved: Saved, now: number) {
   return new Set(
     savedValidationProblems(
-      saved,
-      activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6),
+      activeSettings(saved, now, !WG_ENV.DISABLE_IPV6),
       WG_ENV.WG_KIND === 'amneziawg'
     )
   );
+}
+
+function withReplacementAddresses(
+  saved: Saved,
+  changes: ReturnType<typeof replacementAddresses>
+) {
+  return changes.size
+    ? {
+        ...saved,
+        clients: saved.clients.map((client) => ({
+          ...client,
+          ...changes.get(client.id),
+        })),
+      }
+    : saved;
 }
 
 function repairState(saved: Saved, now: number) {
   const savedProblems = validationProblems(saved, now);
   let preview = saved;
   try {
-    const changes = replacementAddresses(saved.clients, saved.network);
-    if (changes.size) {
-      preview = {
-        ...saved,
-        clients: saved.clients.map((client) => ({
-          ...client,
-          ...changes.get(client.id),
-        })),
-      };
-    }
+    preview = withReplacementAddresses(
+      saved,
+      replacementAddresses(saved.clients, saved.network)
+    );
   } catch {
     // An invalid or exhausted pool cannot supply replacement addresses.
   }
@@ -507,6 +525,29 @@ function repairState(saved: Saved, now: number) {
     blockers:
       preview === saved ? savedProblems : validationProblems(preview, now),
   };
+}
+
+function validateChange(
+  saved: Saved,
+  previous: ReturnType<typeof repairState> | undefined,
+  now: number
+) {
+  if (previous) {
+    const next = repairState(saved, now);
+    saved = next.preview;
+    // Allow an admin to repair a saved address manually while another peer
+    // still prevents startup.
+    if (
+      next.blockers.size &&
+      next.blockers.isSubsetOf(previous.blockers) &&
+      (next.blockers.size < previous.blockers.size ||
+        (next.savedProblems.size < previous.savedProblems.size &&
+          next.savedProblems.isSubsetOf(previous.savedProblems)))
+    ) {
+      return { saved, remainingProblems: [...next.blockers] };
+    }
+  }
+  return { saved, settings: tunnelSettings(saved, options(), now) };
 }
 
 function savedReplyFamilies(
@@ -533,7 +574,7 @@ function mayReadTunnelErrors(actor: Actor | undefined) {
 
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: { interface: InterfaceUpdateType } | 'restart' | 'peer',
+  mode?: 'restart' | 'peer',
   actor?: Actor
 ) {
   let phase: 'validation' | 'change' | 'apply' = 'validation';
@@ -542,12 +583,7 @@ export function commit<T>(
     let committed: Saved | undefined;
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
-    const update = typeof mode === 'object' ? mode.interface : undefined;
     const now = Date.now();
-    const checked =
-      update && WG_ENV.WG_KIND === 'amneziawg'
-        ? await preflightAmnezia(database, update, now)
-        : undefined;
     const result = await database.transaction(async (tx) => {
       const previous = isRepairingSavedSettings()
         ? repairState(await readSettings(tx), now)
@@ -559,38 +595,9 @@ export function commit<T>(
       const value = await change(tx);
       phase = 'validation';
       if (value !== unchanged) {
-        committed = await readSettings(tx);
-        if (previous) {
-          const next = repairState(committed, now);
-          committed = next.preview;
-          // Also allow an admin to repair a saved address manually while
-          // another peer still prevents startup.
-          if (
-            next.blockers.size &&
-            next.blockers.isSubsetOf(previous.blockers) &&
-            (next.blockers.size < previous.blockers.size ||
-              (next.savedProblems.size < previous.savedProblems.size &&
-                next.savedProblems.isSubsetOf(previous.savedProblems)))
-          ) {
-            remainingProblems = [...next.blockers];
-          }
-        }
-        if (!remainingProblems) {
-          const settings = tunnelSettings(committed, options(), now);
-          if (update && !isDeepStrictEqual(checked, amneziaCheck(settings))) {
-            throw createError({
-              status: 409,
-              message:
-                'Tunnel settings changed during validation. Retry the save.',
-            });
-          }
-        }
-        if (update && committed.network.firewallEnabled) {
-          await connection(database).manager.check(committed.network.name, {
-            filterTables: true,
-            disableIpv6: WG_ENV.DISABLE_IPV6,
-          });
-        }
+        const next = validateChange(await readSettings(tx), previous, now);
+        committed = next.saved;
+        remainingProblems = next.remainingProblems;
         const added = savedReplyFamilies(committed, now).difference(before);
         if (added.size) {
           await checkReplies(
@@ -761,28 +768,87 @@ async function applyRevocation<T>(
   }
 }
 
-async function preflightAmnezia(
-  database: DatabaseStore,
+function assertSameSnapshot(checked: Saved, current: Saved) {
+  const fields = ({
+    createdAt: _created,
+    updatedAt: _updated,
+    ...settings
+  }: Saved['network'] | Saved['hooks']) => settings;
+  if (
+    !isDeepStrictEqual(fields(checked.network), fields(current.network)) ||
+    !isDeepStrictEqual(fields(checked.hooks), fields(current.hooks)) ||
+    !isDeepStrictEqual(checked.clients, current.clients) ||
+    !isDeepStrictEqual(checked.defaultAllowedIps, current.defaultAllowedIps)
+  ) {
+    throw createError({
+      status: 409,
+      message: 'Tunnel settings changed during validation. Retry the save.',
+    });
+  }
+}
+
+export function commitInterface(
   update: InterfaceUpdateType,
-  now: number
+  checkSaved?: CheckSavedSettings
 ) {
-  // Endpoint DNS can take seconds. Release SQLite before asking the manager.
-  let saved = await database.transaction(async (tx) =>
-    readSettings(tx, { ...(await tx.interfaces.get()), ...update })
-  );
-  if (isRepairingSavedSettings()) {
-    const { preview, blockers } = repairState(saved, now);
-    if (blockers.size) {
-      // The write transaction decides whether this is a partial repair.
+  return enqueue(async () => {
+    const database = getDatabase();
+    const now = Date.now();
+    const readSnapshot = (tx: Repositories) =>
+      readSettings(tx, update.firewallEnabled);
+    const snapshot = await database.transaction(readSnapshot);
+    const previous = snapshot.network.firewallEnabled
+      ? snapshot
+      : { ...snapshot, defaultAllowedIps: [] };
+    await checkSaved?.(previous.network);
+    const repair = isRepairingSavedSettings()
+      ? repairState(previous, now)
+      : undefined;
+    const next = validateChange(
+      {
+        ...previous,
+        network: { ...previous.network, ...update },
+        defaultAllowedIps: update.firewallEnabled
+          ? snapshot.defaultAllowedIps
+          : [],
+      },
+      repair,
+      now
+    );
+
+    // Both endpoint DNS and firewall probes may take seconds. Keep the saved
+    // interface visible and release SQLite until all host checks have passed.
+    const check = next.settings && amneziaCheck(next.settings);
+    if (check) {
+      await connection(database).manager.check(check.name, check.options);
+    }
+    if (next.saved.network.firewallEnabled) {
+      const { manager } = connection(database);
+      const name = next.saved.network.name;
+      await manager.check(name, {
+        filterTables: true,
+        disableIpv6: WG_ENV.DISABLE_IPV6,
+      });
+      const added = savedReplyFamilies(next.saved, now).difference(
+        savedReplyFamilies(repair?.preview ?? previous, now)
+      );
+      await checkReplies(manager, name, added);
+    }
+
+    await database.transaction(async (tx) => {
+      assertSameSnapshot(snapshot, await readSnapshot(tx));
+      await tx.interfaces.update(update);
+    });
+    const host = hosts.get(database);
+    if (host && next.remainingProblems) {
+      host.failure = {
+        kind: 'restart',
+        message: next.remainingProblems.join('. '),
+      };
       return;
     }
-    saved = preview;
-  }
-  const check = amneziaCheck(tunnelSettings(saved, options(), now));
-  if (check) {
-    await connection(database).manager.check(check.name, check.options);
-  }
-  return check;
+    await apply(database, { committed: next.saved });
+  });
 }
 
 function amneziaCheck(settings: ReturnType<typeof tunnelSettings>) {

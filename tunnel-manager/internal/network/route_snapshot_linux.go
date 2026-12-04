@@ -148,9 +148,9 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	var index int
 	var multipath []byte
 	route := liveRoute{
-		direct:  msg.Type == unix.RTN_UNICAST,
-		uplink:  msg.Type == unix.RTN_UNICAST && !conditional && msg.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) == 0,
-		managed: msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
+		direct:    msg.Type == unix.RTN_UNICAST,
+		offTunnel: (msg.Type == unix.RTN_UNICAST || msg.Type == unix.RTN_LOCAL) && !conditional && msg.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) == 0,
+		managed:   msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
 	}
 	for _, attr := range attrs {
 		value := attr.Value
@@ -186,7 +186,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 				route.nextHopID = nl.NativeEndian().Uint32(value)
 			}
 			if forEndpointPolicy {
-				route.uplink = false // The policy proof requires an unambiguous uplink.
+				route.offTunnel = false // The policy proof requires an unambiguous path.
 			}
 			fallthrough
 		case unix.RTA_GATEWAY, unix.RTA_VIA:
@@ -216,7 +216,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	if index != 0 || len(multipath) > 0 {
 		route.nextHopID = 0 // The dump already contains the nexthop devices.
 	}
-	route.uplink = route.uplink && index != 0 && index != linkIndex
+	route.offTunnel = route.offTunnel && index != 0 && index != linkIndex
 	route.managed = route.managed && route.direct && route.metric == t.metric()
 	s[prefix] = append(s[prefix], route)
 	return nil

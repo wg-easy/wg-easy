@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
 import { databaseFixture } from '../helpers/database';
 import { resetCryptoMocks } from '../helpers/crypto';
@@ -163,6 +163,50 @@ describe('setup', () => {
       expect(await setup.status()).toEqual({ step: 0, done: true });
     }
   );
+
+  async function initializeWithDns(value: string | undefined) {
+    vi.stubEnv('PORT', '51821');
+    vi.stubEnv('INIT_DNS', value);
+    onTestFinished(() => vi.unstubAllEnvs());
+    vi.resetModules();
+    const { WG_INITIAL_ENV } = await vi.importActual<
+      typeof import('#server/utils/config')
+    >('#server/utils/config');
+    await setup.initialize({
+      username: 'admin',
+      password: 'a-long-password',
+      host: 'vpn.example.com',
+      port: 51900,
+      dns: WG_INITIAL_ENV.DNS,
+    });
+  }
+
+  test.each([
+    { value: undefined, expected: undefined },
+    { value: '', expected: [] },
+    { value: '9.9.9.9, fd00::53', expected: ['9.9.9.9', 'fd00::53'] },
+  ])(
+    'completes unattended setup with INIT_DNS=$value',
+    async ({ value, expected }) => {
+      const { store } = await fixture();
+      const { defaultDns } = await store.userConfigs.get();
+      await initializeWithDns(value);
+      expect((await store.userConfigs.get()).defaultDns).toEqual(
+        expected ?? defaultDns
+      );
+      expect(await setup.status()).toEqual({ step: 0, done: true });
+    }
+  );
+
+  test('rejects an empty entry in a nonempty INIT_DNS list', async () => {
+    const { store } = await fixture();
+    const { defaultDns } = await store.userConfigs.get();
+    await expect(initializeWithDns('9.9.9.9,')).rejects.toMatchObject({
+      issues: [expect.objectContaining({ path: [1] })],
+    });
+    expect((await store.userConfigs.get()).defaultDns).toEqual(defaultDns);
+    expect(await setup.status()).toEqual({ step: 1, done: false });
+  });
 
   test('restores initial defaults if account creation fails', async () => {
     const { store } = await fixture();

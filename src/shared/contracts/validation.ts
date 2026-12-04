@@ -217,43 +217,51 @@ export const AddressSchema = z
   .pipe(controlStringRefine);
 
 /** WireGuard endpoints require a host and a numeric UDP port. */
-export const EndpointSchema = AddressSchema.refine(
-  (value) => {
-    const match = /^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/.exec(value);
-    if (!match) {
-      return false;
-    }
-    const host = match[1]!;
-    const port = Number(match[2]);
-    if (port < 1 || port > 65535) {
-      return false;
-    }
-    if (host.startsWith('[')) {
-      const literal = host.slice(1, -1);
-      const separator = literal.indexOf('%');
-      if (separator === -1) {
-        return isIPv6(literal);
+function endpointSchema(hostLabel: RegExp) {
+  return AddressSchema.refine(
+    (value) => {
+      const match = /^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/.exec(value);
+      if (!match) {
+        return false;
       }
-      const zone = literal.slice(separator + 1);
+      const host = match[1]!;
+      const port = Number(match[2]);
+      if (port < 1 || port > 65535) {
+        return false;
+      }
+      if (host.startsWith('[')) {
+        const literal = host.slice(1, -1);
+        const separator = literal.indexOf('%');
+        if (separator === -1) {
+          return isIPv6(literal);
+        }
+        const zone = literal.slice(separator + 1);
+        return (
+          isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
+        );
+      }
+      if (isIPv4(host)) {
+        return true;
+      }
+      if (/^[\d.]+$/.test(host)) {
+        return false;
+      }
+      const hostname = host.endsWith('.') ? host.slice(0, -1) : host;
       return (
-        isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
+        hostname.length <= 253 &&
+        hostname.split('.').every((label) => hostLabel.test(label))
       );
-    }
-    if (isIPv4(host)) {
-      return true;
-    }
-    if (/^[\d.]+$/.test(host)) {
-      return false;
-    }
-    const hostname = host.endsWith('.') ? host.slice(0, -1) : host;
-    return (
-      hostname.length <= 253 &&
-      hostname
-        .split('.')
-        .every((label) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(label))
-    );
-  },
-  { message: t('validation.endpointInvalid') }
+    },
+    { message: t('validation.endpointInvalid') }
+  );
+}
+
+export const EndpointSchema = endpointSchema(
+  /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i
+);
+// Existing peers may use Docker or hosts-file aliases containing underscores.
+export const SavedEndpointSchema = endpointSchema(
+  /^[a-z\d_](?:[a-z\d_-]{0,61}[a-z\d_])?$/i
 );
 
 export const DnsSchema = z.array(AddressSchema, {
@@ -274,30 +282,31 @@ export const AllowedIpsSchema = z
   .array(AllowedIpEntrySchema, { message: t('validation.allowedIps') })
   .min(1, { message: t('validation.allowedIps') });
 
-// Validation for firewall IP entries
+export function matchesFirewallDestination(
+  entry: string,
+  matchesPrefix: (value: string) => boolean
+) {
+  const address = entry.replace(/\/(tcp|udp)$/i, '');
+  if (address === entry) {
+    const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
+    if (matchesPrefix(bare)) {
+      return true;
+    }
+  }
+  const match = /^(?:\[([^\]]+)\]|([^:\]]+)):(\d+)$/.exec(address);
+  if (!match) {
+    return false;
+  }
+  const port = Number(match[3]);
+  return port > 0 && port <= 65535 && matchesPrefix((match[1] ?? match[2])!);
+}
+
 const FirewallIpEntrySchema = z
   .string({ message: t('validation.client.firewallIps') })
   .min(1, { message: t('validation.client.firewallIps') })
-  .refine(
-    (entry) => {
-      const address = entry.replace(/\/(tcp|udp)$/i, '');
-      if (address === entry) {
-        const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
-        if (isPrefix(bare)) {
-          return true;
-        }
-      }
-      const match = /^(?:\[([^\]]+)\]|([^:\]]+)):(\d+)$/.exec(address);
-      if (!match) {
-        return false;
-      }
-      const port = Number(match[3]);
-      return port > 0 && port <= 65535 && isPrefix((match[1] ?? match[2])!);
-    },
-    {
-      message: t('validation.client.firewallIpsInvalid'),
-    }
-  );
+  .refine((entry) => matchesFirewallDestination(entry, isPrefix), {
+    message: t('validation.client.firewallIpsInvalid'),
+  });
 
 export const FirewallIpsSchema = z.array(FirewallIpEntrySchema, {
   message: t('validation.client.firewallIps'),

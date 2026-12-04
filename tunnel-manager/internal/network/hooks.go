@@ -142,19 +142,22 @@ func (m *Manager) journalFailure(name string, cause error) error {
 	return errors.Join(cause, m.suspendGeneration(name, nil))
 }
 
-func (m *Manager) stop(name string, mode teardownMode) error {
+func (m *Manager) stop(name string, mode teardownMode) (err error) {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
+	defer func() {
+		if err == nil {
+			delete(m.pendingCleanup, name)
+		}
+	}()
 	owner, err := m.owner.Claim()
 	if err != nil {
 		return err
 	}
 	// Once teardown starts, retries recover from the journal. The live stats
 	// and saved settings used for preflight may already have been removed.
-	if device, ok := m.peerDevices.Load(name); ok {
-		device.(*peerDevice).ready.Store(false)
-	}
+	m.setReady(name, false)
 	if runtime := m.tunnels[name]; runtime.record != nil {
 		if runtime.record.Filtering {
 			runtime.stoppingFilter = runtime.record
@@ -170,6 +173,10 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	record, err := journal.Read(name)
 	if err != nil {
 		return m.journalFailure(name, err)
+	}
+	if old := m.pendingCleanup[name]; mode == resumeRecordedTeardown && old != nil &&
+		(record == nil || record.Index != old.Index || record.LinkGroup != old.LinkGroup || record.Namespace != old.Namespace) {
+		return fmt.Errorf("teardown journal for %s no longer matches the removed generation", name)
 	}
 	if record == nil {
 		if _, tracked := m.active[name]; mode == resumeRecordedTeardown && !tracked {
@@ -249,6 +256,7 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 		if err := m.stopLink(name, owner, record); err != nil {
 			return err
 		}
+		m.pendingCleanup[name] = record
 		if err := m.afterDelete(journal, record, configDir); err != nil {
 			return err
 		}
@@ -272,7 +280,12 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 			return err
 		}
 	}
-	return errors.Join(hookHold(record), journal.ClearDownConfig(name))
+	if err := journal.ClearDownConfig(name); err != nil {
+		return errors.Join(hookHold(record), err)
+	}
+	// All automatic cleanup is complete. Only an explicit restart can clear the hold.
+	delete(m.pendingCleanup, name)
+	return hookHold(record)
 }
 
 func hookHold(record *state.HookRecord) error {

@@ -323,7 +323,7 @@ type liveRoute struct {
 	metric          uint32
 	direct          bool // Unicast through this link without a gateway.
 	managed         bool // Matches every attribute of a route wg-easy installs.
-	uplink          bool // Unicast through a different output interface.
+	offTunnel       bool // Unicast or local delivery on another interface.
 }
 
 type routeSnapshot map[netip.Prefix][]liveRoute
@@ -334,17 +334,32 @@ type routeSnapshot map[netip.Prefix][]liveRoute
 func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable, proposedMetric uint32) map[netip.Prefix]netip.Addr {
 	earlyTables := sync.OnceValue(func() map[uint32]bool { return policy.TablesBefore(table.ipv6, table.id) })
 	tables := make(map[uint32]routeSnapshot)
-	usesEarlierUplink := func(endpoint netip.AddrPort) bool {
+	protectedBits := func(endpoint netip.AddrPort) int {
 		if paths.listenPort == 0 || len(earlyTables()) == 0 {
-			return false
+			return -1
 		}
-		route := paths.lookup(endpoint, 0)
-		if !route.unicast || route.index == 0 || route.index == index || !earlyTables()[route.table] {
-			return false
+		// FIB_MATCH returns the prefix and owning interface. An ordinary
+		// local lookup can report lo even for the tunnel's own address.
+		route := paths.lookup(endpoint, unix.RTM_F_FIB_MATCH)
+		if (!route.unicast && !route.localDelivery) || route.index == 0 || route.index == index {
+			return -1
+		}
+		bits := endpoint.Addr().BitLen()
+		if !table.ipv6 && table.id == unix.RT_TABLE_MAIN && route.table == table.id && route.localDelivery {
+			// Linux can merge the IPv4 local and main tries. A local lookup
+			// then reports main and a more-specific site really can win.
+			bits = route.prefixBits
+			if route.metric >= proposedMetric {
+				bits--
+			}
+			route.table = unix.RT_TABLE_LOCAL
+		}
+		if !earlyTables()[route.table] {
+			return -1
 		}
 		// A learned local source is absent from the device dump. An
 		// overlapping source-specific route or mixed nexthops cannot prove
-		// that the endpoint stays on the uplink for that source.
+		// that the endpoint stays off the tunnel for that source.
 		live, ok := tables[route.table]
 		if !ok {
 			var err error
@@ -354,7 +369,10 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			}
 			tables[route.table] = live
 		}
-		return live.onlyUplinkRoutes(endpoint.Addr().WithZone(""))
+		if live.onlyOffTunnelRoutes(endpoint.Addr().WithZone("")) {
+			return bits
+		}
+		return -1
 	}
 
 	blocked := make(map[netip.Prefix]netip.Addr)
@@ -363,26 +381,25 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			continue
 		}
 		addr := endpoint.Addr().WithZone("")
-		policyChecked := false
+		protected := sync.OnceValue(func() int { return protectedBits(endpoint) })
 		for bits := addr.BitLen(); bits >= 0; bits-- {
 			prefix := netip.PrefixFrom(addr, bits).Masked()
 			entries := s[prefix]
 			_, metric := preferred(entries)
-			uplink := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool { return r.metric == metric && !r.uplink })
-			if uplink && metric < proposedMetric {
-				break // The uplink wins even if the new route has this exact prefix.
+			offTunnel := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool { return r.metric == metric && !r.offTunnel })
+			if offTunnel && metric < proposedMetric {
+				break // The existing route wins even for this exact prefix.
 			}
 			if wanted[prefix] {
-				if !policyChecked && usesEarlierUplink(endpoint) {
+				if bits <= protected() {
 					break
 				}
-				policyChecked = true
 				// Device dumps can list overlapping peer endpoints in any order.
 				if previous := blocked[prefix]; !previous.IsValid() || addr.Less(previous) {
 					blocked[prefix] = addr
 				}
 			}
-			if uplink {
+			if offTunnel {
 				break
 			}
 		}
@@ -390,14 +407,14 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 	return blocked
 }
 
-// Every matching prefix must lead to the uplink, including less-specific
+// Every matching prefix must stay off the tunnel, including less-specific
 // routes that could match a learned endpoint's local source address.
-func (s routeSnapshot) onlyUplinkRoutes(addr netip.Addr) bool {
+func (s routeSnapshot) onlyOffTunnelRoutes(addr netip.Addr) bool {
 	found := false
 	for bits := addr.BitLen(); bits >= 0; bits-- {
 		prefix := netip.PrefixFrom(addr, bits).Masked()
 		for _, route := range s[prefix] {
-			if !route.uplink {
+			if !route.offTunnel {
 				return false
 			}
 			found = true
