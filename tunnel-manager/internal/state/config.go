@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var ErrConfigBusy = errors.New("configuration file is busy")
@@ -162,8 +163,72 @@ type LearnedEndpoints struct {
 	Peers     map[string]netip.AddrPort `json:"peers"`
 }
 
+const learnedPrefix = "go-learned-"
+
+// The application runs one interface per volume. After a clean stop its hook
+// journal is gone, but its last observation still applies after WG_INTERFACE
+// changes. Older versions can have snapshots under several former names.
+func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+	entries, err := os.ReadDir(j.path)
+	if err != nil {
+		return nil, err
+	}
+	var newest string
+	var written time.Time
+	var hints map[string]netip.AddrPort
+	var obsolete []string
+	for _, entry := range entries {
+		old, ok := strings.CutPrefix(entry.Name(), learnedPrefix)
+		if !ok || old == "" {
+			continue
+		}
+		if old != name {
+			// A generation still awaiting teardown owns its separate snapshot.
+			if _, err := os.Lstat(filepath.Join(j.path, hookPrefix+old)); err == nil {
+				continue
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+		}
+		peers, err := j.ReadLearned(old, namespace)
+		if err != nil {
+			return nil, err
+		}
+		if peers == nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		if newest == "" || info.ModTime().After(written) || (info.ModTime().Equal(written) && old == name) {
+			newest, written, hints = old, info.ModTime(), peers
+		}
+		if old != name {
+			obsolete = append(obsolete, old)
+		}
+	}
+	if len(obsolete) == 0 {
+		return hints, nil
+	}
+	// Publish before removing any older copy. A failed start can retry under
+	// this name or another name. An empty later generation cannot resurrect
+	// a stale observation under a previous name.
+	if newest != name {
+		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: namespace, Peers: hints}); err != nil {
+			return nil, err
+		}
+	}
+	for _, old := range obsolete {
+		if err := os.Remove(filepath.Join(j.path, learnedPrefix+old)); err != nil {
+			return nil, err
+		}
+	}
+	return hints, j.Sync()
+}
+
 func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.AddrPort, error) {
-	file, err := openPrivate(filepath.Join(j.path, "go-learned-"+name), false)
+	file, err := openPrivate(filepath.Join(j.path, learnedPrefix+name), false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -181,7 +246,7 @@ func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.Addr
 }
 
 func (j *HookJournal) SaveLearned(name string, record LearnedEndpoints) error {
-	file := "go-learned-" + name
+	file := learnedPrefix + name
 	if len(record.Peers) == 0 {
 		if err := os.Remove(filepath.Join(j.path, file)); errors.Is(err, fs.ErrNotExist) {
 			return nil

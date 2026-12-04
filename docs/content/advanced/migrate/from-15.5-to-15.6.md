@@ -9,19 +9,69 @@ title: Upgrade from 15.5 to 15.6
 - **Older Linux kernels.** The kernel driver needs support for interface alternate names (Linux 5.5 or a vendor backport). On older hosts, stop the old tunnel before upgrading and expose `/dev/net/tun` for the userspace driver.
 - **Routing through another VPN device.** If **Routing Table** is `auto` and a peer has `0.0.0.0/0` or `::/0` in **Server Allowed IPs**, check that family's routing rules. wg-easy needs the two priorities immediately before the main table lookup to be free. If either is occupied, startup fails. Higher-priority rules can still send traffic outside the VPN. Update hooks that use the firewall mark as a table ID, since the two values can differ. Custom images need `iptables` for an automatic IPv4 default and `ip6tables` for an automatic IPv6 default, even with per-client filtering disabled. [How to check the selected route and table](../../guides/admin.md#routing-through-a-client)
 - **Overlapping peer addresses.** If a peer's **Server Allowed IPs** includes another enabled client's assigned IPv4 `/32` or IPv6 `/128`, wg-quick could send traffic for that address to whichever peer appeared last. wg-easy now sends it to the assigned client. Remove the duplicate host entry from the other peer. [Server Allowed IPs](../../guides/clients.md#server-allowed-ips)
+- **Server address in a saved CIDR.** Check the IPv4 and IPv6 values under **Admin Panel → Interface**. For a pool such as `10.8.0.2/24`, 15.5 used `10.8.0.1` as the server address. Version 15.6 uses the explicit `10.8.0.2` and reassigns any client using it on first startup. Give that client an updated profile if you want the new server address. [Keep the previous addresses](#keep-the-previous-server-and-client-addresses)
 - **IPv4 backup routes.** wg-easy now installs IPv4 peer routes with metric 1 so Linux can match their priority during cleanup. If a backup route uses the same prefix and table, give it a metric greater than 1 to keep the VPN route preferred.
+- **Per-client filtering in a shared network namespace.** Version 15.5 leaves firewall rules behind when it stops. If the network namespace survives the update, remove the old rules while the tunnel is down. [Shared network namespace cleanup](#shared-network-namespace-cleanup)
 - **PostUp with per-client filtering.** Incoming tunnel traffic is blocked until PostUp finishes and wg-easy verifies the firewall policy. The temporary guard requires the iptables `raw` table for each enabled IP family. Move checks that need a response from a VPN peer out of PostUp and run them after the interface starts.
-- **Upgrading from a development image.** Stop the Node-based image cleanly. The new manager can replace an existing WireGuard or AmneziaWG tunnel named by `WG_INTERFACE` (default `wg0`). If wg-easy will share a network namespace, run `ip link show` there before starting 15.6 (on the host for `network_mode: host`). If another service uses that name, set `WG_INTERFACE` to an unused name.
+- **Upgrading from a development image.** Stop the Node-based image cleanly. The new manager can replace an existing kernel WireGuard or AmneziaWG tunnel named by `WG_INTERFACE` (default `wg0`). If the old image used a userspace driver, confirm its tunnel stopped before upgrading. If wg-easy will share a network namespace, run `ip link show` there before starting 15.6 (on the host for `network_mode: host`). If another service uses that name, set `WG_INTERFACE` to an unused name.
 
     If wg-easy reports unfinished Node teardown, run the previous image with the same volume and network namespace and let it shut down cleanly, even if the old tunnel interface is already gone. If only a hook inspection marker remains, inspect the interrupted hook and undo any partial changes it made before using **Restart Interface** in the admin panel to acknowledge it. This also applies when the interface name has changed.
 
 - **Custom server hooks.** Replace private `wg-quick` helpers such as `add_route` with Linux commands. Each hook now runs in its own shell. If you edit a shutdown hook while the VPN is running, the next shutdown still uses the old command. Before upgrading, review AmneziaWG hooks containing `#` inside a word or quotes. Bash can execute the rest of a line that `awg-quick` used to discard. Remove any commands that were meant to stay inactive, or start the comment with a space followed by an unquoted `#`. [Server hook guide](../../guides/admin.md#hooks)
+- **Multiline server hooks.** For both WireGuard and AmneziaWG, 15.5 replaced line breaks with spaces before running a hook. Version 15.6 preserves the line breaks in Bash. If one line ends with a shell comment, a command on the next line that was previously commented out can now run. Before deploying 15.6, review all four server hooks in the old admin panel. Remove or comment out each line you want to keep inactive, and put commands that rely on flattened arguments on a single line.
 - **Failed shutdown hooks.** If `PreDown` exited with an error, `wg-quick down` left the interface up. wg-easy records the error, removes the interface and runs any configured `PostDown`. Move any check that must prevent a planned shutdown into the script or service that requests it. [Hook failure recovery](../../guides/admin.md#if-a-hook-fails)
 - **Port and MTU changes.** After saving a new VPN port, select **Restart Interface** under **Admin Panel → Interface** to use it. Saving a new server MTU takes effect immediately. With automatic MTU and one known IPv4 WireGuard endpoint on a 1500-byte path, wg-easy selects 1440 bytes. Linux `wg-quick` selected 1420. Set an explicit server MTU if your deployment needs to keep its previous value.
 - **Keepalive settings.** Version 15.6 accepts whole seconds. If a client or its default uses a fraction such as `1.5`, change it to a whole number when editing that setting.
 
 On the first startup after an AmneziaWG upgrade, Bash runs the saved hooks automatically. For example, `echo office#lan; touch /tmp/ready` previously printed `office` with `awg-quick`. With Bash it prints `office#lan` and also creates `/tmp/ready`. For an unattended update, edit affected hooks in the old image before deploying 15.6.
 
+For a standard installation, keep your existing volume and client profiles and follow the [usual update steps](../../examples/tutorials/basic-installation.md#update-wg-easy).
+
+## Rolling back to 15.5
+
+To restore the original 15.5 configuration, back up the entire configuration volume with 15.5 stopped before upgrading. Restoring that backup also restores the client keys and access permissions in effect when it was taken.
+
+If you plan to reuse the 15.6 database with 15.5, make these changes in 15.6 before stopping it.
+
+- If the server uses automatic MTU, set a numeric **MTU** appropriate for your network under **Admin Panel → Interface**. Version 15.5 writes `MTU = null` for an empty setting, which prevents the tunnel from starting.
+- For each enabled client without a preshared key, select **Add Preshared Key** in the client editor and update the configuration on its device. Version 15.5 writes `PresharedKey = null` for such a peer, which prevents the whole tunnel from starting. Also add a key to any disabled client you plan to enable later. [Client key actions](../../guides/clients.md#actions)
+- For profiles you will generate in 15.5, set a numeric **MTU** in each affected client's **Advanced** settings and under **Admin Panel → Config** for future clients. A blank client MTU produces `MTU = null` in the downloaded profile.
+
 Before rolling back, inspect and correct any reported hook failure, acknowledge it with **Restart Interface**, and stop the container cleanly. The Go manager writes an inspection marker before running hooks or installing firewall or policy routing rules, and keeps it until teardown finishes so the previous Node tunnel manager can detect an interruption. Older releases that use `wg-quick` or `awg-quick` can start hooks on rollback even while a failure is recorded.
 
-For a standard installation, keep your existing volume and client profiles and follow the [usual update steps](../../examples/tutorials/basic-installation.md#update-wg-easy).
+## Keep the previous server and client addresses
+
+For a pool with multiple addresses, 15.5 used the first address after the network address as the server address. If your saved pool already contains the network address or the first host, such as `10.8.0.0/24` or `10.8.0.1/24`, you can keep it. For another host in the same subnet, the 15.5 **Change CIDR** form can renumber clients even when only the host portion changes.
+
+To keep existing profiles, stop 15.5 and back up the entire configuration volume before starting 15.6. Open the volume's `wg-easy.db` with SQLite. Check the saved values, then update only the affected pool to its network address, keeping the prefix length. This example applies to `wg0` with `10.8.0.2/24`. For an affected IPv6 pool, use `ipv6_cidr` and its IPv6 network address.
+
+```sql
+SELECT name, ipv4_cidr, ipv6_cidr FROM interfaces_table;
+UPDATE interfaces_table SET ipv4_cidr = '10.8.0.0/24'
+WHERE name = 'wg0' AND ipv4_cidr = '10.8.0.2/24';
+```
+
+Verify the saved CIDRs with the same `SELECT` before starting 15.6. The example keeps `10.8.0.1` on the server and leaves `10.8.0.2` available to its existing client.
+
+## Shared network namespace cleanup
+
+If you used per-client filtering with host networking or another persistent network namespace, stop the old server. Run the following checks as root in that namespace (on the host for `network_mode: host`). Use the same iptables backend (legacy or nft) as the old installation for both inspection and cleanup. Replace `wg0` with the old interface name throughout. Confirm the interface is gone, then inspect the IPv4 filter rules.
+
+```sh
+ip link show dev wg0
+iptables -S | grep -F WG_CLIENTS_wg0
+```
+
+Version 15.5 created one jump from `FORWARD` matching `-i wg0 -j WG_CLIENTS_wg0`. The chain contains any enabled clients' ACCEPT rules with `client <id>: <name>` comments, followed by a DROP. It can contain just the DROP if there were no grants. The old rules have no ownership marker. If the chain belongs to this stopped instance and the listed jump is its only reference, remove them together.
+
+```sh
+iptables-restore --noflush <<'EOF'
+*filter
+-D FORWARD -i wg0 -j WG_CLIENTS_wg0
+-F WG_CLIENTS_wg0
+-X WG_CLIENTS_wg0
+COMMIT
+EOF
+```
+
+If IPv6 filtering was enabled, repeat the inspection and cleanup with `ip6tables` and `ip6tables-restore`. Skip families where the old chain is absent. If the ownership is uncertain or another firewall uses the chain, leave it in place and resolve the name conflict with its owner before starting 15.6.

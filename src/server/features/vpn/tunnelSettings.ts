@@ -50,21 +50,52 @@ export function withoutIpv6FirewallRules(rules: string[]) {
   );
 }
 
-// wg-quick read all the comma-separated prefixes in a saved form row.
+function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
+  if (!Array.isArray(rows)) {
+    return rows;
+  }
+  const entries = rows.flatMap((row) => {
+    if (typeof row !== 'string' || !row.includes(',')) {
+      return [row];
+    }
+    // 15.5 passed one comma-separated -d argument to xtables. It selected
+    // ip6tables only when the text before the first slash was an IPv6 address.
+    const ipv6 = isIPv6(row.split('/', 1)[0]!);
+    const destinations = row.split(',');
+    return destinations.every(
+      (entry) =>
+        AllowedIpEntrySchema.safeParse(entry).success &&
+        entry.includes(':') === ipv6
+    )
+      ? destinations
+      : [row];
+  });
+  return enableIpv6 ? entries : withoutIpv6Entries(entries);
+}
+
+// The old exporter joined every row on one AllowedIPs line. Its first
+// comment therefore hides the remaining rows as well as the rest of that row.
 export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
   if (!Array.isArray(rows)) {
     return rows;
   }
-  return rows.flatMap((row) => {
+  const commentRow = rows.findIndex(
+    (row) => typeof row === 'string' && row.includes('#')
+  );
+  return rows.flatMap((row, i) => {
     // Validate before trimming so a line break cannot become a valid separator.
     if (!controlStringRefine.safeParse(row).success) {
       return [row];
     }
-    const prefixes = row.split(',').map((site) => site.trim());
+    if (commentRow !== -1 && i > commentRow) {
+      return [];
+    }
+    const value = i === commentRow ? row.slice(0, row.indexOf('#')) : row;
+    const prefixes = value.split(',').map((site) => site.trim());
     const sites = enableIpv6 ? prefixes : withoutIpv6Entries(prefixes);
     // A malformed list grants no partial routes during access reconciliation.
     if (
-      prefixes.length > 1 &&
+      (prefixes.length > 1 || i === commentRow) &&
       !sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)
     ) {
       return [row];
@@ -98,14 +129,20 @@ export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
     };
   }
   const clients = activeClients(saved.clients, now, enableIpv6);
-  if (enableIpv6 || !saved.network.firewallEnabled) {
+  if (!saved.network.firewallEnabled) {
     return { ...saved, clients };
   }
   return {
     ...saved,
-    defaultAllowedIps: withoutIpv6Entries(saved.defaultAllowedIps),
+    defaultAllowedIps: savedFirewallDestinations(
+      saved.defaultAllowedIps,
+      enableIpv6
+    ),
     clients: clients.map((client) => {
       if (client.firewallIps?.length) {
+        if (enableIpv6) {
+          return client;
+        }
         const firewallIps = withoutIpv6FirewallRules(client.firewallIps);
         // An explicit IPv6-only override grants no IPv4 access. An empty
         // override on its own would fall through to the client's routes.
@@ -117,7 +154,9 @@ export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
       }
       return {
         ...client,
-        allowedIps: client.allowedIps && withoutIpv6Entries(client.allowedIps),
+        allowedIps:
+          client.allowedIps &&
+          savedFirewallDestinations(client.allowedIps, enableIpv6),
       };
     }),
   };

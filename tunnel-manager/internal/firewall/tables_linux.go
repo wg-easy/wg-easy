@@ -157,7 +157,15 @@ func (t table) checkOwnership(listing filterListing, id uint64) (bool, error) {
 		return true, nil
 	}
 	if listing.declared[t.chain()] || (id != 0 && listing.declared[anchor(id)]) {
-		return false, fmt.Errorf("%s filter chain %s conflicts with an existing chain whose ownership cannot be verified", t.binary(), t.chain())
+		err := fmt.Errorf("%s filter chain %s conflicts with an existing chain whose ownership cannot be verified", t.binary(), t.chain())
+		// 15.5 attached only to FORWARD and ended its unmarked chain with DROP.
+		// 15.5 did not record ownership, so cleanup requires operator verification.
+		rules := listing.rules[t.chain()]
+		if len(rules) > 0 && matchesRule(rules[len(rules)-1], []string{"-j", "DROP"}) &&
+			countRule(listing.rules["FORWARD"], t.jump()) == 1 && countRule(listing.rules["INPUT"], t.jump()) == 0 {
+			return false, fmt.Errorf("%w. Version 15.5 can leave these rules after shutdown. See shared network namespace cleanup in the 15.5 to 15.6 upgrade guide", err)
+		}
+		return false, err
 	}
 	return false, nil
 }
