@@ -661,6 +661,12 @@ async function applyRevocation<T>(
         }
         if (host.requestedKeys && host.requestedKeys !== before) {
           const unrelated = new Set(host.requestedKeys.values());
+          // A peer that expired before the request can also remain live.
+          for (const keys of host.previousKeys?.values() ?? []) {
+            for (const key of keys) {
+              unrelated.add(key);
+            }
+          }
           for (const { id, publicKey } of peers) {
             unrelated.delete(canonicalPeerKey(publicKey));
             for (const key of host.previousKeys?.get(id) ?? []) {

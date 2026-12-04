@@ -290,14 +290,19 @@ describe('client mutation sequencing', () => {
     }
   );
 
-  test.each([false, true])(
-    'confirms a bulk delete against its own keys when another peer expires (target still live: %s)',
-    async (targetLive) => {
+  test.each([
+    { expiredBefore: false, targetLive: false },
+    { expiredBefore: false, targetLive: true },
+    { expiredBefore: true, targetLive: false },
+    { expiredBefore: true, targetLive: true },
+  ])(
+    'confirms a bulk delete against its own keys when another peer expires (%j)',
+    async ({ expiredBefore, targetLive }) => {
       const now = Date.now();
       const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
       try {
         await clients.update(3, {
-          expiresAt: new Date(now + 1000).toISOString(),
+          expiresAt: new Date(expiredBefore ? now : now + 1000).toISOString(),
         });
         // Go ignores nonzero padding bits but rejects non-base64 characters.
         await clients.update(1, { publicKey: testKey(33) + '!' });
@@ -305,7 +310,9 @@ describe('client mutation sequencing', () => {
           publicKey: testKey(32).replace(/A=$/, 'B='),
         });
         manager.applyTunnel.mockImplementationOnce(async (settings) => {
-          expect(settings.clients.map((client) => client.id)).toEqual([3]);
+          expect(settings.clients.map((client) => client.id)).toEqual(
+            expiredBefore ? [] : [3]
+          );
           clock.mockReturnValue(now + 1000);
           throw new Error('Automatic MTU unavailable');
         });
