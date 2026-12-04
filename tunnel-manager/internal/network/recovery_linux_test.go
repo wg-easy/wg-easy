@@ -253,7 +253,7 @@ func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 		current, err := table.read(link.Index, false)
-		if err != nil || len(current[prefix]) != 1 || !current[prefix][0].uplink {
+		if err != nil || len(current[prefix]) != 1 || !current[prefix][0].offTunnel {
 			t.Fatalf("withdrawing %s changed the uplink route: %v (%v)", prefix, current[prefix], err)
 		}
 	}
@@ -308,5 +308,75 @@ func TestLinkDownRouteCannotProtectEndpoint(t *testing.T) {
 		if (len(blocked) == 0) != carrier {
 			t.Fatalf("carrier %t: conflicts %v (routes %v)", carrier, blocked, live)
 		}
+	}
+}
+
+func TestLocalEndpointSiteRoute(t *testing.T) {
+	EnterNetworkNamespace(t)
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(lo); err != nil {
+		t.Fatal(err)
+	}
+	tunnel := &netlink.Dummy{Name: "tunnel"}
+	if err := netlink.LinkAdd(tunnel); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(tunnel); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ endpoint, site string }{
+		{"127.0.0.1:51821", "0.0.0.0/1"},
+		{"[::1]:51821", "::/1"},
+	} {
+		ep := netip.MustParseAddrPort(tc.endpoint)
+		site := netip.MustParsePrefix(tc.site)
+		table := routeTable{unix.RT_TABLE_MAIN, ep.Addr().Is6()}
+		paths := routeEndpoints{endpoints: []netip.AddrPort{ep}, listenPort: 51820}
+		owned, wanted := make(map[netip.Prefix]bool), map[netip.Prefix]bool{site: true}
+		sync := func(wantConflict bool) {
+			t.Helper()
+			pending, err := table.sync(tunnel.Index, owned, wanted, &routePlan{}, paths)
+			if err != nil || errors.Is(pending, ErrRouteConflict) != wantConflict || owned[site] == wantConflict {
+				t.Fatalf("%s: owned %v, pending %v, error %v", site, owned, pending, err)
+			}
+			if route := paths.lookup(ep, 0); !route.localDelivery || route.index != lo.Attrs().Index {
+				t.Fatalf("%s: expected local delivery, got %+v", ep, route)
+			}
+		}
+		sync(false)
+
+		if ep.Addr().Is4() {
+			// A merged IPv4 lookup gives a more-specific site priority over
+			// the local 127/8 route that normally delivers this alias.
+			alias := netip.MustParseAddrPort("127.1.2.3:51821")
+			if route := paths.lookup(alias, unix.RTM_F_FIB_MATCH); route.table == unix.RT_TABLE_MAIN {
+				host := netip.PrefixFrom(alias.Addr(), 32)
+				paths.endpoints = append(paths.endpoints, alias)
+				wanted[host] = true
+				pending, err := table.sync(tunnel.Index, owned, wanted, &routePlan{}, paths)
+				if err != nil || !errors.Is(pending, ErrRouteConflict) || owned[host] || !owned[site] {
+					t.Fatalf("merged local and main: owned %v, pending %v, error %v", owned, pending, err)
+				}
+				delete(wanted, host)
+			}
+		}
+
+		// If main runs first, the site would capture the endpoint even
+		// though the socket lookup still succeeds locally without the site.
+		local := netlink.NewRule()
+		local.Family, local.Table, local.Priority = int(table.family()), unix.RT_TABLE_LOCAL, 32767
+		if err := netlink.RuleAdd(local); err != nil {
+			t.Fatal(err)
+		}
+		local.Priority = 0
+		if err := netlink.RuleDel(local); err != nil {
+			t.Fatal(err)
+		}
+		sync(true)
+		sync(true)
 	}
 }

@@ -189,7 +189,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		}
 		for prefix, entries := range live {
 			live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool {
-				return r.removedWithLink || r.uplink && (hookRoutes.unknown || hookRoutes.changed[routePriority{prefix, r.metric}])
+				return r.removedWithLink || r.offTunnel && (hookRoutes.unknown || hookRoutes.changed[routePriority{prefix, r.metric}])
 			})
 		}
 		var metric uint32

@@ -26,7 +26,7 @@ const reply = z.union([
     error: z.string(),
     status: z.int().optional(),
     routingRestart: z.boolean().optional(),
-    rebuildRequired: z.boolean().optional(),
+    syncRequired: z.boolean().optional(),
   }),
 ]);
 const interfaceStatus = z.object({
@@ -110,7 +110,7 @@ export function startTunnelManager(executable: string) {
               : new Error(message.error),
             {
               routingRestart: message.routingRestart,
-              rebuildRequired: message.rebuildRequired,
+              syncRequired: message.syncRequired,
             }
           )
         );

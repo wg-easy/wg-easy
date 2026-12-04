@@ -249,6 +249,8 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   );
   await expect(lifecycle.restart()).rejects.toThrow('IPv4 probe unavailable');
   expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual(['IPv4']);
+  await lifecycle.maintain();
+  expect(manager.applyTunnel).not.toHaveBeenCalled();
   await store.clients.update(1, { expiresAt: new Date(0).toISOString() });
   await lifecycle.maintain();
   expect(manager.prepareRestart).toHaveBeenCalledOnce();
@@ -289,8 +291,9 @@ test('preflights reply families using replacement addresses while preserving the
   expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(replacement);
 });
 
-test('maintenance rebuilds the previous network when a rejected restart stops it', async () => {
+test('maintenance restores access on the serving network after a failed restart preflight', async () => {
   const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ firewallEnabled: true });
   await lifecycle.start();
   const network = await store.interfaces.get();
   await lifecycle.stageCidrs({
@@ -298,9 +301,9 @@ test('maintenance rebuilds the previous network when a rejected restart stops it
     ipv6Cidr: network.ipv6Cidr,
   });
   manager.prepareRestart.mockRejectedValueOnce(
-    Object.assign(new Error('access update failed'), { rebuildRequired: true })
+    Object.assign(new Error('peer access timed out'), { syncRequired: true })
   );
-  await expect(lifecycle.restart()).rejects.toThrow('access update failed');
+  await expect(lifecycle.restart()).rejects.toThrow('peer access timed out');
   await lifecycle.maintain();
   expect(manager.applyTunnel).toHaveBeenCalledOnce();
   expect(manager.recover).toHaveBeenCalledOnce();
@@ -606,7 +609,7 @@ test('a hook hold during a live rebuild waits for an explicit restart', async ()
   manager.applyTunnel.mockRejectedValueOnce(
     Object.assign(new Error('PostDown failed'), {
       status: 503,
-      rebuildRequired: true,
+      syncRequired: true,
     })
   );
   await expect(

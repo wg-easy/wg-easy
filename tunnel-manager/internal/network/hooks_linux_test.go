@@ -316,7 +316,7 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 				t.Fatalf("lost unstarted %s: %s (%v)", phase, data, err)
 			}
 			err = m.Close()
-			if (phase == "PreDown" && !errors.Is(err, hooks.ErrNotStarted)) || (phase == "PostDown" && err != nil) {
+			if !errors.Is(err, hooks.ErrNotStarted) {
 				t.Fatalf("close with pending %s: %v", phase, err)
 			}
 			fresh := testManager(t, dir)
@@ -822,4 +822,55 @@ mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstac
 	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
 		t.Fatal("PostDown ran more than once:", got)
 	}
+}
+
+func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name, unrelated = "wg-close", "wg-other"
+	withTestJournal(t, dir, func(j *state.HookJournal) {
+		r := &state.HookRecord{Name: unrelated, Namespace: "other namespace", Index: 42, PostDown: "exit 1"}
+		if err := j.Save(r, state.HookDeleting); err != nil {
+			t.Fatal(err)
+		}
+	})
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Firewall.Enabled = new(true)
+	s.Hooks.PreDown = `echo pre >> "$CONFIG_FILE.log"`
+	s.Hooks.PostDown = `echo post >> "$CONFIG_FILE.log"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	const chain = "WG_CLIENTS_" + name
+	runCommand(t, "iptables", "-N", "host_filter")
+	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+	if err := m.Stop(name); err == nil || errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("expected a retryable firewall cleanup error: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("link after incomplete teardown: %+v (%v)", link, err)
+	}
+	runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "pre\npost" {
+		t.Fatalf("down hook effects after shutdown: %q", got)
+	}
+	if rules := runCommand(t, "iptables", "-S"); strings.Contains(rules, chain) || strings.Contains(rules, "WG_OWNER_") {
+		t.Fatalf("managed firewall rules survived shutdown: %s", rules)
+	}
+	withTestJournal(t, dir, func(j *state.HookJournal) {
+		if r, err := j.Read(name); err != nil || r != nil {
+			t.Errorf("journal after shutdown: %+v (%v)", r, err)
+		}
+		if pending, err := j.LegacyHookPending(); err != nil || pending {
+			t.Errorf("rollback marker after shutdown: %v (%v)", pending, err)
+		}
+		if r, err := j.Read(unrelated); err != nil || r == nil || r.Phase != state.HookDeleting {
+			t.Errorf("unrelated journal changed during shutdown: %+v (%v)", r, err)
+		}
+	})
 }

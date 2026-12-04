@@ -36,12 +36,12 @@ type request struct {
 }
 
 type response struct {
-	ID              uint64 `json:"id,omitempty"`
-	Result          any    `json:"result,omitempty"`
-	Status          int    `json:"status,omitempty"`
-	Error           string `json:"error,omitempty"`
-	RoutingRestart  bool   `json:"routingRestart,omitempty"`
-	RebuildRequired bool   `json:"rebuildRequired,omitempty"`
+	ID             uint64 `json:"id,omitempty"`
+	Result         any    `json:"result,omitempty"`
+	Status         int    `json:"status,omitempty"`
+	Error          string `json:"error,omitempty"`
+	RoutingRestart bool   `json:"routingRestart,omitempty"`
+	SyncRequired   bool   `json:"syncRequired,omitempty"`
 }
 
 const peerStatsMethod = "tunnel.peerStats"
@@ -100,10 +100,10 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 func errorResponse(req *request, manager *network.Manager, err error) response {
 	_, policyConflict := errors.AsType[policy.AllocationError](err)
 	reply := response{
-		ID:              req.ID,
-		Error:           err.Error(),
-		RoutingRestart:  policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
-		RebuildRequired: errors.Is(err, network.ErrRebuildRequired),
+		ID:             req.ID,
+		Error:          err.Error(),
+		RoutingRestart: policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
+		SyncRequired:   errors.Is(err, network.ErrRebuildRequired) || errors.Is(err, network.ErrAccessPending),
 	}
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)

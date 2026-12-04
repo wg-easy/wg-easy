@@ -60,6 +60,10 @@ jobs:
           trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT
           echo 'install wireguard /bin/false' | sudo tee "$config" >/dev/null
           sudo modprobe -r wireguard
+          docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
+            --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+            -v "$RUNNER_TEMP/network.test:/network.test:ro" \
+            wg-easy-e2e:local iptables-backend /network.test -test.v -test.run='^TestDaemonReadiness$/^wireguard$'
           pnpm test:e2e --grep '(^| )wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)'
       - name: Upload browser traces, screenshots and container logs
         if: always()

@@ -1,5 +1,6 @@
 import {
   commit,
+  commitInterface,
   restart as restartVpn,
   interfaceStatus,
   stageCidrs,
@@ -31,15 +32,7 @@ export async function update(
   checkSaved?: CheckSavedSettings
 ) {
   authorize(actor, 'admin', 'any');
-  await commit(
-    async (tx) => {
-      if (checkSaved) {
-        await checkSaved(await tx.interfaces.get());
-      }
-      await tx.interfaces.update(data);
-    },
-    { interface: data }
-  );
+  await commitInterface(data, checkSaved);
 }
 
 export async function updateCidr(actor: Actor, data: InterfaceCidrUpdateType) {

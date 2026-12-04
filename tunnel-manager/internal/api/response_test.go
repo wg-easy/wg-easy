@@ -49,18 +49,19 @@ func TestPendingRestartKeepsRouteConflict(t *testing.T) {
 	}
 }
 
-func TestRebuildErrorPreservesHookHold(t *testing.T) {
+func TestSyncRequiredPreservesHookHold(t *testing.T) {
 	manager := network.NewManager(t.TempDir())
 	for _, tc := range []struct {
 		err    error
 		status int
 	}{
 		{network.ErrRebuildRequired, 0},
+		{network.ErrAccessPending, 0},
 		{errors.Join(firewall.ErrMissingTool, network.ErrHookHold, network.ErrRebuildRequired), 503},
 	} {
 		reply := errorResponse(&request{ID: 7}, manager, tc.err)
-		if !reply.RebuildRequired || reply.Status != tc.status {
-			t.Errorf("rebuild error = %+v, want status %d and rebuild flag", reply, tc.status)
+		if !reply.SyncRequired || reply.Status != tc.status {
+			t.Errorf("sync error = %+v, want status %d and sync flag", reply, tc.status)
 		}
 	}
 }

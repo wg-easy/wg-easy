@@ -452,6 +452,9 @@ func TestPartialPeerRoutes(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 					t.Fatalf("expected a peer DNS failure: %v", err)
 				}
+				if !m.Ready(name) {
+					t.Fatal("partial peer update left the serving tunnel unready")
+				}
 				message := err.Error()
 				for _, c := range s.Clients[1:] {
 					marker := "peer " + c.PublicKey + ": resolve endpoint"

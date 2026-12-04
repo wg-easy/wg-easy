@@ -115,6 +115,107 @@ test.each([true, false])(
   }
 );
 
+test.each(['override', 'IPv6-only override', 'client routes', 'defaults'])(
+  'uses only IPv4 destinations from saved %s when filtering is enabled',
+  async (source) => {
+    const previous = WG_ENV.DISABLE_IPV6;
+    WG_ENV.DISABLE_IPV6 = true;
+    onTestFinished(() => {
+      WG_ENV.DISABLE_IPV6 = previous;
+    });
+    WG_ENV.WG_KIND = 'wireguard';
+    const { store, manager } = await vpnFixture();
+    const ipv4 = '192.0.2.0/24';
+    const ipv4Rule = '198.51.100.0/24:443/TCP';
+    const sites = ['fe80::1%eth0', 'fe80::2%eth0/64'];
+    const scopedRules = [
+      ...sites,
+      '[fe80::3%eth0]',
+      '[fe80::4%eth0/64]:53/udp',
+    ];
+    const firewallIps =
+      source === 'override'
+        ? [ipv4Rule, ...scopedRules]
+        : source === 'IPv6-only override'
+          ? scopedRules
+          : null;
+    const allowedIps = source === 'defaults' ? null : [ipv4, ...sites];
+    const defaultAllowedIps = ['0.0.0.0/0', ...sites];
+    await store.interfaces.update({ firewallEnabled: true });
+    await store.userConfigs.update({ host: 'vpn.example', defaultAllowedIps });
+    await store.clients.update(1, { firewallIps, allowedIps });
+    await start();
+    const expected = {
+      firewall: { enabled: true, defaultAllowedIps: ['0.0.0.0/0'] },
+      clients: [
+        source === 'override'
+          ? { firewallIps: [ipv4Rule] }
+          : source === 'IPv6-only override'
+            ? { firewallIps: [], allowedIps: [] }
+            : { firewallIps: null, allowedIps: allowedIps ? [ipv4] : null },
+      ],
+    };
+    expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject(expected);
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    const form = (await store.clients.getPublic(1))!;
+    await updateClient(post('client/1', { ...form, name: 'Renamed' }));
+    expect(manager.applyTunnel.mock.lastCall?.[0]).toMatchObject(expected);
+    expect(await store.clients.get(1)).toMatchObject({
+      allowedIps,
+      firewallIps,
+    });
+    expect((await store.userConfigs.get()).defaultAllowedIps).toEqual(
+      defaultAllowedIps
+    );
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    await expect(
+      updateClient(
+        post('client/1', { ...form, firewallIps: ['[fe80::5%eth0]:80'] })
+      )
+    ).rejects.toMatchObject({ status: 400 });
+  }
+);
+
+test('repairs an invalid IPv4 firewall rule while retaining inherited scoped defaults', async () => {
+  const previous = WG_ENV.DISABLE_IPV6;
+  WG_ENV.DISABLE_IPV6 = true;
+  onTestFinished(() => {
+    WG_ENV.DISABLE_IPV6 = previous;
+  });
+  WG_ENV.WG_KIND = 'amneziawg';
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ mtu: 1280.5, firewallEnabled: true });
+  await store.userConfigs.update({ defaultAllowedIps: ['fe80::1%eth0'] });
+  // The IPv4 port is out of range, even alongside a recognized IPv6 rule.
+  await store.clients.update(1, {
+    firewallIps: ['[fe80::1%eth0]:443', '192.0.2.1:65536/udp'],
+    allowedIps: null,
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await start();
+  expect(manager.startTunnel).not.toHaveBeenCalled();
+  const form = (await store.clients.getPublic(1))!;
+  await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+    status: 400,
+  });
+  await updateClient(post('client/1', { ...form, firewallIps: null }));
+  const network = await store.interfaces.get();
+  const reason = interfaceStatus(network).restartReason;
+  expect(reason).toContain('mtu');
+  expect(reason).not.toContain('firewall');
+  await updateInterface(post('admin/interface', { ...network, mtu: 1280 }));
+  expect(manager.startTunnel.mock.lastCall?.[0].firewall).toEqual({
+    enabled: true,
+    defaultAllowedIps: [],
+  });
+  expect((await store.userConfigs.get()).defaultAllowedIps).toEqual([
+    'fe80::1%eth0',
+  ]);
+});
+
 test.each(['wireguard', 'amneziawg'] as const)(
   '%s ignores inactive saved firewall overrides and checks them before enabling filtering',
   async (kind) => {

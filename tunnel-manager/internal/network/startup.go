@@ -232,8 +232,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		return nil, err
 	}
 	m.configured[name] = base
-	device, _ := m.peerDevices.Load(name)
-	device.(*peerDevice).ready.Store(true)
+	m.setReady(name, true)
 	return link, nil
 }
 
