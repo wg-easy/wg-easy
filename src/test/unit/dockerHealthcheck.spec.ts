@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
@@ -49,6 +49,8 @@ test('probes the Nitro TCP listener and mounted route, requiring a 204', async (
   const env = {
     HOST: '192.0.2.1',
     PORT: '1',
+    NUXT_HOST: '192.0.2.1',
+    NUXT_PORT: '1',
     NITRO_HOST: '0.0.0.0',
     NITRO_PORT: String((server.address() as AddressInfo).port),
     NUXT_APP_BASE_URL: '/other',
@@ -59,6 +61,74 @@ test('probes the Nitro TCP listener and mounted route, requiring a 204', async (
     await expect(probe(env)).rejects.toMatchObject({ code: 1 });
   }
   expect(paths).toEqual(Array(4).fill('/vpn/admin/api/health'));
+});
+
+test('probes the current Nitro worker behind an HTTPS Nuxt dev listener', async () => {
+  const dir = await tempDir();
+  await mkdir(join(dir, '.nuxt'));
+  const lock = join(dir, '.nuxt', 'nuxt.lock');
+  const info = join(dir, '.nuxt', 'nitro.json');
+  const socketPath = join(dir, 'worker.sock');
+  const paths: (string | undefined)[] = [];
+  const worker = createServer((request, response) => {
+    paths.push(request.url);
+    response.writeHead(204).end();
+  });
+  await listen(worker, socketPath);
+
+  const listener = createTlsServer(await certificate('self-signed'));
+  onTestFinished(() => listener[Symbol.asyncDispose]());
+  listener.listen(0, '::');
+  await once(listener, 'listening');
+  const port = (listener.address() as AddressInfo).port;
+  const env = {
+    NUXT_HOST: '::',
+    NUXT_PORT: String(port),
+    NITRO_PORT: '1',
+    NITRO_UNIX_SOCKET: join(dir, 'unused.sock'),
+    NITRO_APP_BASE_URL: '/vpn/',
+  };
+  const devProbe = (overrides: NodeJS.ProcessEnv = {}) =>
+    run(process.execPath, [script, '--dev'], {
+      env: { ...env, ...overrides },
+      cwd: dir,
+      timeout: 6000,
+    });
+  const starting = { command: 'dev', pid: process.pid };
+  const ready = {
+    ...starting,
+    hostname: '::',
+    url: `https://localhost:${port}`,
+    baseURL: '/admin/',
+  };
+  const dev = { pid: process.pid, workerAddress: { socketPath } };
+  await writeFile(info, JSON.stringify({ dev }));
+  await writeFile(lock, JSON.stringify(starting));
+  await expect(devProbe()).rejects.toMatchObject({ code: 1 });
+  await writeFile(lock, JSON.stringify({ ...ready, pid: process.pid + 1 }));
+  await expect(devProbe()).rejects.toMatchObject({ code: 1 });
+  await writeFile(lock, JSON.stringify(ready));
+  await devProbe();
+  await devProbe({ NITRO_APP_BASE_URL: undefined });
+  expect(paths).toEqual(['/vpn/api/health', '/admin/api/health']);
+
+  const tcp = createServer((_request, response) =>
+    response.writeHead(204).end()
+  );
+  await listen(tcp);
+  await writeFile(
+    info,
+    JSON.stringify({
+      dev: {
+        pid: process.pid,
+        workerAddress: {
+          host: '127.0.0.1',
+          port: (tcp.address() as AddressInfo).port,
+        },
+      },
+    })
+  );
+  await devProbe();
 });
 
 test(

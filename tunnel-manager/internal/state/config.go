@@ -18,12 +18,15 @@ var ErrConfigBusy = errors.New("configuration file is busy")
 
 // WriteConfig publishes the rendered server file before PreUp can read it.
 func (o *Owner) WriteConfig(name, contents string) error {
+	if !o.Held() {
+		return errors.New("writing a configuration file requires the volume lease")
+	}
 	dir, err := os.Open(o.Dir)
 	if err != nil {
 		return err
 	}
 	defer closeDirectory(dir)
-	err = writeAtomic(dir, name+".conf", io.NopCloser(strings.NewReader(contents)))
+	err = writeAtomic(dir, o.id, name+".conf", io.NopCloser(strings.NewReader(contents)))
 	if errors.Is(err, syscall.EBUSY) {
 		return fmt.Errorf("%w. Mount %s as a writable directory so wg-easy can replace %s.conf atomically: %w", ErrConfigBusy, o.Dir, name, err)
 	}
@@ -63,7 +66,7 @@ func (j *HookJournal) WriteDownConfig(name, contents string) error {
 		return err
 	}
 	defer closeDirectory(dir)
-	return writeAtomic(dir, name+".conf", io.NopCloser(strings.NewReader(contents)))
+	return writeAtomic(dir, j.owner, name+".conf", io.NopCloser(strings.NewReader(contents)))
 }
 
 // PreserveDownConfig saves the export that was in place before the first
@@ -89,7 +92,7 @@ func (j *HookJournal) PreserveDownConfig(name string) error {
 	if !info.Mode().IsRegular() {
 		return errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
 	}
-	return writeAtomic(dir, file, f)
+	return writeAtomic(dir, j.owner, file, f)
 }
 
 // DownConfigDir keeps the original basename for commands such as wg-quick strip.
@@ -131,9 +134,9 @@ func fdPath(f *os.File) string {
 }
 
 // writeAtomic takes ownership of contents and closes it before publishing.
-func writeAtomic(dir *os.File, name string, contents io.ReadCloser) error {
+func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error {
 	path := fdPath(dir)
-	f, err := os.CreateTemp(path, ".go-tmp-*")
+	f, err := os.CreateTemp(path, ".go-tmp-"+owner+"-*")
 	if err != nil {
 		return errors.Join(err, contents.Close())
 	}
@@ -191,5 +194,5 @@ func (j *HookJournal) SaveLearned(name string, record LearnedEndpoints) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(j.File, file, io.NopCloser(bytes.NewReader(data)))
+	return writeAtomic(j.File, j.owner, file, io.NopCloser(bytes.NewReader(data)))
 }

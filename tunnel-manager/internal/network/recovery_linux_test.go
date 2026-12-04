@@ -2,6 +2,7 @@ package network
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
 	"os"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"golang.org/x/sys/unix"
 )
 
@@ -58,7 +60,185 @@ func TestMTUInputsPreservePeerEndpoints(t *testing.T) {
 	}
 }
 
-func TestResumeTeardownBeforeFirstJournalWrite(t *testing.T) {
+func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
+	EnterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := NewManager(dir)
+	const old = "wg-partial"
+	if err := m.createDown(old, "wireguard"); err != nil {
+		t.Fatal(err)
+	}
+	if m.tunnels[old].daemon != nil {
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Skip("only a kernel link survives the manager")
+	}
+	// A crash closes the lease while leaving the newly created link in place.
+	if err := m.owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next := NewManager(dir)
+	t.Cleanup(func() {
+		if err := next.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := next.Recover("wg-new", false); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := lookup(old); err != nil || link != nil {
+		t.Fatalf("interrupted creation left the old link: %+v (%v)", link, err)
+	}
+}
+
+func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
+	for _, phase := range []state.HookPhase{state.HookReady, state.HookPreDown, state.HookDeleting, state.HookPostDown} {
+		t.Run(string(phase), func(t *testing.T) {
+			EnterNetworkNamespace(t)
+			const old, next = "wg-old", "wg-new"
+			ns, err := networkNamespace()
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewManager(t.TempDir())
+			t.Cleanup(func() {
+				if err := m.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := m.owner.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			j, err := m.owner.OpenHookJournal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Release()
+			// A dead daemon or interrupted teardown can leave only the journal and hints.
+			if err := j.Save(&state.HookRecord{Name: old, Index: 2000, LinkGroup: 87, Namespace: ns}, phase); err != nil {
+				t.Fatal(err)
+			}
+			oldHints := map[string]netip.AddrPort{"old peer": netip.MustParseAddrPort("192.0.2.1:51820")}
+			newHints := map[string]netip.AddrPort{"another peer": netip.MustParseAddrPort("192.0.2.2:51820")}
+			for name, hints := range map[string]map[string]netip.AddrPort{old: oldHints, next: newHints} {
+				if err := j.SaveLearned(name, state.LearnedEndpoints{Namespace: ns, Peers: hints}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			foreign := &netlink.Dummy{Name: old}
+			if err := netlink.LinkAdd(foreign); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(next, false); !errors.Is(err, ErrForeignLink) {
+				t.Fatalf("recovered a foreign link: %v", err)
+			}
+			if got, err := j.ReadLearned(next, ns); err != nil || !maps.Equal(got, newHints) {
+				t.Fatalf("collision changed the replacement's hints: %v (%v)", got, err)
+			}
+			if err := netlink.LinkDel(foreign); err != nil {
+				t.Fatal(err)
+			}
+			maps.Copy(newHints, oldHints)
+			check := func(name string) {
+				t.Helper()
+				if got, err := j.ReadLearned(name, ns); err != nil || !maps.Equal(got, newHints) {
+					t.Fatalf("replacement lost saved hints for %s: %v (%v)", name, got, err)
+				}
+			}
+			err = m.Recover(next, false)
+			if phase == state.HookPreDown || phase == state.HookPostDown {
+				if !errors.Is(err, ErrHookHold) {
+					t.Fatalf("interrupted hook was not held: %v", err)
+				}
+				// The operator chose a different name before acknowledging the
+				// interrupted hook. Its original journal now records a hold.
+				if err := m.Recover("wg-second", true); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := j.ReadLearned("wg-second", ns); err != nil || !maps.Equal(got, oldHints) {
+					t.Fatalf("held retry lost the original hints: %v (%v)", got, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			check(next)
+			if err := m.Recover(next, false); err != nil {
+				t.Fatal(err)
+			}
+			check(next)
+		})
+	}
+}
+
+func TestRecoverLinkCreationIntent(t *testing.T) {
+	const old = "wg-partial"
+	for _, scenario := range []string{"before create", "name collision", "different backend", "other namespace"} {
+		t.Run(scenario, func(t *testing.T) {
+			EnterNetworkNamespace(t)
+			namespace, err := networkNamespace()
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := NewManager(t.TempDir())
+			t.Cleanup(func() {
+				if err := m.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if _, err := m.owner.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			j, err := m.owner.OpenHookJournal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Release()
+			intent := &state.HookRecord{Name: old, Namespace: namespace, LinkGroup: 19}
+			if scenario == "other namespace" {
+				intent.Namespace = "previous namespace"
+			}
+			collision := scenario == "name collision" || scenario == "different backend"
+			if collision {
+				link := &netlink.GenericLink{Name: old, LinkType: "wireguard"}
+				if scenario == "different backend" {
+					link.Group = intent.LinkGroup
+					intent.Env.Amnezia = true
+				}
+				if err := netlink.LinkAdd(link); err != nil {
+					if errors.Is(err, unix.EOPNOTSUPP) {
+						t.Skip("requires kernel WireGuard")
+					}
+					t.Fatal(err)
+				}
+			}
+			if err := j.Save(intent, state.HookCreating); err != nil {
+				t.Fatal(err)
+			}
+			if collision {
+				if err := m.Recover(old, false); !errors.Is(err, ErrForeignLink) {
+					t.Fatalf("recovered a foreign link from an intent: %v", err)
+				}
+			}
+			if scenario == "other namespace" {
+				if err := m.Recover("wg-new", false); err == nil {
+					t.Fatal("automatic recovery discarded another namespace's intent")
+				}
+			}
+			if err := m.Recover("wg-new", scenario == "other namespace"); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := j.Read(old); r != nil || err != nil {
+				t.Fatalf("remaining creation intent: %+v (%v)", r, err)
+			}
+			if link, err := lookup(old); err != nil || (link != nil) != collision {
+				t.Fatalf("old name after recovery: %+v (%v)", link, err)
+			}
+		})
+	}
+}
+
+func TestResumeTeardownBeforeStartupRecord(t *testing.T) {
 	EnterNetworkNamespace(t)
 	m := NewManager(t.TempDir())
 	t.Cleanup(func() {

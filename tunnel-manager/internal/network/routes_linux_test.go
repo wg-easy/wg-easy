@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -336,6 +337,56 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
 		t.Fatal("cold start installed the recursive site:", got)
+	}
+}
+
+func TestCrashRecoveryChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
+	const name, endpoint = "wg-crash", "198.51.100.99"
+	if dir := os.Getenv("WG_TEST_ENDPOINT_DIR"); dir != "" {
+		s := testStartup(t)
+		s.Clients = testClients(testKey(t))
+		key := s.Clients[0].PublicKey
+		s.Hooks.PreDown = "wg set %i peer " + key + " remove"
+		if _, err := network.NewManager(dir).StartTunnel(name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+		runCommand(t, "wg", "set", name, "peer", key, "endpoint", endpoint+":51821")
+		// Exit without closing the manager, leaving the kernel generation intact.
+		return
+	}
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	child := exec.Command(os.Args[0], "-test.run=^TestCrashRecoveryChecksLearnedEndpointAgainstStagedPool$")
+	child.Env = append(os.Environ(), "WG_TEST_ENDPOINT_DIR="+dir)
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("start previous generation: %v: %s", err, out)
+	}
+	link, err := netlink.LinkByName(name)
+	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
+		t.Skip("requires a surviving kernel WireGuard interface")
+	}
+	if err != nil || link.Type() != "wireguard" {
+		t.Fatalf("surviving WireGuard link: %v, %v", link, err)
+	}
+	publicKey := runCommand(t, "wg", "show", name, "peers")
+	m := testManager(t, dir)
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	s := testStartup(t)
+	s.Network.IPv4CIDR = "198.51.100.0/24"
+	s.Clients = []network.ClientSettings{{ID: 1, PublicKey: publicKey, IPv4Address: "198.51.100.2", IPv6Address: "fd08::2"}}
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("staged pool captured the learned endpoint after recovery: %v", err)
+	}
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("retry with an uplink route: %v", err)
+	}
+	if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
+		t.Fatalf("set a passive peer endpoint: %s", endpoints)
 	}
 }
 

@@ -240,16 +240,15 @@ func (m *Manager) createDown(name, kind string) error {
 	if err != nil {
 		return err
 	}
+	defer journal.Release()
 	legacy, err := journal.LegacyHookPending()
 	if err != nil || legacy {
-		journal.Release()
 		if err != nil {
 			return err
 		}
 		return legacyHookHold
 	}
 	record, err := journal.Read(name)
-	journal.Release()
 	if err != nil {
 		return err
 	}
@@ -263,9 +262,18 @@ func (m *Manager) createDown(name, kind string) error {
 	// Linux sets the group during kernel link creation. A fresh group also
 	// distinguishes a replacement when its VPN kind, name and index match.
 	group := max(1, rand.Uint32())
+	namespace, err := networkNamespace()
+	if err != nil {
+		return err
+	}
+	intent := &state.HookRecord{Name: name, Namespace: namespace, LinkGroup: group}
+	intent.Env.Amnezia = kind == vpn.AmneziaWG
+	if err := journal.Save(intent, state.HookCreating); err != nil {
+		return err
+	}
 	process, err := create(name, kind, control, group, m.crashes)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", name, err)
+		return errors.Join(fmt.Errorf("create %s: %w", name, err), m.Stop(name))
 	}
 	m.tunnels[name] = tunnelRuntime{daemon: process}
 	delete(m.pendingCleanup, name)
@@ -275,7 +283,7 @@ func (m *Manager) createDown(name, kind string) error {
 		err = fmt.Errorf("interface %s changed during startup", name)
 	}
 	if err != nil {
-		return errors.Join(err, m.stopLink(name, owner, nil))
+		return errors.Join(err, m.Stop(name))
 	}
 	m.trackLink(name, current)
 	m.peerDevices.Store(name, &peerDevice{link: *current, daemon: process})

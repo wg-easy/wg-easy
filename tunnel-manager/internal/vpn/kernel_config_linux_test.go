@@ -106,6 +106,22 @@ func TestKernelAmneziaWireVersions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dump := kernelDump{version: version, config: true, device: wgtypes.Device{IsAmnezia: true}}
+		if err := dump.decode(data); err != nil {
+			t.Fatal(err)
+		}
+		d := &dump.device
+		if d.H1 != (wgtypes.UintRange{Lo: 17, Hi: 17}) || len(d.Peers) != 1 || d.Peers[0].PersistentKeepaliveInterval != 5*time.Second {
+			t.Fatalf("v%d: failed to decode header or keepalive", version)
+		}
+		if version >= 2 && (d.I5 != *cfg.I5 || d.S3 != *cfg.S3) {
+			t.Fatalf("v%d: failed to decode packet or padding", version)
+		}
+		if version == 3 && (d.HeaderProtectionKey == nil || *d.HeaderProtectionKey != *cfg.HeaderProtectionKey ||
+			d.ContentPaddingAddition == nil || *d.ContentPaddingAddition != *cfg.ContentPaddingAddition ||
+			d.AmneziaVersion != wgtypes.AWG31 || !d.SawRandomTrailers || d.RandomTrailers || !d.DisableCookies) {
+			t.Fatal("missing AmneziaWG 3.1 settings")
+		}
 		attrs := decodedAttrs(t, data)
 		wantHeader := [][]byte{nlenc.Uint32Bytes(17), nlenc.Bytes("17"), nlenc.Uint64Bytes(17<<32 | 17)}[version-1]
 		if !bytes.Equal(attrs[14], wantHeader) {

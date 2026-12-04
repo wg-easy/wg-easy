@@ -4,7 +4,6 @@ package state
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,16 +38,7 @@ func (o *Owner) Claim() (string, error) {
 	if o.file != nil {
 		return o.id, nil
 	}
-	f, err := openOwnerFile(o.Dir)
-	if err != nil {
-		return "", err
-	}
-	id, err := loadOrClaimOwnerID(f)
-	if err != nil {
-		return id, errors.Join(err, f.Close())
-	}
-	o.id, o.file = id, f
-	return id, nil
+	return o.claim()
 }
 
 func loadOrClaimOwnerID(f *os.File) (string, error) {

@@ -173,6 +173,11 @@ func (m *Manager) checkAmnezia(name string, s *vpn.AmneziaSettings) error {
 }
 
 func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *routePlan) error {
+	if *s.Firewall.Enabled && s.Hooks.PostUp != "" {
+		if err := firewall.CheckPostUpGuard(m.lifetime(r.Name), !s.DisableIPv6); err != nil {
+			return err
+		}
+	}
 	live, err := m.routingStats(r.Name)
 	if err != nil {
 		return err
