@@ -15,6 +15,8 @@ const checkedEndpoints = z
 
 // Leave the command pipe available to lifecycle operations when device reads stall.
 const maxPendingStats = 8;
+// Lifecycle calls can include administrator hooks. Allow time for them to finish.
+const requestTimeoutMs = 5 * 60 * 1000;
 
 const id = z.int().positive();
 const reply = z.union([
@@ -58,7 +60,11 @@ export function startTunnelManager(executable: string) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const pending = new Map<
     number,
-    { resolve: (result: unknown) => void; reject: (reason: Error) => void }
+    {
+      resolve: (result: unknown) => void;
+      reject: (reason: Error) => void;
+      timer: NodeJS.Timeout;
+    }
   >();
   let lastId = 0;
   let pendingStats = 0;
@@ -71,6 +77,7 @@ export function startTunnelManager(executable: string) {
     }
     failure = error;
     for (const request of pending.values()) {
+      clearTimeout(request.timer);
       request.reject(failure);
     }
     pending.clear();
@@ -92,6 +99,7 @@ export function startTunnelManager(executable: string) {
       if (!request) {
         throw new Error('Unexpected reply ID');
       }
+      clearTimeout(request.timer);
       if ('error' in message) {
         request.reject(
           message.status
@@ -132,6 +140,10 @@ export function startTunnelManager(executable: string) {
     pending.set(id, {
       resolve: (result) => request.resolve(schema.parse(result)),
       reject: request.reject,
+      timer: setTimeout(
+        () => fail(new Error(`Tunnel manager request timed out (${method})`)),
+        requestTimeoutMs
+      ).unref(),
     });
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
     return request.promise;

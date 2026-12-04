@@ -20,6 +20,7 @@ import updateClient from '#server/api/client/[clientId]/index.post';
 import enableClient from '#server/api/client/[clientId]/enable.post';
 import disableClient from '#server/api/client/[clientId]/disable.post';
 import deleteClient from '#server/api/client/[clientId]/index.delete';
+import rotateKeyPair from '#server/api/client/[clientId]/rotateKeyPair.post';
 
 const { getCurrentUser } = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
@@ -207,9 +208,113 @@ describe('client mutation sequencing', () => {
     });
     expect((await clients.get(1))?.enabled).toBe(false);
   });
+
+  test('keeps removal pending when a failed key rotation left the previous key live', async () => {
+    manager.applyTunnel.mockRejectedValue(new Error('Peer update failed'));
+    await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+      'Peer update failed'
+    );
+    expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: testKey(31),
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+      status: 503,
+      data: { committed: true },
+    });
+    expect(await clients.get(1)).toBeUndefined();
+  });
+
+  test.each([false, true])(
+    'confirms a bulk delete against its own keys when another peer expires (target still live: %s)',
+    async (targetLive) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        await clients.update(3, {
+          expiresAt: new Date(now + 1000).toISOString(),
+        });
+        // Go ignores nonzero padding bits but rejects non-base64 characters.
+        await clients.update(1, { publicKey: testKey(33) + '!' });
+        await clients.update(2, {
+          publicKey: testKey(32).replace(/A=$/, 'B='),
+        });
+        manager.applyTunnel.mockImplementationOnce(async (settings) => {
+          expect(settings.clients.map((client) => client.id)).toEqual([3]);
+          clock.mockReturnValue(now + 1000);
+          throw new Error('Automatic MTU unavailable');
+        });
+        const peer = (id: number) => ({
+          publicKey: testKey(30 + id),
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        });
+        manager.peerStats.mockResolvedValue(
+          targetLive ? [peer(2), peer(3)] : [peer(3)]
+        );
+        const result = request('delete', [1, 2]);
+        if (targetLive) {
+          await expect(result).rejects.toMatchObject({
+            status: 503,
+            data: { committed: true, result: 2 },
+          });
+        } else {
+          await expect(result).resolves.toMatchObject({
+            success: true,
+            count: 2,
+          });
+        }
+        expect(await clients.get(2)).toBeUndefined();
+      } finally {
+        clock.mockRestore();
+      }
+    }
+  );
 });
 
 describe('client creation and settings', () => {
+  test('checks routed replies when a site can outlive the peer masking it', async () => {
+    await stop();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    const earlier = '2099-01-01T00:00:00Z';
+    const later = '2099-01-02T00:00:00Z';
+    const sites = ['10.8.0.3/32', 'fdcc:ad94:bacf:61a4::cafe:3/128'];
+    await clients.update(1, { serverAllowedIps: sites, expiresAt: earlier });
+    await clients.update(2, { expiresAt: earlier });
+    await start();
+    expect(manager.check).not.toHaveBeenCalled();
+    manager.check.mockRejectedValueOnce(
+      new Error('Routed replies unavailable')
+    );
+    const edit = clientEvent(1, {
+      ...(await clients.get(1)),
+      expiresAt: later,
+    });
+    await expect(updateClient(edit)).rejects.toThrow(
+      'Routed replies unavailable'
+    );
+    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
+      replyFamilies: ['IPv4', 'IPv6'],
+    });
+    expect((await clients.get(1))?.expiresAt).toBe(earlier);
+    await clients.update(1, { expiresAt: later });
+    await restart();
+    expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual(['IPv4', 'IPv6']);
+    await stop();
+    manager.check.mockClear();
+    await start();
+    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
+      replyFamilies: ['IPv4', 'IPv6'],
+    });
+  });
   test('keeps routed-reply checks consistent with live peer expiry on an unrelated edit', async () => {
     await stop();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
