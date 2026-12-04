@@ -265,7 +265,7 @@ export async function update(
         isRepairingSavedSettings()
       );
       await tx.clients.update(clientId, { ...data, ...addresses });
-      return { keys: [client.publicKey], result: undefined };
+      return { peers: [client], result: undefined };
     },
     data.enabled ? 'peer' : 'revoke'
   );
@@ -341,10 +341,7 @@ function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
       } else {
         await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
       }
-      return {
-        result: clients.length,
-        keys: clients.map((client) => client.publicKey),
-      };
+      return { result: clients.length, peers: clients };
     },
     data.action === 'enable' ? 'peer' : 'revoke'
   );

@@ -32,10 +32,13 @@ import {
 import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
 
+type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
 type Host = {
   manager?: Manager;
   activeNetwork?: ReturnType<typeof stagedSettings>;
   servingInterface?: Pick<Saved, 'network' | 'hooks'>;
+  requestedKeys?: Map<number, string>;
+  previousKeys?: Map<number, Set<string>>;
   retry?: 'start' | 'sync' | 'repair' | 'held';
   failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
   timer?: ReturnType<typeof setTimeout>;
@@ -267,7 +270,11 @@ async function settingsForHost(
           exportFields: {},
         };
       }
-      await manager.reconcileAccess(access);
+      await trackPeerUpdate(
+        host,
+        access.settings.clients,
+        manager.reconcileAccess(access)
+      );
       onAccessApplied?.();
     }
     throw error;
@@ -300,7 +307,11 @@ async function startSavedTunnel(
     );
     if (host.retry === 'start' || onAccessApplied) {
       // A retry can fail before Go reaches its restart preflight.
-      await manager.reconcileAccess({ settings, exportFields: {} });
+      await trackPeerUpdate(
+        host,
+        settings.clients,
+        manager.reconcileAccess({ settings, exportFields: {} })
+      );
       onAccessApplied?.();
     }
     assertSubnetCapacity(saved.network, saved.clients.length);
@@ -309,10 +320,15 @@ async function startSavedTunnel(
       ...peer,
       ...changes.get(peer.id),
     }));
-    checkedEndpoints = await manager.prepareRestart(
-      settings,
-      [...savedReplyFamilies(saved, checkedAt, changes)],
-      changes.size ? clients : undefined
+    checkedEndpoints = await trackPeerUpdate(
+      host,
+      settings.clients,
+      manager.prepareRestart(
+        settings,
+        [...savedReplyFamilies(saved, checkedAt, changes)],
+        changes.size ? clients : undefined
+      ),
+      'preflight'
     );
   }
   host.retry = 'start';
@@ -347,10 +363,14 @@ async function startSavedTunnel(
     }
     return { next, settings };
   });
-  const link = await manager.startTunnel({
-    ...settings,
-    checkedEndpoints,
-  });
+  const link = await trackPeerUpdate(
+    host,
+    settings.clients,
+    manager.startTunnel({
+      ...settings,
+      checkedEndpoints,
+    })
+  );
   host.servingInterface = { network: next.network, hooks: next.hooks };
   host.activeNetwork = stagedSettings(next.network);
   return link.pendingRoutes;
@@ -386,8 +406,17 @@ async function apply(
       host.retry = 'sync';
       const saved =
         committed ?? (await database.transaction((tx) => readSettings(tx)));
-      await manager.applyTunnel(
-        await settingsForHost(saved, host, manager, undefined, onAccessApplied)
+      const settings = await settingsForHost(
+        saved,
+        host,
+        manager,
+        undefined,
+        onAccessApplied
+      );
+      await trackPeerUpdate(
+        host,
+        settings.clients,
+        manager.applyTunnel(settings)
       );
       host.servingInterface = { network: saved.network, hooks: saved.hooks };
     }
@@ -547,7 +576,7 @@ export function commit<T>(
 }
 
 export function commitClientAccess<T>(
-  change: (tx: Repositories) => Promise<{ result: T; keys: string[] }>,
+  change: (tx: Repositories) => Promise<{ result: T; peers: PeerIdentity[] }>,
   mode: 'peer' | 'revoke'
 ) {
   if (mode === 'peer') {
@@ -556,8 +585,8 @@ export function commitClientAccess<T>(
   // Removing access must succeed even if a different saved row needs repair.
   return enqueue(async () => {
     const database = getDatabase();
-    const { result, keys } = await database.transaction(change);
-    await applyRevocation(database, result, keys);
+    const { result, peers } = await database.transaction(change);
+    await applyRevocation(database, result, peers);
     return result;
   });
 }
@@ -570,11 +599,43 @@ function canonicalPeerKey(key: string) {
     : key;
 }
 
+async function trackPeerUpdate<T>(
+  host: Host,
+  clients: PeerIdentity[],
+  request: Promise<T>,
+  operation?: 'preflight'
+) {
+  const next = new Map(clients.map(({ id, publicKey }) => [id, publicKey]));
+  try {
+    const result = await request;
+    // A successful restart preflight leaves the serving peers in place.
+    if (operation !== 'preflight') {
+      host.requestedKeys = next;
+      delete host.previousKeys;
+    }
+    return result;
+  } catch (error) {
+    // Failed updates, including rejected preflights, can apply part of a
+    // snapshot. Either key may still identify a client until a full sync.
+    for (const [id, key] of host.requestedKeys ?? []) {
+      if (next.get(id) !== key) {
+        const previous = (host.previousKeys ??= new Map());
+        const keys = previous.get(id) ?? new Set<string>();
+        keys.add(key);
+        previous.set(id, keys);
+      }
+    }
+    host.requestedKeys = next;
+    throw error;
+  }
+}
+
 async function applyRevocation<T>(
   database: DatabaseStore,
   result: T,
-  keys: string[]
+  peers: PeerIdentity[]
 ) {
+  const before = hosts.get(database)?.requestedKeys;
   let accessApplied = false;
   try {
     await apply(database, {
@@ -598,17 +659,17 @@ async function applyRevocation<T>(
         if (live.length === 0) {
           return;
         }
-        // An unknown key can be the target's old key after a failed rotation.
-        // A known, unrelated key still belongs to that client if it just expired.
-        const remaining = await database.clients.getPublicKeys();
-        const unrelated = new Set(
-          remaining.map(({ publicKey }) => canonicalPeerKey(publicKey))
-        );
-        for (const key of keys) {
-          unrelated.delete(canonicalPeerKey(key));
-        }
-        if (live.every((peer) => unrelated.has(peer.publicKey))) {
-          return;
+        if (host.requestedKeys && host.requestedKeys !== before) {
+          const unrelated = new Set(host.requestedKeys.values());
+          for (const { id, publicKey } of peers) {
+            unrelated.delete(canonicalPeerKey(publicKey));
+            for (const key of host.previousKeys?.get(id) ?? []) {
+              unrelated.delete(key);
+            }
+          }
+          if (live.every((peer) => unrelated.has(peer.publicKey))) {
+            return;
+          }
         }
       } catch {
         // A failed dump leaves live access unconfirmed.

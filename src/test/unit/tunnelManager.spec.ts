@@ -346,7 +346,7 @@ test('removes revoked access before a startup retry can fail preflight', async (
   await lifecycle.commitClientAccess(
     async (tx) => ({
       result: await tx.clients.setEnabled([1], false),
-      keys: [testKey(31)],
+      peers: [{ id: 1, publicKey: testKey(31) }],
     }),
     'revoke'
   );
@@ -423,7 +423,7 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
   await lifecycle.commitClientAccess(
     async (tx) => ({
       result: await tx.clients.setEnabled([2], false),
-      keys: [testKey(32)],
+      peers: [{ id: 2, publicKey: testKey(32) }],
     }),
     'revoke'
   );
@@ -516,7 +516,7 @@ test.each(['disable', 'delete'])(
       } else {
         await tx.clients.setEnabled([2], false);
       }
-      return { result: 1, keys: [testKey(32)] };
+      return { result: 1, peers: [{ id: 2, publicKey: testKey(32) }] };
     }, 'revoke');
     expect(count).toBe(1);
     expect(manager.startTunnel).not.toHaveBeenCalled();

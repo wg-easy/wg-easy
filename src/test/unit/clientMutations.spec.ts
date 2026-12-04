@@ -7,6 +7,7 @@ import { databaseFixture } from '../helpers/database';
 import {
   keyPair,
   testKey,
+  testKeyPair,
   mockWireGuardKeys,
   expectNoKeyGeneration,
 } from '../helpers/wireguardKeys';
@@ -21,6 +22,7 @@ import enableClient from '#server/api/client/[clientId]/enable.post';
 import disableClient from '#server/api/client/[clientId]/disable.post';
 import deleteClient from '#server/api/client/[clientId]/index.delete';
 import rotateKeyPair from '#server/api/client/[clientId]/rotateKeyPair.post';
+import setKeyMode from '#server/api/client/[clientId]/keyMode.put';
 
 const { getCurrentUser } = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
@@ -209,27 +211,84 @@ describe('client mutation sequencing', () => {
     expect((await clients.get(1))?.enabled).toBe(false);
   });
 
-  test('keeps removal pending when a failed key rotation left the previous key live', async () => {
-    manager.applyTunnel.mockRejectedValue(new Error('Peer update failed'));
-    await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
-      'Peer update failed'
-    );
-    expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
-    manager.peerStats.mockResolvedValueOnce([
-      {
-        publicKey: testKey(31),
-        endpoint: null,
-        latestHandshakeAt: null,
-        transferRx: 0,
-        transferTx: 0,
-      },
-    ]);
-    await expect(deleteClient(clientEvent())).rejects.toMatchObject({
-      status: 503,
-      data: { committed: true },
-    });
-    expect(await clients.get(1)).toBeUndefined();
-  });
+  test.each([{ enabled: false }, { expiresAt: '2000-01-01' }])(
+    'keeps a failed rotation pending when an inactive row reuses the live key (%j)',
+    async (inactive) => {
+      manager.applyTunnel.mockRejectedValue(new Error('Peer update failed'));
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        'Peer update failed'
+      );
+      expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
+      await clients.update(2, { publicKey: testKey(31), ...inactive });
+      manager.peerStats.mockResolvedValueOnce([
+        {
+          publicKey: testKey(31),
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        },
+      ]);
+      await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+        status: 503,
+        data: { committed: true },
+      });
+      expect(await clients.get(1)).toBeUndefined();
+    }
+  );
+
+  test.each([false, true])(
+    'confirms a reused key after two failed rotations only when its new assignment synced (%s)',
+    async (reassigned) => {
+      const failure = new Error('Peer update failed');
+      manager.applyTunnel
+        .mockRejectedValueOnce(failure)
+        .mockRejectedValueOnce(failure);
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        failure.message
+      );
+      const intermediate = keyPair.publicKey;
+      keys.generateKeyPair.mockResolvedValueOnce(testKeyPair(51));
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        failure.message
+      );
+      if (!reassigned) {
+        manager.applyTunnel.mockRejectedValueOnce(failure);
+      }
+      const transfer = setKeyMode(
+        clientEvent(2, {
+          mode: 'device',
+          currentPublicKey: testKey(32),
+          publicKey: intermediate,
+        })
+      );
+      if (reassigned) {
+        await transfer;
+      } else {
+        await expect(transfer).rejects.toThrow(failure.message);
+      }
+      manager.applyTunnel.mockRejectedValueOnce(failure);
+      manager.peerStats.mockResolvedValueOnce([
+        {
+          publicKey: intermediate,
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        },
+      ]);
+      const result = deleteClient(clientEvent());
+      if (reassigned) {
+        await expect(result).resolves.toMatchObject({ success: true });
+      } else {
+        await expect(result).rejects.toMatchObject({
+          status: 503,
+          data: { committed: true },
+        });
+      }
+      expect(await clients.get(1)).toBeUndefined();
+    }
+  );
 
   test.each([false, true])(
     'confirms a bulk delete against its own keys when another peer expires (target still live: %s)',

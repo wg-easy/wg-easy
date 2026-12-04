@@ -97,10 +97,6 @@ export class ClientRepository {
     return this.db.$count(client);
   }
 
-  getPublicKeys() {
-    return this.db.select({ publicKey: client.publicKey }).from(client);
-  }
-
   getEnabledRoutes() {
     return this.db.query.client.findMany({
       columns: {
