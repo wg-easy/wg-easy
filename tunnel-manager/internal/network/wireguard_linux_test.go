@@ -300,7 +300,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		killUserspaceDaemon(t, kind, serverName)
+		signalUserspaceDaemon(t, kind, serverName, unix.SIGKILL)
 		// Even with no pending Node requests, daemon death ends the session.
 		in, out := io.Pipe()
 		defer closeTestResource(t, out)
@@ -340,8 +340,45 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 }
 
-// Only kill the foreground child started by this test's locked OS thread.
-func killUserspaceDaemon(t *testing.T, kind, name string) {
+func TestDaemonReadiness(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			name := "wgr" + rand.Text()[:10]
+			if _, err := m.StartTunnel(name, kind, testStartup(t)); err != nil {
+				t.Fatal(err)
+			}
+			if !m.Ready(name) {
+				t.Fatal("started tunnel is not ready")
+			}
+			control, err := m.WireGuardControl(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !control.Userspace {
+				t.Skip("requires a userspace daemon")
+			}
+			signalUserspaceDaemon(t, kind, name, unix.SIGSTOP)
+			start := time.Now()
+			ready := m.Ready(name)
+			elapsed := time.Since(start)
+			signalUserspaceDaemon(t, kind, name, unix.SIGCONT)
+			if ready {
+				t.Fatal("suspended daemon reported ready")
+			}
+			if elapsed >= 4*time.Second {
+				t.Fatalf("readiness took %v, exceeding the container health check deadline", elapsed)
+			}
+			if !m.Ready(name) {
+				t.Fatal("resumed daemon did not recover readiness")
+			}
+		})
+	}
+}
+
+// Only signal the foreground child started by this test's locked OS thread.
+func signalUserspaceDaemon(t *testing.T, kind, name string, signal unix.Signal) {
 	t.Helper()
 	children, err := os.ReadFile("/proc/thread-self/children")
 	if err != nil {
@@ -360,8 +397,14 @@ func killUserspaceDaemon(t *testing.T, kind, name string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := unix.Kill(pid, unix.SIGKILL); err != nil {
+		if err := unix.Kill(pid, signal); err != nil {
 			t.Fatal(err)
+		}
+		if signal == unix.SIGSTOP {
+			// A running UAPI handler can reply before the stop takes effect.
+			if err := unix.Waitid(unix.P_PID, pid, nil, unix.WSTOPPED, nil); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return
 	}

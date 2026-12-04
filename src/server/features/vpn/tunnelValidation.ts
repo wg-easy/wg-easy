@@ -52,6 +52,8 @@ const interfaceFields = z.object({
   firewallEnabled: iface.firewallEnabled,
 });
 const peer = ClientUpdateSchema.shape;
+const strings = z.array(z.string());
+const prefixes = z.array(AllowedIpEntrySchema);
 const peerFields = z.object({
   id: z.int().positive(),
   name: z.string(),
@@ -61,11 +63,13 @@ const peerFields = z.object({
   serverEndpoint: peer.serverEndpoint,
   publicKey: nonzeroKey,
   preSharedKey: KeySchema,
-  // An empty saved list explicitly grants no firewall destinations.
-  allowedIps: z.array(AllowedIpEntrySchema).nullable(),
+  allowedIps: strings.nullable(),
 });
 const filteredPeerFields = peerFields.extend({ firewallIps: peer.firewallIps });
-const prefixes = z.array(AllowedIpEntrySchema);
+// With no firewall override, a saved empty list grants no destinations.
+const fallbackPeerFields = filteredPeerFields.extend({
+  allowedIps: prefixes.nullable(),
+});
 
 function invalid(message: string) {
   return createError({ status: 422, message });
@@ -115,8 +119,13 @@ export function* savedValidationProblems(
   clients: Saved['clients'],
   amnezia: boolean
 ) {
+  const usesDefaults =
+    network.firewallEnabled &&
+    clients.some(
+      (client) => !client.firewallIps?.length && client.allowedIps === null
+    );
   yield* savedIssues(
-    prefixes.safeParse(defaultAllowedIps).error,
+    (usesDefaults ? prefixes : strings).safeParse(defaultAllowedIps).error,
     'firewall defaults'
   );
   yield* savedIssues(HooksUpdateSchema.safeParse(hooks).error, 'hooks');
@@ -158,7 +167,11 @@ function* peerValidationErrors(
   const keys = new Set([network.publicKey]);
   const addresses = new Set<string>();
   for (const client of clients) {
-    const result = fields.safeParse(client);
+    const schema =
+      network.firewallEnabled && !client.firewallIps?.length
+        ? fallbackPeerFields
+        : fields;
+    const result = schema.safeParse(client);
     const invalidFields = new Set(
       result.error?.issues.map((issue) => issue.path[0])
     );

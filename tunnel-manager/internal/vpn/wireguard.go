@@ -45,10 +45,8 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err := d.restoreEndpointZones(name, desired); err != nil {
 		return false, err
 	}
-	// One DNS deadline covers every hostname in the saved snapshot.
-	ctx, cancel := context.WithTimeout(ctx, endpointResolutionTimeout)
-	defer cancel()
-	if err := d.applyPeers(ctx, desired); err != nil {
+	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+	if err := d.applyPeers(desired, hosts); err != nil {
 		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, err)
 	}
 	return restart, nil
@@ -90,17 +88,17 @@ func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, c
 	return restart, nil
 }
 
-func (d *Device) applyPeers(ctx context.Context, desired *desiredPeerSet) error {
-	batch, endpointErr := desired.peerUpdates(ctx)
+func (d *Device) applyPeers(desired *desiredPeerSet, hosts endpointHosts) error {
+	batch, endpointErr := desired.peerUpdates(hosts)
 	return errors.Join(endpointErr, d.configurePeerBatch(batch))
 }
 
-func (desired *desiredPeerSet) peerUpdates(ctx context.Context) ([]wgtypes.PeerConfig, error) {
+func (desired *desiredPeerSet) peerUpdates(hosts endpointHosts) ([]wgtypes.PeerConfig, error) {
 	var failures []error
 	var batch []wgtypes.PeerConfig
 	for i := range desired.ordered {
 		want := &desired.ordered[i]
-		update, changed, err := want.changes(ctx)
+		update, changed, err := want.changes(hosts)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("peer %s: %w", want.key, err))
 		}
@@ -186,10 +184,10 @@ func (p *desiredPeer) accessChanges() (wgtypes.PeerConfig, bool) {
 	return update, p.live == nil || update.PresharedKey != nil || update.ReplaceAllowedIPs
 }
 
-func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, error) {
+func (p *desiredPeer) changes(hosts endpointHosts) (wgtypes.PeerConfig, bool, error) {
 	update, changed := p.accessChanges()
 	if p.endpoint != nil {
-		endpoint, err := p.endpoint.endpointAddress(ctx)
+		endpoint, err := p.endpoint.endpointAddress(hosts)
 		if err != nil {
 			// A retained peer can still receive access changes. A new
 			// peer must wait for a usable endpoint.

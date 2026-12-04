@@ -13,7 +13,7 @@ const checkedEndpoints = z
   .record(z.string(), z.object({ endpoint: z.string(), address: z.string() }))
   .nullable();
 
-// Leave the command pipe available to lifecycle operations when device reads stall.
+// Bound each read method independently so polling cannot exhaust health probes.
 const maxPendingReads = 8;
 // Lifecycle calls can include administrator hooks. Allow time for them to finish.
 const requestTimeoutMs = 5 * 60 * 1000;
@@ -68,7 +68,8 @@ export function startTunnelManager(executable: string) {
     }
   >();
   let lastId = 0;
-  let pendingReads = 0;
+  let pendingStats = 0;
+  const pendingProbes = new Map<string, Promise<boolean>>();
   let closing = false;
   let failure: Error | undefined;
 
@@ -131,14 +132,18 @@ export function startTunnelManager(executable: string) {
     });
   });
 
+  function ensureOpen() {
+    if (failure || closing) {
+      throw failure ?? new Error('Tunnel manager is closing');
+    }
+  }
+
   async function call<T>(
     method: string,
     params: Record<string, unknown>,
     schema: z.ZodType<T>
   ) {
-    if (failure || closing) {
-      throw failure ?? new Error('Tunnel manager is closing');
-    }
+    ensureOpen();
     const id = ++lastId;
     const request = Promise.withResolvers<T>();
     pending.set(id, {
@@ -153,28 +158,36 @@ export function startTunnelManager(executable: string) {
     return request.promise;
   }
 
-  async function read<T>(method: string, name: string, schema: z.ZodType<T>) {
-    if (pendingReads >= maxPendingReads) {
-      throw createError({ status: 503, message: 'Tunnel manager is busy' });
-    }
-    pendingReads++;
-    try {
-      return await call(method, { name }, schema);
-    } finally {
-      pendingReads--;
-    }
-  }
-
   return {
     exited,
     ping() {
       return call('ping', {}, z.literal('pong'));
     },
-    ready(name: string) {
-      return read('tunnel.ready', name, z.boolean());
+    async ready(name: string) {
+      ensureOpen();
+      const active = pendingProbes.get(name);
+      if (active) {
+        return active;
+      }
+      if (pendingProbes.size >= maxPendingReads) {
+        throw createError({ status: 503, message: 'Tunnel manager is busy' });
+      }
+      const probe = call('tunnel.ready', { name }, z.boolean()).finally(() => {
+        pendingProbes.delete(name);
+      });
+      pendingProbes.set(name, probe);
+      return probe;
     },
-    peerStats(name: string) {
-      return read('tunnel.peerStats', name, peerStats);
+    async peerStats(name: string) {
+      if (pendingStats >= maxPendingReads) {
+        throw createError({ status: 503, message: 'Tunnel manager is busy' });
+      }
+      pendingStats++;
+      try {
+        return await call('tunnel.peerStats', { name }, peerStats);
+      } finally {
+        pendingStats--;
+      }
     },
     prepareRestart(
       settings: Settings,

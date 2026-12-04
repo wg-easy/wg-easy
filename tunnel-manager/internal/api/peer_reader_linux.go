@@ -7,9 +7,9 @@ import (
 	"github.com/vishvananda/netns"
 )
 
-// Netlink sockets opened by the read worker must see the lifecycle thread's
+// Netlink sockets opened by each read worker must see the lifecycle thread's
 // namespace. In normal container use both threads are already in that namespace.
-func startPeerReader(run func()) error {
+func startReadWorker(run func()) error {
 	target, err := netns.Get()
 	if err != nil {
 		return err

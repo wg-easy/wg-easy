@@ -2,7 +2,7 @@
 
 package api
 
-func startPeerReader(run func()) error {
+func startReadWorker(run func()) error {
 	go run()
 	return nil
 }

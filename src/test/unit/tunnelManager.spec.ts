@@ -10,6 +10,7 @@ import { vpnFixture } from '../helpers/vpn';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as interfaces from '#server/features/vpn/interface';
 import * as ipc from '#server/features/vpn/tunnelManager';
+import { WG_ENV } from '#server/utils/config';
 import { roles } from '#shared/utils/permissions';
 
 const admin = { id: 1, role: roles.ADMIN };
@@ -55,21 +56,32 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
 });
 
-test('bounds pending stats reads while lifecycle commands can still complete', async () => {
+test('bounds stats and readiness independently while lifecycle commands can still complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
   const executable = join(dir, 'manager.mjs');
   await writeFile(
     executable,
     `#!${process.execPath}
 import { createInterface } from 'node:readline';
-const waiting = [];
+const polls = [];
+const probes = [];
+let ready = true;
+const reply = (id, result) => console.log(JSON.stringify({ id, result }));
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (method === 'tunnel.peerStats') {
-    waiting.push(id);
+    polls.push(id);
+  } else if (method === 'tunnel.ready') {
+    if (params.name === 'wg0') {
+      reply(id, ready);
+      ready = false;
+    } else {
+      probes.push(id);
+    }
   } else {
-    console.log(JSON.stringify({ id, result: 'pong' }));
-    for (const id of waiting.splice(0)) console.log(JSON.stringify({ id, result: [] }));
+    reply(id, 'pong');
+    for (const id of polls.splice(0)) reply(id, []);
+    for (const id of probes.splice(0)) reply(id, true);
   }
 }
 `,
@@ -82,7 +94,18 @@ for await (const line of createInterface({ input: process.stdin })) {
   });
   const reads = Array.from({ length: 8 }, () => manager.peerStats('wg0'));
   await expect(manager.peerStats('wg0')).rejects.toMatchObject({ status: 503 });
+  const concurrent = Array.from({ length: 16 }, () => manager.ready('wg0'));
+  await expect(Promise.all(concurrent)).resolves.toEqual(Array(16).fill(true));
+  await expect(manager.ready('wg0')).resolves.toBe(false);
+  const probes = Array.from({ length: 8 }, (_, i) =>
+    manager.ready('wg' + (i + 1))
+  );
+  await expect(manager.ready('wg9')).rejects.toMatchObject({ status: 503 });
+  const duplicate = manager.ready('wg1');
   await expect(manager.ping()).resolves.toBe('pong');
+  await expect(Promise.all([...probes, duplicate])).resolves.toEqual(
+    Array(9).fill(true)
+  );
   await expect(Promise.all(reads)).resolves.toHaveLength(8);
   const next = manager.peerStats('wg0');
   await manager.ping();
@@ -435,7 +458,12 @@ test('rolls back invalid settings before any host preflight or apply', async () 
   expect(manager.reconcileAccess).not.toHaveBeenCalled();
 });
 
-test('rejects a corrupt saved peer before restart and sends only valid access settings for a revocation', async () => {
+test('rejects a corrupt saved peer before restart and reconciles only IPv4 access on an IPv4-only server', async () => {
+  const previous = WG_ENV.DISABLE_IPV6;
+  WG_ENV.DISABLE_IPV6 = true;
+  onTestFinished(() => {
+    WG_ENV.DISABLE_IPV6 = previous;
+  });
   const { store, manager } = await vpnFixture();
   const client = (await store.clients.get(1))!;
   await store.clients.insert({
@@ -448,7 +476,7 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
   await lifecycle.start();
   await store.clients.update(1, {
     serverEndpoint: 'broken',
-    serverAllowedIps: ['bad', '192.0.2.0/24'],
+    serverAllowedIps: ['192.0.2.1:443', '192.0.2.0/24', 'fe80::1%eth0'],
   });
   await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
   await lifecycle.commitClientAccess(
@@ -465,7 +493,9 @@ test('rejects a corrupt saved peer before restart and sends only valid access se
         { id: 1, serverEndpoint: null, serverAllowedIps: ['192.0.2.0/24'] },
       ],
     },
-    exportFields: { 1: { endpoint: 'broken', invalidSites: ['bad'] } },
+    exportFields: {
+      1: { endpoint: 'broken', invalidSites: ['192.0.2.1:443'] },
+    },
   });
   expect(manager.prepareRestart).not.toHaveBeenCalled();
   expect(manager.applyTunnel).not.toHaveBeenCalled();
@@ -489,9 +519,17 @@ test('keeps invalid saved peer keys out of a cold start until repaired', async (
 });
 
 test('saves individual peer repairs while the tunnel is down', async () => {
+  const previous = WG_ENV.DISABLE_IPV6;
+  WG_ENV.DISABLE_IPV6 = true;
+  onTestFinished(() => {
+    WG_ENV.DISABLE_IPV6 = previous;
+  });
   const { store, manager } = await vpnFixture();
   vi.spyOn(console, 'error').mockImplementation(() => {});
-  await store.clients.update(1, { serverEndpoint: 'broken' });
+  await store.clients.update(1, {
+    serverEndpoint: 'broken',
+    serverAllowedIps: ['fe80::1%eth0'],
+  });
   await store.clients.insert({
     ...(await store.clients.get(1))!,
     id: 2,
