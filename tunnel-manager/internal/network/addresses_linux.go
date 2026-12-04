@@ -137,9 +137,9 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingM
 
 // Assigning a gateway also installs its connected prefix in the main table,
 // independently of the routing table configured for peer AllowedIPs.
-func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool) error {
+func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool, hookRoutes hookRouteChanges) error {
 	for _, ep := range paths.endpoints {
-		if zone := ep.Addr().Zone(); zone != "" {
+		if zone := paths.socketAddress(ep.Addr()).Zone(); zone != "" {
 			scope, err := iputil.ZoneIndex(zone)
 			if err != nil {
 				return err
@@ -154,7 +154,8 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 	}
 	for _, gateway := range addresses {
 		pool := gateway.Masked()
-		covered := routeEndpoints{listenPort: paths.listenPort, firewallMark: paths.firewallMark}
+		covered := paths
+		covered.endpoints = nil
 		for _, ep := range paths.endpoints {
 			// A scoped link-local lookup is bound to the surviving interface
 			// verified above, even when both links have the same pool metric.
@@ -187,7 +188,9 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 			return err
 		}
 		for prefix, entries := range live {
-			live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool { return r.removedWithLink })
+			live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool {
+				return r.removedWithLink || r.uplink && (hookRoutes.unknown || hookRoutes.changed[routePriority{prefix, r.metric}])
+			})
 		}
 		var metric uint32
 		if table.ipv6 {
@@ -208,7 +211,7 @@ func (m *Manager) checkStartedPools(name string, addresses []netip.Prefix) error
 	if err != nil {
 		return err
 	}
-	paths := deviceEndpoints(device)
+	paths := m.deviceEndpoints(name, device)
 	for _, ep := range paths.endpoints {
 		if err := paths.checkPoolEndpoint(m.active[name].index, addresses, ep); err != nil {
 			return err

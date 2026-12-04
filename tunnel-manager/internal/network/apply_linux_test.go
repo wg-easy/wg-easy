@@ -127,20 +127,31 @@ func TestAutomaticMTUUsesUDPPolicyTables(t *testing.T) {
 	s.Clients = testClients(testKey(t))
 	m := testManager(t, t.TempDir())
 	for _, tc := range []struct {
+		mark     string
 		selector []string
 		wantMTU  int
 	}{
-		{nil, 1420}, // Only the TCP rule selects this table.
-		{[]string{"not", "ipproto", "udp"}, 1420},
-		{[]string{"not", "ipproto", "udp", "suppress_ifgroup", "42"}, 1420},
-		{[]string{"not", "ipproto", "udp", "realms", "42"}, 1420},
-		{[]string{"not", "ipproto", "udp", "fwmark", "1/0"}, 1420},
-		{[]string{"not", "ipproto", "udp", "fwmark", "1/1"}, 1220},
-		{[]string{"not", "ipproto", "tcp"}, 1220},
-		{[]string{"ipproto", "udp", "dport", "51820"}, 1220},
-		{[]string{"not", "ipproto", "udp", "to", "192.0.2.0/24"}, 1220},
-		{[]string{"to", "192.0.2.0/24"}, 1220},
+		{"", nil, 1420}, // Only the TCP rule selects this table.
+		{"", []string{"not", "ipproto", "udp"}, 1420},
+		{"", []string{"not", "ipproto", "udp", "suppress_ifgroup", "42"}, 1420},
+		{"", []string{"not", "ipproto", "udp", "realms", "42"}, 1420},
+		{"", []string{"not", "ipproto", "udp", "fwmark", "1/0"}, 1420},
+		{"", []string{"not", "ipproto", "udp", "fwmark", "1/1"}, 1220},
+		{"", []string{"fwmark", "0x99"}, 1420},
+		{"", []string{"fwmark", "0x10/0xf"}, 1220},
+		{"", []string{"not", "fwmark", "0x10/0xf"}, 1420},
+		{"", []string{"not", "fwmark", "0", "to", "192.0.2.0/24"}, 1220},
+		{"", []string{"not", "fwmark", "0", "ipproto", "udp"}, 1420},
+		{"", []string{"not", "ipproto", "tcp"}, 1220},
+		{"", []string{"ipproto", "udp", "dport", "51820"}, 1220},
+		{"", []string{"not", "ipproto", "udp", "to", "192.0.2.0/24"}, 1220},
+		{"", []string{"to", "192.0.2.0/24"}, 1220},
+		{"0x99", []string{"fwmark", "0x90/0xf0"}, 1220},
+		{"0x99", []string{"fwmark", "0x80/0xf0"}, 1420},
 	} {
+		if tc.mark != "" {
+			s.Hooks.PreUp = "wg set %i fwmark " + tc.mark
+		}
 		if tc.selector != nil {
 			args := append([]string{"rule", "add", "pref", "101", "table", "1000"}, tc.selector...)
 			runCommand(t, "ip", args...)
@@ -150,7 +161,7 @@ func TestAutomaticMTUUsesUDPPolicyTables(t *testing.T) {
 			t.Fatal(err)
 		}
 		if link.MTU != tc.wantMTU {
-			t.Errorf("additional selector %v: got MTU %d, want %d", tc.selector, link.MTU, tc.wantMTU)
+			t.Errorf("mark %q, selector %v: got MTU %d, want %d", tc.mark, tc.selector, link.MTU, tc.wantMTU)
 		}
 		if err := m.Stop("wg-udp-mtu"); err != nil {
 			t.Fatal(err)
@@ -917,6 +928,45 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
 		t.Fatal("replacement site missing:", got)
+	}
+}
+
+func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, site = "wg-sites", "192.0.2.0/24"
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.RoutingTable = "100"
+	s.Clients = testClients(testKey(t), site)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "set", "lo", "up")
+	runCommand(t, "ip", "route", "add", "10.8.0.99/32", "dev", "lo")
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "10.8.0.99:51821")
+	path := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.RoutingTable = "200"
+	if err := m.ApplySettings(name, s); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
+		t.Fatalf("expected the hint write to fail: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "add", "default", "dev", "lo", "table", "300")
+	s.RoutingTable = "300"
+	s.Clients[0].ServerAllowedIPs = []string{site, "0.0.0.0/0"}
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("expected blocked restart: %v", err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
+		t.Fatal("lost the site in the serving table:", got)
+	}
+	if hints, err := os.ReadFile(path); err != nil || !bytes.Contains(hints, []byte("10.8.0.99:51821")) {
+		t.Fatalf("failed hint write was not retried: %s (%v)", hints, err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"net/netip"
@@ -29,11 +30,7 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 	})
 	if err != nil && !r.Filtering && m.tunnels[name].record != nil {
 		// An unfiltered device has no packet guards if its control write fails.
-		link, linkErr := m.activeLink(name)
-		if linkErr == nil {
-			linkErr = suspend(link.Index)
-		}
-		err = errors.Join(err, linkErr, m.stopForRebuild(name))
+		err = errors.Join(err, m.suspendGeneration(name, nil), m.stopForRebuild(name))
 	}
 	return errors.Join(cause, err)
 }
@@ -49,6 +46,39 @@ func (m *Manager) stopForRebuild(name string) error {
 	return err
 }
 
+// Teardown can fail before the link is removed and after the live record is
+// cleared. Retry the original filter even when its link still cannot be read.
+func (m *Manager) suspendPendingAccess(name string) error {
+	r := m.tunnels[name].stoppingFilter
+	if r == nil {
+		return m.suspendGeneration(name, nil)
+	}
+	namespace, err := networkNamespace()
+	if err != nil {
+		return err
+	}
+	generation := m.active[name]
+	if !m.owner.Held() || namespace != r.Namespace || r.Name != name ||
+		generation.index == 0 || generation.index != r.Index || generation.group == 0 || generation.group != r.LinkGroup {
+		return ErrForeignLink
+	}
+	return m.suspendPeerAccess(name, r)
+}
+
+func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
+	err := m.suspendGeneration(name, nil)
+	if err != nil && r.Filtering && !errors.Is(err, ErrForeignLink) {
+		// The firewall outlives a failed userspace daemon. Its private anchor
+		// can still close traffic when the link cannot be identified. A renamed
+		// link and a replacement at its old primary name are separate devices.
+		if named, _ := lookup(name); named != nil && (named.Name != name || named.Index != r.Index || !named.hasRecordMarker(r)) {
+			return errors.Join(err, ErrForeignLink)
+		}
+		err = errors.Join(err, firewall.BlockOwned(context.Background(), name, !r.Env.DisableIPv6, r.FilterID))
+	}
+	return err
+}
+
 // ReconcileAccess enforces revocations when the application rejects saved
 // settings. It never applies a device configuration or starts a new generation.
 func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
@@ -56,15 +86,14 @@ func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]P
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
 		// or the remaining, verified link is suspended.
+		if m.active[name].index != 0 {
+			return m.suspendPendingAccess(name)
+		}
 		link, err := m.Status(name)
 		if err != nil || link == nil {
 			return err
 		}
-		link, err = m.activeLink(name)
-		if err != nil {
-			return err
-		}
-		return suspend(link.Index)
+		return ErrForeignLink
 	}
 	saved, err := input.configWithExport(rejected)
 	if err != nil {
@@ -98,15 +127,14 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 	if !enabled && !r.Filtering {
 		return apply(nil)
 	}
-	link, err := m.activeLink(name)
-	if err != nil {
-		return err
-	}
 	stop := func(cause error) error {
-		return errors.Join(cause, suspend(link.Index), m.stopForRebuild(name))
+		return errors.Join(cause, m.suspendPeerAccess(name, r), m.stopForRebuild(name))
 	}
 	ctx := m.lifetime(name)
 	ipv6 := !r.Env.DisableIPv6
+	if _, err := m.activeLink(name); err != nil {
+		return stop(err)
+	}
 	wasFiltering := r.Filtering
 	if !wasFiltering {
 		if err := firewall.Check(ctx, name, ipv6, 0); err != nil {

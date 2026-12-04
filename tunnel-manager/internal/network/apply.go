@@ -142,6 +142,9 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		// Deleting the link can succeed before its firewall or hook journal
 		// is cleaned up. Finish that generation before creating the next one.
 		if err := m.stop(name, resumeRecordedTeardown); err != nil {
+			if m.tunnels[name].stoppingFilter != nil {
+				err = errors.Join(err, m.suspendPendingAccess(name))
+			}
 			return nil, err
 		}
 	} else if old := m.tunnels[name].record; old != nil {
