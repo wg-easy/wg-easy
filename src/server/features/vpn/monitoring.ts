@@ -11,7 +11,7 @@ async function read() {
   }));
   const peers = await peerStats(network.name);
   const now = Date.now();
-  const status = mergeClientStatuses(clients, peers);
+  const status = mergeClientStatuses(clients, peers, now);
   return {
     interfaceName: network.name,
     clients: status,

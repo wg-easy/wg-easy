@@ -3,7 +3,10 @@ import { peerStats } from './lifecycle';
 
 import { getDatabase } from '#db';
 import type { ClientQueryType } from '#shared/contracts/client';
-import { mergeClientStatuses } from '#server/utils/clientStatus';
+import {
+  clientStatsAvailable,
+  mergeClientStatuses,
+} from '#server/utils/clientStatus';
 import { roles } from '#shared/utils/permissions';
 import { isPeerConnected } from '#shared/utils/time';
 
@@ -43,7 +46,7 @@ export async function list(actor: Actor, query: ClientQueryType) {
   );
   return {
     ...result,
-    clients: mergeClientStatuses(result.clients, peers),
+    clients: mergeClientStatuses(result.clients, peers, timestamp),
   };
 }
 
@@ -58,6 +61,6 @@ export async function get(actor: Actor, id: number) {
   return {
     ...client,
     endpoint: peer?.endpoint,
-    statsAvailable: peer !== undefined,
+    statsAvailable: clientStatsAvailable(client, peers, peer, Date.now()),
   };
 }

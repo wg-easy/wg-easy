@@ -1,6 +1,6 @@
 import { createError } from 'nuxt/server';
 
-import { isExpired } from './policies';
+import { expiryTime, isExpired } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
@@ -164,10 +164,10 @@ async function requiredReplyFamilies(tx: Repositories, now: number) {
 function replyFamilies(
   clients: Pick<
     Saved['clients'][number],
-    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'
+    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps' | 'expiresAt'
   >[]
 ) {
-  const sites = new Map<string, string>();
+  const siteExpiries = new Map<string, number>();
   for (const client of clients) {
     if (!Array.isArray(client.serverAllowedIps)) {
       continue;
@@ -180,25 +180,35 @@ function replyFamilies(
       const ipv6 = prefix.includes(':');
       const address = ipv6 ? client.ipv6Address : client.ipv4Address;
       if (!(ipv6 && WG_ENV.DISABLE_IPV6) && normalizeStoredAddress(address)) {
-        sites.set(normalizePrefix(prefix), ipv6 ? 'IPv6' : 'IPv4');
+        const site = normalizePrefix(prefix);
+        siteExpiries.set(
+          site,
+          Math.max(
+            expiryTime(client.expiresAt),
+            siteExpiries.get(site) ?? -Infinity
+          )
+        );
       }
     }
   }
-  // An active peer's host route takes precedence over every site claim.
+  // A host masks a site only if it lasts as long as every claim on that site.
   for (const client of clients) {
-    if (!sites.size) {
+    if (!siteExpiries.size) {
       break;
     }
+    const until = expiryTime(client.expiresAt);
     const ipv4 = normalizeStoredAddress(client.ipv4Address);
     const ipv6 = normalizeStoredAddress(client.ipv6Address);
-    if (ipv4) {
-      sites.delete(`${ipv4}/32`);
-    }
-    if (ipv6) {
-      sites.delete(`${ipv6}/128`);
+    for (const host of [`${ipv4}/32`, `${ipv6}/128`]) {
+      const siteExpiry = siteExpiries.get(host);
+      if (siteExpiry !== undefined && siteExpiry <= until) {
+        siteExpiries.delete(host);
+      }
     }
   }
-  return new Set(sites.values());
+  return new Set(
+    siteExpiries.keys().map((site) => (site.includes(':') ? 'IPv6' : 'IPv4'))
+  );
 }
 
 async function checkReplies(
@@ -276,7 +286,7 @@ async function startSavedTunnel(
     Awaited<ReturnType<Manager['prepareRestart']>> | undefined;
   // Use one membership snapshot across teardown, even if a hook takes long
   // enough for a peer to expire. Maintenance reconciles subsequent expirations.
-  const checkedAt = host.activeNetwork ? Date.now() : undefined;
+  const checkedAt = Date.now();
   let saved: Saved | undefined;
   if (host.activeNetwork) {
     // Go needs the committed peers even when a restart prerequisite fails.
@@ -301,7 +311,7 @@ async function startSavedTunnel(
     }));
     checkedEndpoints = await manager.prepareRestart(
       settings,
-      settings.firewall.enabled ? [...replyFamilies(clients)] : [],
+      [...savedReplyFamilies(saved, checkedAt, changes)],
       changes.size ? clients : undefined
     );
   }
@@ -325,22 +335,15 @@ async function startSavedTunnel(
     assertSubnetCapacity(next.network, next.clients.length);
     await renumberClients(tx, next.clients, next.network);
     let settings;
+    const now = preflighted ? checkedAt : Date.now();
     try {
-      settings = tunnelSettings(
-        next,
-        options(),
-        preflighted ? checkedAt : undefined
-      );
+      settings = tunnelSettings(next, options(), now);
     } catch (error) {
       host.retry = 'repair';
       throw error;
     }
     if (!preflighted && settings.firewall.enabled) {
-      await checkReplies(
-        manager,
-        network.name,
-        replyFamilies(settings.clients)
-      );
+      await checkReplies(manager, network.name, savedReplyFamilies(next, now));
     }
     return { next, settings };
   });
@@ -456,17 +459,27 @@ function repairState(saved: Saved, now: number) {
   };
 }
 
-function savedReplyFamilies(saved: Saved, now: number) {
-  return saved.network.firewallEnabled
-    ? replyFamilies(activeClients(saved.clients, now))
-    : new Set<string>();
+function savedReplyFamilies(
+  saved: Saved,
+  now: number,
+  changes?: ReturnType<typeof replacementAddresses>
+) {
+  if (!saved.network.firewallEnabled) {
+    return new Set<string>();
+  }
+  const clients = activeClients(saved.clients, now);
+  return replyFamilies(
+    changes?.size
+      ? clients.map((client) => ({ ...client, ...changes.get(client.id) }))
+      : clients
+  );
 }
 
 export const unchanged = Symbol('unchanged');
 
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'interface' | 'restart' | 'revoke' | 'peer'
+  mode?: 'interface' | 'restart' | 'peer'
 ) {
   return enqueue(async () => {
     const database = getDatabase();
@@ -474,10 +487,6 @@ export function commit<T>(
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
     const result = await database.transaction(async (tx) => {
-      // Removing access must succeed even if a different saved row needs repair.
-      if (mode === 'revoke') {
-        return change(tx);
-      }
       const now = Date.now();
       const previous = isRepairingSavedSettings()
         ? repairState(await readSettings(tx), now)
@@ -531,17 +540,41 @@ export function commit<T>(
       return result;
     }
     if (result !== unchanged || hosts.get(database)?.retry) {
-      if (mode === 'revoke') {
-        await applyRevocation(database, result);
-      } else {
-        await apply(database, { restart: mode === 'restart', committed });
-      }
+      await apply(database, { restart: mode === 'restart', committed });
     }
     return result;
   });
 }
 
-async function applyRevocation<T>(database: DatabaseStore, result: T) {
+export function commitClientAccess<T>(
+  change: (tx: Repositories) => Promise<{ result: T; keys: string[] }>,
+  mode: 'peer' | 'revoke'
+) {
+  if (mode === 'peer') {
+    return commit(async (tx) => (await change(tx)).result, mode);
+  }
+  // Removing access must succeed even if a different saved row needs repair.
+  return enqueue(async () => {
+    const database = getDatabase();
+    const { result, keys } = await database.transaction(change);
+    await applyRevocation(database, result, keys);
+    return result;
+  });
+}
+
+// WireGuard returns canonical base64 even when an older row used nonzero padding bits.
+function canonicalPeerKey(key: string) {
+  const compact = key.replace(/[\r\n]/g, '');
+  return /^[A-Za-z0-9+/]{43}=$/.test(compact)
+    ? Buffer.from(compact, 'base64').toString('base64')
+    : key;
+}
+
+async function applyRevocation<T>(
+  database: DatabaseStore,
+  result: T,
+  keys: string[]
+) {
   let accessApplied = false;
   try {
     await apply(database, {
@@ -559,15 +592,22 @@ async function applyRevocation<T>(database: DatabaseStore, result: T) {
       // A route or endpoint error can follow a successful peer removal.
       // The manager checks the serving generation when reading its peers.
       try {
-        const allowed = new Set(
-          activeClients(await database.clients.getAll(), Date.now()).map(
-            (peer) => peer.publicKey
-          )
-        );
         const live = await host.manager.peerStats(
           host.servingInterface.network.name
         );
-        if (live.every((peer) => allowed.has(peer.publicKey))) {
+        if (live.length === 0) {
+          return;
+        }
+        // An unknown key can be the target's old key after a failed rotation.
+        // A known, unrelated key still belongs to that client if it just expired.
+        const remaining = await database.clients.getPublicKeys();
+        const unrelated = new Set(
+          remaining.map(({ publicKey }) => canonicalPeerKey(publicKey))
+        );
+        for (const key of keys) {
+          unrelated.delete(canonicalPeerKey(key));
+        }
+        if (live.every((peer) => unrelated.has(peer.publicKey))) {
           return;
         }
       } catch {

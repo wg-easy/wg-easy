@@ -24,8 +24,13 @@ export function authorizeClient<T extends { id: number; userId: number }>(
   return client;
 }
 
+export function expiryTime(expiresAt: string | null) {
+  const timestamp = expiresAt === null ? NaN : Date.parse(expiresAt);
+  return Number.isNaN(timestamp) ? Infinity : timestamp;
+}
+
 export function isExpired(expiresAt: string | null, now: number) {
-  return expiresAt !== null && now >= Date.parse(expiresAt);
+  return now >= expiryTime(expiresAt);
 }
 
 export function assertClientEnabled(

@@ -6,6 +6,7 @@ import { parseCidr } from 'cidr-tools';
 import type { CheckSavedSettings } from './tunnelSettings';
 import {
   commit,
+  commitClientAccess,
   isRepairingSavedSettings,
   runningSettings,
   unchanged,
@@ -230,7 +231,7 @@ export async function update(
   data: UpdateClientType,
   checkSaved?: CheckSavedSettings
 ) {
-  await commit(
+  await commitClientAccess(
     async (tx) => {
       const client = await clientForUpdate(tx, actor, clientId);
       // Full forms also send unchanged settings. Compare with the current row
@@ -264,6 +265,7 @@ export async function update(
         isRepairingSavedSettings()
       );
       await tx.clients.update(clientId, { ...data, ...addresses });
+      return { keys: [client.publicKey], result: undefined };
     },
     data.enabled ? 'peer' : 'revoke'
   );
@@ -302,7 +304,7 @@ export function bulk(actor: Actor, data: ClientBulkType) {
 }
 
 function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
-  return commit(
+  return commitClientAccess(
     async (tx) => {
       const clients = await tx.clients.findByIds(data.clientIds);
       const permission = data.action === 'delete' ? 'delete' : 'update';
@@ -339,8 +341,11 @@ function changeAccess(actor: Actor, data: ClientBulkType, single: boolean) {
       } else {
         await tx.clients.setEnabled(data.clientIds, data.action === 'enable');
       }
-      return clients.length;
+      return {
+        result: clients.length,
+        keys: clients.map((client) => client.publicKey),
+      };
     },
-    data.action === 'enable' ? undefined : 'revoke'
+    data.action === 'enable' ? 'peer' : 'revoke'
   );
 }
