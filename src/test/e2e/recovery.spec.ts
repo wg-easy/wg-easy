@@ -8,6 +8,29 @@ const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
 
 test.use({ keepNamespace: true, ipv6: true });
 
+test('the production health probe follows an ephemeral HTTP listener', async ({
+  app,
+}) => {
+  for (const setting of ['NITRO_PORT=0', 'PORT=0']) {
+    await app.stopProcess('TERM');
+    await app.shell(
+      `${setting} node server/index.mjs </dev/null >/proc/1/fd/1 2>/proc/1/fd/2 & echo $! > /tmp/e2e-node.pid`
+    );
+    const probe = () =>
+      app.execServer([
+        'env',
+        setting,
+        'node',
+        '/usr/local/lib/healthcheck.mjs',
+      ]);
+    await expect(probe).toPass({ timeout: 15_000 });
+  }
+  await app.stopProcess('KILL');
+  await expect(
+    app.execServer(['env', 'PORT=0', 'node', '/usr/local/lib/healthcheck.mjs'])
+  ).rejects.toThrow();
+});
+
 test('a second server cannot consume an expiry from the serving tunnel', async ({
   app,
   api: { create, json },
@@ -476,8 +499,10 @@ test('keeps a failed boot hook stopped across container replacement until an adm
   expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('wg0');
 });
 
-test('recovers a userspace WireGuard interface by name without a journal', async ({
+test('preserves an untracked userspace WireGuard interface until its owner stops it', async ({
   app,
+  request,
+  api: { json, post },
 }) => {
   const publicKey = await app.serverPublicKey();
   await app.stopProcess('TERM');
@@ -486,6 +511,20 @@ test('recovers a userspace WireGuard interface by name without a journal', async
   const previous = await app.read('/sys/class/net/wg0/ifindex');
 
   await app.startProcess();
+  await expect(async () => {
+    expect(await json(iface)).toMatchObject({
+      restartRequired: true,
+      restartReason: expect.stringContaining(
+        'interface is not the expected VPN tunnel'
+      ),
+    });
+  }).toPass({ timeout: 15_000 });
+  expect((await request.get('/api/health')).status()).toBe(503);
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(previous);
+  await app.execServer(['test', '!', '-e', record]);
+
+  await app.execServer(['ip', 'link', 'del', 'dev', 'wg0']);
+  await post(iface + '/restart');
   await expect(async () => {
     expect(await app.serverPublicKey()).toBe(publicKey);
     expect(await app.read('/sys/class/net/wg0/ifindex')).not.toBe(previous);

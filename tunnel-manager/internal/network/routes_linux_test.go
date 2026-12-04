@@ -305,6 +305,41 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	checkPath()
 }
 
+func TestNumericMainTableProtectsPeerEndpoint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint, site = "wg-numeric", "198.51.100.2", "198.51.100.0/24"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "254"
+	s.Clients = testClients(testKey(t), site)
+	s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
+		t.Fatalf("cold start missed endpoint conflict: %+v (%v)", link, err)
+	}
+	siteRoute := func() string { return runCommand(t, "ip", "route", "show", "exact", site) }
+	if got := siteRoute(); got != "" {
+		t.Fatal("recursive site installed:", got)
+	}
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	s.RoutingTable = "0"
+	if err := m.ApplySettings(name, s); err != nil || !strings.Contains(siteRoute(), "dev "+name) {
+		t.Fatalf("protected site was not installed: %v", err)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
+	s.RoutingTable = "0376"
+	s.Clients[0].ServerEndpoint = nil
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) || siteRoute() != "" {
+		t.Fatalf("recursive site survived live sync: %v", err)
+	}
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint "+endpoint) {
+		t.Fatalf("restart preflight missed learned endpoint: %v", err)
+	}
+}
+
 func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, endpoint, site = "wg-late", "198.51.100.2", "198.51.100.0/24"
@@ -327,16 +362,59 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
-	m = testManager(t, dir)
-	if err := m.Recover(name, false); err != nil {
+	for _, next := range []string{"wg-renamed", name} {
+		m = testManager(t, dir)
+		if err := m.Recover(next, false); err != nil {
+			t.Fatal(err)
+		}
+		link, err := m.StartTunnel(next, "wireguard", s)
+		if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
+			t.Fatalf("cold start on %s lost the last endpoint: %+v (%v)", next, link, err)
+		}
+		if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
+			t.Fatal("cold start installed the recursive site:", got)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestCleanShutdownChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint = "wg-staged", "198.51.100.99"
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	link, err := m.StartTunnel(name, "wireguard", s)
-	if err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) {
-		t.Fatalf("cold start lost the last endpoint: %+v (%v)", link, err)
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint+":51821")
+	reopen := func() {
+		t.Helper()
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		m = testManager(t, dir)
+		if err := m.Recover(name, false); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
-		t.Fatal("cold start installed the recursive site:", got)
+	reopen()
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
+		t.Fatalf("assigned a routing hint to a passive peer: %s", endpoints)
+	}
+	// The application stages this change in SQLite. The running manager still
+	// knows only the old pool, and the passive peer has not contacted it again.
+	s.Network.IPv4CIDR = "198.51.100.0/24"
+	s.Clients[0].IPv4Address = "198.51.100.2"
+	reopen()
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("staged pool captured a passive endpoint after shutdown: %v", err)
 	}
 }
 

@@ -140,7 +140,7 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 	}
 	var conflicts []error
 	if t.id == unix.RT_TABLE_MAIN && len(wanted) != 0 && len(paths.endpoints) != 0 {
-		if blocked := live.endpointConflicts(index, wanted, paths, t, t.metric()); len(blocked) != 0 {
+		if blocked := live.siteEndpointConflicts(index, wanted, paths, t); len(blocked) != 0 {
 			wanted = maps.Clone(wanted)
 			for _, prefix := range sortedPrefixes(blocked) {
 				delete(wanted, prefix)
@@ -328,6 +328,14 @@ type liveRoute struct {
 
 type routeSnapshot map[netip.Prefix][]liveRoute
 
+func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable) map[netip.Prefix]netip.Addr {
+	blocked := s.endpointConflicts(index, wanted, paths, table, table.metric())
+	// A numeric default uses the operator's routing policy. Only ordinary
+	// sites can be deferred while the tunnel is brought up or refreshed.
+	delete(blocked, table.defaultPrefix())
+	return blocked
+}
+
 // A main-table prefix can capture the encrypted transport unless a more-specific
 // uplink route or an earlier policy lookup protects the endpoint. Recheck
 // previously owned sites too, since the endpoint may have roamed.
@@ -424,7 +432,7 @@ func (s routeSnapshot) onlyOffTunnelRoutes(addr netip.Addr) bool {
 }
 
 // A fresh device has no learned endpoints. Keep the serving link when losing
-// one would let a connected prefix or an automatic site capture its transport.
+// one would let a connected prefix or a main-table site capture its transport.
 func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, paths routeEndpoints, livePeers []vpn.PeerStat, hookRoutes hookRouteChanges) error {
 	keys := make(map[wgtypes.Key]bool)
 	for _, peer := range s.peers {
@@ -454,9 +462,6 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 	if err := checkPoolRoutes(r.Index, s.addresses, paths, hasHooks, hookRoutes); err != nil {
 		return err
 	}
-	if !p.table.automatic {
-		return nil
-	}
 	for _, table := range p.entries.sortedTables() {
 		if table.id != unix.RT_TABLE_MAIN {
 			continue
@@ -465,7 +470,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 		if err != nil {
 			return err
 		}
-		blocked := live.endpointConflicts(r.Index, p.entries[table], paths, table, table.metric())
+		blocked := live.siteEndpointConflicts(r.Index, p.entries[table], paths, table)
 		if len(blocked) != 0 {
 			prefix := sortedPrefixes(blocked)[0]
 			return fmt.Errorf("restart would forget learned peer endpoint %s and install a %w for %s. Set the peer's server endpoint or add a more-specific uplink route", blocked[prefix], ErrRouteConflict, prefix)

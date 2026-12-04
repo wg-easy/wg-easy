@@ -400,7 +400,7 @@ func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, erro
 		return nil, false, err
 	}
 	name := record.Name
-	link, err := m.status(name)
+	link, err := m.status(name, record)
 	if err != nil {
 		return nil, false, err
 	}
@@ -545,7 +545,7 @@ func releasePostUpGuard(journal *state.HookJournal, record *state.HookRecord) er
 
 // Another process can reuse the interface name between teardown steps.
 func (m *Manager) checkLinkGone(name, step string) error {
-	link, err := m.status(name)
+	link, err := m.status(name, nil)
 	if err != nil {
 		return err
 	}

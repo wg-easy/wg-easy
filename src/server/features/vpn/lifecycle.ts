@@ -17,7 +17,7 @@ import {
 } from './tunnelSettings';
 import { savedValidationProblems } from './tunnelValidation';
 
-import { getDatabase } from '#db';
+import { getDatabase, getDatabaseIfReady } from '#db';
 import type { DatabaseStore, Repositories } from '#db/store';
 import type { InterfaceType } from '#db/repositories/interface/types';
 import {
@@ -146,7 +146,8 @@ function connection(database: DatabaseStore) {
 }
 
 export async function tunnelReady() {
-  const manager = hosts.get(getDatabase())?.manager;
+  const database = getDatabaseIfReady();
+  const manager = database && hosts.get(database)?.manager;
   return (
     (await manager?.ready(WG_ENV.WG_INTERFACE).catch(() => false)) ?? false
   );

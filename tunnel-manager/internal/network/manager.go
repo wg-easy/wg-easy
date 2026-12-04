@@ -49,7 +49,7 @@ type managedLink struct {
 	group        uint32
 	routes       routeState
 	learned      map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
-	savedLearned map[wgtypes.Key]netip.AddrPort // Only addresses covered by this generation's sites or pools.
+	savedLearned map[wgtypes.Key]netip.AddrPort // Most recently persisted hints for the next generation.
 }
 
 // A down hook may withdraw the main-table routes its generation's up hooks
@@ -114,17 +114,17 @@ func socketID(owner, name string) string {
 	return fmt.Sprintf("wgt%x", hash[:6])
 }
 
-// Status checks the generation of a tracked link. Before recovery, a VPN
-// backend on the configured primary name can also be inspected.
+// Status checks the generation of a tracked link. Netlink can also identify
+// an untracked kernel VPN backend on the configured primary name.
 func (m *Manager) Status(name string) (*Status, error) {
 	if !validName(name) {
 		return nil, errInvalidName
 	}
-	return m.status(name)
+	return m.status(name, nil)
 }
 
 // Teardown also inspects names accepted by older versions.
-func (m *Manager) status(name string) (*Status, error) {
+func (m *Manager) status(name string, record *state.HookRecord) (*Status, error) {
 	current, err := lookup(name)
 	if err != nil || current == nil {
 		return nil, err
@@ -134,6 +134,12 @@ func (m *Manager) status(name string) (*Status, error) {
 		return current, nil
 	}
 	if current.Kind == "tuntap" {
+		// Network namespaces can share the public UAPI socket directory. The
+		// daemon's reply identifies a backend only after we recognize the
+		// local TUN through its tracked generation or same-namespace journal.
+		if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {
+			return current, nil
+		}
 		daemon := m.tunnels[name].daemon
 		if daemon != nil {
 			current.Kind = daemon.Kind
@@ -278,7 +284,7 @@ func (m *Manager) createDown(name, kind string) error {
 	m.tunnels[name] = tunnelRuntime{daemon: process}
 	delete(m.pendingCleanup, name)
 	m.active[name] = managedLink{group: group}
-	current, err = m.status(name)
+	current, err = m.status(name, nil)
 	if err == nil && (current == nil || !current.Owned || current.Kind != kind) {
 		err = fmt.Errorf("interface %s changed during startup", name)
 	}
@@ -312,7 +318,7 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 			link, _, err := m.linkForTeardown(record)
 			return link, err
 		}
-		link, err := m.status(name)
+		link, err := m.status(name, nil)
 		if err == nil && link != nil && !link.Owned {
 			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 		}

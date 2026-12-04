@@ -118,6 +118,14 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 	if version < wgtypes.AWG31 && (s.RandomTrailers != nil || s.DisableCookies != nil) {
 		return false, errors.New("RandomTrailers and DisableCookies require AmneziaWG 3.1 or newer")
 	}
+	// The v1 kernel and legacy daemons widen equal junk-size bounds when
+	// junk is enabled. Compare their effective maximum before testing for resets.
+	if version == wgtypes.AWG15 || (live.Type == wgtypes.Userspace && syntax.legacy()) {
+		minSize := effective(s.Jmin, 0)
+		if effective(s.Jc, 0) > 0 && minSize == effective(s.Jmax, 0) {
+			s.Jmax = new(minSize + 1)
+		}
+	}
 	restart := s.fillDefaults(live)
 	if cfg != nil {
 		if err := s.checkPackets(live, syntax, !restart); err != nil {
@@ -275,14 +283,7 @@ func (s AmneziaSettings) headerRanges(ranges [4]wgtypes.UintRange) ([4]wgtypes.U
 }
 
 func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Device, syntax UserspacePacketSyntax) error {
-	count, minSize, maxSize := *s.Jc, *s.Jmin, *s.Jmax
 	legacy := live.AmneziaVersion == wgtypes.AWG15
-	// Version 1 widens an equal pair of bounds by one when junk is enabled.
-	jmax := s.Jmax
-	if legacy && count > 0 && minSize == maxSize {
-		maxSize++
-		jmax = &maxSize
-	}
 	numbers := []struct {
 		want *int
 		live int
@@ -290,7 +291,7 @@ func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Devic
 	}{
 		{s.Jc, live.Jc, &cfg.Jc},
 		{s.Jmin, live.Jmin, &cfg.Jmin},
-		{jmax, live.Jmax, &cfg.Jmax},
+		{s.Jmax, live.Jmax, &cfg.Jmax},
 		{s.S1, live.S1, &cfg.S1},
 		{s.S2, live.S2, &cfg.S2},
 		{s.S3, live.S3, &cfg.S3},
@@ -352,7 +353,7 @@ func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Devic
 	// Netlink version 1 replaces the entire junk/padding configuration when
 	// any one of these attributes is sent. Keep the other active values.
 	if legacy && packetChanged {
-		cfg.Jc, cfg.Jmin, cfg.Jmax = &count, &minSize, &maxSize
+		cfg.Jc, cfg.Jmin, cfg.Jmax = s.Jc, s.Jmin, s.Jmax
 		cfg.S1, cfg.S2 = s.S1, s.S2
 		for _, header := range headers {
 			*header.dst = header.want

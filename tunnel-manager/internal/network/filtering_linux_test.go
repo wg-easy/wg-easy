@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -17,6 +18,50 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+func TestPartialUnfilteredPeerWriteSuspendsUnreachableDevice(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-part-access"
+	s := testStartup(t) // Table=off with no per-client firewall.
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t), "192.0.2.0/24")
+	if _, err := m.StartTunnel(name, vpn.AmneziaWG, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !control.Userspace {
+		t.Skip("requires a userspace control socket")
+	}
+	// Disconnect the control socket during endpoint resolution, after the
+	// manager has read the live peers but before the daemon receives its write.
+	socket := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	var disconnect sync.Once
+	resolver := net.DefaultResolver
+	defer func() { net.DefaultResolver = resolver }()
+	t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", "0")
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		disconnect.Do(func() {
+			if err := os.Remove(socket); err != nil {
+				t.Error(err)
+			}
+		})
+		return nil, errors.New("DNS unavailable")
+	}}
+	s.Clients[0].ServerEndpoint = new("unreachable.invalid.:51820")
+	s.Clients[0].PreSharedKey = new(testKey(t).String())
+	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/25"}
+	err = m.ApplySettings(name, s)
+	if !errors.Is(err, vpn.ErrPartialPeerUpdate) || !errors.Is(err, network.ErrRebuildRequired) {
+		t.Fatalf("partial peer write with inaccessible control socket: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || (link != nil && link.Up) {
+		t.Fatalf("old peer access remained live after a failed write: %+v (%v)", link, err)
+	}
+}
 
 func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	enterNetworkNamespace(t)
@@ -621,6 +666,37 @@ func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
 	}
 }
 
+func TestFilteringUpgradeFrom15_5(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, chain = "wg-old", "WG_CLIENTS_wg-old"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		runCommand(t, tool, "-N", chain)
+		runCommand(t, tool, "-I", "FORWARD", "-i", name, "-j", chain)
+		runCommand(t, tool, "-A", chain, "-j", "DROP")
+	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		before := runCommand(t, tool, "-S")
+		if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), tool+" filter chain") || !strings.Contains(err.Error(), "15.5 to 15.6 upgrade guide") {
+			t.Fatalf("start with 15.5 %s rules: %v", tool, err)
+		}
+		if got := runCommand(t, tool, "-S"); got != before {
+			t.Fatalf("changed unmarked %s rules: %s", tool, got)
+		}
+		// Follow the documented cleanup for this family.
+		cmd := exec.Command(tool+"-restore", "--noflush")
+		cmd.Stdin = strings.NewReader("*filter\n-D FORWARD -i wg-old -j WG_CLIENTS_wg-old\n-F WG_CLIENTS_wg-old\n-X WG_CLIENTS_wg-old\nCOMMIT\n")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("manual %s cleanup: %s: %v", tool, out, err)
+		}
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFilteringPreservesForeignChain(t *testing.T) {
 	for _, phase := range []string{"existing", "created-by-hook"} {
 		t.Run(phase, func(t *testing.T) {
@@ -635,7 +711,7 @@ func TestFilteringPreservesForeignChain(t *testing.T) {
 				runCommand(t, "ip6tables", "-N", chain)
 				runCommand(t, "ip6tables", "-A", chain, "-j", "RETURN")
 			}
-			if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "ownership") {
+			if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "ownership") || strings.Contains(err.Error(), "15.5 to 15.6 upgrade guide") {
 				t.Fatalf("start with an existing chain: %v", err)
 			}
 			if got := runCommand(t, "ip6tables", "-S", chain); !strings.Contains(got, "-A "+chain+" -j RETURN") {

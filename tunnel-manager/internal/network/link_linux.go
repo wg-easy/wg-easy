@@ -146,7 +146,7 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 		return err
 	}
 	if candidate == nil || candidate.Name != name || !vpn.ValidKind(candidate.Kind) {
-		// Only a TUN with a verified VPN control socket is eligible. Let the
+		// Only a TUN from a recognized local VPN generation is eligible. Let the
 		// journal distinguish an absent link from a rename or a collision.
 		current, err := inspect()
 		if err != nil || current == nil {

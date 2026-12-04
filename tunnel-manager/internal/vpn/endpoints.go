@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ func splitEndpoint(endpoint string) (string, uint16, error) {
 	if strings.ContainsFunc(endpoint, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return "", 0, errors.New("invalid endpoint")
 	}
+	endpoint, _, _ = strings.Cut(endpoint, "#")
 	host, port, err := net.SplitHostPort(strings.ReplaceAll(endpoint, " ", ""))
 	if err != nil {
 		return "", 0, err
@@ -80,9 +83,56 @@ type hostAnswer struct {
 
 type endpointHosts map[string]*hostAnswer
 
+func endpointRetries() (int, error) {
+	value, set := os.LookupEnv("WG_ENDPOINT_RESOLUTION_RETRIES")
+	switch {
+	case !set:
+		return 15, nil
+	case value == "infinity":
+		return -1, nil
+	case value == "":
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(strings.TrimLeft(value, " \t\r\n\v\f"), 10, 32)
+	if err != nil || n < 0 {
+		return 0, errors.New("WG_ENDPOINT_RESOLUTION_RETRIES must be a nonnegative integer or infinity")
+	}
+	return int(n), nil
+}
+
+type lookupIP func(context.Context, string, string) ([]netip.Addr, error)
+
+func lookupEndpointHost(ctx context.Context, host string, retries int, lookup lookupIP) hostAnswer {
+	for delay := time.Second; ; delay = min(20*time.Second, delay*6/5) {
+		if err := ctx.Err(); err != nil {
+			return hostAnswer{err: err}
+		}
+		addrs, err := lookup(ctx, "ip", host)
+		if err == nil {
+			if len(addrs) == 0 {
+				return hostAnswer{err: &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}}
+			}
+			// Take the resolver's first address, as wg(8) does.
+			return hostAnswer{addr: addrs[0]}
+		}
+		dnsErr, ok := errors.AsType[*net.DNSError](err)
+		if retries == 0 || !ok || dnsErr.IsNotFound || !dnsErr.Temporary() {
+			return hostAnswer{err: err}
+		}
+		if retries > 0 {
+			retries--
+		}
+		select {
+		case <-ctx.Done():
+			return hostAnswer{err: errors.Join(err, ctx.Err())}
+		case <-time.After(delay):
+		}
+	}
+}
+
 // Share the DNS budget among distinct hosts in saved order. This leaves time
 // for peer reconciliation and restart checks within the five-minute manager RPC.
-func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.Context, string, string) ([]netip.Addr, error)) endpointHosts {
+func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup lookupIP) endpointHosts {
 	answers := make(endpointHosts)
 	var pending []string
 	for _, p := range peers {
@@ -100,6 +150,13 @@ func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.
 		pending = append(pending, host)
 	}
 	if len(pending) == 0 {
+		return answers
+	}
+	retries, err := endpointRetries()
+	if err != nil {
+		for _, answer := range answers {
+			answer.err = err
+		}
 		return answers
 	}
 	deadline := time.Now().Add(endpointBatchTimeout)
@@ -121,16 +178,7 @@ func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup func(context.
 			defer func() { <-slots }()
 			query, cancel := context.WithTimeout(ctx, window)
 			defer cancel()
-			addrs, err := lookup(query, "ip", host)
-			switch {
-			case err != nil:
-				answer.err = err
-			case len(addrs) == 0:
-				answer.err = &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}
-			default:
-				// Take the resolver's first address, as wg(8) does.
-				answer.addr = addrs[0]
-			}
+			*answer = lookupEndpointHost(query, host, retries, lookup)
 		})
 	}
 	workers.Wait()

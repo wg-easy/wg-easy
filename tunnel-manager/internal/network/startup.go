@@ -95,7 +95,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err != nil {
 		return nil, err
 	}
-	remembered, err := journal.ReadLearned(name, namespace)
+	remembered, err := journal.RestoreLearned(name, namespace)
 	if err != nil {
 		return nil, err
 	}

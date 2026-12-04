@@ -1,5 +1,5 @@
 import { X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { get as httpGet } from "node:http";
 import { get as httpsGet } from "node:https";
 
@@ -42,8 +42,27 @@ const dev = process.argv[2] === "--dev" ? devWorker() : undefined;
 const host = process.env.NITRO_HOST || process.env.HOST || "0.0.0.0";
 const hostname =
   host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
-const port = process.env.NITRO_PORT || process.env.PORT || 51821;
+let port = process.env.NITRO_PORT || process.env.PORT || 51821;
 const socketPath = process.env.NITRO_UNIX_SOCKET;
+if (!dev && !socketPath && port === "0") {
+  const file = "/etc/wireguard/.wg-easy-health-port";
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  if (
+    !Number.isInteger(record.pid) ||
+    record.pid <= 0 ||
+    !Number.isInteger(record.fd) ||
+    record.fd < 0 ||
+    !Number.isInteger(record.port) ||
+    record.port < 1 ||
+    record.port > 65535
+  ) {
+    process.exit(1);
+  }
+  const published = statSync(file);
+  const held = statSync(`/proc/${record.pid}/fd/${record.fd}`);
+  if (published.dev !== held.dev || published.ino !== held.ino) process.exit(1);
+  port = record.port;
+}
 const baseURL =
   process.env.NITRO_APP_BASE_URL ??
   dev?.baseURL ??
