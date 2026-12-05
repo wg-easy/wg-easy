@@ -5,6 +5,7 @@ import {
   AwgRangeSchema,
   EnabledSchema,
   HSchema,
+  HWithoutHeaderProtectionSchema,
   ISchema,
   Ipv6MtuSchema,
   JcSchema,
@@ -83,6 +84,20 @@ export const InterfaceUpdateSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.headerProtectionKey === null) {
+      for (const header of ['h1', 'h2', 'h3', 'h4'] as const) {
+        const value = data[header];
+
+        if (
+          value !== null &&
+          !HWithoutHeaderProtectionSchema.safeParse(value).success
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [header],
+            message: t('validation.messages.validNumberRange'),
+          });
+        }
+      }
       return;
     }
 
