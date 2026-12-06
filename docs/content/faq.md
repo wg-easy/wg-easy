@@ -10,7 +10,7 @@ Here are some frequently asked questions or errors about `wg-easy`. If you have 
 
 Use the **Per-Client Firewall** feature to enforce server-side restrictions on what each client can access.
 
-**Requirements:** The host kernel must provide the firewall support required by `iptables` (and `ip6tables` for IPv6), either built in or through loaded kernel modules.
+**Requirements:** The host kernel must provide the firewall support required by `iptables` (and `ip6tables` for IPv6), either built in or through loaded kernel modules. This includes the `xt_comment` module: each per-client rule stores the client name in a rule comment (`-m comment`), so the feature cannot be enabled on hosts whose kernel does not provide it, such as Synology DSM.
 
 1. Turn on **Enable Per-Client Firewall** in **Admin Panel → Interface → Traffic Filtering** and select **Save**
 2. Edit a client and configure "Firewall Allowed IPs"
@@ -19,6 +19,26 @@ Use the **Per-Client Firewall** feature to enforce server-side restrictions on w
 Unlike "Allowed IPs" which only controls client-side routing, firewall rules are enforced by the server and cannot be bypassed.
 
 See the [Admin Panel Guide](./guides/admin.md#per-client-firewall) and [Client Guide](./guides/clients.md#firewall-allowed-ips) for detailed configuration.
+
+## Warning: Extension comment revision 0 not supported, missing kernel module?
+
+This warning appears when enabling the **Per-Client Firewall** feature, if the host kernel does not provide the `xt_comment` module. The per-client firewall rules store the client name in a rule comment (`-m comment --comment`), which requires this module. Some hosts, such as Synology DSM, do not ship it.
+
+To resolve this issue, you can try the following steps:
+
+1. **Load the `xt_comment` kernel module**: If the `xt_comment` kernel module is not loaded, you can load it manually by running:
+
+    ```shell
+    sudo modprobe xt_comment
+    ```
+
+2. **Load the `xt_comment` kernel module on boot**: If you want to ensure that the `xt_comment` kernel module is loaded automatically on boot, you can add it to the `/etc/modules` file:
+
+    ```shell
+     echo "xt_comment" | sudo tee -a /etc/modules
+    ```
+
+If the kernel of your host does not provide the `xt_comment` module at all, the Per-Client Firewall feature cannot be used on that host.
 
 ## Error: WireGuard exited with the error: Cannot find device "wg0"
 
