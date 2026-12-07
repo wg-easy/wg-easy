@@ -16,6 +16,7 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
 
@@ -76,6 +77,38 @@ func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous 
 	return m.applyAutomaticMTU(name, disableIPv6, inputs, previous)
 }
 
+// A failed MTU write can follow successful changes to both the device and
+// its peers. Check the serving MTU against the endpoints the device kept.
+func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.AmneziaSettings) error {
+	d, err := vpn.OpenDevice(m, name)
+	if err != nil {
+		return err
+	}
+	defer d.Release()
+	if d.S4 != *previous.S4 {
+		var settings vpn.AmneziaSettings
+		if s.Device.Amnezia != nil {
+			settings = *s.Device.Amnezia
+		}
+		if err := d.RestorePadding(settings, previous); err != nil {
+			return err
+		}
+	}
+	inputs, err := m.liveMTUInputs(name)
+	if err != nil {
+		return err
+	}
+	limit, err := inputs.detect(name, s.DisableIPv6)
+	if err != nil {
+		return err
+	}
+	link, err := m.activeLink(name)
+	if err == nil && link.MTU > limit {
+		return m.SetMTU(name, limit)
+	}
+	return err
+}
+
 func (m *Manager) applyAutomaticMTU(name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
 	// Unrelated saves preserve the MTU selected for these paths and padding.
 	if inputs.samePaths(previous) {
@@ -115,7 +148,8 @@ func (m *Manager) MaintainRoutes(name string) error {
 	r := m.tunnels[name].record
 	previous := m.configured[name].autoMTU
 	watchMTU := previous != nil && !previous.hookOverride && (previous.unknownEndpoint || len(previous.endpoints) > 0)
-	if r == nil || (!link.watchSites && !watchMTU) {
+	watchPeers := link.routePlan != nil && len(link.routePlan.passive) > 0
+	if r == nil || (!link.watchSites && !watchMTU && !watchPeers) {
 		return nil
 	}
 	device, err := m.deviceStats(name)
@@ -130,6 +164,14 @@ func (m *Manager) MaintainRoutes(name string) error {
 	var routeErr error
 	if link.watchSites {
 		routeErr = errors.Join(m.syncRoutePlanWithStats(name, link.routePlan, r.Gateway, device))
+	} else if watchPeers {
+		link.inheritEndpoints(device)
+		hints := link.routePlan.durableHints(device.Peers)
+		link.learned = hints
+		m.active[name] = link
+		if !maps.Equal(hints, link.savedLearned) {
+			routeErr = m.rememberLearned(r, hints)
+		}
 	}
 	if inputs != nil {
 		base := m.configured[name]
@@ -214,7 +256,9 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 			consider(path, headers)
 		}
 		if path == 0 || uncertainPaths {
-			fallback[family] = append(fallback[family], fallbackEndpoint(inputs.socketAddress(endpoint.Addr()), vrfs, underlays))
+			ep := fallbackEndpoint(inputs.socketAddress(endpoint.Addr()), vrfs, underlays)
+			ep.port = endpoint.Port()
+			fallback[family] = append(fallback[family], ep)
 		}
 	}
 	var unknownDefault int
@@ -229,7 +273,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if inputs.markMayChange {
 			mark = nil
 		}
-		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)), mark)
+		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)), mark, uint16(inputs.listenPort))
 		if ipv6 && !known && errors.Is(err, unix.EAFNOSUPPORT) {
 			continue
 		}
@@ -291,6 +335,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 }
 
 type mtuEndpoint struct {
+	port  uint16
 	addr  netip.Addr
 	index int
 	vrf   uint32
@@ -344,7 +389,7 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 		if err != nil {
 			return 0, err
 		}
-		if !tables.Match(route.table, msg.Dst_len, netip.Addr{}, 0) {
+		if !tables.Match(route.table, msg.Dst_len, netip.AddrPort{}, 0) {
 			continue
 		}
 		if route.nhID != 0 && len(route.hops) == 0 {
@@ -363,7 +408,9 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
-			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, func(ep mtuEndpoint) bool { return tables.Match(route.table, msg.Dst_len, ep.addr, ep.vrf) }) {
+			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, func(ep mtuEndpoint) bool {
+				return tables.Match(route.table, msg.Dst_len, netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
+			}) {
 				continue
 			}
 			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)

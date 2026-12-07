@@ -92,12 +92,19 @@ func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bo
 	return restart, nil
 }
 
-// RestorePadding uses the same packet-group semantics as a normal saved update.
-func (d *Device) RestorePadding(settings AmneziaSettings, previous int) error {
-	if d.S4 == previous {
-		return nil
+// PaddingSettings captures the live values coupled by header protection.
+func (d *Device) PaddingSettings() AmneziaSettings {
+	s := AmneziaSettings{S1: new(d.S1), S2: new(d.S2), S3: new(d.S3), S4: new(d.S4)}
+	if d.HeaderProtectionKey != nil && *d.HeaderProtectionKey != ([32]byte{}) {
+		s.HeaderProtectionKey = new(wgtypes.Key(*d.HeaderProtectionKey).String())
 	}
-	settings.S4 = &previous
+	return s
+}
+
+// RestorePadding leaves peer changes in place, including revocations.
+func (d *Device) RestorePadding(settings, previous AmneziaSettings) error {
+	settings.S1, settings.S2, settings.S3, settings.S4 = previous.S1, previous.S2, previous.S3, previous.S4
+	settings.HeaderProtectionKey = previous.HeaderProtectionKey
 	var cfg wgtypes.Config
 	restart, err := d.savedAmneziaChanges(settings, &cfg)
 	if err != nil {

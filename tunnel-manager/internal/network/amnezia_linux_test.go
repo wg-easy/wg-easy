@@ -438,6 +438,54 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	assertRejected(m.ApplySettings(name, s), 100, 1340)
 }
 
+func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "mtu", "1400")
+	const name = "wg-mtu-rollback"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	d, err := vpn.OpenDevice(m, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userspace := d.Type == wgtypes.Userspace
+	closeTestResource(t, d)
+	if !userspace {
+		t.Skip("restoring disabled header protection requires userspace AmneziaWG")
+	}
+	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
+	s.Device.Amnezia = &vpn.AmneziaSettings{S1: new(12), S2: new(12), S3: new(12), S4: new(12), HeaderProtectionKey: new(testKey(t).String())}
+	if err := m.Check(name, false, nil, s); errors.Is(err, vpn.ErrAmneziaSettings) {
+		t.Skipf("backend lacks header protection: %v", err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	network.FailNextMTUWrite(m)
+	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("expected failed MTU write: %v", err)
+	}
+	current, err := m.Status(name)
+	if err != nil || current == nil || !current.Up || current.MTU != 1340 {
+		t.Fatalf("serving MTU: %+v (%v)", current, err)
+	}
+	d, err = vpn.OpenDevice(m, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, d)
+	if d.S4 != 0 || d.HeaderProtectionKey != nil || len(d.Peers) != 1 || d.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
+		t.Fatalf("rollback did not restore unprotected transport with the retained endpoint (S4=%d)", d.S4)
+	}
+}
+
 func TestRestartMTUBeforePostUpRule(t *testing.T) {
 	enterNetworkNamespace(t)
 	for _, dev := range []struct{ name, mtu string }{{"wide", "1500"}, {"narrow", "1400"}} {
@@ -473,11 +521,12 @@ func TestRestartMTUWithUnknownHookMark(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "1370", "table", "600")
-	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "table", "600")
+
 	m := testManager(t, t.TempDir())
 	const name = "wg-mark-check"
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
+	s.Hooks.PreUp = "true"
 	link, err := m.StartTunnel(name, "amneziawg", s)
 	if err != nil {
 		t.Fatal(err)
@@ -487,7 +536,8 @@ func TestRestartMTUWithUnknownHookMark(t *testing.T) {
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("unmarked replacement unexpectedly used table 600: %v", err)
 	}
-	s.Hooks.PreUp = "awg set %i fwmark 77"
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "table", "600")
+	// A hook can select a different socket mark on the next run.
 	for _, endpoint := range []*string{nil, new("192.0.2.2:51821")} {
 		s.Clients[0].ServerEndpoint = endpoint
 		if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
@@ -537,7 +587,16 @@ func TestRestartMTUWithChangedPostUp(t *testing.T) {
 	}
 	requireAmneziaS4(t, m, name)
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
-	s.Hooks.PostUp = "ip route add 192.0.2.2/32 dev wan mtu 1340"
+	s.Hooks.PreUp = "ip route add 192.0.2.2/32 dev wan mtu 1340"
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("accepted changed PreUp with automatic MTU and S4: %v", err)
+	}
+	s.MTU = 1280
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	s.MTU = 0
+	s.Hooks.PostUp, s.Hooks.PreUp = s.Hooks.PreUp, ""
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("accepted unverified PostUp with automatic MTU and padding: %v", err)
 	}
@@ -563,6 +622,15 @@ func TestRestartMTUWithChangedPostUp(t *testing.T) {
 	s.Device.Amnezia.S4 = new(64)
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("unrelated destination constrained MTU: %v", err)
+	}
+	runCommand(t, "ip", "rule", "del", "pref", "100")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "ipproto", "udp", "dport", "443", "table", "600")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("unrelated UDP destination port constrained MTU: %v", err)
+	}
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:443")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("missed matching UDP port: %v", err)
 	}
 }
 

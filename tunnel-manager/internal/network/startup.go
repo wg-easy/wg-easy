@@ -248,9 +248,10 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		autoMTU:   autoMTU,
 		defaults:  routes.defaults,
 		preUpMark: preUpMark,
-		postUp:    s.Hooks.PostUp,
+
+		postUp: s.Hooks.PostUp,
 	}
-	if preUpMark != 0 {
+	if s.Hooks.PreUp != "" {
 		base.preUpFile = s.preUpFile()
 	}
 	if err := saveLearned(journal, record, m.active[name].savedLearned); err != nil {

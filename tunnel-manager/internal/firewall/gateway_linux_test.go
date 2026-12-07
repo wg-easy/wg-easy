@@ -20,14 +20,15 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	g := GatewayFilter{Tag: "wg-test", Filters: []GatewayRule{{Kind: SaveMark}}}
+	g := GatewayFilter{Tag: "wg-test", Filters: []GatewayRule{{Kind: RestoreMark}}}
 	for _, tc := range []struct {
 		diagnostic, listing, listStatus string
 		missing                         bool
 	}{
 		{"iptables: Bad rule (does a matching rule exist in that chain?).", "", "2", true},
-		{"iptables: No chain/target/match by that name.", "-P POSTROUTING ACCEPT", "0", true},
-		{"iptables: could not read table", "-A POSTROUTING -m comment --comment wg-test -j CONNMARK", "0", false},
+		{"iptables: No chain/target/match by that name.", "-P PREROUTING ACCEPT", "0", true},
+		{"iptables: could not read table", "-A PREROUTING -m comment --comment wg-test -j CONNMARK", "0", false},
+		{"iptables: No chain/target/match by that name.", "-A PREROUTING -m comment --comment wg-test -j MARK --set-xmark 0x1/0xffffffff", "0", true},
 		{"", "", "1", false},
 	} {
 		t.Setenv("CHECK_RESULT", tc.diagnostic)

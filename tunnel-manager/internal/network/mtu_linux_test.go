@@ -12,9 +12,9 @@ import (
 
 // FailNextMTUWrite sends an invalid MTU to the real kernel for one write.
 func FailNextMTUWrite(m *Manager) {
-	m.writeMTU = func(index, _ int) error {
-		m.writeMTU = setMTU
-		return setMTU(index, -1)
+	m.writeMTU = func(link *Status, _ int) error {
+		m.writeMTU = m.setMTU
+		return m.setMTU(link, -1)
 	}
 }
 

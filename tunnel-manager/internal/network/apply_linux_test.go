@@ -171,6 +171,9 @@ func TestAutomaticMTUUsesUDPPolicyTables(t *testing.T) {
 		wantMTU  int
 	}{
 		{"", nil, 1420}, // Only the TCP rule selects this table.
+		{"", []string{"ipproto", "udp", "sport", "51821-51822"}, 1420},
+		{"", []string{"ipproto", "udp", "sport", "51819-51820"}, 1220},
+		{"", []string{"not", "ipproto", "udp", "sport", "51820"}, 1420},
 		{"", []string{"not", "ipproto", "udp"}, 1420},
 		{"", []string{"not", "ipproto", "udp", "suppress_ifgroup", "42"}, 1420},
 		{"", []string{"not", "ipproto", "udp", "realms", "42"}, 1420},
@@ -1134,10 +1137,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, name+".conf")
-	running, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	removedKey := s.Clients[0].PublicKey
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
 	s.Clients = s.Clients[1:]
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
@@ -1157,7 +1157,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	if err := m.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}
-	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || !bytes.Equal(seen, running) {
+	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || bytes.Contains(seen, []byte("::/0")) || strings.Contains(string(seen), removedKey) || !strings.Contains(string(seen), s.Clients[0].PublicKey) {
 		t.Fatal("recovered PostDown did not see the last live edit:", err)
 	}
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, saved) {

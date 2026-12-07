@@ -413,6 +413,26 @@ describe('client mutation sequencing', () => {
     expect(manager.peerStats).toHaveBeenCalledWith('wg0', 'fresh');
   });
 
+  test('treats a deleted legacy spelling as the same key reported by the device', async () => {
+    const key = testKey(33);
+    // A legacy row collides with client 3. Its live key cannot confirm removal.
+    await clients.update(1, { publicKey: key.replace(/E=$/, 'F=') });
+    manager.applyTunnel.mockRejectedValueOnce(new Error('Peer sync pending'));
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: key,
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    await expect(request('delete', [1, 2])).rejects.toMatchObject({
+      status: 503,
+      data: { committed: true, result: 2 },
+    });
+  });
+
   test.each([
     { expiredBefore: false, targetLive: false },
     { expiredBefore: false, targetLive: true },

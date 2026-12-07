@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { keyPair } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
+import { WG_ENV } from '#server/utils/config';
 import { roles } from '#shared/utils/permissions';
 import * as vpn from '#server/features/vpn/lifecycle';
 import * as clients from '#server/features/vpn/clients';
@@ -25,6 +26,9 @@ describe('VPN operations', () => {
         'download-token',
         new Date(deadline).toISOString()
       );
+      await vpn.start();
+      manager.startTunnel.mockClear();
+      manager.applyTunnel.mockClear();
       const peer = await store.clients.get(1);
 
       await vpn.maintain();
@@ -120,6 +124,9 @@ describe('VPN operations', () => {
     '%s does not disclose whether an unowned client exists',
     async (_name, operation) => {
       const { store, manager } = await vpnFixture();
+      await vpn.start();
+      manager.startTunnel.mockClear();
+      manager.peerStats.mockClear();
       const before = await store.clients.getAll();
       const actor = { id: 2, role: roles.CLIENT };
       for (const id of [1, 999]) {
@@ -203,6 +210,7 @@ describe('VPN operations', () => {
 
   test('initializes keys and AWG parameters before starting the runtime', async () => {
     const { manager, store } = await vpnFixture();
+    vi.spyOn(WG_ENV, 'WG_KIND', 'get').mockReturnValue('amneziawg');
     await store.interfaces.update({
       h1: '0',
       privateKey: '---default---',
@@ -218,6 +226,14 @@ describe('VPN operations', () => {
       new Set([initialized.h1, initialized.h2, initialized.h3, initialized.h4])
         .size
     ).toBe(4);
+    expect(manager.startTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
+      {
+        H1: initialized.h1,
+        H2: initialized.h2,
+        H3: initialized.h3,
+        H4: initialized.h4,
+      }
+    );
     expect(manager.startTunnel.mock.lastCall?.[0].device.privateKey).toBe(
       keyPair.privateKey
     );

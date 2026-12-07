@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"os"
@@ -38,6 +39,8 @@ func networkNamespace() (string, error) {
 	return strings.TrimSpace(string(boot)) + "/" + ns, err
 }
 
+var ErrRestartRejected = errors.New("replacement rejected before teardown")
+
 var ErrHookHold = errors.New("VPN hook needs inspection")
 
 var legacyHookHold = fmt.Errorf("the configuration volume has a hook failure marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
@@ -54,7 +57,13 @@ const (
 
 // Recover also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
-func (m *Manager) Recover(name string, manual bool) error {
+func (m *Manager) Recover(name string, manual bool) (err error) {
+	beforeTeardown := m.tunnels[name].prepared != nil
+	defer func() {
+		if beforeTeardown && err != nil {
+			err = errors.Join(ErrRestartRejected, err)
+		}
+	}()
 	if !validName(name) {
 		return errInvalidName
 	}
@@ -124,7 +133,12 @@ func (m *Manager) Recover(name string, manual bool) error {
 		if err := m.checkRestart(tunnel.record, s, routes); err != nil {
 			return m.rejectSettings(old, tunnel.prepared.running, err)
 		}
+		// Persist the exact passive endpoints that passed this preflight.
+		if err := m.rememberLearned(tunnel.record, routes.learned); err != nil {
+			return err
+		}
 	}
+	beforeTeardown = false
 	var teardownErr error
 	clear(m.configured)
 	for _, old := range names {
@@ -132,7 +146,7 @@ func (m *Manager) Recover(name string, manual bool) error {
 		if old == name {
 			mode = currentMode
 		}
-		teardownErr = errors.Join(teardownErr, m.teardown(old, mode, name))
+		teardownErr = errors.Join(teardownErr, m.teardown(old, mode, name, m.tunnels[old].prepared != nil))
 	}
 	if teardownErr != nil {
 		return teardownErr
@@ -140,7 +154,7 @@ func (m *Manager) Recover(name string, manual bool) error {
 	// Legacy recovery can adopt an unmarked kernel link by name. Only do
 	// that once every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
-		if err := m.teardown(name, currentMode, name); err != nil {
+		if err := m.teardown(name, currentMode, name, false); err != nil {
 			return err
 		}
 	}
@@ -197,13 +211,18 @@ func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
 
 // Keep durable hints through every phase of teardown, including a retry that
 // starts with the link already gone and a different replacement name.
-func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string) error {
+func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string, manual bool) error {
 	var peers []vpn.PeerStat
-	if link != nil && r.Phase == state.HookReady {
+	if link != nil && (r.Phase == state.HookReady || r.Phase == state.HookDeleting) {
 		var err error
 		peers, err = m.recoveredPeers(r)
 		if err != nil {
-			return err
+			if !manual {
+				return err
+			}
+			// An explicit recovery can remove a verified but unresponsive
+			// device. Startup still checks the last durable hints.
+			slog.Warn("using saved peer endpoints for manual recovery", "interface", r.Name, "error", err)
 		}
 	}
 	if len(peers) == 0 && r.Name == replacement {
@@ -259,10 +278,10 @@ func (m *Manager) journalFailure(name string, cause error) error {
 }
 
 func (m *Manager) stop(name string, mode teardownMode) error {
-	return m.teardown(name, mode, "")
+	return m.teardown(name, mode, "", false)
 }
 
-func (m *Manager) teardown(name string, mode teardownMode, replacement string) (err error) {
+func (m *Manager) teardown(name string, mode teardownMode, replacement string, endpointsChecked bool) (err error) {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -295,21 +314,24 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 	if err != nil {
 		return m.journalFailure(name, err)
 	}
+	if checkpoint, ok := m.hookOutcomes[name]; ok {
+		next := checkpoint.next
+		if record != nil && record.Index == next.Index && record.Namespace == next.Namespace &&
+			record.LinkGroup == next.LinkGroup && record.Phase == checkpoint.from {
+			if err := journal.Save(&next, next.Phase); err != nil {
+				return err
+			}
+			record = &next
+		}
+		delete(m.hookOutcomes, name)
+	}
 	if old := m.pendingCleanup[name]; old != nil {
 		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
 			old.Gateway == nil && !old.Filtering && old.PostDown == "" && old.Failed == "" {
 			// Remove unlinked the journal before the directory sync failed.
 			return journal.Sync()
 		}
-		if record != nil && record.Index == old.Index && record.LinkGroup == old.LinkGroup && record.Namespace == old.Namespace {
-			if record.Phase == state.HookPostDown && old.Phase == state.HookPostDown && old.PostDown == "" {
-				// This manager observed the hook exit. Retry only its checkpoint.
-				if err := journal.Save(old, state.HookDeleting); err != nil {
-					return err
-				}
-				record = old
-			}
-		} else if mode == resumeRecordedTeardown {
+		if mode == resumeRecordedTeardown && (record == nil || record.Index != old.Index || record.LinkGroup != old.LinkGroup || record.Namespace != old.Namespace) {
 			return fmt.Errorf("teardown journal for %s no longer matches the removed generation", name)
 		}
 	}
@@ -362,7 +384,11 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 		}
 	}
 	if sameNamespace && replacement != "" {
-		if err := m.saveRecoveredEndpoints(journal, record, link, replacement); err != nil {
+		snapshotLink := link
+		if endpointsChecked {
+			snapshotLink = nil
+		}
+		if err := m.saveRecoveredEndpoints(journal, record, snapshotLink, replacement, manual); err != nil {
 			if link != nil && record.Index > 0 {
 				return errors.Join(err, m.suspendGeneration(name, record))
 			}
@@ -399,6 +425,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 			return err
 		}
 	}
+	hadPreDown := record.PreDown != "" || record.Phase == state.HookDeleting
 	if err := m.beforeDelete(journal, record, sameNamespace, configDir); err != nil {
 		// The command was never launched without its marker. Keep the journal
 		// for retry, but suspend the verified link while teardown is incomplete.
@@ -408,6 +435,13 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 		return err
 	}
 	if sameNamespace {
+		// A peer can roam during PreDown. Merge its final observation before
+		// removal so startup checks the new address as well as silent peers.
+		if replacement != "" && link != nil && record.Phase == state.HookDeleting && hadPreDown {
+			if err := m.saveRecoveredEndpoints(journal, record, link, replacement, manual); err != nil {
+				return err
+			}
+		}
 		if link != nil {
 			m.trackLink(name, link)
 		}
@@ -535,6 +569,23 @@ func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
 	return nil
 }
 
+type hookCheckpoint struct {
+	from state.HookPhase
+	next state.HookRecord
+}
+
+// A disk failure can leave either side of the atomic rename on disk. Keep
+// the observed outcome until the same manager can make its checkpoint durable.
+func (m *Manager) saveHookOutcome(j *state.HookJournal, r *state.HookRecord, phase state.HookPhase) error {
+	if err := j.Save(r, phase); err != nil {
+		next := *r
+		next.Phase = phase
+		m.hookOutcomes[r.Name] = hookCheckpoint{from: r.Phase, next: next}
+		return err
+	}
+	return nil
+}
+
 // Only a successful PostUp arms the down hooks. Never replay a command that
 // was already in flight when its manager disappeared.
 func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool, configDir string) error {
@@ -549,7 +600,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 	case state.HookPreUp, state.HookPostUp:
 		record.Failed, record.PostDown = string(record.Phase), ""
 	case state.HookPreDown:
-		record.Failed = string(record.Phase)
+		record.Failed = "PreDown outcome unknown"
 	case state.HookPostDown:
 		record.Failed, record.PostDown = joinFailure(record.Failed, "PostDown outcome unknown"), ""
 	case state.HookReady:
@@ -568,10 +619,12 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 					return err
 				}
 				if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
-					return errors.Join(err, journal.Save(record, state.HookReady))
+					return errors.Join(err, m.saveHookOutcome(journal, record, state.HookReady))
 				}
 				record.Failed = string(record.Phase)
 			}
+			record.PreDown = ""
+			return m.saveHookOutcome(journal, record, state.HookDeleting)
 		}
 	}
 	record.PreDown = ""
@@ -619,12 +672,12 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 		}
 		if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrInvalidCommand) {
 			// A fresh session can safely retry this command after link removal.
-			return errors.Join(err, journal.Save(record, state.HookDeleting))
+			return errors.Join(err, m.saveHookOutcome(journal, record, state.HookDeleting))
 		}
 		record.Failed = joinFailure(record.Failed, string(record.Phase))
 	}
 	record.PostDown = ""
-	return journal.Save(record, state.HookDeleting)
+	return m.saveHookOutcome(journal, record, state.HookDeleting)
 }
 
 func releasePostUpGuard(journal *state.HookJournal, record *state.HookRecord) error {

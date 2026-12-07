@@ -302,11 +302,15 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.Clients = s.Clients[:1]
 	s.Clients[0].PreSharedKey = new(psk.String())
 	s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/25"}
 	s.Firewall.DefaultAllowedIPs = []string{"192.0.2.42"}
 	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "listen port") {
 		t.Fatalf("expected occupied port: %v", err)
+	}
+	if peers := runCommand(t, "wg", "show", name, "peers"); peers != key.PublicKey().String() {
+		t.Fatal("peers after occupied-port rejection:", peers)
 	}
 	got := runCommand(t, "wg", "show", name, "preshared-keys")
 	if !strings.Contains(got, key.PublicKey().String()+"\t"+psk.String()) {
@@ -342,7 +346,7 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	s.Clients = s.Clients[:1]
+	runCommand(t, "wg", "set", name, "peer", removed.PublicKey().String(), "allowed-ips", "10.8.0.3/32")
 	for range 2 {
 		if err := m.Check(name, false, []string{"IPv4"}, s); err == nil || !strings.Contains(err.Error(), "probe unavailable") {
 			t.Fatalf("expected reply probe failure: %v", err)

@@ -80,7 +80,7 @@ type tunnelRuntime struct {
 }
 
 type Manager struct {
-	writeMTU       func(index, mtu int) error
+	writeMTU       func(*Status, int) error
 	sessionContext context.Context
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
@@ -88,21 +88,24 @@ type Manager struct {
 	tunnels        map[string]tunnelRuntime
 	// Link removal can finish before the generation's firewall, PostDown and journal.
 	pendingCleanup map[string]*state.HookRecord
+	hookOutcomes   map[string]hookCheckpoint
 	configured     map[string]configuredTunnel
 	crashes        chan error
 }
 
 func NewManager(configDir string) *Manager {
-	return &Manager{
-		writeMTU:       setMTU,
+	m := &Manager{
 		sessionContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
 		active:         make(map[string]managedLink),
 		tunnels:        make(map[string]tunnelRuntime),
 		pendingCleanup: make(map[string]*state.HookRecord),
+		hookOutcomes:   make(map[string]hookCheckpoint),
 		configured:     make(map[string]configuredTunnel),
 		crashes:        make(chan error, 1),
 	}
+	m.writeMTU = m.setMTU
+	return m
 }
 
 // SetSessionContext scopes hooks and endpoint resolution to the current IPC
@@ -225,7 +228,7 @@ func (m *Manager) SetMTU(name string, mtu int) error {
 	if link.MTU == mtu {
 		return nil
 	}
-	return m.writeMTU(link.Index, mtu)
+	return m.writeMTU(link, mtu)
 }
 
 func (m *Manager) raise(name string) error {
@@ -233,7 +236,7 @@ func (m *Manager) raise(name string) error {
 	if err != nil {
 		return err
 	}
-	return bringUp(link.Index)
+	return m.bringUp(link)
 }
 
 // Recovery may find the same link after a failed stop. Keep its known routes.
@@ -376,9 +379,10 @@ func (m *Manager) Close() error {
 		err = errors.Join(err, m.stop(name, resumeRecordedTeardown))
 	}
 	for name, link := range m.active {
-		err = errors.Join(err, m.saveShutdownHints(name, link), m.Stop(name))
+		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, automaticTeardown, name, true))
 	}
 	clear(m.active)
 	clear(m.pendingCleanup)
+	clear(m.hookOutcomes)
 	return errors.Join(err, m.owner.Close())
 }
