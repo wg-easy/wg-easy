@@ -121,6 +121,10 @@ This starts the cli with docker
 pnpm cli:dev
 ```
 
+## Related security tools
+
+- [RDAP Domain WHOIS Security MCP](https://mcpstamp.com/free-servers/rdap-domain-whois-security-mcp/) - Free zero-key MCP server for RDAP domain registration, registrar, and nameserver lookups.
+
 ## License
 
 This project is licensed under the AGPL-3.0-only License - see the [LICENSE](LICENSE) file for details
