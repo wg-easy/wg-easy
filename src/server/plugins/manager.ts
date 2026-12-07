@@ -47,29 +47,17 @@ export default defineNitroPlugin((nitroApp) => {
   if (!import.meta.dev) {
     publishHealthPort();
   }
-  const startup = startServer().catch((error) => {
-    closeSync(volume);
-    throw error;
-  });
-  // Nitro can shut down a worker while its startup hooks are still running.
-  nitroApp.hooks.hook('close', async () => {
-    const stopServer = await startup;
-    try {
-      await stopServer();
-    } finally {
-      closeSync(volume);
-    }
-  });
-  return startup;
-});
-
-async function startServer() {
-  const database = await connect({
+  const connection = connect({
     interfaceName: WG_ENV.WG_INTERFACE,
     disableIpv6: WG_ENV.DISABLE_IPV6,
   });
-  setDatabase(database.store);
-  try {
+  let shutdown: Promise<void> | undefined;
+  let stopMaintenance: ReturnType<typeof startMaintenance> | undefined;
+  const startup = connection.then(async (database) => {
+    setDatabase(database.store);
+    if (shutdown) {
+      return;
+    }
     if (WG_INITIAL_ENV.ENABLED) {
       await initialize({
         username: WG_INITIAL_ENV.USERNAME,
@@ -82,20 +70,30 @@ async function startServer() {
         allowedIps: WG_INITIAL_ENV.ALLOWED_IPS,
       });
     }
-    await vpn.start();
-  } catch (error) {
-    await vpn.stop().catch(() => {});
-    database.close();
-    throw error;
-  }
-  const stopMaintenance = startMaintenance(vpn.maintain);
-  return async () => {
+    if (!shutdown) {
+      await vpn.start();
+    }
+    if (!shutdown) {
+      stopMaintenance = startMaintenance(vpn.maintain);
+    }
+  });
+  async function closeServer() {
+    const database = await connection;
     console.log('Shutting down');
-    await stopMaintenance();
+    const draining = Promise.allSettled([startup, stopMaintenance?.()]);
     try {
       await vpn.stop();
     } finally {
+      await draining;
       database.close();
     }
-  };
-}
+  }
+  function stopServer() {
+    return (shutdown ??= closeServer().finally(() => closeSync(volume)));
+  }
+  nitroApp.hooks.hook('close', stopServer);
+  return startup.catch(async (error) => {
+    await stopServer().catch(() => {});
+    throw error;
+  });
+});

@@ -231,6 +231,30 @@ describe('client mutation sequencing', () => {
     expect((await clients.get(2))?.enabled).toBe(false);
   });
 
+  test.each([false, true])(
+    'reports a deletion during hook repair according to confirmed link absence (%s)',
+    async (tunnelGone) => {
+      const hold = Object.assign(new Error('PostDown failed'), { status: 503 });
+      manager.recover.mockRejectedValueOnce(hold);
+      await expect(restart()).rejects.toThrow('PostDown failed');
+      manager.recover.mockRejectedValueOnce(
+        Object.assign(hold, { tunnelGone })
+      );
+      const deletion = deleteClient(clientEvent());
+      if (tunnelGone) {
+        await expect(deletion).resolves.toEqual({ success: true });
+      } else {
+        await expect(deletion).rejects.toMatchObject({
+          status: 503,
+          data: { committed: true },
+        });
+      }
+      expect(await clients.get(1)).toBeUndefined();
+      expect(manager.recover.mock.lastCall).toEqual(['wg0', false]);
+      expect(manager.startTunnel).toHaveBeenCalledOnce();
+    }
+  );
+
   test.each(['single', 'bulk'] as const)(
     'rejects expired %s enables before any effects',
     async (mode) => {
@@ -738,6 +762,8 @@ describe('client creation and settings', () => {
     ['vpn_peer:51820', 'new_peer:51820'],
     [' 192.0.2.10:domain ', '192.0.2.11:domain'],
     [' [2001:db8::1]:51820 ', ' [2001:db8::2]:51820 '],
+    ['2001:db8::1:51820', '2001:db8::2:51820'],
+    ['192.0.2.01:51820', '192.0.2.02:51820'],
   ])(
     'keeps saved endpoint %s through startup, editing and access reconciliation',
     async (serverEndpoint, changedEndpoint) => {

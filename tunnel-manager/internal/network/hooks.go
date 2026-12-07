@@ -393,6 +393,37 @@ func hookHold(record *state.HookRecord) error {
 	return fmt.Errorf("%s failed for %s. Check the hook's effects and explicitly restart the tunnel: %w", record.Failed, record.Name, ErrHookHold)
 }
 
+// HeldTunnelGone confirms access removal without acknowledging a hook hold.
+func (m *Manager) HeldTunnelGone(name string) bool {
+	if !validName(name) || len(m.active) != 0 || len(m.tunnels) != 0 || len(m.pendingCleanup) != 0 {
+		return false
+	}
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return false
+	}
+	defer j.Release()
+	r := j.SoleHeldGeneration()
+	if r == nil || !validStoredName(r.Name) {
+		return false
+	}
+	namespace, err := networkNamespace()
+	if err != nil || namespace != r.Namespace {
+		return false
+	}
+	if link, err := lookup(name); err != nil || link != nil {
+		return false
+	}
+	if r.Name != name {
+		if link, err := lookup(r.Name); err != nil || link != nil {
+			return false
+		}
+	}
+	// A rename can leave both the saved and recorded names free.
+	link, err := lookupIndex(r.Index)
+	return err == nil && link == nil
+}
+
 // Down hooks and host rules belong to the network namespace in the journal.
 func (m *Manager) linkForTeardown(record *state.HookRecord) (*Status, bool, error) {
 	namespace, err := networkNamespace()

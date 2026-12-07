@@ -8,6 +8,27 @@ const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
 
 test.use({ keepNamespace: true, ipv6: true });
 
+test('SIGTERM cancels a blocked startup hook and cleans up its tunnel', async ({
+  app,
+  api: { post },
+}) => {
+  await post('/api/admin/hooks', {
+    preUp: 'echo $$ > /tmp/starting-hook; exec sleep 120',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(() => app.read('/tmp/starting-hook')).toPass({
+    timeout: 10_000,
+  });
+  await app.stopProcess('TERM');
+  expect(await app.logs()).not.toContain('Graceful shutdown timeout');
+  await app.shell('! kill -0 "$(cat /tmp/starting-hook)" 2>/dev/null');
+  await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+});
+
 test('the production health probe follows an ephemeral HTTP listener', async ({
   app,
 }) => {
@@ -372,8 +393,11 @@ test('recovers down hooks with the running file after a deferred table change', 
 test('retains both failed hook names and guards the old filtered link during an explicit restart', async ({
   app,
   page,
-  api: { json, post },
+  request,
+  api: { create, headers, json, post },
 }) => {
+  const disable = await create('Disable during hook repair');
+  const remove = await create('Delete during hook repair');
   await post(iface, { ...(await json(iface)), firewallEnabled: true });
   await post('/api/admin/hooks', {
     preUp: '',
@@ -387,6 +411,8 @@ test('retains both failed hook names and guards the old filtered link during an 
   expect(JSON.parse(await app.read(record)).failed).toBe(
     'PreDown and PostDown'
   );
+  await post(disable + '/disable');
+  expect((await json(disable)).enabled).toBe(false);
   await app.stopProcess('KILL');
   await app.startProcess();
   await expectRestartRequired(json, true);
@@ -398,6 +424,9 @@ test('retains both failed hook names and guards the old filtered link during an 
   await expect(notice).toContainText('PreDown and PostDown failed for wg0');
   expect(await app.read('/tmp/phases')).toBe('guarded\npost');
   expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+  expect((await request.delete(remove, { headers })).ok()).toBe(true);
+  expect((await request.get(remove, { headers })).status()).toBe(404);
+  expect(JSON.parse(await app.read(record)).phase).toBe('held');
   await post(iface + '/restart');
   expect((await json(iface)).restartRequired).toBe(false);
   await expect(notice).toBeHidden();

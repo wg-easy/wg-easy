@@ -289,7 +289,7 @@ func (p *routePlan) coversEndpoint(addr netip.Addr) bool {
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	r := m.tunnels[name].record
-	if r == nil || link.hintRoutes == nil || (len(link.hintRoutes.passive) == 0 && len(link.savedLearned) == 0) {
+	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && len(link.savedLearned) == 0) {
 		return nil
 	}
 	device, err := m.routingStats(name)
@@ -303,7 +303,7 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	for _, peer := range device.Peers {
 		// A prepared restart may also need a currently configured endpoint.
 		_, prepared := link.savedLearned[peer.PublicKey]
-		if peer.Endpoint != nil && (prepared || link.hintRoutes.passive[peer.PublicKey]) {
+		if peer.Endpoint != nil && (prepared || link.routePlan.passive[peer.PublicKey]) {
 			hints[peer.PublicKey] = *peer.Endpoint
 		}
 	}
@@ -311,6 +311,30 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 		return nil
 	}
 	return m.rememberLearned(r, hints)
+}
+
+// MaintainRoutes follows roaming endpoints using the serving generation's route
+// plan. Connected pool routes and gateway defaults alone need no periodic work.
+func (m *Manager) MaintainRoutes(name string) error {
+	link := m.active[name]
+	r := m.tunnels[name].record
+	if !link.watchSites || r == nil {
+		return nil
+	}
+	return errors.Join(m.syncRoutePlan(name, link.routePlan, r.Gateway))
+}
+
+func (routes routeState) hasMainSite() bool {
+	for table, prefixes := range routes {
+		if table.id == mainTable {
+			for prefix := range prefixes {
+				if prefix.Bits() > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // Startup can defer site conflicts. Live callers report them together with any other errors.
@@ -346,7 +370,8 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 	}
 	// The kernel is already serving these routes, even if persisting their hints fails.
 	maps.Copy(inherited, durable)
-	current.learned, current.hintRoutes = inherited, desired
+	current.learned, current.routePlan = inherited, desired
+	current.watchSites = desired.table.id == mainTable && (pending != nil || current.routes.hasMainSite())
 	if base, ok := m.configured[name]; ok {
 		base.table = desired.table
 		m.configured[name] = base

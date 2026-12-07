@@ -54,14 +54,21 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
   if (!Array.isArray(rows)) {
     return rows;
   }
-  const entries = rows.flatMap((row) => {
-    if (typeof row !== 'string' || !row.includes(',')) {
+  return rows.flatMap((row) => {
+    if (!controlStringRefine.safeParse(row).success) {
       return [row];
     }
-    // 15.5 passed one comma-separated -d argument to xtables. It selected
-    // ip6tables only when the text before the first slash was an IPv6 address.
+    // 15.5 selected the family before the shell split the unquoted -d value.
+    // Accept exactly one destination argument, including an xtables list.
     const ipv6 = isIPv6(row.split('/', 1)[0]!);
-    const destinations = row.split(',');
+    const words = row.split(' ').filter(Boolean);
+    if (words.length !== 1) {
+      return [row];
+    }
+    const destinations = words[0]!.split(',');
+    if (ipv6 && !enableIpv6) {
+      return destinations.every(isIpv6Prefix) ? [] : [row];
+    }
     return destinations.every(
       (entry) =>
         AllowedIpEntrySchema.safeParse(entry).success &&
@@ -70,7 +77,6 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
       ? destinations
       : [row];
   });
-  return enableIpv6 ? entries : withoutIpv6Entries(entries);
 }
 
 // The old exporter joined every row on one AllowedIPs line. Its first
@@ -83,7 +89,7 @@ export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
     (row) => typeof row === 'string' && row.includes('#')
   );
   return rows.flatMap((row, i) => {
-    // Validate before trimming so a line break cannot become a valid separator.
+    // A control character anywhere in the saved row is invalid.
     if (!controlStringRefine.safeParse(row).success) {
       return [row];
     }
@@ -91,13 +97,14 @@ export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
       return [];
     }
     const value = i === commentRow ? row.slice(0, row.indexOf('#')) : row;
-    const prefixes = value.split(',').map((site) => site.trim());
+    // wg(8) removed ASCII spaces and read each CIDR length in base ten.
+    const prefixes = value
+      .replaceAll(' ', '')
+      .split(',')
+      .map((site) => site.replace(/\/0+(?=\d)/, '/'));
     const sites = enableIpv6 ? prefixes : withoutIpv6Entries(prefixes);
     // A malformed list grants no partial routes during access reconciliation.
-    if (
-      (prefixes.length > 1 || i === commentRow) &&
-      !sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)
-    ) {
+    if (!sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)) {
       return [row];
     }
     return sites;

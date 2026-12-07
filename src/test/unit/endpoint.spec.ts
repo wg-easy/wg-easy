@@ -46,6 +46,13 @@ describe('client server endpoint validation', () => {
       'vpn_peer/office:1',
       'vpn_peer\toffice:1',
       '999.1.1.1:51820',
+      '192.0.2.08:51820',
+      '192.65535.1:51820',
+      '4294967296:51820',
+      '2001:db8::g:51820',
+      '2001:db8::1:65536',
+      'fe80::1%bad%scope:51820',
+      '[2001:db8::1:51820',
       '[bad/host]:1',
     ]) {
       expect(SavedEndpointSchema.safeParse(endpoint).success, endpoint).toBe(
@@ -62,6 +69,14 @@ describe('client server endpoint validation', () => {
     '[localhost]:53',
     'vpn_peer office:1',
     'vpn_peer:domain #comment',
+    '2001:db8::1:51820',
+    'fe80::1%br-lan:domain',
+    '::ffff:192.0.2.1:53',
+    '192.0.2.01:51820',
+    '0300.0.2.010:51820',
+    '0xC0.0x0201:51820',
+    '192.0.513:51820',
+    '3221225985:51820',
   ])(
     'preserves legacy wg(8) spelling only for stored endpoints: %s',
     (endpoint) => {
@@ -74,6 +89,8 @@ describe('client server endpoint validation', () => {
     null,
     '203.0.113.10:51820',
     'vpn.example.com:51820',
+    '0xC0.edge:51820',
+    '0x100000000:51820',
     '[2001:db8::1]:51820',
     '[fe80::2%3]:51820',
     '[fe80::2%eth0.100]:51820',

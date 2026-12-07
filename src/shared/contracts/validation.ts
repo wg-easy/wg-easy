@@ -2,7 +2,7 @@ import z from 'zod';
 import { isIP, isIPv4, isIPv6 } from 'is-ip';
 import isCidr from 'is-cidr';
 
-import { packetFormats } from '#shared/utils/packetDescription';
+import { parsePacketDescription } from '#shared/utils/packetDescription';
 import { wireGuardKeyPattern } from '#shared/utils/wireguard';
 import { parseRoutingTableId } from '#shared/utils/routingTable';
 
@@ -186,7 +186,7 @@ export const ISchema = z
   .pipe(safeStringRefine)
   .pipe(controlStringRefine)
   .refine(
-    (spec) => spec === '' || packetFormats(spec).length > 0,
+    (spec) => spec === '' || parsePacketDescription(spec) !== null,
     t('validation.messages.validPacketDescription')
   )
   .nullable();
@@ -224,14 +224,16 @@ function endpointSchema(saved: boolean) {
     (value) => {
       // wg(8) removed ASCII spaces and accepted UDP service names in old files.
       // Validate the effective endpoint while retaining the exact saved value.
-      const match = /^(\[[^\]]+\]|[^:\s]+):([^:\s]+)$/.exec(
-        saved ? value.split('#', 1)[0]!.replaceAll(' ', '') : value
-      );
-      if (!match) {
+      const endpoint = saved
+        ? value.split('#', 1)[0]!.replaceAll(' ', '')
+        : value;
+      // wg(8) split unbracketed IPv6 endpoints at the last colon.
+      const separator = endpoint.lastIndexOf(':');
+      if (separator <= 0) {
         return false;
       }
-      let host = match[1]!;
-      const port = match[2]!;
+      let host = endpoint.slice(0, separator);
+      const port = endpoint.slice(separator + 1);
       if (/^\d+$/.test(port)) {
         if (
           (!saved && port.length > 5) ||
@@ -247,24 +249,36 @@ function endpointSchema(saved: boolean) {
       ) {
         return false;
       }
-      if (host.startsWith('[')) {
+      const bracketed = host.startsWith('[') && host.endsWith(']');
+      if (bracketed) {
         host = host.slice(1, -1);
-        const separator = host.indexOf('%');
-        if (separator !== -1) {
-          const zone = host.slice(separator + 1);
-          return (
-            isIPv6(host.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
-          );
-        }
-        if (isIPv6(host)) {
-          return true;
-        }
-        if (!saved) {
+      }
+      if (host.includes(':')) {
+        if (!bracketed && !saved) {
           return false;
         }
+        const zoneStart = host.indexOf('%');
+        if (zoneStart !== -1) {
+          const zone = host.slice(zoneStart + 1);
+          return (
+            isIPv6(host.slice(0, zoneStart)) && /^[a-z\d_=+.-]+$/i.test(zone)
+          );
+        }
+        return isIPv6(host);
+      }
+      if (bracketed && !saved) {
+        return false;
       }
       if (isIPv4(host)) {
         return true;
+      }
+      // A URL host uses the same component widths and bases as inet_aton.
+      // Restrict it to numeric components so DNS names keep their own rules.
+      if (
+        /^(?:\d+|0x[\da-f]+)(?:\.(?:\d+|0x[\da-f]+))*$/i.test(host) &&
+        URL.canParse(`http://${host}`)
+      ) {
+        return saved;
       }
       if (/^[\d.]+$/.test(host)) {
         return false;

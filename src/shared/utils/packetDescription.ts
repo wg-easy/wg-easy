@@ -93,16 +93,20 @@ function acceptsPacket(spec: string, format: PacketFormat) {
   return true;
 }
 
-export function packetFormats(spec: string): PacketFormat[] {
-  if (
-    !spec.includes('<') ||
-    /[\r\n]/.test(spec) ||
-    spec.includes('\0') ||
-    new TextEncoder().encode(spec).length > 65530
-  ) {
-    return [];
+export function parsePacketDescription(line: string) {
+  // awg(8) stripped comments and surrounding ASCII spaces before passing the
+  // signature to the driver. Control characters anywhere invalidate the line.
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1F\x7F]/.test(line)) {
+    return null;
   }
-  return (['kernel', 'modern', 'legacy15', 'legacy20'] as const).filter(
-    (format) => acceptsPacket(spec, format)
-  );
+  const [active] = line.split('#', 1);
+  const spec = active?.match(/[^ ](?:.*[^ ])?/s)?.[0];
+  if (!spec?.includes('<') || new TextEncoder().encode(spec).length > 65530) {
+    return null;
+  }
+  const formats = (
+    ['kernel', 'modern', 'legacy15', 'legacy20'] as const
+  ).filter((format) => acceptsPacket(spec, format));
+  return formats.length ? { spec, formats } : null;
 }

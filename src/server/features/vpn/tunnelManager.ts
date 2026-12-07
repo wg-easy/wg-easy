@@ -27,6 +27,7 @@ const reply = z.union([
     status: z.int().optional(),
     routingRestart: z.boolean().optional(),
     syncRequired: z.boolean().optional(),
+    tunnelGone: z.boolean().optional(),
   }),
 ]);
 const interfaceStatus = z.object({
@@ -112,6 +113,7 @@ export function startTunnelManager(executable: string) {
             {
               routingRestart: message.routingRestart,
               syncRequired: message.syncRequired,
+              tunnelGone: message.tunnelGone,
             }
           )
         );
@@ -234,6 +236,9 @@ export function startTunnelManager(executable: string) {
     },
     applyTunnel(settings: Settings) {
       return changePeers('tunnel.apply', settings, z.literal(true));
+    },
+    maintainRoutes(name: string) {
+      return call('tunnel.maintainRoutes', { name }, z.literal(true));
     },
     reconcileAccess({
       settings,

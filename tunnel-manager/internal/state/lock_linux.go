@@ -28,7 +28,7 @@ func (o *Owner) claim() (string, error) {
 		return "", err
 	}
 	defer closeDirectory(d)
-	if err := checkNodeTeardown(d); err != nil {
+	if _, err := readJournalEntries(d); err != nil {
 		return "", err
 	}
 	f, err := os.OpenFile(filepath.Join(fdPath(d), ownerFile), os.O_CREATE|os.O_RDWR|ownerOpenFlags, 0600)

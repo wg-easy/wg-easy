@@ -2,11 +2,13 @@ package vpn
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,17 +24,66 @@ const (
 	maxEndpointLookups        = 8
 )
 
+const ipv4Component = `(?:[0-9]+|0[xX][[:xdigit:]]+)`
+
+var numericIPv4Host = regexp.MustCompile("^" + ipv4Component + `(?:\.` + ipv4Component + `)*$`)
+var endpointZone = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]+$`)
+
+// wg(8) used libc's inet_aton for numeric IPv4 hosts. Each component
+// uses C integer notation, and the final one fills the remaining bytes.
+func parseSavedIPv4(host string) (netip.Addr, error) {
+	parts := strings.SplitN(host, ".", 5)
+	if len(parts) > 4 {
+		return netip.Addr{}, errors.New("too many IPv4 components")
+	}
+	var packed uint32
+	for i, part := range parts {
+		bits := 8
+		if i == len(parts)-1 {
+			bits = (4 - i) * 8
+		}
+		n, err := strconv.ParseUint(part, 0, bits)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		packed = packed<<bits | uint32(n)
+	}
+	var addr [4]byte
+	binary.BigEndian.PutUint32(addr[:], packed)
+	return netip.AddrFrom4(addr), nil
+}
+
 func splitEndpoint(endpoint string) (string, uint16, error) {
 	if strings.ContainsFunc(endpoint, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return "", 0, errors.New("invalid endpoint")
 	}
 	endpoint, _, _ = strings.Cut(endpoint, "#")
-	host, port, err := net.SplitHostPort(strings.ReplaceAll(endpoint, " ", ""))
-	if err != nil {
-		return "", 0, err
+	endpoint = strings.ReplaceAll(endpoint, " ", "")
+	// wg(8) took the final colon as the port separator even for bare IPv6.
+	separator := strings.LastIndexByte(endpoint, ':')
+	if separator <= 0 {
+		return "", 0, errors.New("invalid endpoint")
 	}
-	if host == "" {
+	host, port := endpoint[:separator], endpoint[separator+1:]
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" || strings.ContainsAny(host, "[]") {
 		return "", 0, errors.New("invalid endpoint host")
+	}
+	if strings.Contains(host, ":") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || (addr.Zone() != "" && !endpointZone.MatchString(addr.Zone())) {
+			return "", 0, errors.New("invalid IPv6 endpoint host")
+		}
+	} else if numericIPv4Host.MatchString(host) {
+		addr, err := parseSavedIPv4(host)
+		// An alphanumeric name outside the IPv4 range can be a DNS alias.
+		if err == nil {
+			host = addr.String()
+		} else if !strings.ContainsAny(host, "xX") {
+			return "", 0, fmt.Errorf("invalid IPv4 endpoint host: %w", err)
+		}
 	}
 	// Legacy wg(8) configurations can name a UDP service from /etc/services.
 	n, err := net.LookupPort("udp", port)

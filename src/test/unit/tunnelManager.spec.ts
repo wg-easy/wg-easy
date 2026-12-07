@@ -15,6 +15,49 @@ import { roles } from '#shared/utils/permissions';
 
 const admin = { id: 1, role: roles.ADMIN };
 
+test('shutdown interrupts a startup hook and drains queued work without reconnecting', async () => {
+  const { manager } = await vpnFixture();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const hookStarted = Promise.withResolvers<undefined>();
+  const hook = Promise.withResolvers<never>();
+  const exited = Promise.withResolvers<undefined>();
+  manager.exited = exited.promise;
+  manager.startTunnel.mockImplementationOnce(() => {
+    hookStarted.resolve(undefined);
+    return hook.promise;
+  });
+  manager.close.mockImplementationOnce(() => {
+    hook.reject(new Error('Startup hook canceled'));
+    return exited.promise;
+  });
+  const startup = lifecycle.start();
+  await hookStarted.promise;
+  const reading = Promise.withResolvers<undefined>();
+  const finishRead = Promise.withResolvers<undefined>();
+  const queuedRead = lifecycle.commit(async (tx) => {
+    reading.resolve(undefined);
+    await finishRead.promise;
+    await tx.interfaces.get();
+    return lifecycle.unchanged;
+  });
+  const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
+    'shutting down'
+  );
+  const stopped = lifecycle.stop();
+  const onStopped = vi.fn();
+  void stopped.then(onStopped);
+  expect(manager.close).toHaveBeenCalledOnce();
+  await startup;
+  await reading.promise;
+  exited.resolve(undefined);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(onStopped).not.toHaveBeenCalled();
+  await expect(lifecycle.restart()).rejects.toThrow('shutting down');
+  finishRead.resolve(undefined);
+  await Promise.all([stopped, queuedRead, queuedRestart]);
+  expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
+});
+
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
   const executable = join(dir, 'manager.mjs');
@@ -330,6 +373,24 @@ test('preflights reply families using replacement addresses while preserving the
   expect(manager.recover).toHaveBeenCalledOnce();
   await lifecycle.restart();
   expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(replacement);
+});
+
+test('maintenance reports and clears roaming route conflicts without reapplying peer settings', async () => {
+  const { store, manager } = await vpnFixture();
+  await store.clients.update(1, { serverAllowedIps: ['198.51.100.0/24'] });
+  await lifecycle.start();
+  const saved = await store.interfaces.get();
+  const conflict = new Error('conflicting route to peer endpoint 198.51.100.9');
+  manager.maintainRoutes.mockRejectedValueOnce(conflict);
+
+  await expect(lifecycle.maintain()).rejects.toThrow(conflict.message);
+  expect(lifecycle.interfaceStatus(saved).syncReason).toBe(conflict.message);
+  await lifecycle.maintain();
+  expect(lifecycle.interfaceStatus(saved).syncReason).toBeUndefined();
+  expect(manager.maintainRoutes).toHaveBeenCalledTimes(2);
+  expect(manager.maintainRoutes).toHaveBeenCalledWith(saved.name);
+  expect(manager.applyTunnel).not.toHaveBeenCalled();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
 });
 
 test('maintenance restores access on the serving network after a failed restart preflight', async () => {

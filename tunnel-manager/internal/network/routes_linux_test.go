@@ -21,6 +21,50 @@ func enterNetworkNamespace(t *testing.T) {
 	network.EnterNetworkNamespace(t)
 }
 
+func TestMaintenanceFollowsRoamingEndpoints(t *testing.T) {
+	for _, table := range []string{"auto", "254"} {
+		t.Run(table, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name, site = "wg-roam", "198.51.100.0/24"
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.RoutingTable = table
+			s.Clients = testClients(testKey(t), site)
+			// A peer can roam away from a configured endpoint as well.
+			if table == "254" {
+				s.Clients[0].ServerEndpoint = new("192.0.2.2:51821")
+			}
+			link, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil || link.PendingRoutes != nil {
+				t.Fatalf("start site: %+v (%v)", link, err)
+			}
+			siteRoute := func() string { return runCommand(t, "ip", "route", "show", "exact", site) }
+			if got := siteRoute(); !strings.Contains(got, "dev "+name) {
+				t.Fatal("missing initial site route:", got)
+			}
+			runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "198.51.100.9:51821")
+			for range 2 {
+				if err := m.MaintainRoutes(name); !errors.Is(err, network.ErrRouteConflict) {
+					t.Fatalf("expected a pending site after roaming: %v", err)
+				}
+				if got := siteRoute(); got != "" {
+					t.Fatal("recursive site still installed:", got)
+				}
+			}
+			runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "203.0.113.9:51821")
+			if err := m.MaintainRoutes(name); err != nil {
+				t.Fatal(err)
+			}
+			if got := siteRoute(); !strings.Contains(got, "dev "+name) {
+				t.Fatal("site missing after the endpoint moved away:", got)
+			}
+		})
+	}
+}
+
 func TestRouteReconciliation(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()

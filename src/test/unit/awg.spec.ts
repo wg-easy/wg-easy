@@ -8,7 +8,7 @@ import {
   InterfaceUpdateSchema,
 } from '#shared/contracts/interface';
 import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
-import { packetFormats } from '#shared/utils/packetDescription';
+import { parsePacketDescription } from '#shared/utils/packetDescription';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import {
   AwgRangeSchema,
@@ -245,6 +245,7 @@ test('validates packet descriptions for the interface, client and client default
       '<b 0Xabc>',
       '<c>',
       '<ds><dz 2>',
+      '<r 1> # <unknown>',
     ]) {
       expect(schema.safeParse(spec).success, String(spec)).toBe(true);
     }
@@ -258,6 +259,13 @@ test('validates packet descriptions for the interface, client and client default
       '<unknown>',
       '<r 65535><t>',
       '<r 1',
+      '# <r 1>',
+      'text # <r 1>',
+      '<r 1 # >',
+      '<unknown> # <r 1>',
+      '<r 1> # ignored\n<t>',
+      '<r 1> # ignored\r<t>',
+      '<r 1> # ignored\0<t>',
     ]) {
       expect(schema.safeParse(spec).success, spec).toBe(false);
     }
@@ -279,6 +287,15 @@ test.each([
 ] as const)(
   'identifies drivers supporting the saved signature %s',
   (spec, formats) => {
-    expect(packetFormats(spec)).toEqual(formats);
+    expect(parsePacketDescription(spec)?.formats ?? []).toEqual(formats);
   }
 );
+
+test('validates the full signature line for control characters and only the active bytes for the driver limit', () => {
+  for (const control of ['\0', '\t', '\r', '\n', '\x7f']) {
+    expect(parsePacketDescription(`<t> # ${control}`)).toBeNull();
+  }
+  const padding = 'é'.repeat(32764);
+  expect(parsePacketDescription(`<t>${padding}`)).toBeNull();
+  expect(parsePacketDescription(`  <t>  # ${padding}`)?.spec).toBe('<t>');
+});
