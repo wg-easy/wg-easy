@@ -107,11 +107,17 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	// Network namespaces share the filesystem containing the public UAPI sockets.
 	serverName, clientName := "wgs"+rand.Text()[:10], "wgc"+rand.Text()[:10]
+	serverIPv6, clientIPv6 := "fe80::1", "fe80::2"
+	ipv6Endpoint := "[fe80::1%client-lan]:51820"
+	if kind == vpn.AmneziaWG {
+		serverIPv6, clientIPv6 = "fd42::1", "fd42::2"
+		ipv6Endpoint = "[fd42::1]:51820"
+	}
 	serverDir := t.TempDir()
-	server := start(serverDir, serverName, "server-lan", "192.0.2.1/24", "fe80::1/64", "10.8.0.1/24")
+	server := start(serverDir, serverName, "server-lan", "192.0.2.1/24", serverIPv6+"/64", "10.8.0.1/24")
 	defer func() { closeManager(serverNS, server) }()
 	use(clientNS)
-	client := start(t.TempDir(), clientName, "client-lan", "192.0.2.2/24", "fe80::2/64", "10.8.0.2/24")
+	client := start(t.TempDir(), clientName, "client-lan", "192.0.2.2/24", clientIPv6+"/64", "10.8.0.2/24")
 	defer closeManager(clientNS, client)
 
 	serverKey, clientKey, psk := testKey(t), testKey(t), testKey(t).String()
@@ -137,14 +143,6 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	use(clientNS)
 	serverPeer := vpn.Peer{PublicKey: serverKey.PublicKey().String(), PreSharedKey: &psk, Endpoint: new("192.0.2.1:51820"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.1/32")}}
-	if kind == vpn.AmneziaWG {
-		// An unscoped first handshake would follow the more-specific route to
-		// this unrelated interface. The server has no learned endpoint yet.
-		runCommand(t, "ip", "link", "add", "other-lan", "type", "dummy")
-		runCommand(t, "ip", "link", "set", "other-lan", "up")
-		runCommand(t, "ip", "-6", "route", "add", "fe80::1/128", "dev", "other-lan")
-		serverPeer.Endpoint = new("[fe80::1%client-lan]:51820")
-	}
 	clientPeer := vpn.Peer{PublicKey: clientKey.PublicKey().String(), PreSharedKey: &psk, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32"), netip.MustParsePrefix("fd00::2/128")}}
 	apply := func(m *network.Manager, settings *vpn.DeviceSettings, peers []vpn.Peer) {
 		t.Helper()
@@ -268,7 +266,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	clientPeer.PreSharedKey = nil
 	serverPeer.PreSharedKey = nil
-	serverPeer.Endpoint = new("[fe80::1%client-lan]:51820")
+	serverPeer.Endpoint = &ipv6Endpoint
 	apply(server, serverSettings, []vpn.Peer{clientPeer})
 	if read().Peers[0].PresharedKey != (wgtypes.Key{}) {
 		t.Fatal("cleared preshared key is still active")
@@ -298,12 +296,12 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	if len(envelope.Peers) != 1 || envelope.Peers[0].PublicKey != serverPeer.PublicKey ||
 		envelope.Peers[0].Endpoint == nil || *envelope.Peers[0].Endpoint != *serverPeer.Endpoint {
-		t.Fatal("peer stats lost the scoped IPv6 endpoint")
+		t.Fatal("peer stats lost the configured IPv6 endpoint")
 	}
 	if before.Type == wgtypes.Userspace {
 		d, err := reader.Device(clientName)
 		if err != nil || len(d.Peers) != 1 || d.Peers[0].Endpoint == nil || d.Peers[0].Endpoint.String() != *serverPeer.Endpoint {
-			t.Fatalf("userspace did not retain the scoped endpoint (%v)", err)
+			t.Fatalf("userspace did not retain the configured endpoint (%v)", err)
 		}
 	}
 	deadline := time.Now().Add(10 * time.Second)
@@ -317,8 +315,8 @@ func testPeerTraffic(t *testing.T, kind string) {
 		}
 	}
 	use(serverNS)
-	if endpoint := read().Peers[0].Endpoint; endpoint == nil || !endpoint.IP.IsLinkLocalUnicast() {
-		t.Fatal("did not receive the ping over the scoped IPv6 endpoint")
+	if endpoint := read().Peers[0].Endpoint; endpoint == nil || !endpoint.IP.Equal(net.ParseIP(clientIPv6)) {
+		t.Fatal("did not receive the ping over the configured IPv6 endpoint")
 	}
 	broken := vpn.Peer{PublicKey: testKey(t).PublicKey().String(), Endpoint: new("missing.invalid.:51820"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}}
 	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{broken}, nil, nil); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {

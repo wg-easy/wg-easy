@@ -302,17 +302,13 @@ func fallbackEndpoint(addr netip.Addr, vrfs map[int]uint32, links map[int]*netli
 		return mtuEndpoint{} // The selected device is unavailable.
 	}
 	ep := mtuEndpoint{addr: addr.WithZone(""), index: int(scope), vrf: vrfs[int(scope)]}
-	if ep.vrf != 0 && !requiresIPv6Scope(addr) {
+	if ep.vrf != 0 && !iputil.RequiresIPv6Scope(addr) {
 		// A VRF master selects its l3mdev table and clears OIF for lookup.
 		ep.index = 0
 	} else if link := links[ep.index]; link != nil {
 		ep.vrf = vrfs[link.MasterIndex]
 	}
 	return ep
-}
-
-func requiresIPv6Scope(addr netip.Addr) bool {
-	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast()
 }
 
 func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
