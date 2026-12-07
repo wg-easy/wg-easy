@@ -13,36 +13,25 @@ import {
 } from '#shared/contracts/interface';
 import {
   AllowedIpEntrySchema,
-  controlStringRefine,
   KeySchema,
-  matchesFirewallDestination,
   rangeSchema,
-  SavedEndpointSchema,
 } from '#shared/contracts/validation';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { normalizeAddress } from '#server/utils/ip';
 import { wgPublicKey } from '#server/utils/wgHelper';
 import {
-  parsePacketDescription,
+  packetFormats,
   type PacketFormat,
 } from '#shared/utils/packetDescription';
 
 // Previously saved configurations may use explicit driver defaults and uint32 headers.
 const savedHeader = rangeSchema(0, 0xffffffff);
-const savedPacket = z.string().nullable();
 const savedAmneziaInterface = InterfaceUpdateSchema.safeExtend({
-  // The v3 kernel enables header protection even with an all-zero key.
-  headerProtectionKey: KeySchema,
   jC: InterfaceUpdateSchema.shape.jC.or(z.literal(0)),
   h1: savedHeader,
   h2: savedHeader,
   h3: savedHeader,
   h4: savedHeader,
-  i1: savedPacket,
-  i2: savedPacket,
-  i3: savedPacket,
-  i4: savedPacket,
-  i5: savedPacket,
 });
 
 const nonzeroKey = KeySchema.unwrap().refine(
@@ -57,33 +46,20 @@ const interfaceFields = z.object({
   firewallEnabled: iface.firewallEnabled,
 });
 const peer = ClientUpdateSchema.shape;
-const strings = z.array(z.string());
-// The 15.5 firewall parser recognized only lowercase protocol suffixes.
-const fallbackDestinations = z.array(
-  controlStringRefine.refine((entry) =>
-    matchesFirewallDestination(
-      entry,
-      (prefix) => AllowedIpEntrySchema.safeParse(prefix).success,
-      /\/(tcp|udp)$/
-    )
-  )
-);
 const peerFields = z.object({
   id: z.int().positive(),
   name: z.string(),
   ipv4Address: peer.ipv4Address,
   ipv6Address: peer.ipv6Address,
   serverAllowedIps: peer.serverAllowedIps,
-  serverEndpoint: SavedEndpointSchema.nullable(),
+  serverEndpoint: peer.serverEndpoint,
+  firewallIps: peer.firewallIps,
   publicKey: nonzeroKey,
   preSharedKey: KeySchema,
-  allowedIps: strings.nullable(),
+  // An empty saved list explicitly grants no firewall destinations.
+  allowedIps: z.array(AllowedIpEntrySchema).nullable(),
 });
-const filteredPeerFields = peerFields.extend({ firewallIps: peer.firewallIps });
-// With no firewall override, a saved empty list grants no destinations.
-const fallbackPeerFields = filteredPeerFields.extend({
-  allowedIps: fallbackDestinations.nullable(),
-});
+const prefixes = z.array(AllowedIpEntrySchema);
 
 function invalid(message: string) {
   return createError({ status: 422, message });
@@ -110,37 +86,28 @@ export function serverAmnezia(network: InterfaceType) {
   for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
     const value = settings[field];
     if (value) {
-      const packet = parsePacketDescription(value);
-      if (!packet) {
-        throw invalid(`Invalid saved AmneziaWG packet description: ${field}`);
-      }
-      settings[field] = packet.spec || null;
-      if (packet.spec) {
-        formats[field] = packet.formats;
-      }
+      formats[field] = packetFormats(value);
     }
   }
   return { ...settings, packetFormats: formats };
 }
 
-export function validateTunnelSettings(saved: Saved) {
-  for (const problem of savedValidationProblems(saved, false)) {
+export function validateTunnelSettings(
+  saved: Saved,
+  clients: Saved['clients']
+) {
+  for (const problem of savedValidationProblems(saved, clients, false)) {
     throw invalid(problem);
   }
 }
 
 export function* savedValidationProblems(
-  { network, hooks, clients, defaultAllowedIps }: Saved,
+  { network, hooks, defaultAllowedIps }: Saved,
+  clients: Saved['clients'],
   amnezia: boolean
 ) {
-  const usesDefaults =
-    network.firewallEnabled &&
-    clients.some(
-      (client) => !client.firewallIps?.length && client.allowedIps === null
-    );
   yield* savedIssues(
-    (usesDefaults ? fallbackDestinations : strings).safeParse(defaultAllowedIps)
-      .error,
+    prefixes.safeParse(defaultAllowedIps).error,
     'firewall defaults'
   );
   yield* savedIssues(HooksUpdateSchema.safeParse(hooks).error, 'hooks');
@@ -163,34 +130,15 @@ export function* savedValidationProblems(
       savedAmneziaInterface.safeParse(network).error,
       'AmneziaWG settings'
     );
-    const settings = amneziaSettings(network);
-    for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
-      const value = settings[field];
-      if (
-        typeof value === 'string' &&
-        value &&
-        !parsePacketDescription(value)
-      ) {
-        yield `Invalid saved AmneziaWG packet description: ${field}`;
-      }
-    }
   }
-  yield* peerValidationErrors(network, clients);
+  yield* peerValidationErrors(network.publicKey, clients);
 }
 
-function* peerValidationErrors(
-  network: InterfaceType,
-  clients: Saved['clients']
-) {
-  const fields = network.firewallEnabled ? filteredPeerFields : peerFields;
-  const keys = new Set([network.publicKey]);
+function* peerValidationErrors(publicKey: string, clients: Saved['clients']) {
+  const keys = new Set([publicKey]);
   const addresses = new Set<string>();
   for (const client of clients) {
-    const schema =
-      network.firewallEnabled && !client.firewallIps?.length
-        ? fallbackPeerFields
-        : fields;
-    const result = schema.safeParse(client);
+    const result = peerFields.safeParse(client);
     const invalidFields = new Set(
       result.error?.issues.map((issue) => issue.path[0])
     );

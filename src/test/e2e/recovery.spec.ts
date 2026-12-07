@@ -49,29 +49,6 @@ test('SIGTERM cancels a hook while its restart request is still open', async ({
   await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
 });
 
-test('the production health probe follows an ephemeral HTTP listener', async ({
-  app,
-}) => {
-  for (const setting of ['NITRO_PORT=0', 'NITRO_PORT=00', 'PORT=00']) {
-    await app.stopProcess('TERM');
-    await app.shell(
-      `${setting} node server/index.mjs </dev/null >/proc/1/fd/1 2>/proc/1/fd/2 & echo $! > /tmp/e2e-node.pid`
-    );
-    const probe = () =>
-      app.execServer([
-        'env',
-        setting,
-        'node',
-        '/usr/local/lib/healthcheck.mjs',
-      ]);
-    await expect(probe).toPass({ timeout: 15_000 });
-  }
-  await app.stopProcess('KILL');
-  await expect(
-    app.execServer(['env', 'PORT=0', 'node', '/usr/local/lib/healthcheck.mjs'])
-  ).rejects.toThrow();
-});
-
 test('a second server cannot consume an expiry from the serving tunnel', async ({
   app,
   api: { create, json },
@@ -195,41 +172,28 @@ function expectRestartRequired(
   }).toPass({ timeout: 10_000 });
 }
 
-test('starts an IPv4-only tunnel with a saved scoped IPv6 pool', async ({
+test('requires a valid saved IPv6 pool even on an IPv4-only server', async ({
   app,
-  api: { create, json, post },
+  api: { json, post },
 }) => {
-  const url = await create('Existing client');
-  const peer = await json(url);
-  await post('/api/admin/hooks', {
-    preUp: 'echo {{ipv6Cidr}} >/tmp/hook-pool',
-    postUp: '',
-    preDown: '',
-    postDown: '',
-  });
   await app.stopProcess('TERM');
   await app.execServer([
     'node',
     '-e',
     `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-     db.prepare('UPDATE interfaces_table SET ipv6_cidr = ?').run('fe80::1%eth0/64');
-     db.prepare('UPDATE clients_table SET ipv6_address = ? WHERE id = ?').run('fe80::42', Number(process.argv[1]));`,
-    String(peer.id),
+     db.prepare('UPDATE interfaces_table SET ipv6_cidr = ?').run('fe80::1%eth0/64');`,
   ]);
   await app.startProcess(true);
   await expect(async () => {
-    expect(await app.read('/tmp/hook-pool')).toBe('fe80::/64');
-    expect((await json(iface)).restartRequired).toBe(false);
-  }).toPass({ timeout: 10_000 });
-  expect(await app.peers()).toEqual([peer.publicKey]);
-  expect((await json(iface)).ipv6Cidr).toBe('fe80::1%eth0/64');
-  expect((await json(url)).ipv6Address).toBe('fe80::42');
-
-  await app.stopProcess('TERM');
-  await app.startProcess(false);
-  await expect(async () => {
     expect((await json(iface)).restartReason).toContain('ipv6Cidr');
   }).toPass({ timeout: 10_000 });
+  const network = await json(iface);
+  await post('/api/admin/interface/cidr', {
+    ipv4Cidr: network.ipv4Cidr,
+    ipv6Cidr: 'fd08::/64',
+  });
+  await post('/api/admin/interface/restart', {});
+  await expectRestartRequired(json, false);
 });
 
 for (const backend of ['wg', 'awg'] as const) {

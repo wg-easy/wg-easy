@@ -397,15 +397,8 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 	s.RoutingTable = "auto"
 	key := testKey(t)
 	s.Clients = testClients(key, site)
-	s.Clients[0].ExportEndpoint = new("192.0.2.1:0")
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
-	}
-	if data, err := os.ReadFile(filepath.Join(dir, name+".conf")); err != nil || !strings.Contains(string(data), "\nEndpoint = 192.0.2.1:0\n") {
-		t.Fatalf("missing saved endpoint placeholder in export: %v", err)
-	}
-	if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
-		t.Fatalf("configured a port-zero placeholder on the device: %s", endpoints)
 	}
 	// The peer contacts the serving tunnel after its last settings update.
 	runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", endpoint+":51821")

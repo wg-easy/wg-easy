@@ -605,7 +605,10 @@ test('rejects a corrupt saved peer before restart and reconciles only IPv4 acces
       ],
     },
     exportFields: {
-      1: { endpoint: 'broken', invalidSites: ['192.0.2.1:443'] },
+      1: {
+        endpoint: 'broken',
+        invalidSites: ['192.0.2.1:443', 'fe80::1%eth0'],
+      },
     },
   });
   expect(manager.prepareRestart).not.toHaveBeenCalled();
@@ -630,17 +633,9 @@ test('keeps invalid saved peer keys out of a cold start until repaired', async (
 });
 
 test('saves individual peer repairs while the tunnel is down', async () => {
-  const previous = WG_ENV.DISABLE_IPV6;
-  WG_ENV.DISABLE_IPV6 = true;
-  onTestFinished(() => {
-    WG_ENV.DISABLE_IPV6 = previous;
-  });
   const { store, manager } = await vpnFixture();
   vi.spyOn(console, 'error').mockImplementation(() => {});
-  await store.clients.update(1, {
-    serverEndpoint: 'broken',
-    serverAllowedIps: ['fe80::1%eth0'],
-  });
+  await store.clients.update(1, { serverEndpoint: 'broken' });
   await store.clients.insert({
     ...(await store.clients.get(1))!,
     id: 2,
