@@ -5,7 +5,6 @@ services:
       INSECURE: "true"
       EXPERIMENTAL_AWG: "true"
       OVERRIDE_AUTO_AWG: ${E2E_BACKEND:-wg}
-      WG_ENDPOINT_RESOLUTION_RETRIES: "0"
       DISABLE_IPV6: ${E2E_DISABLE_IPV6:-true}
       DISABLE_VERSION_CHECK: "true"
       DEBUG: ""

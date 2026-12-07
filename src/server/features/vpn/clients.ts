@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
+import type { CheckSavedSettings } from './tunnelSettings';
 import {
   commitClient,
   commitClientAccess,
@@ -228,10 +229,7 @@ export async function update(
   actor: Actor,
   clientId: number,
   data: UpdateClientType,
-  checkSaved?: (
-    saved: Record<string, unknown>,
-    firewallEnabled: boolean
-  ) => Promise<void>
+  checkSaved?: CheckSavedSettings
 ) {
   await commitClientAccess(
     actor,
@@ -258,13 +256,12 @@ export async function update(
       ) {
         authorize(actor, 'admin', 'any');
       }
-      const network = await tx.interfaces.get();
-      await checkSaved?.(client, network.firewallEnabled);
+      await checkSaved?.(client);
       assertClientEnabled(data.enabled, data.expiresAt);
       const addresses = assertClientAddresses(
         data,
         client,
-        runningSettings(network),
+        runningSettings(await tx.interfaces.get()),
         (await tx.clients.getAll()).filter((client) => client.id !== clientId),
         isRepairingSavedSettings()
       );

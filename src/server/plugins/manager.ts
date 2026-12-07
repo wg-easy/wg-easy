@@ -10,7 +10,6 @@ import * as vpn from '#server/features/vpn/lifecycle';
 import { initialize } from '#server/features/setup';
 import { startMaintenance } from '#server/jobs/maintenance';
 import { RELEASE, OLD_ENV, WG_ENV, WG_INITIAL_ENV } from '#server/utils/config';
-import { publishHealthPort } from '#server/utils/healthPort';
 
 export default defineNitroPlugin((nitroApp) => {
   console.log(`
@@ -56,9 +55,6 @@ export default defineNitroPlugin((nitroApp) => {
       'Could not lock /etc/wireguard. Only one wg-easy server can use a configuration volume at a time.',
       { cause }
     );
-  }
-  if (!import.meta.dev) {
-    publishHealthPort();
   }
   const connection = connect({
     interfaceName: WG_ENV.WG_INTERFACE,

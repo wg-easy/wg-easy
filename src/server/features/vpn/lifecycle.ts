@@ -7,9 +7,7 @@ import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
   activeClients,
-  activeSettings,
   readSettings,
-  clientsWithSiteRoutes,
   tunnelSettings,
   peerAccessSettings,
   type CheckSavedSettings,
@@ -186,19 +184,15 @@ async function requiredReplyFamilies(tx: Repositories, now: number) {
   }
   const routes = await tx.clients.getEnabledRoutes();
   return replyFamilies(
-    clientsWithSiteRoutes(
-      routes.filter((peer) => !isExpired(peer.expiresAt, now)),
-      !WG_ENV.DISABLE_IPV6,
-      true
-    )
+    routes.filter((peer) => !isExpired(peer.expiresAt, now))
   );
 }
 
 function replyFamilies(
-  clients: (Pick<
+  clients: Pick<
     Saved['clients'][number],
     'ipv4Address' | 'ipv6Address' | 'serverAllowedIps' | 'expiresAt'
-  > & { withdrawnHosts?: string[] })[]
+  >[]
 ) {
   const siteExpiries = new Map<string, number>();
   for (const client of clients) {
@@ -212,7 +206,7 @@ function replyFamilies(
       }
       const ipv6 = prefix.includes(':');
       const address = ipv6 ? client.ipv6Address : client.ipv4Address;
-      if (normalizeStoredAddress(address)) {
+      if (!(ipv6 && WG_ENV.DISABLE_IPV6) && normalizeStoredAddress(address)) {
         const site = normalizePrefix(prefix);
         siteExpiries.set(
           site,
@@ -234,11 +228,7 @@ function replyFamilies(
     const ipv6 = normalizeStoredAddress(client.ipv6Address);
     for (const host of [`${ipv4}/32`, `${ipv6}/128`]) {
       const siteExpiry = siteExpiries.get(host);
-      if (
-        siteExpiry !== undefined &&
-        siteExpiry <= until &&
-        !client.withdrawnHosts?.includes(host)
-      ) {
+      if (siteExpiry !== undefined && siteExpiry <= until) {
         siteExpiries.delete(host);
       }
     }
@@ -508,7 +498,8 @@ async function apply(
 function validationProblems(saved: Saved, now: number) {
   return new Set(
     savedValidationProblems(
-      activeSettings(saved, now, !WG_ENV.DISABLE_IPV6),
+      saved,
+      activeClients(saved.clients, now),
       WG_ENV.WG_KIND === 'amneziawg'
     )
   );
@@ -581,9 +572,7 @@ function savedReplyFamilies(saved: Saved, now: number) {
   if (!saved.network.firewallEnabled) {
     return new Set<string>();
   }
-  return replyFamilies(
-    activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6, true)
-  );
+  return replyFamilies(activeClients(saved.clients, now));
 }
 
 export const unchanged = Symbol('unchanged');

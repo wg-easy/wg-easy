@@ -18,7 +18,7 @@ RUN npm install --global corepack@latest
 RUN corepack enable pnpm
 
 COPY docker/healthcheck.mjs /usr/local/lib/healthcheck.mjs
-HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD ["node", "/usr/local/lib/healthcheck.mjs", "--dev"]
+HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD ["node", "/usr/local/lib/healthcheck.mjs"]
 
 # Install Linux packages
 RUN apk add --no-cache \

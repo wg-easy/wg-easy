@@ -70,7 +70,7 @@ test('sends one copy of each enabled client with its routing and firewall settin
       serverEndpoint: 'peer.example.com:51820',
       ipv4Address: '10.8.0.2',
       ipv6Address: client.ipv6Address,
-      serverAllowedIps: ['192.0.2.0/24'],
+      serverAllowedIps: ['192.0.2.0/24', '2001:db8::/64'],
       allowedIps: [],
       firewallIps: ['10.8.0.1:443/tcp'],
     },
