@@ -971,7 +971,7 @@ export function start() {
   });
 }
 
-export function stop() {
+export function stop(httpDrained?: Promise<void>) {
   const database = getDatabase();
   const stopping = closing.get(database);
   if (stopping) {
@@ -984,6 +984,8 @@ export function stop() {
   // shutdown when the operation at its head is waiting for one of them.
   const stopped = (host?.manager?.close() ?? Promise.resolve())
     .finally(() => pending)
+    // A request already accepted by Nitro may still try to open a manager.
+    .finally(() => httpDrained)
     .finally(() => closing.delete(database));
   closing.set(database, stopped);
   return stopped;

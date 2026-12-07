@@ -29,6 +29,26 @@ test('SIGTERM cancels a blocked startup hook and cleans up its tunnel', async ({
   await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
 });
 
+test('SIGTERM cancels a hook while its restart request is still open', async ({
+  app,
+  api: { post },
+}) => {
+  await post('/api/admin/hooks', {
+    preUp: 'echo $$ > /tmp/restart-hook; exec sleep 120',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  const restart = post(iface + '/restart').catch(() => {});
+  await expect(() => app.read('/tmp/restart-hook')).toPass({ timeout: 10_000 });
+  const signaled = Date.now();
+  await app.stopProcess('TERM');
+  expect(Date.now() - signaled).toBeLessThan(10_000);
+  await restart;
+  await app.shell('! kill -0 "$(cat /tmp/restart-hook)" 2>/dev/null');
+  await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+});
+
 test('the production health probe follows an ephemeral HTTP listener', async ({
   app,
 }) => {
@@ -61,6 +81,10 @@ test('a second server cannot consume an expiry from the serving tunnel', async (
   const client = await json(url);
   expect(await app.peers()).toContain(client.publicKey);
   const owner = await app.read('/tmp/e2e-node.pid');
+  // A directory flock would exclude local competitors but not other NFS hosts.
+  await app.shell(
+    'test -f /etc/wireguard/.wg-easy-server.lock && ! flock -n 3 3<>/etc/wireguard/.wg-easy-server.lock'
+  );
   // Keep the serving process from running its maintenance until the second
   // process has had a chance to open the shared database.
   await app.execServer(['kill', '-STOP', owner]);

@@ -397,8 +397,15 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 	s.RoutingTable = "auto"
 	key := testKey(t)
 	s.Clients = testClients(key, site)
+	s.Clients[0].ExportEndpoint = new("192.0.2.1:0")
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, name+".conf")); err != nil || !strings.Contains(string(data), "\nEndpoint = 192.0.2.1:0\n") {
+		t.Fatalf("missing saved endpoint placeholder in export: %v", err)
+	}
+	if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
+		t.Fatalf("configured a port-zero placeholder on the device: %s", endpoints)
 	}
 	// The peer contacts the serving tunnel after its last settings update.
 	runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", endpoint+":51821")
@@ -528,12 +535,28 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			s.Clients = testClients(key)
 			s.Hooks.PostUp = "ip route add 198.51.100.2/32 dev wan"
 			s.Hooks.PostDown = "ip route del 198.51.100.2/32 dev wan"
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			serving, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
 				t.Fatal(err)
 			}
 			runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", endpoint+":51821")
 			s.Hooks.PostUp, s.Hooks.PostDown = "", ""
 			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
+			if explicit {
+				_, err = m.PrepareRestart(name, nil, s)
+			} else {
+				err = m.ApplySettings(name, s)
+			}
+			if !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("restart relied on a host route installed by PostUp: %v", err)
+			}
+			if live, err := m.Status(name); err != nil || live == nil || !live.Up || live.Index != serving.Index {
+				t.Fatalf("preflight disturbed the serving link: %+v (%v)", live, err)
+			}
+			// A route installed independently can protect the restart. The
+			// original down hook still deletes it, so startup must check again.
+			runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
+			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "metric", "20")
 			if explicit {
 				// A different base64 padding spelling still identifies this peer.
 				keyText := s.Clients[0].PublicKey

@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 
@@ -40,13 +41,16 @@ func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpo
 func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkLiveEndpoints(string, tunnelConfig) error { return errLinuxRequired }
+func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error {
+	return errLinuxRequired
+}
 func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired
 }
 func (m *Manager) configureMTU(string, int, bool, *mtuInputs) (*mtuInputs, error) {
 	return nil, errLinuxRequired
 }
+func (m *Manager) MaintainRoutes(string) error { return nil } // No running Linux links.
 func (m *Manager) refreshPostUpMTU(string, bool, int) (*mtuInputs, error) {
 	return nil, errLinuxRequired
 }

@@ -16,6 +16,7 @@ type ClientSettings struct {
 	ServerAllowedIPs []string `json:"serverAllowedIps"`
 	PreSharedKey     *string  `json:"preSharedKey"`
 	ServerEndpoint   *string  `json:"serverEndpoint"`
+	ExportEndpoint   *string  `json:"exportEndpoint,omitempty"`
 }
 
 // Parse the network settings once, keeping the saved spellings for the export.
@@ -75,6 +76,9 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 			if s.DisableIPv6 {
 				cfg.Clients[i].IPv6Address = ""
 			}
+		}
+		if c.ExportEndpoint != nil {
+			c.ServerEndpoint = c.ExportEndpoint
 		}
 		if fields, ok := rejected[c.ID]; ok {
 			if fields.Endpoint != nil {

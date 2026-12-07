@@ -328,6 +328,21 @@ type liveRoute struct {
 
 type routeSnapshot map[netip.Prefix][]liveRoute
 
+// Only surviving main-table routes can protect an endpoint across restart.
+// Down hooks may withdraw uplink routes added by the departing up hooks.
+func (t routeTable) readAfterTeardown(index int, hookRoutes hookRouteChanges) (routeSnapshot, error) {
+	live, err := t.read(index, true)
+	if err != nil {
+		return nil, err
+	}
+	for prefix, entries := range live {
+		live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool {
+			return r.removedWithLink || r.offTunnel && (hookRoutes.unknown || hookRoutes.changed[routePriority{prefix, r.metric}])
+		})
+	}
+	return live, nil
+}
+
 func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable) map[netip.Prefix]netip.Addr {
 	blocked := s.endpointConflicts(index, wanted, paths, table, table.metric())
 	// A numeric default uses the operator's routing policy. Only ordinary
@@ -466,7 +481,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 		if table.id != unix.RT_TABLE_MAIN {
 			continue
 		}
-		live, err := table.read(r.Index, false)
+		live, err := table.readAfterTeardown(r.Index, hookRoutes)
 		if err != nil {
 			return err
 		}

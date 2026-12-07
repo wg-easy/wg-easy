@@ -1,9 +1,11 @@
 package network
 
 import (
+	"context"
 	"encoding/binary"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
@@ -20,8 +22,10 @@ type socketRoute struct {
 }
 
 func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
-	if paths.userspace && addr.Zone() != "" && !requiresIPv6Scope(addr) {
-		// Linux UDP sendmsg ignores the scope ID for a global destination.
+	zone := addr.Zone()
+	// A numeric scope ID of zero leaves the egress interface unspecified.
+	// Linux UDP sendmsg also ignores the scope ID for a global destination.
+	if zone != "" && (strings.TrimLeft(zone, "0") == "" || paths.userspace && !requiresIPv6Scope(addr)) {
 		return addr.WithZone("")
 	}
 	return addr
@@ -100,7 +104,7 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 
 // A live update keeps learned endpoints when a saved address cannot be used.
 // ProposedEndpoints records each failure on its peer for the subsequent apply.
-func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
+func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) error {
 	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
 	if !checkPools && s.automaticPadding() == 0 {
 		return nil
@@ -116,7 +120,7 @@ func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
 		paths.endpoints = device.Endpoints()
 		peerCount = len(device.Peers)
 	} else {
-		paths.endpoints, _ = vpn.ProposedEndpoints(m.lifetime(name), s.peers, device.Peers, func(ep netip.AddrPort) error {
+		paths.endpoints, _ = vpn.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
 			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
 		})
 	}
@@ -127,7 +131,9 @@ func (m *Manager) checkLiveEndpoints(name string, s tunnelConfig) error {
 // saved addresses before teardown, using the proposed socket mark and port.
 func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
 	name := r.Name
-	endpoints, err := vpn.ProposedEndpoints(m.lifetime(name), s.peers, nil, nil)
+	ctx, cancel := m.operationContext(m.lifetime(name))
+	defer cancel()
+	endpoints, err := vpn.ProposedEndpoints(ctx, s.peers, nil, nil)
 	if err != nil {
 		return err
 	}

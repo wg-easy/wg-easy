@@ -74,11 +74,11 @@ type tunnelRuntime struct {
 }
 
 type Manager struct {
-	hookContext context.Context
-	peerDevices sync.Map // interface name -> *peerDevice, published for concurrent readers
-	owner       state.Owner
-	active      map[string]managedLink
-	tunnels     map[string]tunnelRuntime
+	sessionContext context.Context
+	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
+	owner          state.Owner
+	active         map[string]managedLink
+	tunnels        map[string]tunnelRuntime
 	// Link removal can finish before the generation's firewall, PostDown and journal.
 	pendingCleanup map[string]*state.HookRecord
 	configured     map[string]configuredTunnel
@@ -87,13 +87,29 @@ type Manager struct {
 
 func NewManager(configDir string) *Manager {
 	return &Manager{
-		hookContext:    context.Background(),
+		sessionContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
 		active:         make(map[string]managedLink),
 		tunnels:        make(map[string]tunnelRuntime),
 		pendingCleanup: make(map[string]*state.HookRecord),
 		configured:     make(map[string]configuredTunnel),
 		crashes:        make(chan error, 1),
+	}
+}
+
+// SetSessionContext scopes hooks and endpoint resolution to the current IPC
+// session. Serve releases it before Close runs the shutdown hooks.
+func (m *Manager) SetSessionContext(ctx context.Context) { m.sessionContext = ctx }
+
+func (m *Manager) operationContext(lifetime context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(m.sessionContext)
+	stop := context.AfterFunc(lifetime, cancel)
+	if lifetime.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
 	}
 }
 
@@ -342,11 +358,11 @@ func (m *Manager) Close() error {
 	if !m.owner.Held() {
 		return nil
 	}
-	parent := m.hookContext
+	parent := m.sessionContext
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
-	m.hookContext = ctx
-	defer m.SetHookContext(parent)
+	m.sessionContext = ctx
+	defer m.SetSessionContext(parent)
 	var err error
 	for name := range m.pendingCleanup {
 		err = errors.Join(err, m.stop(name, resumeRecordedTeardown))

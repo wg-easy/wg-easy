@@ -304,7 +304,7 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			m.SetHookContext(ctx)
+			m.SetSessionContext(ctx)
 			if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
 				t.Fatalf("expected pending %s: %v", phase, err)
 			}

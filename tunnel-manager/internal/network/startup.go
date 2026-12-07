@@ -259,7 +259,9 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 }
 
 func (m *Manager) configureNewLink(name string, s tunnelConfig) error {
-	restart, err := vpn.ApplySaved(m.lifetime(name), m, name, *s.Device, s.peers, nil, nil)
+	ctx, cancel := m.operationContext(m.lifetime(name))
+	defer cancel()
+	restart, err := vpn.ApplySaved(ctx, m, name, *s.Device, s.peers, nil, nil)
 	if err != nil {
 		return err
 	}

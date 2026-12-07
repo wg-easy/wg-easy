@@ -13,7 +13,9 @@ import {
 } from '#shared/contracts/interface';
 import {
   AllowedIpEntrySchema,
+  controlStringRefine,
   KeySchema,
+  matchesFirewallDestination,
   rangeSchema,
   SavedEndpointSchema,
 } from '#shared/contracts/validation';
@@ -29,6 +31,8 @@ import {
 const savedHeader = rangeSchema(0, 0xffffffff);
 const savedPacket = z.string().nullable();
 const savedAmneziaInterface = InterfaceUpdateSchema.safeExtend({
+  // The v3 kernel enables header protection even with an all-zero key.
+  headerProtectionKey: KeySchema,
   jC: InterfaceUpdateSchema.shape.jC.or(z.literal(0)),
   h1: savedHeader,
   h2: savedHeader,
@@ -54,7 +58,16 @@ const interfaceFields = z.object({
 });
 const peer = ClientUpdateSchema.shape;
 const strings = z.array(z.string());
-const prefixes = z.array(AllowedIpEntrySchema);
+// The 15.5 firewall parser recognized only lowercase protocol suffixes.
+const fallbackDestinations = z.array(
+  controlStringRefine.refine((entry) =>
+    matchesFirewallDestination(
+      entry,
+      (prefix) => AllowedIpEntrySchema.safeParse(prefix).success,
+      /\/(tcp|udp)$/
+    )
+  )
+);
 const peerFields = z.object({
   id: z.int().positive(),
   name: z.string(),
@@ -69,7 +82,7 @@ const peerFields = z.object({
 const filteredPeerFields = peerFields.extend({ firewallIps: peer.firewallIps });
 // With no firewall override, a saved empty list grants no destinations.
 const fallbackPeerFields = filteredPeerFields.extend({
-  allowedIps: prefixes.nullable(),
+  allowedIps: fallbackDestinations.nullable(),
 });
 
 function invalid(message: string) {
@@ -124,7 +137,8 @@ export function* savedValidationProblems(
       (client) => !client.firewallIps?.length && client.allowedIps === null
     );
   yield* savedIssues(
-    (usesDefaults ? prefixes : strings).safeParse(defaultAllowedIps).error,
+    (usesDefaults ? fallbackDestinations : strings).safeParse(defaultAllowedIps)
+      .error,
     'firewall defaults'
   );
   yield* savedIssues(HooksUpdateSchema.safeParse(hooks).error, 'hooks');

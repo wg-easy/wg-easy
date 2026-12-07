@@ -17,6 +17,7 @@ import { WG_ENV } from '#server/utils/config';
 import { clientUpdateSchemas } from '#shared/contracts/client';
 import { dualStackInterfaceUpdateSchemas } from '#shared/contracts/interface';
 import { userConfigUpdateSchemas } from '#shared/contracts/userConfig';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
 
 const { getCurrentUser } = vi.hoisted(() => ({ getCurrentUser: vi.fn() }));
 vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
@@ -93,6 +94,47 @@ test('restores commented AmneziaWG signatures and preserves them through form ed
   );
 });
 
+test('preserves a saved all-zero AmneziaWG header key until the administrator replaces it', async () => {
+  const admin = { id: 1, role: 1 };
+  getCurrentUser.mockResolvedValue(admin);
+  WG_ENV.WG_KIND = 'amneziawg';
+  const { store, manager } = await vpnFixture();
+  await store.userConfigs.update({ host: 'vpn.example' });
+  await store.interfaces.update({
+    headerProtectionKey: zeroWireGuardKey,
+    s1: 12,
+    s2: 12,
+    s3: 12,
+    s4: 12,
+  });
+  await start();
+  expect(
+    manager.startTunnel.mock.lastCall?.[0].device.amnezia?.HeaderProtectionKey
+  ).toBe(zeroWireGuardKey);
+  expect((await download(admin, 1)).contents.split('\n')).toContain(
+    `HeaderProtectionKey = ${zeroWireGuardKey}`
+  );
+
+  const form = await store.interfaces.get();
+  await expect(
+    updateInterface(post('admin/interface', { ...form, s4: 11 }))
+  ).rejects.toMatchObject({ status: 400 });
+  await updateInterface(post('admin/interface', { ...form, mtu: 1400 }));
+  expect(
+    manager.applyTunnel.mock.lastCall?.[0].device.amnezia?.HeaderProtectionKey
+  ).toBe(zeroWireGuardKey);
+  await updateInterface(
+    post('admin/interface', { ...form, headerProtectionKey: null })
+  );
+  await expect(
+    updateInterface(post('admin/interface', form))
+  ).rejects.toMatchObject({
+    status: 400,
+    message: 'validation.interface.headerProtectionZeroKey',
+  });
+  expect((await store.interfaces.get()).headerProtectionKey).toBeNull();
+});
+
 test('repairs invalid active packet content without changing an adjacent commented signature', async () => {
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
   WG_ENV.WG_KIND = 'amneziawg';
@@ -148,7 +190,7 @@ test.each([true, false])(
     const { store, manager } = await vpnFixture();
     const ipv4 = ['192.0.2.0/24', '198.51.100.0/24'];
     const ipv6 = '2001:db8::/64';
-    const rows = ['192.0.2.0 / 24', '198.51.100.0/024,  2001:db 8::/0 64'];
+    const rows = ['192.0.2.0 / 24', '+198.51.100.0/024, + 2001:db 8::/0 64'];
     const expected = disableIpv6 ? ipv4 : [...ipv4, ipv6];
     await store.clients.update(1, { serverAllowedIps: rows });
     await store.interfaces.update({ firewallEnabled: true });
@@ -173,6 +215,7 @@ test.each([true, false])(
     for (const edit of [
       '192.0.2.0 /24',
       '198.51.100.0/024',
+      '+203.0.113.0/24',
       `${ipv6}, ${ipv4[0]}`,
     ]) {
       await expect(
@@ -186,6 +229,7 @@ test.each([true, false])(
       '192.0.2.0 / 033',
       '2001:db8:: / 0129',
       '192.0.2.0 / 0x18',
+      '++192.0.2.0/24',
       '192.0.2.0\u00a0/24',
     ];
     await store.clients.update(1, { serverAllowedIps: [...rows, ...invalid] });
@@ -196,25 +240,45 @@ test.each([true, false])(
     });
     expect(access.settings.clients[0]?.serverAllowedIps).toEqual(expected);
     expect(access.exportFields[1]?.invalidSites).toEqual(invalid);
+
+    const subtraction = [...rows, '-198.51.100.0/24'];
+    await store.clients.update(1, { serverAllowedIps: subtraction });
+    const withheld = peerAccessSettings(await readSettings(store), {
+      kind: 'wireguard',
+      enableIpv6: !disableIpv6,
+      uiPort: '51821',
+    });
+    expect(withheld.settings.clients[0]?.serverAllowedIps).toEqual([]);
+    expect(withheld.exportFields[1]?.invalidSites).toEqual([
+      subtraction.join(', '),
+    ]);
   }
 );
 
-test.each(['wireguard', 'amneziawg'] as const)(
-  '%s preserves the effective endpoint and routes from a commented 15.5 peer',
-  async (kind) => {
+test.each([
+  ['wireguard', 'vpn_peer:51820 # office', false],
+  ['amneziawg', 'vpn_peer:51820 # office', false],
+  ['wireguard', 'vpn_peer:0 # passive peer', true],
+  ['amneziawg', '[2001:db8::1]: 000 # passive peer', true],
+] as const)(
+  '%s preserves the effective endpoint %s and routes from a commented 15.5 peer',
+  async (kind, endpoint, passive) => {
     WG_ENV.WG_KIND = kind;
     WG_ENV.DISABLE_IPV6 = false;
     const { store, manager } = await vpnFixture();
     const active = ['192.0.2.0/24', '198.51.100.0/24'];
     const routes = [active.join(', ') + ' # office', '::/0'];
-    const endpoint = 'vpn_peer:51820 # office';
     await store.clients.update(1, {
       serverAllowedIps: routes,
       serverEndpoint: endpoint,
     });
     await store.interfaces.update({ firewallEnabled: true });
     await start();
-    const peer = { serverAllowedIps: active, serverEndpoint: endpoint };
+    const peer = {
+      serverAllowedIps: active,
+      serverEndpoint: passive ? null : endpoint,
+      ...(passive && { exportEndpoint: endpoint }),
+    };
     expect(manager.startTunnel.mock.lastCall?.[0].clients[0]).toMatchObject(
       peer
     );
@@ -242,6 +306,7 @@ test.each(['wireguard', 'amneziawg'] as const)(
     for (const edit of [
       { serverAllowedIps: ['203.0.113.0/24 # new'] },
       { serverEndpoint: 'vpn.example:51820 # new' },
+      { serverEndpoint: 'vpn.example:0' },
     ]) {
       await expect(
         updateClient(post('client/1', { ...form, ...edit }))
@@ -326,12 +391,29 @@ test.each([true, false])(
       WG_ENV.DISABLE_IPV6 = previous;
     });
     const { store, manager } = await vpnFixture();
-    const ipv4 = ['192.0.2.0/24', '198.51.100.1', '203.0.113.1'];
-    const ipv6 = ['2001:db8::/64', '2001:db8:1::1'];
+    const ipv4 = [
+      '192.0.2.0/24',
+      '198.51.100.1',
+      '203.0.113.1',
+      '192.0.2.10:443/tcp',
+      '0.0.0.0/1',
+      '198.51.100.0/24:53/udp',
+    ];
+    const ipv6 = [
+      '2001:db8::/64',
+      '2001:db8:1::1',
+      '2001:db8:2::1',
+      '[2001:db8:3::/64]:53',
+    ];
     const rows = [
       `${ipv4[0]} `,
-      `  ${ipv4.slice(1).join(',')}  `,
-      `${ipv6.join(',')} `,
+      `  ${ipv4.slice(1, 3).join(',')}  `,
+      ipv4[3]!,
+      '0.0.0.0/01',
+      '198.51.100.0/030:053/udp',
+      `${ipv6.slice(0, 2).join(',')} `,
+      '[2001:db8:2::1]',
+      '[2001:db8:3::/0100]:53',
     ];
     const expected = disableIpv6 ? ipv4 : [...ipv4, ...ipv6];
     await store.interfaces.update({ firewallEnabled: true });
@@ -389,6 +471,10 @@ test.each([true, false])(
       `${ipv4[0]}\t`,
       `${ipv6[0]} \n`,
       `${ipv4[0]}\u00a0`,
+      '0.0.0.0/08',
+      '192.0.2.10:443/TCP',
+      '192.0.2.10:443\n',
+      '[2001:db8::1]:65536/udp',
       // These used iptables because the original text before '/' wasn't IPv6.
       ` ${ipv6[0]}`,
       `${ipv6[1]} `,

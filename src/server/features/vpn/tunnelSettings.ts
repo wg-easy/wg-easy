@@ -11,6 +11,7 @@ import {
   controlStringRefine,
   matchesFirewallDestination,
   minimumIpv6Mtu,
+  savedEndpointValue,
 } from '#shared/contracts/validation';
 
 export async function readSettings(tx: Repositories, enablingFirewall = false) {
@@ -58,14 +59,26 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
     if (!controlStringRefine.safeParse(row).success) {
       return [row];
     }
-    // 15.5 selected the family before the shell split the unquoted -d value.
+    // 15.5 extracted the port and protocol before selecting ip(6)tables.
+    const rule =
+      /^(?:\[([^\]]+)\](?::(\d+))?|([^:]+):(\d+))(\/(?:tcp|udp))?$/.exec(row);
+    const address = rule?.[1] ?? rule?.[3] ?? row;
+    const port = rule?.[2] ?? rule?.[4];
+    const protocol = rule?.[5] ?? '';
+    if ((protocol && !port) || (port && (+port < 1 || +port > 65535))) {
+      return [row];
+    }
+    // The family was selected before the shell split the unquoted -d value.
     // Accept exactly one destination argument, including an xtables list.
-    const ipv6 = isIPv6(row.split('/', 1)[0]!);
-    const words = row.split(' ').filter(Boolean);
+    const ipv6 = isIPv6(address.split('/', 1)[0]!);
+    const words = address.split(' ').filter(Boolean);
     if (words.length !== 1) {
       return [row];
     }
-    const destinations = words[0]!.split(',');
+    const destinations = words[0]!.split(',').map((entry) =>
+      // xtables read a leading zero as octal for both address families.
+      entry.replace(/\/(0[0-7]+)$/, (_, bits) => `/${parseInt(bits, 8)}`)
+    );
     if (ipv6 && !enableIpv6) {
       return destinations.every(isIpv6Prefix) ? [] : [row];
     }
@@ -74,7 +87,11 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
         AllowedIpEntrySchema.safeParse(entry).success &&
         entry.includes(':') === ipv6
     )
-      ? destinations
+      ? destinations.map((entry) =>
+          port
+            ? `${ipv6 ? `[${entry}]` : entry}:${Number(port)}${protocol}`
+            : entry
+        )
       : [row];
   });
 }
@@ -88,7 +105,8 @@ export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
   const commentRow = rows.findIndex(
     (row) => typeof row === 'string' && row.includes('#')
   );
-  return rows.flatMap((row, i) => {
+  let hasRemoval = false;
+  const routes = rows.flatMap((row, i) => {
     // A control character anywhere in the saved row is invalid.
     if (!controlStringRefine.safeParse(row).success) {
       return [row];
@@ -97,11 +115,15 @@ export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
       return [];
     }
     const value = i === commentRow ? row.slice(0, row.indexOf('#')) : row;
-    // wg(8) removed ASCII spaces and read each CIDR length in base ten.
+    // wg(8) removed ASCII spaces, accepted '+' for an addition and read
+    // each CIDR length in base ten.
     const prefixes = value
       .replaceAll(' ', '')
       .split(',')
-      .map((site) => site.replace(/\/0+(?=\d)/, '/'));
+      .map((site) => {
+        hasRemoval ||= site.startsWith('-');
+        return site.replace(/^\+/, '').replace(/\/0+(?=\d)/, '/');
+      });
     const sites = enableIpv6 ? prefixes : withoutIpv6Entries(prefixes);
     // A malformed list grants no partial routes during access reconciliation.
     if (!sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)) {
@@ -109,6 +131,11 @@ export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
     }
     return sites;
   });
+  // A subtraction can undo an addition in any preceding row. Keep the
+  // unsupported line together so partial reconciliation cannot grant it.
+  return hasRemoval
+    ? [rows.filter((row) => typeof row === 'string').join(', ')]
+    : routes;
 }
 
 export function activeClients(
@@ -206,7 +233,7 @@ export function tunnelSettings(
       name: client.name,
       publicKey: client.publicKey,
       preSharedKey: client.preSharedKey,
-      serverEndpoint: client.serverEndpoint,
+      ...peerEndpoint(client.serverEndpoint),
       ipv4Address: client.ipv4Address,
       ipv6Address: client.ipv6Address,
       serverAllowedIps: client.serverAllowedIps,
@@ -226,6 +253,14 @@ export function tunnelSettings(
       postDown: hooks.postDown,
     },
   };
+}
+
+// wg(8) accepted port zero. Keep the saved spelling in the export, and
+// let authenticated traffic establish the peer's usable transport address.
+function peerEndpoint(saved: string | null) {
+  return saved && /:0+$/.test(savedEndpointValue(saved))
+    ? { serverEndpoint: null, exportEndpoint: saved }
+    : { serverEndpoint: saved };
 }
 
 // Old rows can contain a broken endpoint or site. Preserve their text in the

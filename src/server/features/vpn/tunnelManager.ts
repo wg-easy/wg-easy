@@ -55,7 +55,7 @@ const peerStats = z.array(
 
 export function startTunnelManager(executable: string) {
   const child = spawn(executable, ['--parent-pid', String(process.pid)], {
-    // Let Nitro close stdin after draining requests on container shutdown.
+    // The server closes stdin to interrupt active work and start teardown.
     detached: process.platform === 'linux',
     stdio: ['pipe', 'pipe', 'inherit'],
   });
