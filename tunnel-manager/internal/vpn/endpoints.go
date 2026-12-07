@@ -155,13 +155,23 @@ func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
 
 // ResolveEndpoints completes configured DNS lookups before sampling roaming
 // peers. Retain the answer (including errors) for the matching device write.
-func ResolveEndpoints(ctx context.Context, peers []Peer) {
+func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
 	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
 	for i := range peers {
 		p := &peers[i]
-		if p.Endpoint != nil && p.resolved == nil {
+		if p.Endpoint == nil {
+			continue
+		}
+		if p.resolved == nil {
 			addr, err := p.endpointAddress(hosts)
 			p.resolved = &endpointResolution{addr, err}
+		}
+		if c.Userspace && c.Kind == AmneziaWG && p.resolved.err == nil {
+			// The stock daemon drops the interface zone on outgoing UDP packets.
+			addr := p.resolved.addr.Addr()
+			if iputil.RequiresIPv6Scope(addr) && strings.TrimLeft(addr.Zone(), "0") != "" {
+				p.resolved.err = errors.New("userspace AmneziaWG cannot send to this IPv6 interface zone. Use a routable peer endpoint")
+			}
 		}
 	}
 }
@@ -170,8 +180,8 @@ func ResolveEndpoints(ctx context.Context, peers []Peer) {
 // DNS result for the ensuing apply. An existing peer keeps its live endpoint
 // if its saved endpoint is absent or fails resolution or path validation. Errors
 // are also returned because a replacement link cannot use that fallback.
-func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) ([]netip.AddrPort, error) {
-	ResolveEndpoints(ctx, peers)
+func (c Control) ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) ([]netip.AddrPort, error) {
+	c.ResolveEndpoints(ctx, peers)
 	learned := make(map[wgtypes.Key]netip.AddrPort, len(live))
 	for _, p := range live {
 		if p.Endpoint != nil {

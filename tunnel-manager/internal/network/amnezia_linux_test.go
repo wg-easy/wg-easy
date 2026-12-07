@@ -10,7 +10,6 @@ import (
 
 	"github.com/Jipok/wgctrl-go"
 	"github.com/Jipok/wgctrl-go/wgtypes"
-	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -256,29 +255,38 @@ func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 	s := testStartup(t)
 	s.Hooks.PostDown = "true"
 	s.Clients = testClients(testKey(t))
-	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:1::1/64", "dev", "wide", "nodad")
+	runCommand(t, "ip", "-6", "route", "add", "2001:db8::2/128", "dev", "wide")
+	s.Clients[0].ServerEndpoint = new("[2001:db8::2%wide]:51820")
 	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
 		t.Fatal(err)
 	}
 	requireAmneziaS4(t, m, name)
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
-	if err := m.Check(name, false, nil, s); err != nil {
-		t.Fatalf("an unrelated default blocked the scoped endpoint: %v", err)
-	}
-	// Linux userspace UDP ignores a zone on a global unicast destination.
-	// The host route may disappear in the down hook, leaving the narrow default.
-	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:1::1/64", "dev", "wide", "nodad")
-	runCommand(t, "ip", "-6", "route", "add", "2001:db8::2/128", "dev", "wide")
-	s.Clients[0].ServerEndpoint = new("[2001:db8::2%wide]:51820")
-	device, err := netlink.LinkByName(name)
+	control, err := m.WireGuardControl(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, userspace := device.(*netlink.Tuntap)
-	if err := m.Check(name, false, nil, s); (userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!userspace && err != nil) {
-		t.Fatalf("global endpoint MTU fallback for %s: %v", device.Type(), err)
+	// The global destination can use the narrow default after the down hook.
+	if err := m.Check(name, false, nil, s); (control.Userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!control.Userspace && err != nil) {
+		t.Fatalf("global endpoint MTU fallback: %v", err)
 	}
 	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
+	if control.Userspace {
+		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "interface zone") {
+			t.Fatalf("restart accepted a scoped endpoint: %v", err)
+		}
+		if err := m.Stop(name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.StartTunnel(name, "amneziawg", s); err == nil || !strings.Contains(err.Error(), "interface zone") {
+			t.Fatalf("cold start accepted a scoped endpoint: %v", err)
+		}
+		return
+	}
+	if err := m.Check(name, false, nil, s); err != nil {
+		t.Fatalf("an unrelated default blocked the scoped endpoint: %v", err)
+	}
 	second := testClients(testKey(t))[0]
 	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
 	s.Clients = append(s.Clients, second)

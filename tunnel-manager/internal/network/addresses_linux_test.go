@@ -117,28 +117,36 @@ func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
 	for _, tc := range []struct{ kind, zone string }{
 		{"wireguard", "lan1"}, {"amneziawg", strconv.Itoa(lan.Attrs().Index)},
 	} {
-		s.Clients[0].ServerEndpoint = new("[fe80::2%" + tc.zone + "]:51820")
+		s.Clients[0].ServerEndpoint = new("[2001:db8::2%" + tc.zone + "]:51820")
 		link, err := m.StartTunnel("wg-mtu", tc.kind, s)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if link.MTU != 1520 {
-			t.Fatalf("%s endpoint with zone %s: got MTU %d, want 1520", tc.kind, tc.zone, link.MTU)
-		}
-		s.Clients[0].ServerEndpoint = new("[2001:db8::2%" + tc.zone + "]:51820")
-		if err := m.ApplySettings("wg-mtu", s); err != nil {
-			t.Fatal(err)
-		}
-		live, err := netlink.LinkByName("wg-mtu")
+		control, err := m.WireGuardControl("wg-mtu")
 		if err != nil {
 			t.Fatal(err)
 		}
 		want := 1520 // Kernel WireGuard supplies the configured OIF.
-		if _, userspace := live.(*netlink.Tuntap); userspace {
+		if control.Userspace {
 			want = 1320 // UDP ignores the zone on global unicast.
 		}
-		if got := live.Attrs().MTU; got != want {
-			t.Fatalf("%s global endpoint with zone %s: got MTU %d, want %d", tc.kind, tc.zone, got, want)
+		if link.MTU != want {
+			t.Fatalf("%s global endpoint with zone %s: got MTU %d, want %d", tc.kind, tc.zone, link.MTU, want)
+		}
+		s.Clients[0].ServerEndpoint = new("[fe80::2%" + tc.zone + "]:51820")
+		err = m.ApplySettings("wg-mtu", s)
+		if tc.kind == "amneziawg" && control.Userspace {
+			if err == nil || !strings.Contains(err.Error(), "interface zone") {
+				t.Fatalf("expected unsupported zone: %v", err)
+			}
+			peers, err := m.PeerStats("wg-mtu")
+			if err != nil || len(peers) != 1 || peers[0].Endpoint == nil || peers[0].Endpoint.Addr().WithZone("").String() != "2001:db8::2" {
+				t.Fatalf("rejected endpoint disturbed serving peer: %v (%v)", peers, err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		} else if link, err := m.Status("wg-mtu"); err != nil || link == nil || link.MTU != 1520 {
+			t.Fatalf("%s endpoint with zone %s: %+v (%v)", tc.kind, tc.zone, link, err)
 		}
 		if err := m.Stop("wg-mtu"); err != nil {
 			t.Fatal(err)

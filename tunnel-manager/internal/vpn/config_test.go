@@ -24,7 +24,7 @@ func TestAllowedIPOwnershipUsesNetworkPrefix(t *testing.T) {
 			live := wgtypes.Peer{PublicKey: key, AllowedIPs: []net.IPNet{iputil.IPNetFromPrefix(network)}}
 			peerConfig := desired.byKey[key]
 			peerConfig.live = &live
-			if _, changed, err := peerConfig.changes(nil); err != nil || changed {
+			if _, changed, err := peerConfig.changes(); err != nil || changed {
 				t.Fatalf("requested an update to a peer that already owns %s", network)
 			}
 			other := Peer{PublicKey: (wgtypes.Key{2}).String(), AllowedIPs: []netip.Prefix{network}}
@@ -47,7 +47,7 @@ func TestPeerAllowedIPsMatchInAnyOrder(t *testing.T) {
 	live := wgtypes.Peer{PublicKey: key, AllowedIPs: []net.IPNet{iputil.IPNetFromPrefix(v6), iputil.IPNetFromPrefix(v4)}}
 	want := desired.byKey[key]
 	want.live = &live
-	if _, changed, err := want.changes(nil); err != nil || changed {
+	if _, changed, err := want.changes(); err != nil || changed {
 		t.Fatal("different dump order requested a peer update")
 	}
 
@@ -55,7 +55,7 @@ func TestPeerAllowedIPsMatchInAnyOrder(t *testing.T) {
 	if desired.ownershipMatches(1) {
 		t.Fatal("a repeated IPv4 network hid a missing mapped IPv6 network")
 	}
-	update, changed, err := want.changes(nil)
+	update, changed, err := want.changes()
 	if err != nil || !changed || !update.ReplaceAllowedIPs || !slices.EqualFunc(update.AllowedIPs, []netip.Prefix{v4, v6}, func(ip net.IPNet, prefix netip.Prefix) bool {
 		return iputil.PrefixFromIPNet(ip) == prefix
 	}) {

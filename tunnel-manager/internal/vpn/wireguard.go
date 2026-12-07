@@ -42,8 +42,8 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err != nil {
 		return false, err
 	}
-	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
-	if err := d.applyPeers(desired, hosts); err != nil {
+	d.control.ResolveEndpoints(ctx, peers)
+	if err := d.applyPeers(desired); err != nil {
 		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, err)
 	}
 	return restart, nil
@@ -85,17 +85,17 @@ func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, c
 	return restart, nil
 }
 
-func (d *Device) applyPeers(desired *desiredPeerSet, hosts endpointHosts) error {
-	batch, endpointErr := desired.peerUpdates(hosts)
+func (d *Device) applyPeers(desired *desiredPeerSet) error {
+	batch, endpointErr := desired.peerUpdates()
 	return errors.Join(endpointErr, d.configurePeerBatch(batch))
 }
 
-func (desired *desiredPeerSet) peerUpdates(hosts endpointHosts) ([]wgtypes.PeerConfig, error) {
+func (desired *desiredPeerSet) peerUpdates() ([]wgtypes.PeerConfig, error) {
 	var failures []error
 	var batch []wgtypes.PeerConfig
 	for i := range desired.ordered {
 		want := &desired.ordered[i]
-		update, changed, err := want.changes(hosts)
+		update, changed, err := want.changes()
 		if err != nil {
 			failures = append(failures, fmt.Errorf("peer %s: %w", want.key, err))
 		}
@@ -181,10 +181,10 @@ func (p *desiredPeer) accessChanges() (wgtypes.PeerConfig, bool) {
 	return update, p.live == nil || update.PresharedKey != nil || update.ReplaceAllowedIPs
 }
 
-func (p *desiredPeer) changes(hosts endpointHosts) (wgtypes.PeerConfig, bool, error) {
+func (p *desiredPeer) changes() (wgtypes.PeerConfig, bool, error) {
 	update, changed := p.accessChanges()
 	if p.endpoint != nil {
-		endpoint, err := p.endpoint.endpointAddress(hosts)
+		endpoint, err := p.endpoint.resolved.addr, p.endpoint.resolved.err
 		if err != nil {
 			// A retained peer can still receive access changes. A new
 			// peer must wait for a usable endpoint.

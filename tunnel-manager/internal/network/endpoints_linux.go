@@ -28,7 +28,7 @@ func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
 	zone := addr.Zone()
 	// A numeric scope ID of zero leaves the egress interface unspecified.
 	// Linux UDP sendmsg also ignores the scope ID for a global destination.
-	if zone != "" && (strings.TrimLeft(zone, "0") == "" || paths.userspace && !requiresIPv6Scope(addr)) {
+	if zone != "" && (strings.TrimLeft(zone, "0") == "" || paths.userspace && !iputil.RequiresIPv6Scope(addr)) {
 		return addr.WithZone("")
 	}
 	return addr
@@ -123,8 +123,12 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 	if !checkPools && s.automaticPadding() == 0 {
 		return nil, nil
 	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		return nil, err
+	}
 	if s.automaticPadding() > 0 {
-		vpn.ResolveEndpoints(ctx, s.peers)
+		control.ResolveEndpoints(ctx, s.peers)
 	}
 	device, err := m.deviceStats(name)
 	if err != nil {
@@ -137,7 +141,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		paths.endpoints = device.Endpoints()
 		peerCount = len(device.Peers)
 	} else {
-		paths.endpoints, _ = vpn.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
+		paths.endpoints, _ = control.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
 			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
 		})
 	}
@@ -150,7 +154,11 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 	name := r.Name
 	ctx, cancel := m.operationContext(m.lifetime(name))
 	defer cancel()
-	endpoints, err := vpn.ProposedEndpoints(ctx, s.peers, nil, nil)
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		return err
+	}
+	endpoints, err := control.ProposedEndpoints(ctx, s.peers, nil, nil)
 	if err != nil {
 		return err
 	}

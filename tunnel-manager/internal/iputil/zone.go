@@ -2,6 +2,7 @@ package iputil
 
 import (
 	"net"
+	"net/netip"
 	"strconv"
 )
 
@@ -18,4 +19,9 @@ func ZoneIndex(zone string) (uint32, error) {
 		return 0, err
 	}
 	return uint32(iface.Index), nil
+}
+
+// RequiresIPv6Scope reports whether a UDP destination uses an interface zone.
+func RequiresIPv6Scope(addr netip.Addr) bool {
+	return addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast()
 }
