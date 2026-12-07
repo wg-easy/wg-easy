@@ -44,7 +44,8 @@ type Status struct {
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
 	hookRoutes   hookRouteChanges
-	hintRoutes   *routePlan
+	routePlan    *routePlan
+	watchSites   bool // An installed or deferred main-table site can capture a roaming peer.
 	index        int
 	group        uint32
 	routes       routeState

@@ -683,6 +683,9 @@ func TestInvalidSavedHookRecovery(t *testing.T) {
 	if err := m.Stop(name); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown and PostDown") {
 		t.Fatalf("invalid recorded down hooks should require inspection: %v", err)
 	}
+	if !m.HeldTunnelGone(name) {
+		t.Fatal("completed teardown did not confirm access removal")
+	}
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}

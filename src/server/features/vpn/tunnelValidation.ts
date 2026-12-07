@@ -21,7 +21,7 @@ import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { normalizeAddress } from '#server/utils/ip';
 import { wgPublicKey } from '#server/utils/wgHelper';
 import {
-  packetFormats,
+  parsePacketDescription,
   type PacketFormat,
 } from '#shared/utils/packetDescription';
 
@@ -97,10 +97,12 @@ export function serverAmnezia(network: InterfaceType) {
   for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
     const value = settings[field];
     if (value) {
-      formats[field] = packetFormats(value);
-      if (!formats[field].length) {
+      const packet = parsePacketDescription(value);
+      if (!packet) {
         throw invalid(`Invalid saved AmneziaWG packet description: ${field}`);
       }
+      settings[field] = packet.spec;
+      formats[field] = packet.formats;
     }
   }
   return { ...settings, packetFormats: formats };
@@ -148,7 +150,11 @@ export function* savedValidationProblems(
     const settings = amneziaSettings(network);
     for (const field of ['I1', 'I2', 'I3', 'I4', 'I5'] as const) {
       const value = settings[field];
-      if (typeof value === 'string' && value && !packetFormats(value).length) {
+      if (
+        typeof value === 'string' &&
+        value &&
+        !parsePacketDescription(value)
+      ) {
         yield `Invalid saved AmneziaWG packet description: ${field}`;
       }
     }

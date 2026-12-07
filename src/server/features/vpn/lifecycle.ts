@@ -48,9 +48,11 @@ type Host = {
   previousKeys?: Map<number, Set<string>>;
   retry?: 'start' | 'sync' | 'repair' | 'held';
   failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
+  routeMaintenanceError?: string;
   timer?: ReturnType<typeof setTimeout>;
 };
 const hosts = new WeakMap<DatabaseStore, Host>();
+const closing = new WeakMap<DatabaseStore, Promise<void>>();
 let pending: Promise<unknown> = Promise.resolve();
 
 function stagedSettings({ port, device, ipv4Cidr, ipv6Cidr }: InterfaceType) {
@@ -97,18 +99,27 @@ export function interfaceStatus(saved: InterfaceType) {
     restartReason: restartFailure?.message,
     routingRestartReason:
       failure?.kind === 'routing' ? failure.message : undefined,
-    syncReason: failure?.kind === 'sync' ? failure.message : undefined,
+    syncReason:
+      failure?.kind === 'sync' ? failure.message : host?.routeMaintenanceError,
   };
 }
 
 /** Each caller waits for its own update; a failure must not block later updates. */
-function enqueue<T>(operation: () => Promise<T>) {
+async function enqueue<T>(operation: () => Promise<T>) {
+  assertOpen(getDatabase());
   const result = pending.then(operation);
   pending = result.catch(() => {});
   return result;
 }
 
+function assertOpen(database: DatabaseStore) {
+  if (closing.has(database)) {
+    throw new Error('VPN is shutting down');
+  }
+}
+
 function connection(database: DatabaseStore) {
+  assertOpen(database);
   const host: Host = hosts.get(database) ?? {};
   if (host.manager) {
     return { host, manager: host.manager };
@@ -487,6 +498,7 @@ async function apply(
   }
   delete host.failure;
   delete host.retry;
+  delete host.routeMaintenanceError;
 }
 
 function validationProblems(saved: Saved, now: number) {
@@ -724,7 +736,12 @@ async function applyRevocation<T>(
     });
   } catch (cause) {
     // Recovery removed the old tunnel, or Go acknowledged the reduced peer set.
-    if (accessApplied) {
+    if (
+      accessApplied ||
+      (cause instanceof Error &&
+        'tunnelGone' in cause &&
+        cause.tunnelGone === true)
+    ) {
       return;
     }
     const host = hosts.get(database);
@@ -899,9 +916,19 @@ export function maintain() {
       }
       return expired.length > 0;
     });
-    const retry = hosts.get(database)?.retry;
+    const host = hosts.get(database);
+    const retry = host?.retry;
     if (changed || retry === 'sync' || retry === 'start') {
       await apply(database);
+    } else if (host?.activeNetwork && host.servingInterface && host.manager) {
+      try {
+        await host.manager.maintainRoutes(host.servingInterface.network.name);
+        delete host.routeMaintenanceError;
+      } catch (error) {
+        host.routeMaintenanceError =
+          error instanceof Error ? error.message : String(error);
+        throw error;
+      }
     }
   });
 }
@@ -945,11 +972,19 @@ export function start() {
 }
 
 export function stop() {
-  return enqueue(async () => {
-    const database = getDatabase();
-    const host = hosts.get(database);
-    hosts.delete(database);
-    clearTimeout(host?.timer);
-    await host?.manager?.close();
-  });
+  const database = getDatabase();
+  const stopping = closing.get(database);
+  if (stopping) {
+    return stopping;
+  }
+  const host = hosts.get(database);
+  hosts.delete(database);
+  clearTimeout(host?.timer);
+  // EOF cancels active hooks in Go. Waiting for the queue first deadlocks
+  // shutdown when the operation at its head is waiting for one of them.
+  const stopped = (host?.manager?.close() ?? Promise.resolve())
+    .finally(() => pending)
+    .finally(() => closing.delete(database));
+  closing.set(database, stopped);
+  return stopped;
 }
