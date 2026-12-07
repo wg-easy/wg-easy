@@ -1,0 +1,41 @@
+name: imgaudit
+
+on:
+  pull_request:
+    paths:
+      - "**/Dockerfile"
+      - "**/Dockerfile.*"
+      - "**/*.Dockerfile"
+      - "**/Containerfile"
+      - "**/Containerfile.*"
+      - "**/docker-compose*.yml"
+      - "**/docker-compose*.yaml"
+      - "**/compose*.yml"
+      - "**/compose*.yaml"
+      - "**/*.hcl"
+      - ".github/workflows/*.yml"
+      - ".github/workflows/*.yaml"
+      - ".imgaudit.yaml"
+  schedule:
+    # Weekly: catch images that went end-of-life without any code change.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imgaudit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  imgaudit:
+    name: Audit container images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: amirparsadd/imgaudit@49a764e92fcfcb3407dccb8882510b6cccc145c6 # v1.1.2
+        with:
+          version: v1.1.2
+          fail-on: none
+          format: github

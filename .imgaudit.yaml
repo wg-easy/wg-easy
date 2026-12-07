@@ -1,0 +1,8 @@
+# Advisory image audit: report findings, never fail the workflow.
+fail-on: none
+
+# The project publishes these images from this repository, so their tags are
+# expected to move and are not useful to audit here.
+ignore-images:
+  - "ghcr.io/wg-easy/wg-easy*"
+  - "codeberg.org/wg-easy/wg-easy*"
