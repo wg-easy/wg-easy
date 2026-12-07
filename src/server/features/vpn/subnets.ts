@@ -4,8 +4,8 @@ import type { ClientType } from '#db/repositories/client/types';
 import type { Repositories } from '#db/store';
 import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
 import {
+  createClientAddressAllocator,
   isClientAddress,
-  nextIPFromUsedAddresses,
   normalizeStoredAddress,
 } from '#server/utils/ip';
 
@@ -40,10 +40,12 @@ export function replacementAddresses(
         moved.push(client);
       }
     }
+    const allocate = createClientAddressAllocator(pool, used);
     for (const client of moved) {
-      const address = nextIPFromUsedAddresses(pool, used);
-      used.add(address);
-      changes.set(client.id, { ...changes.get(client.id), [field]: address });
+      changes.set(client.id, {
+        ...changes.get(client.id),
+        [field]: allocate(),
+      });
     }
   }
   return changes;

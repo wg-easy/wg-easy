@@ -253,15 +253,14 @@ func verifiedClients(clients []firewall.Client, verified vpn.SourceOwners) ([]fi
 			reduced = true
 			c.IPv6Address = ""
 		}
-		if c.IPv4Address == "" && c.IPv6Address == "" {
-			continue
-		}
 		sites := slices.DeleteFunc(slices.Clone(c.SitePrefixes), func(site netip.Prefix) bool {
 			return !owns(site)
 		})
 		reduced = reduced || len(sites) != len(c.SitePrefixes)
-		c.SitePrefixes = sites
-		allowed = append(allowed, c)
+		if c.IPv4Address != "" || c.IPv6Address != "" || len(sites) > 0 {
+			c.SitePrefixes = sites
+			allowed = append(allowed, c)
+		}
 	}
 	return allowed, reduced
 }

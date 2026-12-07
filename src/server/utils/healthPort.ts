@@ -9,7 +9,7 @@ export function publishHealthPort() {
   if (
     process.platform !== 'linux' ||
     process.env.NITRO_UNIX_SOCKET ||
-    (process.env.NITRO_PORT || process.env.PORT) !== '0'
+    Number(process.env.NITRO_PORT || process.env.PORT || 51821) !== 0
   ) {
     return;
   }

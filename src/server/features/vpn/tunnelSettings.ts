@@ -1,9 +1,12 @@
-import { isIPv6 } from 'is-ip';
+import { readFileSync } from 'node:fs';
+
+import { isIPv4, isIPv6 } from 'is-ip';
 import isCidr from 'is-cidr';
 
 import { serverAmnezia, validateTunnelSettings } from './tunnelValidation';
-import { isExpired } from './policies';
+import { expiryTime, isExpired } from './policies';
 
+import { normalizePrefix, normalizeStoredAddress } from '#server/utils/ip';
 import type { Repositories } from '#db/store';
 import {
   AllowedIpEntrySchema,
@@ -51,7 +54,82 @@ export function withoutIpv6FirewallRules(rules: string[]) {
   );
 }
 
-function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
+// Read the container's local aliases once per snapshot, only if a saved
+// fallback uses one. xtables selected the IPv4 table for hostnames.
+function ipv4HostAliases() {
+  const aliases = new Map<string, string[]>();
+  let hosts: string;
+  try {
+    hosts = readFileSync('/etc/hosts', 'utf8');
+  } catch {
+    return aliases;
+  }
+  // The 15.5 Alpine resolver read 512-byte lines and required whitespace
+  // around each alias. Skip ambiguous long or unterminated records.
+  for (const line of hosts.split('\n').slice(0, -1)) {
+    if (Buffer.byteLength(line) + 1 >= 512 || line.includes('\0')) {
+      continue;
+    }
+    const [address, ...names] = line
+      .split('#', 1)[0]!
+      .replace(/[ \t\r\n]+$/, '')
+      .split(/[ \t]+/);
+    if (!address || !isIPv4(address)) {
+      continue;
+    }
+    for (const name of names) {
+      const addresses = aliases.get(name) ?? [];
+      // musl returns at most 48 addresses per lookup, including duplicates.
+      if (addresses.length < 48) {
+        addresses.push(address);
+      }
+      aliases.set(name, addresses);
+    }
+  }
+  return aliases;
+}
+
+function savedIpv4Destinations(
+  entry: string,
+  lookup?: (name: string) => string[] | undefined
+) {
+  const [host, mask, extra] = entry.split('/');
+  if (!host || extra !== undefined) {
+    return [entry];
+  }
+  let suffix = mask === undefined ? '' : `/${mask}`;
+  if (mask && isIPv4(mask)) {
+    const bits = mask
+      .split('.')
+      .map((octet) => Number(octet).toString(2).padStart(8, '0'))
+      .join('');
+    if (!/^1*0*$/.test(bits)) {
+      return [entry];
+    }
+    suffix = `/${bits.lastIndexOf('1') + 1}`;
+  }
+  if (isIPv4(host)) {
+    return [host + suffix];
+  }
+  // Numeric forms take precedence over aliases in xtables. Only substitute
+  // a local name when its spelling can unambiguously denote a hostname.
+  if (
+    /^[a-z\d_][a-z\d_.-]*$/i.test(host) &&
+    !/^(?:\d+|0x[\da-f]+)(?:\.(?:\d+|0x[\da-f]+))*$/i.test(host)
+  ) {
+    const addresses = lookup?.(host);
+    if (addresses) {
+      return Array.from(new Set(addresses), (address) => address + suffix);
+    }
+  }
+  return [entry];
+}
+
+function savedFirewallDestinations(
+  rows: string[],
+  enableIpv6: boolean,
+  lookup?: (name: string) => string[] | undefined
+) {
   if (!Array.isArray(rows)) {
     return rows;
   }
@@ -75,10 +153,14 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
     if (words.length !== 1) {
       return [row];
     }
-    const destinations = words[0]!.split(',').map((entry) =>
+    const destinations = words[0]!.split(',').flatMap((entry) => {
       // xtables read a leading zero as octal for both address families.
-      entry.replace(/\/(0[0-7]+)$/, (_, bits) => `/${parseInt(bits, 8)}`)
-    );
+      const prefix = entry.replace(
+        /\/(0[0-7]+)$/,
+        (_, bits) => `/${parseInt(bits, 8)}`
+      );
+      return ipv6 ? [prefix] : savedIpv4Destinations(prefix, lookup);
+    });
     if (ipv6 && !enableIpv6) {
       return destinations.every(isIpv6Prefix) ? [] : [row];
     }
@@ -99,57 +181,143 @@ function savedFirewallDestinations(rows: string[], enableIpv6: boolean) {
 // The old exporter joined every row on one AllowedIPs line. Its first
 // comment therefore hides the remaining rows as well as the rest of that row.
 export function savedSiteRoutes(rows: string[], enableIpv6: boolean) {
+  const withdrawn = new Set<string>();
+  const withdrawnClaims = new Set<string>();
   if (!Array.isArray(rows)) {
-    return rows;
+    return { sites: rows, withdrawn, withdrawnClaims };
   }
   const commentRow = rows.findIndex(
     (row) => typeof row === 'string' && row.includes('#')
   );
   let hasRemoval = false;
+  let invalid = false;
   const routes = rows.flatMap((row, i) => {
     // A control character anywhere in the saved row is invalid.
     if (!controlStringRefine.safeParse(row).success) {
+      invalid = true;
       return [row];
     }
     if (commentRow !== -1 && i > commentRow) {
       return [];
     }
     const value = i === commentRow ? row.slice(0, row.indexOf('#')) : row;
-    // wg(8) removed ASCII spaces, accepted '+' for an addition and read
-    // each CIDR length in base ten.
-    const prefixes = value
-      .replaceAll(' ', '')
-      .split(',')
-      .map((site) => {
-        hasRemoval ||= site.startsWith('-');
-        return site.replace(/^\+/, '').replace(/\/0+(?=\d)/, '/');
-      });
-    const sites = enableIpv6 ? prefixes : withoutIpv6Entries(prefixes);
-    // A malformed list grants no partial routes during access reconciliation.
-    if (!sites.every((site) => AllowedIpEntrySchema.safeParse(site).success)) {
+    const tokens = value.replaceAll(' ', '').split(',');
+    const sites: string[] = [];
+    let valid = true;
+    for (const token of tokens) {
+      const remove = token.startsWith('-');
+      hasRemoval ||= remove;
+      const site = token.replace(/^[+-]/, '').replace(/\/0+(?=\d)/, '/');
+      if (!enableIpv6 && isIpv6Prefix(site)) {
+        continue;
+      }
+      valid &&= AllowedIpEntrySchema.safeParse(site).success;
+      sites.push(remove ? `-${site}` : site);
+    }
+    if (!valid) {
+      invalid = true;
       return [row];
     }
     return sites;
   });
-  // A subtraction can undo an addition in any preceding row. Keep the
-  // unsupported line together so partial reconciliation cannot grant it.
-  return hasRemoval
-    ? [rows.filter((row) => typeof row === 'string').join(', ')]
-    : routes;
+  if (!hasRemoval) {
+    return { sites: routes, withdrawn, withdrawnClaims };
+  }
+  // With a malformed signed line, granting even earlier rows could undo a removal.
+  if (invalid) {
+    return {
+      sites: [rows.filter((row) => typeof row === 'string').join(', ')],
+      withdrawn,
+      withdrawnClaims,
+    };
+  }
+  const sites = new Map<string, string>();
+  for (const route of routes) {
+    if (route.startsWith('-')) {
+      const prefix = normalizePrefix(route.slice(1));
+      withdrawn.add(prefix);
+      if (sites.delete(prefix)) {
+        withdrawnClaims.add(prefix);
+      }
+    } else {
+      const prefix = normalizePrefix(route);
+      sites.set(prefix, route);
+      withdrawn.delete(prefix);
+      withdrawnClaims.delete(prefix);
+    }
+  }
+  return { sites: [...sites.values()], withdrawn, withdrawnClaims };
+}
+
+type PeerRoutes = Pick<
+  Saved['clients'][number],
+  'serverAllowedIps' | 'ipv4Address' | 'ipv6Address' | 'expiresAt'
+>;
+
+export function clientsWithSiteRoutes<T extends PeerRoutes>(
+  clients: T[],
+  enableIpv6: boolean,
+  includeFutureOwners = false
+) {
+  // Process later peers first. An add-then-remove displaced the previous
+  // owner, whereas removing a prefix this peer never held was a no-op.
+  const withdrawnUntil = new Map<string, number>();
+  return clients
+    .toReversed()
+    .map((client) => {
+      const { sites, withdrawn, withdrawnClaims } = savedSiteRoutes(
+        client.serverAllowedIps,
+        enableIpv6
+      );
+      const until = includeFutureOwners
+        ? expiryTime(client.expiresAt)
+        : Infinity;
+      const serverAllowedIps =
+        !withdrawnUntil.size || !Array.isArray(sites)
+          ? sites
+          : sites.filter(
+              (site) =>
+                !AllowedIpEntrySchema.safeParse(site).success ||
+                (withdrawnUntil.get(normalizePrefix(site)) ?? -Infinity) < until
+            );
+      const withdrawnHosts: string[] = [];
+      if (withdrawn.size) {
+        // The exporter adds the assigned hosts before the saved site routes.
+        for (const host of [
+          `${normalizeStoredAddress(client.ipv4Address)}/32`,
+          `${normalizeStoredAddress(client.ipv6Address)}/128`,
+        ]) {
+          if (withdrawn.has(host)) {
+            withdrawnHosts.push(host);
+            withdrawnClaims.add(host);
+          }
+        }
+      }
+      for (const prefix of withdrawnClaims) {
+        withdrawnUntil.set(
+          prefix,
+          Math.max(until, withdrawnUntil.get(prefix) ?? -Infinity)
+        );
+      }
+      return {
+        ...client,
+        serverAllowedIps,
+        ...(withdrawnHosts.length && { withdrawnHosts }),
+      };
+    })
+    .reverse();
 }
 
 export function activeClients(
   clients: Saved['clients'],
   now: number,
-  enableIpv6: boolean
+  enableIpv6: boolean,
+  includeFutureOwners = false
 ) {
   const active = clients.filter(
     (client) => client.enabled && !isExpired(client.expiresAt, now)
   );
-  return active.map((client) => ({
-    ...client,
-    serverAllowedIps: savedSiteRoutes(client.serverAllowedIps, enableIpv6),
-  }));
+  return clientsWithSiteRoutes(active, enableIpv6, includeFutureOwners);
 }
 
 export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
@@ -166,11 +334,17 @@ export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
   if (!saved.network.firewallEnabled) {
     return { ...saved, clients };
   }
+  let aliases: ReturnType<typeof ipv4HostAliases> | undefined;
+  const lookup = (name: string) => (aliases ??= ipv4HostAliases()).get(name);
+  const usesDefaults = clients.some(
+    (client) => !client.firewallIps?.length && client.allowedIps === null
+  );
   return {
     ...saved,
     defaultAllowedIps: savedFirewallDestinations(
       saved.defaultAllowedIps,
-      enableIpv6
+      enableIpv6,
+      usesDefaults ? lookup : undefined
     ),
     clients: clients.map((client) => {
       if (client.firewallIps?.length) {
@@ -190,7 +364,7 @@ export function activeSettings(saved: Saved, now: number, enableIpv6: boolean) {
         ...client,
         allowedIps:
           client.allowedIps &&
-          savedFirewallDestinations(client.allowedIps, enableIpv6),
+          savedFirewallDestinations(client.allowedIps, enableIpv6, lookup),
       };
     }),
   };
@@ -237,6 +411,7 @@ export function tunnelSettings(
       ipv4Address: client.ipv4Address,
       ipv6Address: client.ipv6Address,
       serverAllowedIps: client.serverAllowedIps,
+      ...(client.withdrawnHosts && { withdrawnHosts: client.withdrawnHosts }),
       allowedIps: client.allowedIps,
       ...(network.firewallEnabled && { firewallIps: client.firewallIps }),
     })),

@@ -114,8 +114,10 @@ export function serverAmnezia(network: InterfaceType) {
       if (!packet) {
         throw invalid(`Invalid saved AmneziaWG packet description: ${field}`);
       }
-      settings[field] = packet.spec;
-      formats[field] = packet.formats;
+      settings[field] = packet.spec || null;
+      if (packet.spec) {
+        formats[field] = packet.formats;
+      }
     }
   }
   return { ...settings, packetFormats: formats };

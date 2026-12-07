@@ -181,15 +181,23 @@ export const KeySchema = z
   )
   .nullable();
 
-export const ISchema = z
-  .string()
-  .pipe(safeStringRefine)
-  .pipe(controlStringRefine)
-  .refine(
-    (spec) => spec === '' || parsePacketDescription(spec) !== null,
-    t('validation.messages.validPacketDescription')
-  )
-  .nullable();
+function packetDescriptionSchema(saved: boolean) {
+  return z
+    .string()
+    .pipe(safeStringRefine)
+    .pipe(controlStringRefine)
+    .refine((spec) => {
+      if (spec === '') {
+        return true;
+      }
+      const packet = parsePacketDescription(spec);
+      return packet !== null && (saved || packet.spec !== '');
+    }, t('validation.messages.validPacketDescription'))
+    .nullable();
+}
+
+export const ISchema = packetDescriptionSchema(false);
+export const SavedISchema = packetDescriptionSchema(true);
 
 export const PortSchema = z
   .int({ message: t('validation.portInteger') })
