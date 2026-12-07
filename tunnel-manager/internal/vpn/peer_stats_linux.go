@@ -26,6 +26,9 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := c.verifyKernelLink(); err != nil {
+		return nil, err
+	}
 	return publicStats(device), nil
 }
 

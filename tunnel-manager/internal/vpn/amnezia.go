@@ -30,6 +30,7 @@ type AmneziaSettings struct {
 }
 
 var ErrAmneziaSettings = errors.New("invalid AmneziaWG settings")
+var errLegacyPacketLayout = errors.New("unsupported legacy AmneziaWG packet layout")
 var errPlainWireGuard = errors.New("AmneziaWG settings require an amneziawg interface")
 
 // CheckSavedAmnezia checks the running driver’s capabilities before
@@ -56,32 +57,56 @@ func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bo
 			}
 		}
 	}
-	restart, err := s.savedChanges(cfg, d.Device, d.control.PacketSyntax)
+	syntax := d.control.PacketSyntax
+	live := d.Device
+	// A 3.0 daemon at its timing defaults reports 2.0. Probe only when
+	// choosing the wrong behavior could reject a save or mutate a legacy device.
+	needs30 := s.HeaderProtectionKey != nil || s.ContentPaddingAddition != nil || s.RekeyAfterTime != nil ||
+		s.RekeyTimeout != nil || s.RejectAfterTime != nil || s.KeepaliveTimeout != nil || s.MaxHandshakeAttempts != nil
+	var initial wgtypes.Config
+	if cfg != nil {
+		initial = *cfg
+	}
+	restart, err := s.savedChanges(cfg, live, syntax)
+	equalJunk := effective(s.Jc, 0) > 0 && effective(s.Jmin, 0) == effective(s.Jmax, 0)
+	probe := needs30 || restart && !syntax.legacy() || syntax == PacketSyntaxUnknown && (equalJunk || errors.Is(err, errLegacyPacketLayout))
+	if live.Type == wgtypes.Userspace && live.AmneziaVersion == wgtypes.AWG20 && probe && (err == nil || errors.Is(err, errLegacyPacketLayout)) {
+		probeErr := d.configure(wgtypes.Config{RekeyTimeout: &wgtypes.UintRange{}})
+		switch {
+		case probeErr == nil:
+			confirmed := *live
+			confirmed.AmneziaVersion = wgtypes.AWG30
+			if cfg != nil {
+				*cfg = initial
+			}
+			restart, err = s.savedChanges(cfg, &confirmed, syntax)
+		case !errors.Is(probeErr, errUserspaceRejected):
+			return false, probeErr
+		case needs30:
+			return false, fmt.Errorf("%w: header protection, content padding and timing settings require AmneziaWG 3.0 or newer", ErrAmneziaSettings)
+		}
+	}
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrAmneziaSettings, err)
 	}
-	needs30 := s.HeaderProtectionKey != nil || s.ContentPaddingAddition != nil || s.RekeyAfterTime != nil ||
-		s.RekeyTimeout != nil || s.RejectAfterTime != nil || s.KeepaliveTimeout != nil || s.MaxHandshakeAttempts != nil
-	if d.Type == wgtypes.Userspace && d.AmneziaVersion == wgtypes.AWG20 && (needs30 || restart && !d.control.PacketSyntax.legacy()) {
-		// A 3.0 daemon omits its timing fields only at their zero defaults.
-		// Reassert that default to identify it without applying the proposal.
-		err = d.configure(wgtypes.Config{RekeyTimeout: &wgtypes.UintRange{}})
-		if errors.Is(err, errUserspaceRejected) {
-			if needs30 {
-				return false, fmt.Errorf("%w: header protection, content padding and timing settings require AmneziaWG 3.0 or newer", ErrAmneziaSettings)
-			}
-			return restart, nil
-		}
-		if err == nil && restart {
-			confirmed := *d.Device
-			confirmed.AmneziaVersion = wgtypes.AWG30
-			restart, err = s.savedChanges(cfg, &confirmed, d.control.PacketSyntax)
-			if err != nil {
-				return false, fmt.Errorf("%w: %w", ErrAmneziaSettings, err)
-			}
-		}
+	return restart, nil
+}
+
+// RestorePadding uses the same packet-group semantics as a normal saved update.
+func (d *Device) RestorePadding(settings AmneziaSettings, previous int) error {
+	if d.S4 == previous {
+		return nil
 	}
-	return restart, err
+	settings.S4 = &previous
+	var cfg wgtypes.Config
+	restart, err := d.savedAmneziaChanges(settings, &cfg)
+	if err != nil {
+		return err
+	}
+	if restart {
+		return errors.New("restoring transport padding requires a fresh device")
+	}
+	return d.configure(cfg)
 }
 
 func changed[T comparable](want *T, live T) *T {
@@ -120,10 +145,20 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 	}
 	// The v1 kernel and legacy daemons widen equal junk-size bounds when
 	// junk is enabled. Compare their effective maximum before testing for resets.
-	if version == wgtypes.AWG15 || (live.Type == wgtypes.Userspace && syntax.legacy()) {
+	if version == wgtypes.AWG15 || (live.Type == wgtypes.Userspace && version == wgtypes.AWG20 && syntax != PacketSyntaxModern) {
 		minSize := effective(s.Jmin, 0)
 		if effective(s.Jc, 0) > 0 && minSize == effective(s.Jmax, 0) {
 			s.Jmax = new(minSize + 1)
+		}
+	}
+	if live.Type == wgtypes.Userspace && version == wgtypes.AWG20 && syntax == PacketSyntaxUnknown {
+		empty := false
+		for _, slot := range [...]*string{s.I1, s.I2, s.I3, s.I4, s.I5} {
+			if effective(slot, "") == "" {
+				empty = true
+			} else if empty {
+				return false, fmt.Errorf("%w: packet slots must be consecutive: %w", ErrPacketDescription, errLegacyPacketLayout)
+			}
 		}
 	}
 	restart := s.fillDefaults(live)
@@ -309,13 +344,13 @@ func (s *AmneziaSettings) packetChanges(cfg *wgtypes.Config, live *wgtypes.Devic
 			return fmt.Errorf("S1 and S2 give both AmneziaWG v1 handshake messages a length of %d bytes", initiation)
 		}
 	}
-	if live.Type == wgtypes.Userspace && syntax.legacy() {
+	if live.Type == wgtypes.Userspace && live.AmneziaVersion == wgtypes.AWG20 && syntax != PacketSyntaxModern {
 		// The legacy daemon indexes initiation, response, cookie and empty
 		// transport packets by padded length, and mutates padding before validation.
 		sizes := [...]int{148 + *s.S1, 92 + *s.S2, 64 + effective(s.S3, 0), 32 + effective(s.S4, 0)}
 		for i, size := range sizes {
 			if slices.Contains(sizes[:i], size) {
-				return fmt.Errorf("AmneziaWG packet lengths must differ on this daemon: two packets are %d bytes", size)
+				return fmt.Errorf("AmneziaWG packet lengths must differ on this daemon: two packets are %d bytes: %w", size, errLegacyPacketLayout)
 			}
 		}
 	}

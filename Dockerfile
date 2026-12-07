@@ -30,10 +30,12 @@ ARG AWGTOOLS_BRANCH=v3.1.20260812
 ARG AWGGO_BRANCH=v3.1.20261116
 
 # Build amneziawg-tools
+COPY docker/amneziawg-go-endpoint-zone.patch /tmp/
 RUN apk add linux-headers build-base go git && \
     git clone --depth 1 --branch ${AWGTOOLS_BRANCH} https://github.com/amnezia-vpn/amneziawg-tools.git && \
     git clone --depth 1 --branch ${AWGGO_BRANCH} https://github.com/amnezia-vpn/amneziawg-go && \
     cd amneziawg-go && \
+    git apply /tmp/amneziawg-go-endpoint-zone.patch && \
     make && \
     cd ../amneziawg-tools/src && \
     make && \

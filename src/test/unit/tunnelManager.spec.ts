@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { format } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -625,7 +626,7 @@ test('keeps invalid saved peer keys out of a cold start until repaired', async (
   await lifecycle.maintain();
   expect(manager.startTunnel).not.toHaveBeenCalled();
   expect(manager.recover).toHaveBeenCalledOnce();
-  expect(log.mock.calls.flat().map(String).join(' ')).not.toContain(
+  expect(log.mock.calls.map((args) => format(...args)).join(' ')).not.toContain(
     'secret-material'
   );
   await lifecycle.commit((tx) => tx.clients.update(1, { preSharedKey: null }));
@@ -699,6 +700,12 @@ test.each(['disable', 'delete'])(
       'revoke'
     );
     expect(count).toBe(1);
+    const client = await store.clients.get(2);
+    if (action === 'delete') {
+      expect(client).toBeUndefined();
+    } else {
+      expect(client?.enabled).toBe(false);
+    }
     expect(manager.startTunnel).not.toHaveBeenCalled();
     expect(
       lifecycle.interfaceStatus(await store.interfaces.get()).restartReason

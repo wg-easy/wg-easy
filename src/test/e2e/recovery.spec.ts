@@ -6,6 +6,22 @@ import { clientCard, goto, login } from './helpers';
 const iface = '/api/admin/interface';
 const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
 
+async function liveHookPid(
+  app: {
+    read(path: string): Promise<string>;
+    execServer(args: string[]): Promise<string>;
+  },
+  path: string
+) {
+  let pid = '';
+  await expect(async () => {
+    pid = await app.read(path);
+    expect(pid).toMatch(/^[1-9]\d*$/);
+    await app.execServer(['kill', '-0', pid]);
+  }).toPass({ timeout: 10_000 });
+  return pid;
+}
+
 test.use({ keepNamespace: true, ipv6: true });
 
 test('SIGTERM cancels a blocked startup hook and cleans up its tunnel', async ({
@@ -20,12 +36,10 @@ test('SIGTERM cancels a blocked startup hook and cleans up its tunnel', async ({
   });
   await app.stopProcess('TERM');
   await app.startProcess();
-  await expect(() => app.read('/tmp/starting-hook')).toPass({
-    timeout: 10_000,
-  });
+  const pid = await liveHookPid(app, '/tmp/starting-hook');
   await app.stopProcess('TERM');
   expect(await app.logs()).not.toContain('Graceful shutdown timeout');
-  await app.shell('! kill -0 "$(cat /tmp/starting-hook)" 2>/dev/null');
+  await app.execServer(['sh', '-ec', '! kill -0 "$1" 2>/dev/null', 'sh', pid]);
   await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
 });
 
@@ -39,13 +53,19 @@ test('SIGTERM cancels a hook while its restart request is still open', async ({
     preDown: '',
     postDown: '',
   });
-  const restart = post(iface + '/restart').catch(() => {});
-  await expect(() => app.read('/tmp/restart-hook')).toPass({ timeout: 10_000 });
+  let settled = false;
+  const restart = post(iface + '/restart')
+    .catch(() => {})
+    .finally(() => {
+      settled = true;
+    });
+  const pid = await liveHookPid(app, '/tmp/restart-hook');
+  expect(settled).toBe(false);
   const signaled = Date.now();
   await app.stopProcess('TERM');
   expect(Date.now() - signaled).toBeLessThan(10_000);
   await restart;
-  await app.shell('! kill -0 "$(cat /tmp/restart-hook)" 2>/dev/null');
+  await app.execServer(['sh', '-ec', '! kill -0 "$1" 2>/dev/null', 'sh', pid]);
   await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
 });
 

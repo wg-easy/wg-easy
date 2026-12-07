@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -47,52 +48,55 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 	return unix.EEXIST
 }
 
-// Read the broadcast routes Linux installed for existing IPv4 addresses.
-// A kernel with backported unicast support need not match its release number.
-func installsLowerBroadcast() (bool, error) {
-	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_LOCAL, Type: unix.RTN_BROADCAST, Protocol: unix.RTPROT_KERNEL}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_TYPE|netlink.RT_FILTER_PROTOCOL)
-	if err != nil {
-		return false, err
-	}
-	type destination struct {
-		index int
-		ip    netip.Addr
-	}
-	broadcast := make(map[destination]bool)
-	for _, route := range routes {
-		if route.Dst != nil {
-			broadcast[destination{route.LinkIndex, iputil.PrefixFromIPNet(*route.Dst).Addr()}] = true
-		}
-	}
-	addresses, err := netlink.AddrList(nil, netlink.FAMILY_V4)
-	if err != nil {
-		return false, err
-	}
-	explicit := make(map[destination]bool)
-	for _, addr := range addresses {
-		if ip := addr.Broadcast.To4(); ip != nil {
-			explicit[destination{addr.LinkIndex, netip.AddrFrom4([4]byte(ip))}] = true
-		}
-	}
-	observed := false
-	for _, addr := range addresses {
-		if addr.IPNet == nil || addr.Peer != nil || addr.Flags&(unix.IFA_F_SECONDARY|unix.IFA_F_NOPREFIXROUTE) != 0 {
-			continue
-		}
-		prefix := iputil.PrefixFromIPNet(*addr.IPNet)
+// Observe the kernel's own route notifications when we assign a fresh pool.
+// An upper broadcast left on an arbitrary uplink says nothing about a deleted
+// lower broadcast. An incomplete observation keeps the conservative default.
+func (m *Manager) observePoolBroadcast(name string, addresses []netip.Prefix) func() {
+	index := m.active[name].index
+	for _, prefix := range addresses {
 		base := prefix.Masked().Addr()
-		if prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base || explicit[destination{addr.LinkIndex, base}] {
+		if !base.Is4() || prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
 			continue
 		}
-		if broadcast[destination{addr.LinkIndex, base}] {
-			return true, nil
+		existing, err := netlink.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_V4)
+		if err != nil || len(existing) != 0 {
+			break
 		}
-		if broadcast[destination{addr.LinkIndex, upperBroadcast(prefix)}] {
-			observed = true
+		watch, err := nl.Subscribe(unix.NETLINK_ROUTE, unix.RTNLGRP_IPV4_ROUTE)
+		if err != nil {
+			break
+		}
+		return func() {
+			defer watch.Close()
+			var upper, lower bool
+			complete := readRouteChanges(watch, func(event syscall.NetlinkMessage) bool {
+				if len(event.Data) < unix.SizeofRtMsg {
+					return false
+				}
+				msg := nl.DeserializeRtMsg(event.Data)
+				if msg.Family != unix.AF_INET || msg.Type != unix.RTN_BROADCAST || msg.Protocol != unix.RTPROT_KERNEL || msg.Table != unix.RT_TABLE_LOCAL {
+					return true
+				}
+				route, err := parseMTURoute(event.Data, msg)
+				if err != nil {
+					return false
+				}
+				if len(route.hops) != 1 || route.hops[0].index != index {
+					return true
+				}
+				if event.Header.Type != unix.RTM_NEWROUTE {
+					return false
+				}
+				upper = upper || route.prefix.Addr() == upperBroadcast(prefix)
+				lower = lower || route.prefix.Addr() == base
+				return true
+			})
+			link := m.active[name]
+			link.noLowerBroadcast = complete && upper && !lower
+			m.active[name] = link
 		}
 	}
-	// Without a representative subnet, keep the serving link on ambiguity.
-	return !observed, nil
+	return func() {}
 }
 
 func upperBroadcast(prefix netip.Prefix) netip.Addr {
@@ -103,7 +107,7 @@ func upperBroadcast(prefix netip.Prefix) netip.Addr {
 
 // Linux installs the gateway in table local. Larger IPv4 subnets also get a
 // directed broadcast. IPv6 routers join the subnet-router anycast address.
-func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingMayChange bool) (map[netip.Prefix]bool, error) {
+func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingMayChange, noLowerBroadcast bool) (map[netip.Prefix]bool, error) {
 	addr, base := gateway.Addr(), gateway.Masked().Addr()
 	hostBits := addr.BitLen()
 	prefixes := map[netip.Prefix]bool{netip.PrefixFrom(addr, hostBits): true}
@@ -112,14 +116,8 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingM
 	}
 	if addr.Is4() && gateway.Bits() < 31 {
 		prefixes[netip.PrefixFrom(upperBroadcast(gateway), hostBits)] = true
-		if slices.ContainsFunc(covered, func(ep netip.AddrPort) bool { return ep.Addr() == base }) {
-			lower, err := installsLowerBroadcast()
-			if err != nil {
-				return nil, err
-			}
-			if lower {
-				prefixes[netip.PrefixFrom(base, hostBits)] = true
-			}
+		if !noLowerBroadcast {
+			prefixes[netip.PrefixFrom(base, hostBits)] = true
 		}
 	}
 	if addr.Is6() && gateway.Bits() < 127 && slices.ContainsFunc(covered, func(ep netip.AddrPort) bool { return ep.Addr().WithZone("") == base }) {
@@ -169,7 +167,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		if len(covered.endpoints) == 0 {
 			continue
 		}
-		localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange)
+		localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange, paths.noLowerBroadcast)
 		if err != nil {
 			return err
 		}
@@ -220,12 +218,16 @@ func (paths routeEndpoints) checkPoolEndpoint(index int, addresses []netip.Prefi
 		if !gateway.Contains(ep.Addr().WithZone("")) {
 			continue
 		}
-		route := paths.lookup(ep, 0)
+		route, err := paths.lookupRoute(ep, 0)
+		if err != nil {
+			return fmt.Errorf("check pool route to %s: %w", ep, err)
+		}
 		if route.localDelivery && route.index != index {
 			// A local or anycast lookup can report lo. FIB_MATCH
 			// identifies the interface that owns the selected route.
-			if fib := paths.lookup(ep, unix.RTM_F_FIB_MATCH); fib.index != 0 {
-				route = fib
+			route, err = paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+			if err != nil {
+				return fmt.Errorf("identify local route to %s: %w", ep, err)
 			}
 		}
 		if route.index == index {

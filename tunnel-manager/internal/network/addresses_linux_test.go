@@ -392,6 +392,17 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("independent backup host route: %v", err)
 	}
+	// A roam in the RPC gap invalidates the earlier protection. A backup
+	// route at the new address lets the same prepared restart finish.
+	const roamed = "198.51.100.87"
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", roamed+":51821")
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("teardown accepted an unprotected roam: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("roam disturbed the original tunnel: %+v (%v)", got, err)
+	}
+	runCommand(t, "ip", "route", "add", roamed+"/32", "dev", "wan")
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
@@ -401,6 +412,15 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "route", "get", "198.51.100.99"); !strings.Contains(got, "dev wan") {
 		t.Fatal("replacement captured the endpoint:", got)
+	}
+	peers, err := m.PeerStats(name)
+	if err != nil || len(peers) != 1 || peers[0].Endpoint != nil {
+		t.Fatalf("passive routing hint became a configured endpoint: %+v (%v)", peers, err)
+	}
+	// Preflight must still use the last observed endpoint while the peer is silent.
+	runCommand(t, "ip", "route", "del", roamed+"/32", "dev", "wan")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("replacement forgot the last observed endpoint %s: %v", roamed, err)
 	}
 }
 

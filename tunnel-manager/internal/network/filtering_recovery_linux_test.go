@@ -3,7 +3,9 @@ package network
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -11,6 +13,22 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"golang.org/x/sys/unix"
 )
+
+func assertBlockedFilter(t *testing.T, name string) {
+	t.Helper()
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		chain := "WG_CLIENTS_" + name
+		out, err := exec.Command(tool, "-S", chain).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "-N "+chain+"\n-A "+chain+" -j DROP" {
+			t.Fatalf("%s blocked chain: %s (%v)", tool, out, err)
+		}
+		for _, parent := range []string{"OUTPUT", "FORWARD"} {
+			if out, err := exec.Command(tool, "-C", parent, "-o", name, "-m", "comment", "--comment", "wg-easy rebuild "+name, "-j", "DROP").CombinedOutput(); err != nil {
+				t.Fatalf("%s %s outbound guard: %s (%v)", tool, parent, out, err)
+			}
+		}
+	}
+}
 
 func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 	EnterNetworkNamespace(t)
@@ -41,9 +59,10 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 	if err := m.UpdatePeers(name, &cfg, func(func(bool) error) error {
 		t.Fatal("attempted to write to an unidentified device")
 		return nil
-	}); err == nil || !firewall.Matches(ctx, name, true, owner, &cfg) {
-		t.Fatalf("missing fail-closed policy after lookup failure: %v", err)
+	}); err == nil {
+		t.Fatalf("missing lookup error: %v", err)
 	}
+	assertBlockedFilter(t, name)
 }
 
 func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
@@ -127,18 +146,18 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	closed := cfg
-	closed.Clients = nil
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, unix.ELOOP) || !firewall.Matches(ctx, name, true, owner, &closed) {
+	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("access retry did not close the owned policy: %v", err)
 	}
+	assertBlockedFilter(t, name)
 	if err := firewall.Apply(ctx, name, true, owner, &cfg); err != nil {
 		t.Fatal(err)
 	}
 	m.configured[name] = configuredTunnel{rebuild: true}
-	if _, err := m.restartTunnel(name, "wireguard", tunnelConfig{}, nil); !errors.Is(err, unix.ELOOP) || !firewall.Matches(ctx, name, true, owner, &closed) {
+	if _, err := m.restartTunnel(name, "wireguard", tunnelConfig{}, nil); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
+	assertBlockedFilter(t, name)
 	if link, err := lookup(name); err != nil || link == nil || !link.Up || len(link.altNames) != 0 {
 		t.Fatalf("changed unverified interface: %+v (%v)", link, err)
 	}

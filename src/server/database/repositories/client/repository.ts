@@ -7,12 +7,14 @@ import {
   and,
   inArray,
   isNull,
+  isNotNull,
   gt,
   lte,
 } from 'drizzle-orm';
 
 import { client } from './schema';
 
+import { isExpired } from '#shared/utils/time';
 import type { ClientQueryType } from '#shared/contracts/client';
 import type { DBExecutor } from '#db/types';
 
@@ -38,6 +40,11 @@ function publicListRow<
   return { ...withTimestamps(row), hasPrivateKey: Boolean(hasPrivateKey) };
 }
 
+// Bind the entire list once to stay within SQLite's parameter limit.
+function hasPeerKey(keys: string[]) {
+  return sql`${client.publicKey} IN (SELECT value FROM json_each(${JSON.stringify(keys)}))`;
+}
+
 function clientFilter(
   query: ClientQueryType,
   matchingPeerKeys: string[],
@@ -48,10 +55,9 @@ function clientFilter(
   const expiry = sql`julianday(${client.expiresAt})`;
   const today = sql`julianday(${new Date(now).toISOString()})`;
   const nextWeek = sql`julianday(${new Date(now + 7 * 86400000).toISOString()})`;
-  // Large tunnels can exceed SQLite's bind limit with one parameter per peer.
   const matchingPeers = and(
     eq(client.enabled, true),
-    sql`${client.publicKey} IN (SELECT value FROM json_each(${JSON.stringify(matchingPeerKeys)}))`
+    hasPeerKey(matchingPeerKeys)
   );
   const statusFilters = {
     all: undefined,
@@ -153,11 +159,27 @@ export class ClientRepository {
     matchingPeerKeys: string[] = [],
     now = Date.now()
   ) {
-    const where = and(
-      userId === undefined ? undefined : eq(client.userId, userId),
-      clientFilter(query, matchingPeerKeys, now)
-    );
+    const owner = userId === undefined ? undefined : eq(client.userId, userId);
     return this.db.transaction(async (tx) => {
+      let keys = matchingPeerKeys;
+      if (
+        keys.length &&
+        (query.status === 'online' || query.status === 'offline')
+      ) {
+        // Use the same timestamp parser as the displayed connection status.
+        // SQLite cannot parse all timezone offsets accepted in saved dates.
+        const expiring = await tx.query.client.findMany({
+          where: and(owner, isNotNull(client.expiresAt), hasPeerKey(keys)),
+          columns: { publicKey: true, expiresAt: true },
+        });
+        const expired = new Set(
+          expiring
+            .filter((c) => isExpired(c.expiresAt, now))
+            .map((c) => c.publicKey)
+        );
+        keys = keys.filter((key) => !expired.has(key));
+      }
+      const where = and(owner, clientFilter(query, keys, now));
       const total = await tx.$count(client, where);
       const page = Math.min(
         query.page,
