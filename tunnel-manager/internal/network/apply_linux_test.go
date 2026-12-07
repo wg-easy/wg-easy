@@ -71,6 +71,45 @@ func TestAutomaticMTUFollowsPeerEndpoints(t *testing.T) {
 	}
 }
 
+func TestMaintenanceMTUAfterRoaming(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		mtu                   int
+		postUp                string
+		beforeRoam, afterRoam int
+	}{
+		{"automatic", 0, "", 1440, 1420},
+		{"explicit", 1400, "", 1400, 1400},
+		{"hook override", 0, "ip link set dev {{interface}} mtu 1360", 1360, 1360},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+			runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+			runCommand(t, "ip", "-6", "addr", "add", "2001:db8::1/64", "dev", "wan", "nodad")
+
+			const name = "wg-roam-mtu"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t) // Table=off also needs automatic MTU maintenance.
+			s.MTU, s.Hooks.PostUp = tc.mtu, tc.postUp
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+			link, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil || link.MTU != tc.beforeRoam {
+				t.Fatalf("initial link = %+v (%v), want MTU %d", link, err, tc.beforeRoam)
+			}
+			runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "[2001:db8::2]:51820")
+			if err := m.MaintainRoutes(name); err != nil {
+				t.Fatal(err)
+			}
+			if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || live.MTU != tc.afterRoam {
+				t.Fatalf("roamed link = %+v (%v), want original index and MTU %d", live, err, tc.afterRoam)
+			}
+		})
+	}
+}
+
 func TestAutomaticMTUMultipathDefault(t *testing.T) {
 	enterNetworkNamespace(t)
 	for _, link := range []struct{ name, mtu, address string }{

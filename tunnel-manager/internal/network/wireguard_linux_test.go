@@ -356,6 +356,15 @@ func TestDaemonReadiness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if want := os.Getenv("E2E_WG_DRIVER"); kind == vpn.WireGuard && want != "" {
+				driver := "kernel"
+				if control.Userspace {
+					driver = "userspace"
+				}
+				if driver != want {
+					t.Fatalf("running WireGuard driver %s, expected %s", driver, want)
+				}
+			}
 			if !control.Userspace {
 				t.Skip("requires a userspace daemon")
 			}

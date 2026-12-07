@@ -313,17 +313,6 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	return m.rememberLearned(r, hints)
 }
 
-// MaintainRoutes follows roaming endpoints using the serving generation's route
-// plan. Connected pool routes and gateway defaults alone need no periodic work.
-func (m *Manager) MaintainRoutes(name string) error {
-	link := m.active[name]
-	r := m.tunnels[name].record
-	if !link.watchSites || r == nil {
-		return nil
-	}
-	return errors.Join(m.syncRoutePlan(name, link.routePlan, r.Gateway))
-}
-
 func (routes routeState) hasMainSite() bool {
 	for table, prefixes := range routes {
 		if table.id == mainTable {
@@ -339,6 +328,10 @@ func (routes routeState) hasMainSite() bool {
 
 // Startup can defer site conflicts. Live callers report them together with any other errors.
 func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy.Gateway) (pending, err error) {
+	return m.syncRoutePlanWithStats(name, desired, gateway, nil)
+}
+
+func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gateway *policy.Gateway, device *vpn.DeviceStats) (pending, err error) {
 	entries, err := desired.routesFor(gateway)
 	if err != nil {
 		return nil, err
@@ -354,9 +347,11 @@ func (m *Manager) syncRoutePlan(name string, desired *routePlan, gateway *policy
 	// peer's transport. A save can also remove the last inherited hint.
 	checkSites := desired.table.id == mainTable && len(desired.entries) > 0
 	if len(desired.passive) > 0 || len(current.learned) > 0 || checkSites {
-		device, err := m.deviceStats(name)
-		if err != nil {
-			return nil, err
+		if device == nil {
+			device, err = m.deviceStats(name)
+			if err != nil {
+				return nil, err
+			}
 		}
 		inherited = current.inheritEndpoints(device)
 		durable = desired.durableHints(device.Peers)

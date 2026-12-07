@@ -170,9 +170,19 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 	if err := m.Check(name, false, nil, s); err != nil {
 		t.Fatalf("restart preflight after restoring zone interface: %v", err)
 	}
+	for _, zero := range []string{"0", "000"} {
+		s.Clients[0].ServerEndpoint = new("[fe80::2%" + zero + "]:51820")
+		if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			t.Fatalf("restart preflight with zero scope %q: %v", zero, err)
+		}
+	}
 	runCommand(t, "ip", "link", "set", "uplink", "up")
 	runCommand(t, "ip", "-6", "addr", "add", "fe80::9/64", "dev", "uplink", "nodad")
 	s.Network.IPv6CIDR = "fe80::/64"
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("pool preflight treated a zero scope as a bound uplink: %v", err)
+	}
+	s.Clients[0].ServerEndpoint = new("[fe80::2%uplink]:51820")
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("equal-metric pool captured a peer scoped to the uplink: %v", err)
 	}

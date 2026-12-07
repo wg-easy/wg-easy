@@ -170,8 +170,10 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	var peerErr error
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
-		restart, applyErr = vpn.ApplySaved(m.lifetime(r.Name), m, r.Name, *s.Device, s.peers, beforePeers, func() error {
-			return m.checkLiveEndpoints(r.Name, s)
+		ctx, cancel := m.operationContext(m.lifetime(r.Name))
+		defer cancel()
+		restart, applyErr = vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, func() error {
+			return m.checkLiveEndpoints(ctx, r.Name, s)
 		})
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {

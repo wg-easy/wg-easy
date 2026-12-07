@@ -16,16 +16,10 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-// SetHookContext scopes lifecycle hooks to the current IPC session. Close runs
-// ordinary shutdown hooks after Serve has released the session.
-func (m *Manager) SetHookContext(ctx context.Context) { m.hookContext = ctx }
-
 func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command, configDir string, journal *state.HookJournal) error {
-	ctx, cancel := context.WithCancel(m.hookContext)
+	ctx, cancel := m.operationContext(lifetime)
 	defer cancel()
-	stop := context.AfterFunc(lifetime, cancel)
-	defer stop()
-	if err := lifetime.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return errors.Join(hooks.ErrNotStarted, err)
 	}
 	if record.HasDownHooks() && (record.Phase == state.HookPreUp || record.Phase == state.HookPostUp) {
@@ -111,28 +105,33 @@ func (m *Manager) Recover(name string, manual bool) error {
 			return legacyHookHold
 		}
 	}
-	if !slices.Contains(names, name) {
-		names = append(names, name)
+	currentMode, otherMode := automaticTeardown, automaticOtherNameTeardown
+	if manual {
+		currentMode, otherMode = manualTeardown, manualOtherNameTeardown
 	}
 	var teardownErr error
 	clear(m.configured)
 	for _, old := range names {
-		mode := automaticTeardown
-		if old != name {
-			mode = automaticOtherNameTeardown
-		}
-		if manual {
-			mode = manualTeardown
-			if old != name {
-				mode = manualOtherNameTeardown
-			}
+		mode := otherMode
+		if old == name {
+			mode = currentMode
 		}
 		teardownErr = errors.Join(teardownErr, m.teardown(old, mode, name))
 	}
-	if legacy && teardownErr == nil {
+	if teardownErr != nil {
+		return teardownErr
+	}
+	// Legacy recovery can adopt an unmarked kernel link by name. Only do
+	// that once every recorded generation has been recovered successfully.
+	if !slices.Contains(names, name) {
+		if err := m.teardown(name, currentMode, name); err != nil {
+			return err
+		}
+	}
+	if legacy {
 		return j.ClearLegacyHook()
 	}
-	return teardownErr
+	return nil
 }
 
 // A kernel link can outlive its manager. Snapshot its transport addresses while

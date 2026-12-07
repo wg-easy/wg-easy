@@ -85,7 +85,9 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
 		}
 	}
-	return m.checkLiveEndpoints(r.Name, s)
+	ctx, cancel := m.operationContext(m.lifetime(r.Name))
+	defer cancel()
+	return m.checkLiveEndpoints(ctx, r.Name, s)
 }
 
 func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup, prepare bool) (map[string]vpn.CheckedEndpoint, error) {
