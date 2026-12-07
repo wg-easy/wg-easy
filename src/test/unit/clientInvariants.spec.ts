@@ -30,6 +30,7 @@ describe('client access and addresses', () => {
     expect(await store.clients.get(1)).toEqual(before);
     expect(await store.clients.getAll()).toHaveLength(1);
     expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
   });
 
   test.each([null, '2099-01-01'])(
@@ -91,6 +92,7 @@ describe('client access and addresses', () => {
     ).rejects.toMatchObject({ status: 422 });
     expect(await store.clients.get(1)).toEqual(before);
     expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
   });
 
   test('normalizes edits and checks duplicates against legacy IPv6 spelling', async () => {

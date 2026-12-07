@@ -64,11 +64,12 @@ describe('VPN operations', () => {
         expect(manager.startTunnel.mock.lastCall?.[0].clients).toHaveLength(
           expired ? 0 : 1
         );
-        expect(
-          manager.check.mock.calls.some(
-            ([, options]) => 'replyFamilies' in options
-          )
-        ).toBe(!expired);
+        const checks = manager.check.mock.calls.filter(
+          ([, options]) => 'replyFamilies' in options
+        );
+        expect(checks).toEqual(
+          expired ? [] : [['wg0', { replyFamilies: ['IPv4'] }]]
+        );
 
         for (const expiry of ['expired', 'expiring'] as const) {
           const result = await queries.list(

@@ -315,22 +315,30 @@ describe('paginated client API', () => {
     expect((await request('?status=offline')).total).toBe(0);
   });
 
-  test('shows an expired, enabled client as offline only while the tunnel still reports it', async () => {
+  test('excludes expired clients from online and offline filters even with a recent handshake', async () => {
     await clients.update(1, { expiresAt: '2000-01-01' });
     peerStats.mockResolvedValue([
       {
         publicKey: 'public-1',
-        latestHandshakeAt: null,
+        latestHandshakeAt: new Date(),
         endpoint: null,
         transferRx: 0,
         transferTx: 0,
       },
     ]);
-    expect(await request('?status=offline')).toMatchObject({
-      total: 1,
-      clients: [{ id: 1, connectionStatus: 'offline' }],
-    });
+    expect((await request('?status=online')).total).toBe(0);
+    expect((await request('?status=offline')).total).toBe(0);
+    expect(
+      (await request('?expiry=expired')).clients[0]?.connectionStatus
+    ).toBe('expired');
 
+    await clients.update(1, { expiresAt: '2000-01-01T00:00:00+15:00' });
+    expect((await request('?status=online')).total).toBe(0);
+    peerStats.mockResolvedValue([
+      { publicKey: 'public-1', latestHandshakeAt: null },
+    ]);
+    expect((await request('?status=offline')).total).toBe(0);
+    await clients.update(1, { expiresAt: '2000-01-01' });
     peerStats.mockResolvedValue([]);
     expect(await request('?status=offline')).toMatchObject({
       total: 0,

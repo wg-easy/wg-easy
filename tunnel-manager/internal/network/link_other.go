@@ -16,6 +16,8 @@ var errLinuxRequired = errors.New("kernel tunnel interfaces require Linux")
 
 type mtuInputs struct{}
 
+func (m *Manager) observePoolBroadcast(string, []netip.Prefix) func() { return func() {} }
+
 func (m *Manager) watchHookRoutes(string) func() { return func() {} }
 
 func lookup(string) (*Status, error)   { return nil, errLinuxRequired }
@@ -41,8 +43,8 @@ func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpo
 func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error {
-	return errLinuxRequired
+func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) (*int, error) {
+	return nil, errLinuxRequired
 }
 func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired

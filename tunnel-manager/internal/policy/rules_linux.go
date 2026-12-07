@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"slices"
 
 	"github.com/vishvananda/netlink"
@@ -19,6 +20,8 @@ const (
 )
 
 type rule struct {
+	destination               netip.Prefix
+	terminal                  bool
 	priority, table, protocol uint32
 	mark, mask, suppress      uint32
 	hasMark, invert, extra    bool
@@ -66,6 +69,7 @@ func readRules(ipv6 bool) ([]rule, error) {
 			continue
 		}
 		r := rule{table: uint32(msg.Table), mask: math.MaxUint32, suppress: math.MaxUint32}
+		r.terminal = msg.Type == nl.FR_ACT_PROHIBIT || msg.Type == nl.FR_ACT_UNREACHABLE || msg.Type == nl.FR_ACT_BLACKHOLE
 		r.lookup = msg.Type == nl.FR_ACT_TO_TBL
 		r.invert = msg.Flags&netlink.FibRuleInvert != 0
 		r.permanent = msg.Flags&unix.FIB_RULE_PERMANENT != 0
@@ -109,7 +113,14 @@ func readRules(ipv6 bool) ([]rule, error) {
 				r.l3mdev = len(attr.Value) == 1 && attr.Value[0] != 0
 				otherSelector, r.unknownFlow = true, true
 			case nl.FRA_PAD:
-			case nl.FRA_DST, nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
+			case nl.FRA_DST:
+				addr, ok := netip.AddrFromSlice(attr.Value)
+				if !ok || int(msg.Dst_len) > addr.BitLen() {
+					return nil, io.ErrUnexpectedEOF
+				}
+				r.destination = netip.PrefixFrom(addr, int(msg.Dst_len))
+				otherSelector = true
+			case nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
 				otherSelector = true
 			default:
 				otherSelector, r.unknownFlow = true, true
@@ -131,7 +142,13 @@ func readRules(ipv6 bool) ([]rule, error) {
 // PrefixLookups records the shortest eligible prefix for ordinary rules and
 // l3mdev rules. The latter look up only the table of the socket's VRF.
 type PrefixLookups struct {
-	fixed, vrf map[uint32]uint32
+	tables map[uint32][]prefixLookup
+}
+
+type prefixLookup struct {
+	destination netip.Prefix
+	shortest    uint32
+	vrf         bool
 }
 
 const maxSocketMarks = 64
@@ -208,12 +225,17 @@ func representativeMarks(selectors []markSelector) []uint32 {
 	return marks
 }
 
-func (p PrefixLookups) Match(table uint32, bits uint8) (matched, requiresVRF bool) {
-	if shortest, ok := p.fixed[table]; ok && uint32(bits) >= shortest {
-		return true, false
+func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.Addr, vrf uint32) bool {
+	for _, lookup := range p.tables[table] {
+		if uint32(bits) < lookup.shortest {
+			continue
+		}
+		if endpoint.IsValid() && ((lookup.destination.IsValid() && !lookup.destination.Contains(endpoint)) || (lookup.vrf && vrf != table)) {
+			continue
+		}
+		return true
 	}
-	shortest, ok := p.vrf[table]
-	return ok && uint32(bits) >= shortest, true
+	return false
 }
 
 // A live socket has a known mark even for a passive peer. A startup hook
@@ -238,7 +260,7 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32) (PrefixLookups, erro
 	if err != nil {
 		return PrefixLookups{}, err
 	}
-	lookups := PrefixLookups{fixed: make(map[uint32]uint32), vrf: make(map[uint32]uint32)}
+	lookups := PrefixLookups{tables: make(map[uint32][]prefixLookup)}
 	for _, rule := range rules {
 		if !rule.lookup || !rule.canMatchUDP(mark) {
 			continue
@@ -248,14 +270,16 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32) (PrefixLookups, erro
 			shortest = rule.suppress + 1
 		}
 		ids := []uint32{rule.table}
-		tables := lookups.fixed
 		if rule.l3mdev {
 			ids = vrfs
-			tables = lookups.vrf
 		}
+		dst := rule.destination
+		if rule.invert {
+			dst = netip.Prefix{}
+		} // Other selectors can independently make an inverted rule match.
 		for _, id := range ids {
-			if prev, ok := tables[id]; id != 0 && (!ok || shortest < prev) {
-				tables[id] = shortest
+			if id != 0 {
+				lookups.tables[id] = append(lookups.tables[id], prefixLookup{dst, shortest, rule.l3mdev})
 			}
 		}
 	}
@@ -274,6 +298,9 @@ func TablesBefore(ipv6 bool, target uint32) map[uint32]bool {
 	boundary := uint32(math.MaxUint32)
 	latest := make(map[uint32]uint32)
 	for _, r := range rules {
+		if r.terminal {
+			continue
+		}
 		if r.table == 0 {
 			// A dynamic table (l3mdev) or a control-flow action has no
 			// fixed table from which we can identify the winning rule.

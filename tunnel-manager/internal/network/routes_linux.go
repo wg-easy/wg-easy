@@ -149,11 +149,11 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 		}
 	}
 	failures := t.removeStaleRoutes(index, live, owned, wanted)
-	pending, err = t.addRoutes(index, live, owned, wanted, plan)
+	pending, err = t.addRoutes(index, live, owned, wanted, plan, paths)
 	return errors.Join(append(conflicts, pending)...), errors.Join(append(failures, err)...)
 }
 
-func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan) (pending, err error) {
+func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
 	var added []netip.Prefix
 	blocked := make(map[netip.Prefix]bool)
 	var conflicts, failures []error
@@ -189,8 +189,19 @@ func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[n
 		if err != nil {
 			failures = append(failures, fmt.Errorf("verify added routes in table %d: %w", t.id, err))
 		} else {
+			if t.id == unix.RT_TABLE_MAIN && len(paths.endpoints) > 0 {
+				captured := current.siteEndpointConflicts(index, wanted, paths, t)
+				if len(captured) > 0 {
+					remaining := maps.Clone(wanted)
+					for _, prefix := range sortedPrefixes(captured) {
+						delete(remaining, prefix)
+						conflicts = append(conflicts, routeInstallConflict{prefix, "to peer endpoint " + captured[prefix].String()})
+					}
+					failures = append(failures, t.removeStaleRoutes(index, current, owned, remaining)...)
+				}
+			}
 			for _, prefix := range added {
-				if direct, _ := preferred(current[prefix]); !direct {
+				if direct, _ := preferred(current[prefix]); owned[prefix] && !direct {
 					blocked[prefix] = true
 				}
 			}
@@ -355,7 +366,19 @@ func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]
 // uplink route or an earlier policy lookup protects the endpoint. Recheck
 // previously owned sites too, since the endpoint may have roamed.
 func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable, proposedMetric uint32) map[netip.Prefix]netip.Addr {
-	earlyTables := sync.OnceValue(func() map[uint32]bool { return policy.TablesBefore(table.ipv6, table.id) })
+	var watch *nl.NetlinkSocket
+	earlyTables := sync.OnceValue(func() map[uint32]bool {
+		group := uint(unix.RTNLGRP_IPV4_RULE)
+		if table.ipv6 {
+			group = unix.RTNLGRP_IPV6_RULE
+		}
+		var err error
+		watch, err = nl.Subscribe(unix.NETLINK_ROUTE, group)
+		if err != nil {
+			return nil
+		}
+		return policy.TablesBefore(table.ipv6, table.id)
+	})
 	tables := make(map[uint32]routeSnapshot)
 	protectedBits := func(endpoint netip.AddrPort) int {
 		if paths.listenPort == 0 || len(earlyTables()) == 0 {
@@ -425,6 +448,17 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			if offTunnel {
 				break
 			}
+		}
+	}
+	if watch != nil {
+		// Any rule notification (or lost notification) invalidates the proof,
+		// including an order change reverted before the last endpoint lookup.
+		var buf [1]byte
+		_, _, err := unix.Recvfrom(watch.GetFd(), buf[:], unix.MSG_DONTWAIT)
+		watch.Close()
+		if !errors.Is(err, unix.EAGAIN) {
+			paths.listenPort = 0
+			return s.endpointConflicts(index, wanted, paths, table, proposedMetric)
 		}
 	}
 	return blocked

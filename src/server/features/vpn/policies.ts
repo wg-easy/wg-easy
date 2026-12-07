@@ -8,8 +8,9 @@ import {
   normalizeAddress,
   normalizeStoredAddress,
 } from '#server/utils/ip';
+import { isExpired } from '#shared/utils/time';
 
-export { authorize, type Actor };
+export { authorize, isExpired, type Actor };
 
 export function authorizeClient<T extends { id: number; userId: number }>(
   actor: Actor,
@@ -22,15 +23,6 @@ export function authorizeClient<T extends { id: number; userId: number }>(
     throw createError({ status: 404, statusText: 'Client not found' });
   }
   return client;
-}
-
-export function expiryTime(expiresAt: string | null) {
-  const timestamp = expiresAt === null ? NaN : Date.parse(expiresAt);
-  return Number.isNaN(timestamp) ? Infinity : timestamp;
-}
-
-export function isExpired(expiresAt: string | null, now: number) {
-  return now >= expiryTime(expiresAt);
 }
 
 export function assertClientEnabled(

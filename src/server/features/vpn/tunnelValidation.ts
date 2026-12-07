@@ -10,12 +10,9 @@ import { ClientUpdateSchema } from '#shared/contracts/client';
 import {
   InterfaceCidrUpdateSchema,
   InterfaceUpdateSchema,
+  savedAmneziaInterface,
 } from '#shared/contracts/interface';
-import {
-  AllowedIpEntrySchema,
-  KeySchema,
-  rangeSchema,
-} from '#shared/contracts/validation';
+import { AllowedIpEntrySchema, KeySchema } from '#shared/contracts/validation';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 import { normalizeAddress } from '#server/utils/ip';
 import { wgPublicKey } from '#server/utils/wgHelper';
@@ -23,16 +20,6 @@ import {
   packetFormats,
   type PacketFormat,
 } from '#shared/utils/packetDescription';
-
-// Previously saved configurations may use explicit driver defaults and uint32 headers.
-const savedHeader = rangeSchema(0, 0xffffffff);
-const savedAmneziaInterface = InterfaceUpdateSchema.safeExtend({
-  jC: InterfaceUpdateSchema.shape.jC.or(z.literal(0)),
-  h1: savedHeader,
-  h2: savedHeader,
-  h3: savedHeader,
-  h4: savedHeader,
-});
 
 const nonzeroKey = KeySchema.unwrap().refine(
   (value) => value !== zeroWireGuardKey

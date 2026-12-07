@@ -65,10 +65,10 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 			}
 		}
 	}
-	return m.startTunnel(name, kind, s, routes)
+	return m.startTunnel(name, kind, s, routes, s.CheckedEndpoints != nil)
 }
 
-func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePlan) (_ *Status, err error) {
+func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePlan, replacing bool) (_ *Status, err error) {
 	// A legacy endpoint's UDP service may be unknown on this host. Report
 	// invalid peers before creating a link or running its startup hooks.
 	if err := vpn.ValidatePeers(s.peers); err != nil {
@@ -108,7 +108,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 			if err != nil {
 				return nil, err
 			}
-			if addr, ok := remembered[key.String()]; ok && !routes.learned[key].IsValid() {
+			if addr, ok := remembered[key.String()]; ok {
 				if routes.learned == nil {
 					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
 				}
@@ -210,7 +210,12 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		}
 		if mtuBeforeHook != 0 {
 			autoMTU, err = m.refreshPostUpMTU(name, s.DisableIPv6, mtuBeforeHook)
-			if err != nil {
+			if replacing && errors.Is(err, ErrAutomaticMTU) {
+				// A previously successful hook can change an external route on
+				// this run. Keep the link serving and retry MTU on the next apply.
+				pendingRoutes = errors.Join(pendingRoutes, err)
+				autoMTU = nil
+			} else if err != nil {
 				return nil, err
 			}
 		}
@@ -243,6 +248,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		autoMTU:   autoMTU,
 		defaults:  routes.defaults,
 		preUpMark: preUpMark,
+		postUp:    s.Hooks.PostUp,
 	}
 	if preUpMark != 0 {
 		base.preUpFile = s.preUpFile()
@@ -268,6 +274,8 @@ func (m *Manager) configureNewLink(name string, s tunnelConfig) error {
 	if restart {
 		return errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
 	}
+	finishObservation := m.observePoolBroadcast(name, s.addresses)
+	defer finishObservation()
 	if err := m.EnsureAddresses(name, s.addresses); err != nil {
 		return err
 	}

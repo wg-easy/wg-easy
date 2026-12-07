@@ -82,9 +82,13 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 	err := m.suspendGeneration(name, nil)
 	if err != nil && r.Filtering && !errors.Is(err, ErrForeignLink) {
 		// The firewall outlives a failed userspace daemon. Its private anchor
-		// can still close traffic when the link cannot be identified. A renamed
+		// can still close traffic when the primary name is absent. A renamed
 		// link and a replacement at its old primary name are separate devices.
-		if named, _ := lookup(name); named != nil && (named.Name != name || named.Index != r.Index || !named.hasRecordMarker(r)) {
+		named, lookupErr := lookup(name)
+		if lookupErr != nil {
+			return errors.Join(err, lookupErr)
+		}
+		if named != nil && (named.Name != name || named.Index != r.Index || !named.hasRecordMarker(r)) {
 			return errors.Join(err, ErrForeignLink)
 		}
 		err = errors.Join(err, firewall.BlockOwned(context.Background(), name, !r.Env.DisableIPv6, r.FilterID))

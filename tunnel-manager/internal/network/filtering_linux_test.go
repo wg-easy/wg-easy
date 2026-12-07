@@ -100,6 +100,9 @@ func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	if !strings.Contains(runCommand(t, "iptables", "-S", "INPUT"), guard) {
 		t.Fatal("unverified access left unguarded")
 	}
+	for _, chain := range []string{"FORWARD", "OUTPUT"} {
+		runCommand(t, "iptables", "-C", chain, "-o", name, "-m", "comment", "--comment", guard, "-j", "DROP")
+	}
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
@@ -473,6 +476,9 @@ func TestFilterGuardStaysAheadOfJumpUntilBothFamiliesAreReady(t *testing.T) {
 			"-A " + parent + " -i wg-filter -j WG_CLIENTS_wg-filter",
 			"-A " + parent + " -i other0 -j RETURN",
 		}
+		if parent == "FORWARD" {
+			want = slices.Insert(want, 1, "-A FORWARD -o wg-filter -m comment --comment \"wg-easy rebuild wg-filter\" -j DROP")
+		}
 		if !slices.Equal(lines[1:], want) {
 			t.Errorf("%s after the IPv4 transaction = %q, want %q", parent, lines, want)
 		}
@@ -610,7 +616,8 @@ func TestPostUpKeepsFilterGuards(t *testing.T) {
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.Firewall.Enabled = new(true)
-	s.Hooks.PostUp = `for tool in iptables ip6tables; do
+	s.Hooks.PostUp = `set -e
+	for tool in iptables ip6tables; do
 		for chain in INPUT FORWARD; do
 			"$tool" -S "$chain" 1 | grep -F -- "wg-easy rebuild $INTERFACE" | grep -F -- "-j DROP"
 			"$tool" -C "$chain" -i "$INTERFACE" -j "WG_CLIENTS_$INTERFACE"

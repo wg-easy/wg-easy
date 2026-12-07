@@ -23,7 +23,17 @@ test.describe('AmneziaWG padding', () => {
       data: { ...before, mtu: null, s4: 200 },
     });
     expect(response.status()).toBe(422);
-    expect((await response.json()).message).toContain('below the IPv6 minimum');
+    const [link] = JSON.parse(
+      await app.execServer(['ip', '-d', '-j', 'link', 'show', 'wg0'])
+    );
+    const message = (await response.json()).message;
+    if (link.linkinfo?.info_kind === 'amneziawg') {
+      expect(message).toMatch(
+        /below the IPv6 minimum|S3 and S4 require AmneziaWG 2\.0 or newer/
+      );
+    } else {
+      expect(message).toContain('below the IPv6 minimum');
+    }
     expect(await json(iface)).toMatchObject({ s4: before.s4, mtu: before.mtu });
     expect(await download(peer)).toBe(profile);
     expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);

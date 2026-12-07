@@ -43,14 +43,15 @@ type Status struct {
 
 // The volume lease covers the link index and the routes installed on it.
 type managedLink struct {
-	hookRoutes   hookRouteChanges
-	routePlan    *routePlan
-	watchSites   bool // An installed or deferred main-table site can capture a roaming peer.
-	index        int
-	group        uint32
-	routes       routeState
-	learned      map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
-	savedLearned map[wgtypes.Key]netip.AddrPort // Most recently persisted hints for the next generation.
+	noLowerBroadcast bool
+	hookRoutes       hookRouteChanges
+	routePlan        *routePlan
+	watchSites       bool // An installed or deferred main-table site can capture a roaming peer.
+	index            int
+	group            uint32
+	routes           routeState
+	learned          map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
+	savedLearned     map[wgtypes.Key]netip.AddrPort // Most recently persisted hints for the next generation.
 }
 
 // A down hook may withdraw the main-table routes its generation's up hooks
@@ -65,15 +66,21 @@ type hookRouteChanges struct {
 	unknown bool
 }
 
+type preparedRestart struct {
+	running, next tunnelConfig
+}
+
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
-	daemon *supervisor.Process
-	record *state.HookRecord
+	prepared *preparedRestart // Explicit restart snapshot, with DNS already resolved.
+	daemon   *supervisor.Process
+	record   *state.HookRecord
 	// Keep the serving filter's identity until stopLink removes this generation.
 	stoppingFilter *state.HookRecord
 }
 
 type Manager struct {
+	writeMTU       func(index, mtu int) error
 	sessionContext context.Context
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
@@ -87,6 +94,7 @@ type Manager struct {
 
 func NewManager(configDir string) *Manager {
 	return &Manager{
+		writeMTU:       setMTU,
 		sessionContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
 		active:         make(map[string]managedLink),
@@ -217,7 +225,7 @@ func (m *Manager) SetMTU(name string, mtu int) error {
 	if link.MTU == mtu {
 		return nil
 	}
-	return setMTU(link.Index, mtu)
+	return m.writeMTU(link.Index, mtu)
 }
 
 func (m *Manager) raise(name string) error {

@@ -46,7 +46,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
 - **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
-With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path.
+With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
 ### Change the VPN address range
 

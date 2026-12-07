@@ -154,6 +154,9 @@ test('keeps peers online with an automatic default while maintenance retries a s
   await expect
     .poll(siteRoute, { timeout: 75_000, intervals: [1000] })
     .toContain('dev wg0');
+  expect(await app.execServer(['ip', 'route', 'get', '203.0.113.1'])).toContain(
+    'dev wg0'
+  );
   expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(ifindex);
   expect(await app.read(hookLog)).toBe('PostUp');
   expect(await app.pingFromClient('10.8.0.1')).toBe(true);

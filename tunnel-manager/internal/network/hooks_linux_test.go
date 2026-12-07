@@ -53,7 +53,7 @@ func TestHookProcessArguments(t *testing.T) {
 
 	const marker = "wg-easy-private-hook-marker"
 	script := `: ` + marker + `
-[[ $0 == bash && $# == 0 && /dev/stdin -ef /dev/null ]]
+[[ $0 == bash && $# == 0 && /dev/stdin -ef /dev/null ]] || exit 1
 if read -r line; then exit 1; fi
 cat "/proc/$$/cmdline" > "$CONFIG_FILE.shell"
 cat "/proc/$PPID/cmdline" > "$CONFIG_FILE.supervisor"
@@ -798,6 +798,38 @@ func TestLegacyHookHold(t *testing.T) {
 	}
 	if err := m.Recover(name, false); err != nil {
 		t.Fatalf("truncated legacy marker blocked startup: %v", err)
+	}
+}
+
+func TestSuccessfulPostDownCheckpointRetry(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name = "wg-checkpoint"
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Hooks.PostDown = `set -e
+echo done >> "$CONFIG_FILE.log"
+record="${CONFIG_FILE%/*}/.wg-easy/go-hooks-$INTERFACE"
+mv "$record" "$record.previous"
+mkdir "$record"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("expected failed checkpoint: %v", err)
+	}
+	record := filepath.Join(dir, ".wg-easy", "go-hooks-"+name)
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(record+".previous", record); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatalf("retrying successful PostDown: %v", err)
+	}
+	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
+		t.Fatalf("PostDown effects: %q", got)
 	}
 }
 

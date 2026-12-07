@@ -390,6 +390,29 @@ describe('client mutation sequencing', () => {
     }
   );
 
+  test('confirms a revocation when an unrelated live peer has a legacy key spelling', async () => {
+    const key = testKey(33);
+    await clients.update(3, { publicKey: key.replace(/E=$/, 'F=') });
+    manager.reconcileAccess.mockRejectedValueOnce(
+      new Error('Peer sync pending')
+    );
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: key,
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    await expect(request('delete', [1, 2])).resolves.toMatchObject({
+      success: true,
+      count: 2,
+    });
+    expect(manager.reconcileAccess).toHaveBeenCalledOnce();
+    expect(manager.peerStats).toHaveBeenCalledWith('wg0', 'fresh');
+  });
+
   test.each([
     { expiredBefore: false, targetLive: false },
     { expiredBefore: false, targetLive: true },
@@ -409,10 +432,7 @@ describe('client mutation sequencing', () => {
         await clients.update(2, {
           publicKey: testKey(32).replace(/A=$/, 'B='),
         });
-        manager.applyTunnel.mockImplementationOnce(async (settings) => {
-          expect(settings.clients.map((client) => client.id)).toEqual(
-            expiredBefore ? [] : [3]
-          );
+        manager.applyTunnel.mockImplementationOnce(async () => {
           clock.mockReturnValue(now + 1000);
           throw new Error('Automatic MTU unavailable');
         });
@@ -438,6 +458,11 @@ describe('client mutation sequencing', () => {
             count: 2,
           });
         }
+        expect(
+          manager.applyTunnel.mock.lastCall?.[0].clients.map(
+            (client) => client.id
+          )
+        ).toEqual(expiredBefore ? [] : [3]);
         expect(await clients.get(2)).toBeUndefined();
       } finally {
         clock.mockRestore();
@@ -447,40 +472,31 @@ describe('client mutation sequencing', () => {
 });
 
 describe('client creation and settings', () => {
-  test('checks routed replies when a site can outlive the peer masking it', async () => {
+  test('checks a site on save even when a permanent peer owns its address', async () => {
     await stop();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
-    const earlier = '2099-01-01T00:00:00Z';
-    const later = '2099-01-02T00:00:00Z';
-    const sites = ['10.8.0.3/32', 'fdcc:ad94:bacf:61a4::cafe:3/128'];
-    await clients.update(1, { serverAllowedIps: sites, expiresAt: earlier });
-    await clients.update(2, { expiresAt: earlier });
     await start();
-    expect(manager.check).not.toHaveBeenCalled();
+    const sites = ['10.8.0.3/32', 'fdcc:ad94:bacf:61a4::cafe:3/128'];
+    const edit = () =>
+      clients
+        .get(1)
+        .then((client) =>
+          updateClient(clientEvent(1, { ...client, serverAllowedIps: sites }))
+        );
     manager.check.mockRejectedValueOnce(
       new Error('Routed replies unavailable')
     );
-    const edit = clientEvent(1, {
-      ...(await clients.get(1)),
-      expiresAt: later,
-    });
-    await expect(updateClient(edit)).rejects.toThrow(
-      'Routed replies unavailable'
-    );
+    await expect(edit()).rejects.toThrow('Routed replies unavailable');
+    expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
+    await edit();
     expect(manager.check).toHaveBeenLastCalledWith('wg0', {
       replyFamilies: ['IPv4', 'IPv6'],
     });
-    expect((await clients.get(1))?.expiresAt).toBe(earlier);
-    await clients.update(1, { expiresAt: later });
-    await restart();
-    expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual(['IPv4', 'IPv6']);
-    await stop();
     manager.check.mockClear();
-    await start();
-    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
-      replyFamilies: ['IPv4', 'IPv6'],
-    });
+    await request('disable', [2]);
+    expect(manager.check).not.toHaveBeenCalled();
   });
+
   test('keeps routed-reply checks consistent with live peer expiry on an unrelated edit', async () => {
     await stop();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
@@ -536,10 +552,10 @@ describe('client creation and settings', () => {
     );
   });
 
-  test('probes routed replies only for sites without an assigned peer address', async () => {
+  test('skips a client’s own redundant host routes', async () => {
     await stop();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
-    const sites = ['10.8.0.3/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:3/128'];
+    const sites = ['10.8.0.2/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:2/128'];
     await clients.update(1, { serverAllowedIps: sites });
     manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
     manager.startTunnel.mockClear();

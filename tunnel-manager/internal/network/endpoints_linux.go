@@ -3,6 +3,9 @@ package network
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"net/netip"
 	"slices"
 	"strings"
@@ -34,6 +37,11 @@ func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
 // Include the WireGuard UDP socket selectors so policy routing resolves the
 // same underlay as an encrypted packet, including for a learned endpoint.
 func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socketRoute {
+	route, _ := paths.lookupRoute(endpoint, flags)
+	return route
+}
+
+func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (socketRoute, error) {
 	ip, family := endpoint.Addr().AsSlice(), unix.AF_INET
 	if endpoint.Addr().Is6() {
 		family = unix.AF_INET6
@@ -54,21 +62,24 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 	if zone := paths.socketAddress(endpoint.Addr()).Zone(); zone != "" {
 		scope, err := iputil.ZoneIndex(zone)
 		if err != nil {
-			return socketRoute{}
+			return socketRoute{}, err
 		}
 		req.AddData(nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(scope)))
 	}
 	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
-	if err != nil || len(messages) == 0 || len(messages[0]) < unix.SizeofRtMsg {
-		return socketRoute{}
+	if err != nil {
+		return socketRoute{}, err
+	}
+	if len(messages) == 0 || len(messages[0]) < unix.SizeofRtMsg {
+		return socketRoute{}, io.ErrUnexpectedEOF
 	}
 	attrs, err := nl.ParseRouteAttr(messages[0][unix.SizeofRtMsg:])
 	if err != nil {
-		return socketRoute{}
+		return socketRoute{}, err
 	}
 	reply := nl.DeserializeRtMsg(messages[0])
 	if flags&unix.RTM_F_FIB_MATCH != 0 && reply.Flags&unix.RTM_F_CLONED != 0 {
-		return socketRoute{} // A cloned host result cannot prove the underlying prefix.
+		return socketRoute{}, errors.New("kernel returned a cloned route for a FIB lookup")
 	}
 	route := socketRoute{
 		table:         uint32(reply.Table),
@@ -99,19 +110,25 @@ func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socket
 			}
 		}
 	}
-	return route
+	if route.index == 0 {
+		return socketRoute{}, errors.New("route has no outgoing interface")
+	}
+	return route, nil
 }
 
 // A live update keeps learned endpoints when a saved address cannot be used.
 // ProposedEndpoints records each failure on its peer for the subsequent apply.
-func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) error {
+func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) (*int, error) {
 	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
 	if !checkPools && s.automaticPadding() == 0 {
-		return nil
+		return nil, nil
+	}
+	if s.automaticPadding() > 0 {
+		vpn.ResolveEndpoints(ctx, s.peers)
 	}
 	device, err := m.deviceStats(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.tunnels[name].daemon != nil}
 	peerCount := len(s.peers)
@@ -124,7 +141,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
 		})
 	}
-	return s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
+	return &device.TransportPadding, s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
 }
 
 // A replacement link starts without learned endpoints. Resolve and check the
@@ -144,6 +161,9 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		return err
 	}
 	if padding := s.automaticPadding(); padding > 0 && hasHooks {
+		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.configured[name].postUp {
+			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PostUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
+		}
 		// Down hooks can withdraw host routes. Up hooks can choose a mark,
 		// and teardown can change which automatic mark is available.
 		inputs := paths.mtuInputs(len(s.peers), padding)

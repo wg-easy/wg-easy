@@ -250,6 +250,11 @@ test('maintenance retries the latest peer settings while a route conflict is pen
       intervals: [1000],
     })
     .toContain('dev wg0');
+  const otherKey = (await json(other)).publicKey;
+  const owner = (await app.show('allowed-ips'))
+    .split('\n')
+    .find((line) => line.split(/\s+/)[0] === otherKey);
+  expect(owner?.split(/[\s,]+/)).toContain(conflict);
   expect(await route('show', 'exact', revokedRoute)).toBe('');
   expect(await app.peers()).not.toContain(revokedKey);
   expect(await app.pingFromClient('10.8.0.1')).toBe(true);

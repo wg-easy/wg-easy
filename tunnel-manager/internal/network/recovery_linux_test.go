@@ -510,7 +510,7 @@ func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 		owned := make(map[netip.Prefix]bool)
-		pending, fatal := table.addRoutes(link.Index, live, owned, map[netip.Prefix]bool{prefix: true}, &routePlan{})
+		pending, fatal := table.addRoutes(link.Index, live, owned, map[netip.Prefix]bool{prefix: true}, &routePlan{}, routeEndpoints{})
 		if !owned[prefix] || errors.Is(pending, ErrRouteConflict) != (prefix.Bits() != 0) || errors.Is(fatal, ErrRouteConflict) != (prefix.Bits() == 0) {
 			t.Fatalf("%s: owned %v, pending %v, fatal %v", prefix, owned, pending, fatal)
 		}

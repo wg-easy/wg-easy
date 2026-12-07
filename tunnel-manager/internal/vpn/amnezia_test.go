@@ -172,6 +172,31 @@ func (p timingProbe) configure(cfg wgtypes.Config) error {
 	return p.err
 }
 
+func TestUnidentifiedDaemonCompatibility(t *testing.T) {
+	for _, modern := range []bool{false, true} {
+		probe := timingProbe{}
+		if !modern {
+			probe.err = errUserspaceRejected
+		}
+		d := &Device{configure: probe.configure, Device: &wgtypes.Device{Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20, Jc: 4, Jmax: 1, I1: "<r 12>", I2: "<r 12>"}}
+		s := AmneziaSettings{Jc: new(4), I1: &d.I1, I2: &d.I2}
+		var cfg wgtypes.Config
+		restart, err := d.savedAmneziaChanges(s, &cfg)
+		if err != nil || restart || (cfg.Jmax != nil) != modern {
+			t.Fatalf("modern=%t: equal bounds restart=%t cfg.Jmax=%v err=%v", modern, restart, cfg.Jmax, err)
+		}
+		s.I1 = nil
+		if err := d.CheckSavedAmnezia(s); (err == nil) != modern {
+			t.Fatalf("modern=%t: gap returned %v", modern, err)
+		}
+		s.I1 = &d.I1
+		s.S1, s.S2 = new(10), new(66)
+		if err := d.CheckSavedAmnezia(s); (err == nil) != modern {
+			t.Fatalf("modern=%t: duplicate lengths returned %v", modern, err)
+		}
+	}
+}
+
 func TestDefaultOnlyDaemonLiveReset(t *testing.T) {
 	for _, rejected := range []bool{false, true} {
 		probe := timingProbe{}

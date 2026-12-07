@@ -42,6 +42,10 @@ func (t table) guard() []string {
 	return []string{"-i", t.name, "-m", "comment", "--comment", "wg-easy rebuild " + t.name, "-j", "DROP"}
 }
 
+func (t table) outboundGuard() []string {
+	return []string{"-o", t.name, "-m", "comment", "--comment", "wg-easy rebuild " + t.name, "-j", "DROP"}
+}
+
 func (t table) jump() []string { return []string{"-i", t.name, "-j", t.chain()} }
 
 func (t table) run(ctx context.Context, args ...string) (string, error) {
@@ -125,16 +129,14 @@ func countRule(rules []string, spec []string) int {
 
 func Guard(ctx context.Context, name string, ipv6 bool) error {
 	for _, t := range tables(name, ipv6) {
-		for _, parent := range parents {
-			listing, err := t.list(ctx, parent)
-			if err != nil {
-				return err
-			}
-			if rules := listing.rules[parent]; len(rules) == 0 || !matchesRule(rules[0], t.guard()) {
-				if _, err := t.run(ctx, append([]string{"-I", parent, "1"}, t.guard()...)...); err != nil {
-					return err
-				}
-			}
+		listing, err := t.list(ctx)
+		if err != nil {
+			return err
+		}
+		batch := newFilterBatch()
+		t.placeGuards(batch, listing)
+		if err := batch.commit(ctx, t); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -205,6 +207,11 @@ func Matches(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config
 		if err != nil || !t.ownsChain(listing, id) || !slices.EqualFunc(listing.rules[t.chain()], want, matchesRule) {
 			return false
 		}
+		for _, parent := range []string{"OUTPUT", "FORWARD"} {
+			if countRule(listing.rules[parent], t.outboundGuard()) != 0 {
+				return false
+			}
+		}
 		for _, parent := range parents {
 			if !t.attached(listing.rules[parent]) {
 				return false
@@ -262,6 +269,25 @@ func (b *filterBatch) rule(action, chain string, args ...string) {
 	b.text.WriteByte('\n')
 }
 
+// Keep locally generated and forwarded traffic away from peers during a
+// revocation. Put ingress first so no hook jump can bypass either direction.
+func (t table) placeGuards(b *filterBatch, listing filterListing) {
+	for _, parent := range []string{"OUTPUT", "FORWARD"} {
+		guard := t.outboundGuard()
+		for range countRule(listing.rules[parent], guard) {
+			b.rule("-D", parent, guard...)
+		}
+		b.rule("-I", parent, guard...)
+	}
+	for _, parent := range parents {
+		guard := t.guard()
+		for range countRule(listing.rules[parent], guard) {
+			b.rule("-D", parent, guard...)
+		}
+		b.rule("-I", parent, guard...)
+	}
+}
+
 func (b *filterBatch) removeJumps(t table, listing filterListing) {
 	jump := t.jump()
 	for _, parent := range parents {
@@ -295,6 +321,9 @@ func BlockOwned(ctx context.Context, name string, ipv6 bool, id uint64) error {
 		for _, parent := range parents {
 			batch.rule("-D", parent, t.jump()...)
 			batch.rule("-I", parent, t.jump()...)
+		}
+		for _, parent := range []string{"OUTPUT", "FORWARD"} {
+			batch.rule("-I", parent, t.outboundGuard()...)
 		}
 		// A stuck helper for one family must leave time to block the other.
 		familyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -349,15 +378,9 @@ func ApplyGuarded(ctx context.Context, name string, ipv6 bool, id uint64, cfg *C
 		}
 		batch.removeJumps(t, listing)
 		for _, parent := range parents {
-			// Another interface may have inserted rules above our guard. Place
-			// the jump and its guard together at the head of the chain.
-			guard := t.guard()
-			for range countRule(listing.rules[parent], guard) {
-				batch.rule("-D", parent, guard...)
-			}
 			batch.rule("-I", parent, t.jump()...)
-			batch.rule("-I", parent, guard...)
 		}
+		t.placeGuards(batch, listing)
 		if err := batch.commit(ctx, t); err != nil {
 			return err
 		}
@@ -367,17 +390,20 @@ func ApplyGuarded(ctx context.Context, name string, ipv6 bool, id uint64, cfg *C
 
 func removeGuards(ctx context.Context, families []table) error {
 	for _, t := range families {
-		guard := t.guard()
-		for _, parent := range parents {
-			listing, err := t.list(ctx, parent)
-			if err != nil {
-				return err
-			}
-			for range countRule(listing.rules[parent], guard) {
-				if _, err := t.run(ctx, append([]string{"-D", parent}, guard...)...); err != nil {
-					return err
+		listing, err := t.list(ctx)
+		if err != nil {
+			return err
+		}
+		batch := newFilterBatch()
+		for _, parent := range []string{"INPUT", "FORWARD", "OUTPUT"} {
+			for _, guard := range [][]string{t.guard(), t.outboundGuard()} {
+				for range countRule(listing.rules[parent], guard) {
+					batch.rule("-D", parent, guard...)
 				}
 			}
+		}
+		if err := batch.commit(ctx, t); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -153,12 +153,25 @@ func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
 	return addr, nil
 }
 
+// ResolveEndpoints completes configured DNS lookups before sampling roaming
+// peers. Retain the answer (including errors) for the matching device write.
+func ResolveEndpoints(ctx context.Context, peers []Peer) {
+	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+	for i := range peers {
+		p := &peers[i]
+		if p.Endpoint != nil && p.resolved == nil {
+			addr, err := p.endpointAddress(hosts)
+			p.resolved = &endpointResolution{addr, err}
+		}
+	}
+}
+
 // ProposedEndpoints predicts the endpoints of the saved peers and retains each
 // DNS result for the ensuing apply. An existing peer keeps its live endpoint
 // if its saved endpoint is absent or fails resolution or path validation. Errors
 // are also returned because a replacement link cannot use that fallback.
 func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) ([]netip.AddrPort, error) {
-	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+	ResolveEndpoints(ctx, peers)
 	learned := make(map[wgtypes.Key]netip.AddrPort, len(live))
 	for _, p := range live {
 		if p.Endpoint != nil {
@@ -170,7 +183,7 @@ func ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, check
 	for i := range peers {
 		p := &peers[i]
 		if p.Endpoint != nil {
-			addr, err := p.endpointAddress(hosts)
+			addr, err := p.resolved.addr, p.resolved.err
 			if err == nil && checkPath != nil {
 				err = checkPath(addr)
 			}

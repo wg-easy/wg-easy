@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { createError } from 'nuxt/server';
 
-import { expiryTime, isExpired, type Actor } from './policies';
+import { isExpired, type Actor } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
 import {
@@ -191,10 +191,10 @@ async function requiredReplyFamilies(tx: Repositories, now: number) {
 function replyFamilies(
   clients: Pick<
     Saved['clients'][number],
-    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps' | 'expiresAt'
+    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'
   >[]
 ) {
-  const siteExpiries = new Map<string, number>();
+  const families = new Set<string>();
   for (const client of clients) {
     if (!Array.isArray(client.serverAllowedIps)) {
       continue;
@@ -206,36 +206,17 @@ function replyFamilies(
       }
       const ipv6 = prefix.includes(':');
       const address = ipv6 ? client.ipv6Address : client.ipv4Address;
-      if (!(ipv6 && WG_ENV.DISABLE_IPV6) && normalizeStoredAddress(address)) {
-        const site = normalizePrefix(prefix);
-        siteExpiries.set(
-          site,
-          Math.max(
-            expiryTime(client.expiresAt),
-            siteExpiries.get(site) ?? -Infinity
-          )
-        );
+      const host = normalizeStoredAddress(address);
+      if (
+        host &&
+        !(ipv6 && WG_ENV.DISABLE_IPV6) &&
+        normalizePrefix(prefix) !== host + (ipv6 ? '/128' : '/32')
+      ) {
+        families.add(ipv6 ? 'IPv6' : 'IPv4');
       }
     }
   }
-  // A host masks a site only if it lasts as long as every claim on that site.
-  for (const client of clients) {
-    if (!siteExpiries.size) {
-      break;
-    }
-    const until = expiryTime(client.expiresAt);
-    const ipv4 = normalizeStoredAddress(client.ipv4Address);
-    const ipv6 = normalizeStoredAddress(client.ipv6Address);
-    for (const host of [`${ipv4}/32`, `${ipv6}/128`]) {
-      const siteExpiry = siteExpiries.get(host);
-      if (siteExpiry !== undefined && siteExpiry <= until) {
-        siteExpiries.delete(host);
-      }
-    }
-  }
-  return new Set(
-    siteExpiries.keys().map((site) => (site.includes(':') ? 'IPv6' : 'IPv4'))
-  );
+  return families;
 }
 
 async function checkReplies(
@@ -687,7 +668,9 @@ async function trackPeerUpdate<T>(
   request: Promise<T>,
   operation?: 'preflight'
 ) {
-  const next = new Map(clients.map(({ id, publicKey }) => [id, publicKey]));
+  const next = new Map(
+    clients.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
+  );
   try {
     const result = await request;
     // A successful restart preflight leaves the serving peers in place.

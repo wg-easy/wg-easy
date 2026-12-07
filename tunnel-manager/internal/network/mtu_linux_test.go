@@ -10,6 +10,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// FailNextMTUWrite sends an invalid MTU to the real kernel for one write.
+func FailNextMTUWrite(m *Manager) {
+	m.writeMTU = func(index, _ int) error {
+		m.writeMTU = setMTU
+		return setMTU(index, -1)
+	}
+}
+
 func TestMTUFallbackEndpointScope(t *testing.T) {
 	vrfs := map[int]uint32{10: 1001, 20: 1002}
 	links := map[int]*netlink.LinkAttrs{11: {MasterIndex: 10}, 21: {MasterIndex: 20}}
@@ -31,7 +39,7 @@ func TestMTUFallbackEndpointScope(t *testing.T) {
 		{"fe80::/64", 1001, 12, true, false},
 	} {
 		route := mtuRoute{prefix: netip.MustParsePrefix(tc.prefix), table: tc.table}
-		if got := route.matchesEndpoint(endpoints, tc.index, tc.vrf); got != tc.want {
+		if got := route.matchesEndpoint(endpoints, tc.index, func(ep mtuEndpoint) bool { return !tc.vrf || ep.vrf == tc.table }); got != tc.want {
 			t.Errorf("%s in table %d on link %d (l3mdev %t): got %t", tc.prefix, tc.table, tc.index, tc.vrf, got)
 		}
 	}

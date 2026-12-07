@@ -1,11 +1,9 @@
 import { expect, test } from 'vitest';
 
+import { testKey } from '../helpers/wireguardKeys';
 import { vpnDatabaseFixture } from '../helpers/database';
 
-import {
-  amneziaSettings,
-  generateClientConfig,
-} from '#server/features/vpn/configuration';
+import { generateClientConfig } from '#server/features/vpn/configuration';
 import { ClientUpdateSchema } from '#shared/contracts/client';
 import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
 import {
@@ -83,21 +81,33 @@ test('sends one copy of each enabled client with its routing and firewall settin
 });
 
 test('passes saved server AWG settings to the Go manager', async () => {
-  const { network } = await fixture();
-  const settings = amneziaSettings({
-    ...network,
-    s3: 0,
+  const { store } = await vpnDatabaseFixture();
+  const key = testKey(42);
+  await store.interfaces.update({
+    s1: 12,
+    s2: 13,
+    s3: 14,
+    s4: 15,
+    h1: null,
+    h2: null,
+    h3: null,
     h4: '400-410',
-    headerProtectionKey: 'header-key',
+    headerProtectionKey: key,
     contentPaddingAddition: '1-8',
     randomTrailers: false,
   });
+  const saved = await store.transaction(readSettings);
+  const settings = tunnelSettings(saved, {
+    kind: 'amneziawg',
+    enableIpv6: true,
+    uiPort: '51821',
+  }).device.amnezia;
   expect(settings).toMatchObject({
-    Jc: network.jC,
-    S3: 0,
+    Jc: saved.network.jC,
+    S3: 14,
     H4: '400-410',
     I5: null,
-    HeaderProtectionKey: 'header-key',
+    HeaderProtectionKey: key,
     ContentPaddingAddition: '1-8',
     RandomTrailers: false,
   });
