@@ -43,7 +43,8 @@ test('shutdown interrupts a startup hook and drains queued work without reconnec
   const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
     'shutting down'
   );
-  const stopped = lifecycle.stop();
+  const httpDrained = Promise.withResolvers<undefined>();
+  const stopped = lifecycle.stop(httpDrained.promise);
   const onStopped = vi.fn();
   void stopped.then(onStopped);
   expect(manager.close).toHaveBeenCalledOnce();
@@ -54,7 +55,12 @@ test('shutdown interrupts a startup hook and drains queued work without reconnec
   expect(onStopped).not.toHaveBeenCalled();
   await expect(lifecycle.restart()).rejects.toThrow('shutting down');
   finishRead.resolve(undefined);
-  await Promise.all([stopped, queuedRead, queuedRestart]);
+  await queuedRead;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(onStopped).not.toHaveBeenCalled();
+  await expect(lifecycle.restart()).rejects.toThrow('shutting down');
+  httpDrained.resolve(undefined);
+  await Promise.all([stopped, queuedRestart]);
   expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
 });
 

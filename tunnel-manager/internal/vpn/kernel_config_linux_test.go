@@ -146,6 +146,25 @@ func TestKernelAmneziaWireVersions(t *testing.T) {
 	}
 }
 
+func TestSavedZeroHeaderProtectionKey(t *testing.T) {
+	live := &wgtypes.Device{Type: wgtypes.LinuxKernel, IsAmnezia: true, AmneziaVersion: wgtypes.AWG30}
+	saved := AmneziaSettings{
+		HeaderProtectionKey: new(wgtypes.Key{}.String()),
+		S1:                  new(12), S2: new(12), S3: new(12), S4: new(12),
+	}
+	var cfg wgtypes.Config
+	if restart, err := saved.savedChanges(&cfg, live, PacketSyntaxUnknown); restart || err != nil {
+		t.Fatalf("applying saved header key to fresh kernel device: restart %t, error %v", restart, err)
+	}
+	data, err := kernelConfigAttrs(11, 3, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decodedAttrs(t, data)[awgDeviceHeaderProtection], make([]byte, 32)) {
+		t.Fatal("configured zero key was omitted or changed")
+	}
+}
+
 // An ordinary link suffices to check rtnetlink identity without privileges.
 func TestVerifyKernelLinkGroup(t *testing.T) {
 	link, err := rtnetlink.LinkByName("lo")

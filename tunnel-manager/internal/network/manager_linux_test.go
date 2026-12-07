@@ -78,6 +78,51 @@ func testStartup(t *testing.T) network.Startup {
 	}
 }
 
+func TestSessionEndInterruptsEndpointLookup(t *testing.T) {
+	for _, operation := range []string{"start", "apply", "prepare restart"} {
+		t.Run(operation, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			const name = "wg-session-dns"
+			s := testStartup(t)
+			if operation != "start" {
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new("blocked.example.test.:51820")
+
+			// End the session inside the first DNS dial so the request is
+			// already in flight. Only the lookup's context can unblock it.
+			ctx, endSession := context.WithCancel(t.Context())
+			defer endSession()
+			m.SetSessionContext(ctx)
+			defer m.SetSessionContext(context.Background())
+			original := net.DefaultResolver
+			defer func() { net.DefaultResolver = original }()
+			net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(query context.Context, _, _ string) (net.Conn, error) {
+				endSession()
+				<-query.Done()
+				return nil, query.Err()
+			}}
+
+			var err error
+			switch operation {
+			case "start":
+				_, err = m.StartTunnel(name, "wireguard", s)
+			case "apply":
+				err = m.ApplySettings(name, s)
+			case "prepare restart":
+				_, err = m.PrepareRestart(name, nil, s)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("endpoint lookup did not observe session cancellation: %v", err)
+			}
+		})
+	}
+}
+
 func TestExplicitRestartUsesCheckedDNSAnswer(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, endpoint = "wg-check", "peer.example.test:51821"
@@ -284,15 +329,28 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		}
 		tag = "wg-easy-go-" + record.Owner + "-" + old
 	})
-	if err := m.Recover("wg+new", false); !errors.Is(err, network.ErrForeignLink) {
-		t.Fatalf("recovered an unmarked link using a legacy record: %v", err)
+	const next = "wg+new"
+	untracked := &netlink.GenericLink{Name: next, LinkType: "wireguard"}
+	if err := netlink.LinkAdd(untracked); err != nil {
+		t.Fatal(err)
+	}
+	for _, manual := range []bool{false, true} {
+		if err := m.Recover(next, manual); !errors.Is(err, network.ErrForeignLink) {
+			t.Fatalf("recovered an unmarked link using a legacy record: %v", err)
+		}
+		if got, err := netlink.LinkByName(next); err != nil || got.Attrs().Index != untracked.Index {
+			t.Fatalf("failed recovery disturbed the untracked replacement: %+v (%v)", got, err)
+		}
 	}
 	runCommand(t, "ip", "link", "property", "add", "dev", old, "altname", tag)
-	if err := m.Recover("wg+new", false); err != nil {
+	if err := m.Recover(next, false); err != nil {
 		t.Fatalf("could not recover old link under new name: %v", err)
 	}
 	if _, err := netlink.LinkByName(old); err == nil {
 		t.Fatal("legacy link survived recovery")
+	}
+	if _, err := netlink.LinkByName(next); err == nil {
+		t.Fatal("unmarked replacement survived successful legacy recovery")
 	}
 }
 

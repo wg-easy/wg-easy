@@ -32,10 +32,10 @@ func EnterNetworkNamespace(t *testing.T) {
 	})
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
 		runtime.UnlockOSThread()
-		if errors.Is(err, unix.EPERM) {
+		if errors.Is(err, unix.EPERM) && os.Getenv("E2E_WG_DRIVER") == "" {
 			t.Skip("creating the test network namespace requires CAP_SYS_ADMIN")
 		}
-		t.Fatal(err)
+		t.Fatalf("create test network namespace: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := unix.Setns(int(original.Fd()), unix.CLONE_NEWNET); err != nil {

@@ -216,17 +216,19 @@ export const AddressSchema = z
   .pipe(safeStringRefine)
   .pipe(controlStringRefine);
 
+// wg(8) stripped comments and ASCII spaces before parsing the address.
+export function savedEndpointValue(value: string) {
+  return value.split('#', 1)[0]!.replaceAll(' ', '');
+}
+
 function endpointSchema(saved: boolean) {
   const hostLabel = saved
     ? /^[a-z\d_](?:[a-z\d_-]{0,61}[a-z\d_])?$/i
     : /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
   return AddressSchema.refine(
     (value) => {
-      // wg(8) removed ASCII spaces and accepted UDP service names in old files.
       // Validate the effective endpoint while retaining the exact saved value.
-      const endpoint = saved
-        ? value.split('#', 1)[0]!.replaceAll(' ', '')
-        : value;
+      const endpoint = saved ? savedEndpointValue(value) : value;
       // wg(8) split unbracketed IPv6 endpoints at the last colon.
       const separator = endpoint.lastIndexOf(':');
       if (separator <= 0) {
@@ -236,8 +238,7 @@ function endpointSchema(saved: boolean) {
       const port = endpoint.slice(separator + 1);
       if (/^\d+$/.test(port)) {
         if (
-          (!saved && port.length > 5) ||
-          Number(port) < 1 ||
+          (!saved && (port.length > 5 || Number(port) === 0)) ||
           Number(port) > 65535
         ) {
           return false;
@@ -317,9 +318,10 @@ export const AllowedIpsSchema = z
 
 export function matchesFirewallDestination(
   entry: string,
-  matchesPrefix: (value: string) => boolean
+  matchesPrefix: (value: string) => boolean,
+  protocolSuffix = /\/(tcp|udp)$/i
 ) {
-  const address = entry.replace(/\/(tcp|udp)$/i, '');
+  const address = entry.replace(protocolSuffix, '');
   if (address === entry) {
     const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
     if (matchesPrefix(bare)) {

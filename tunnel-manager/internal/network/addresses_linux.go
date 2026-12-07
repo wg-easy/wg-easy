@@ -159,7 +159,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		for _, ep := range paths.endpoints {
 			// A scoped link-local lookup is bound to the surviving interface
 			// verified above, even when both links have the same pool metric.
-			if ep.Addr().IsLinkLocalUnicast() && ep.Addr().Zone() != "" {
+			if ep.Addr().IsLinkLocalUnicast() && paths.socketAddress(ep.Addr()).Zone() != "" {
 				continue
 			}
 			if pool.Contains(ep.Addr().WithZone("")) {
@@ -183,14 +183,9 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 			continue
 		}
 		table := routeTable{unix.RT_TABLE_MAIN, pool.Addr().Is6()}
-		live, err := table.read(index, true)
+		live, err := table.readAfterTeardown(index, hookRoutes)
 		if err != nil {
 			return err
-		}
-		for prefix, entries := range live {
-			live[prefix] = slices.DeleteFunc(entries, func(r liveRoute) bool {
-				return r.removedWithLink || r.offTunnel && (hookRoutes.unknown || hookRoutes.changed[routePriority{prefix, r.metric}])
-			})
 		}
 		var metric uint32
 		if table.ipv6 {

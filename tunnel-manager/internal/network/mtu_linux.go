@@ -23,6 +23,7 @@ import (
 // endpoint is still unknown. Count missing endpoints before deduplicating.
 type mtuInputs struct {
 	routeEndpoints
+	hookOverride       bool
 	unknownEndpoint    bool
 	markMayChange      bool
 	routesMayDisappear bool
@@ -79,11 +80,15 @@ func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous 
 	if err != nil {
 		return nil, err
 	}
+	return m.applyAutomaticMTU(name, disableIPv6, inputs, previous)
+}
+
+func (m *Manager) applyAutomaticMTU(name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
 	// Unrelated saves preserve the MTU selected for these paths and padding.
 	if inputs.samePaths(previous) {
 		return previous, nil
 	}
-	mtu, err = inputs.detect(name, disableIPv6)
+	mtu, err := inputs.detect(name, disableIPv6)
 	if err != nil {
 		return nil, err
 	}
@@ -100,10 +105,47 @@ func (m *Manager) refreshPostUpMTU(name string, disableIPv6 bool, before int) (*
 	}
 	if link.MTU != before {
 		// Keep the hook's MTU even if it also changed the socket mark or peers.
-		return m.liveMTUInputs(name)
+		inputs, err := m.liveMTUInputs(name)
+		if err == nil {
+			inputs.hookOverride = true
+		}
+		return inputs, err
 	}
 	// The hook can change an underlay route without changing any socket selectors.
 	return m.configureMTU(name, 0, disableIPv6, nil)
+}
+
+// MaintainRoutes follows roaming endpoints for both main-table sites and
+// automatic MTU. Reconcile sites before looking up the new transport paths.
+func (m *Manager) MaintainRoutes(name string) error {
+	link := m.active[name]
+	r := m.tunnels[name].record
+	previous := m.configured[name].autoMTU
+	watchMTU := previous != nil && !previous.hookOverride && (previous.unknownEndpoint || len(previous.endpoints) > 0)
+	if r == nil || (!link.watchSites && !watchMTU) {
+		return nil
+	}
+	device, err := m.deviceStats(name)
+	if err != nil {
+		return err
+	}
+	var inputs *mtuInputs
+	if watchMTU {
+		// Inherited routing hints are not endpoints on the live device.
+		inputs = m.deviceEndpoints(name, device).mtuInputs(len(device.Peers), device.TransportPadding)
+	}
+	var routeErr error
+	if link.watchSites {
+		routeErr = errors.Join(m.syncRoutePlanWithStats(name, link.routePlan, r.Gateway, device))
+	}
+	if inputs != nil {
+		base := m.configured[name]
+		base.autoMTU, err = m.applyAutomaticMTU(name, r.Env.DisableIPv6, inputs, previous)
+		if err == nil {
+			m.configured[name] = base
+		}
+	}
+	return errors.Join(routeErr, err)
 }
 
 // Reserve the outer IP, UDP and WireGuard headers on each path before choosing

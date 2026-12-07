@@ -174,10 +174,10 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 // must supply a stream whose Close interrupts a pending Read.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
 	defer func() { err = errors.Join(err, input.Close()) }()
-	ctx, cancelHooks := context.WithCancel(context.Background())
-	defer cancelHooks()
-	manager.SetHookContext(ctx)
-	defer manager.SetHookContext(context.Background())
+	ctx, cancelSession := context.WithCancel(context.Background())
+	defer cancelSession()
+	manager.SetSessionContext(ctx)
+	defer manager.SetSessionContext(context.Background())
 	done := make(chan struct{})
 	commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
 	replies := make(chan completedRequest)
@@ -212,13 +212,13 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	}
 	inputs := make(chan readResult)
 	go func() {
-		defer cancelHooks() // EOF can arrive while dispatch is draining an active hook.
+		defer cancelSession() // EOF interrupts active hooks and endpoint lookups while dispatch drains.
 		readRequests(input, inputs, done)
 	}()
 	finished := make(chan error, 1)
 	go func() {
 		finished <- dispatch(inputs, commands, stats, probes, replies, json.NewEncoder(output), manager.Crashes())
-		cancelHooks() // A failed reply or daemon exit ends the session even with stdin open.
+		cancelSession() // A failed reply or daemon exit ends the session even with stdin open.
 		close(done)
 	}()
 	worker(commands)
