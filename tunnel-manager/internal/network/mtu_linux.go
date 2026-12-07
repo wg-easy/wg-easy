@@ -44,13 +44,6 @@ func (inputs *mtuInputs) samePaths(previous *mtuInputs) bool {
 		slices.Equal(inputs.endpoints, previous.endpoints)
 }
 
-func (s tunnelConfig) automaticPadding() int {
-	if awg := s.Device.Amnezia; s.MTU == 0 && awg != nil && awg.S4 != nil {
-		return max(*awg.S4, 0)
-	}
-	return 0
-}
-
 func (s tunnelConfig) checkPadding(name string, paths routeEndpoints, peerCount int, previous *mtuInputs) error {
 	padding := s.automaticPadding()
 	if padding == 0 {
@@ -355,8 +348,7 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 		if err != nil {
 			return 0, err
 		}
-		matched, requiresVRF := tables.Match(route.table, msg.Dst_len)
-		if !matched {
+		if !tables.Match(route.table, msg.Dst_len, netip.Addr{}, 0) {
 			continue
 		}
 		if route.nhID != 0 && len(route.hops) == 0 {
@@ -375,7 +367,7 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
-			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, requiresVRF) {
+			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, func(ep mtuEndpoint) bool { return tables.Match(route.table, msg.Dst_len, ep.addr, ep.vrf) }) {
 				continue
 			}
 			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)
@@ -450,9 +442,9 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 	return route, nil
 }
 
-func (route mtuRoute) matchesEndpoint(endpoints []mtuEndpoint, index int, requiresVRF bool) bool {
+func (route mtuRoute) matchesEndpoint(endpoints []mtuEndpoint, index int, eligible func(mtuEndpoint) bool) bool {
 	return len(endpoints) == 0 || slices.ContainsFunc(endpoints, func(ep mtuEndpoint) bool {
-		return route.prefix.Contains(ep.addr) && (ep.index == 0 || ep.index == index) && (!requiresVRF || ep.vrf == route.table)
+		return route.prefix.Contains(ep.addr) && (ep.index == 0 || ep.index == index) && eligible(ep)
 	})
 }
 

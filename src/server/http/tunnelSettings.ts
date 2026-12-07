@@ -14,6 +14,7 @@ export function validateTunnelUpdate<
   schemas: {
     wireguard: SettingsSchema<Common>;
     amneziawg: SettingsSchema<Full>;
+    savedAmnezia?: ZodType<Full>;
   },
   event: RequestEvent
 ) {
@@ -21,14 +22,30 @@ export function validateTunnelUpdate<
   return async (
     input: unknown
   ): Promise<{ data: Common | Full; checkSaved?: CheckSavedSettings }> => {
-    if (WG_ENV.WG_KIND === 'amneziawg') {
-      return { data: await validateFull(input) };
-    }
-    // API clients can prepare valid AmneziaWG settings before switching drivers.
     const full = schemas.amneziawg.safeParse(input);
     if (full.success) {
       return { data: full.data };
     }
+    if (WG_ENV.WG_KIND === 'amneziawg') {
+      const legacy = schemas.savedAmnezia?.safeParse(input);
+      if (legacy?.success) {
+        const fields = full.error.issues.map((issue) => String(issue.path[0]));
+        return {
+          data: legacy.data,
+          async checkSaved(saved) {
+            if (
+              fields.some(
+                (key) => (input as Record<string, unknown>)[key] !== saved[key]
+              )
+            ) {
+              await validateFull(input);
+            }
+          },
+        };
+      }
+      return { data: await validateFull(input) };
+    }
+    // API clients can prepare valid AmneziaWG settings before switching drivers.
     const data = await validateZod(schemas.wireguard, event)(input);
     const fields = Object.entries(input as Record<string, unknown>).filter(
       ([key]) =>

@@ -27,6 +27,10 @@ func (m *Manager) Check(name string, filter bool, families []string, s Startup) 
 // PrepareRestart returns the exact addresses that passed preflight on the
 // running link. A cold start resolves its own endpoints.
 func (m *Manager) PrepareRestart(name string, families []string, s Startup) (map[string]vpn.CheckedEndpoint, error) {
+	if tunnel, ok := m.tunnels[name]; ok {
+		tunnel.prepared = nil
+		m.tunnels[name] = tunnel
+	}
 	return m.check(name, false, families, s, true)
 }
 
@@ -87,7 +91,8 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	}
 	ctx, cancel := m.operationContext(m.lifetime(r.Name))
 	defer cancel()
-	return m.checkLiveEndpoints(ctx, r.Name, s)
+	_, err := m.checkLiveEndpoints(ctx, r.Name, s)
+	return err
 }
 
 func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup, prepare bool) (map[string]vpn.CheckedEndpoint, error) {
@@ -145,6 +150,11 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 				checked[key.String()] = vpn.CheckedEndpoint{Address: addr}
 			}
 		}
+		if prepare {
+			tunnel := m.tunnels[name]
+			tunnel.prepared = &preparedRestart{running: running, next: next}
+			m.tunnels[name] = tunnel
+		}
 		return checked, nil
 	}
 	if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
@@ -198,7 +208,7 @@ func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *rout
 			return err
 		}
 	}
-	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: m.tunnels[r.Name].daemon != nil}
+	paths := routeEndpoints{noLowerBroadcast: m.active[r.Name].noLowerBroadcast, listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: m.tunnels[r.Name].daemon != nil}
 	if err := routes.checkLearnedRoutes(r, s, paths, live.Peers, m.active[r.Name].hookRoutes); err != nil {
 		return err
 	}

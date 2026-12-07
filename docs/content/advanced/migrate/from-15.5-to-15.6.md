@@ -83,4 +83,6 @@ COMMIT
 EOF
 ```
 
+If 15.5 stopped before attaching the jump, the chain may have no references. Once you have verified that the unreferenced chain belongs to the stopped instance, omit the `-D FORWARD` line and run the same transaction to flush and delete it.
+
 If IPv6 filtering was enabled, repeat the inspection and cleanup with `ip6tables` and `ip6tables-restore`. Skip families where the old chain is absent. If the ownership is uncertain or another firewall uses the chain, leave it in place and resolve the name conflict with its owner before starting 15.6.

@@ -217,6 +217,7 @@ func (p *routePlan) routesFor(gateway *policy.Gateway) (routeState, error) {
 
 // Route lookups in both families share the peer endpoints and UDP socket selectors.
 type routeEndpoints struct {
+	noLowerBroadcast         bool
 	endpoints                []netip.AddrPort
 	listenPort, firewallMark int
 	userspace                bool

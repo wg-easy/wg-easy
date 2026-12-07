@@ -137,6 +137,14 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	use(clientNS)
 	serverPeer := vpn.Peer{PublicKey: serverKey.PublicKey().String(), PreSharedKey: &psk, Endpoint: new("192.0.2.1:51820"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.1/32")}}
+	if kind == vpn.AmneziaWG {
+		// An unscoped first handshake would follow the more-specific route to
+		// this unrelated interface. The server has no learned endpoint yet.
+		runCommand(t, "ip", "link", "add", "other-lan", "type", "dummy")
+		runCommand(t, "ip", "link", "set", "other-lan", "up")
+		runCommand(t, "ip", "-6", "route", "add", "fe80::1/128", "dev", "other-lan")
+		serverPeer.Endpoint = new("[fe80::1%client-lan]:51820")
+	}
 	clientPeer := vpn.Peer{PublicKey: clientKey.PublicKey().String(), PreSharedKey: &psk, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.2/32"), netip.MustParsePrefix("fd00::2/128")}}
 	apply := func(m *network.Manager, settings *vpn.DeviceSettings, peers []vpn.Peer) {
 		t.Helper()
@@ -182,6 +190,35 @@ func testPeerTraffic(t *testing.T, kind string) {
 		t.Fatal(err)
 	}
 	use(serverNS)
+	if kind == vpn.WireGuard {
+		s := testStartup(t)
+		s.Device = serverSettings
+		s.Clients = testClients(clientKey)
+		s.Clients[0].PreSharedKey = &psk
+		before, err := server.Status(serverName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.MTU = before.MTU - 20
+		network.FailNextMTUWrite(server)
+		if err := server.ApplySettings(serverName, s); !errors.Is(err, unix.EINVAL) {
+			t.Fatalf("expected rejected netlink MTU write: %v", err)
+		}
+		if got, err := server.Status(serverName); err != nil || got == nil || got.Index != before.Index || !got.Up || got.MTU != before.MTU {
+			t.Fatalf("failed MTU save changed link: %+v (%v)", got, err)
+		}
+		use(clientNS)
+		if err := tunnelPing(t, time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		use(serverNS)
+		if err := server.ApplySettings(serverName, s); err != nil {
+			t.Fatalf("retry MTU save: %v", err)
+		}
+		if got, err := server.Status(serverName); err != nil || got == nil || got.MTU != s.MTU {
+			t.Fatalf("retry did not apply MTU: %+v (%v)", got, err)
+		}
+	}
 	before := read()
 	if before.ListenPort != 51820 || len(before.Peers) != 1 || before.Peers[0].LastHandshakeTime.IsZero() {
 		t.Fatal("expected an active handshake on the configured device")

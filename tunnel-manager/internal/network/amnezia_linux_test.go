@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/Jipok/wgctrl-go"
@@ -334,6 +335,23 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 		}
 	}
 
+	// The device accepts S4 before the final link MTU write. A kernel failure
+	// must restore the previous padding without replaying the peer snapshot.
+	s.Device.Amnezia.S4 = new(80)
+	network.FailNextMTUWrite(m)
+	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("expected rejected link MTU write: %v", err)
+	}
+	device, err := vpn.OpenDevice(m, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := device.S4
+	closeTestResource(t, device)
+	if padding != 64 {
+		t.Fatalf("failed MTU write left S4=%d, want 64", padding)
+	}
+
 	// The admin save runs before SQLite publishes this setting to clients.
 	saveCheck := func() error {
 		return m.Check(name, false, nil, network.Startup{Device: s.Device, MTU: s.MTU, Clients: s.Clients})
@@ -492,6 +510,51 @@ func TestRestartMTUWithUnknownHookMark(t *testing.T) {
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || got.MTU != link.MTU {
 		t.Fatalf("preflight disturbed the serving tunnel: %+v (%v)", got, err)
+	}
+}
+
+func TestRestartMTUWithChangedPostUp(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	const name = "wg-post-mtu"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51821")
+	link, err := m.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
+	s.Hooks.PostUp = "ip route add 192.0.2.2/32 dev wan mtu 1340"
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("accepted unverified PostUp with automatic MTU and padding: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || got.MTU != link.MTU {
+		t.Fatalf("preflight changed serving tunnel: %+v (%v)", got, err)
+	}
+
+	// The narrower table applies only to another destination, even when down
+	// hooks force the route scan to consider more than the selected path.
+	s.Hooks.PostUp = ""
+	s.Hooks.PostDown = "true"
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "1300", "table", "600")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "to", "203.0.113.0/24", "table", "600")
+	s.Device.Amnezia.S4 = new(64)
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("unrelated destination constrained MTU: %v", err)
 	}
 }
 

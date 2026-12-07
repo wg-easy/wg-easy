@@ -136,6 +136,23 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}
+		live, err = readRules(r.IPv6)
+		if err != nil {
+			return err
+		}
+		owned := false
+		for _, other := range live {
+			if other.priority != r.Priority {
+				continue
+			}
+			if owned || !g.matches(other, r) {
+				return occupiedPriority(r.IPv6, r.Priority)
+			}
+			owned = true
+		}
+		if !owned {
+			return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
+		}
 	}
 	return nil
 }

@@ -201,3 +201,22 @@ test.each(['wireguard', 'amneziawg'] as const)(
     });
   }
 );
+
+test('allows an active AmneziaWG interface to retain legacy values while changing other fields', async () => {
+  const store = await settingsFixture('amneziawg');
+  await store.interfaces.update({ jC: 0, h1: '0' });
+  const network = await store.interfaces.get();
+  await updateInterface(
+    post('admin/interface', { ...network, port: 52001, s1: 15 })
+  );
+  expect(await store.interfaces.get()).toMatchObject({
+    jC: 0,
+    h1: '0',
+    port: 52001,
+    s1: 15,
+  });
+  await store.interfaces.update({ jC: 4 });
+  await expect(
+    updateInterface(post('admin/interface', network))
+  ).rejects.toMatchObject({ status: 400 });
+});

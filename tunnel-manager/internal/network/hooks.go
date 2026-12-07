@@ -109,6 +109,22 @@ func (m *Manager) Recover(name string, manual bool) error {
 	if manual {
 		currentMode, otherMode = manualTeardown, manualOtherNameTeardown
 	}
+	// The RPC boundary allows a peer to roam or host policy to change after
+	// preflight. Recheck the cached proposal before touching the serving link.
+	for _, old := range names {
+		tunnel := m.tunnels[old]
+		if tunnel.record == nil || tunnel.prepared == nil {
+			continue
+		}
+		s := tunnel.prepared.next
+		routes, err := s.routePlan()
+		if err != nil {
+			return err
+		}
+		if err := m.checkRestart(tunnel.record, s, routes); err != nil {
+			return m.rejectSettings(old, tunnel.prepared.running, err)
+		}
+	}
 	var teardownErr error
 	clear(m.configured)
 	for _, old := range names {
@@ -137,17 +153,44 @@ func (m *Manager) Recover(name string, manual bool) error {
 // A kernel link can outlive its manager. Snapshot its transport addresses while
 // the journal still describes a ready generation, before a down hook can change them.
 func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
-	raw, err := lookupIndex(r.Index)
-	if err != nil || raw == nil || raw.Name != r.Name || !vpn.ValidKind(raw.Kind) || !raw.hasRecordMarker(r) {
-		return nil, err
+	if m.active[r.Name].index != 0 {
+		device, err := m.deviceStats(r.Name)
+		if err != nil {
+			return nil, err
+		}
+		return device.Peers, nil
 	}
-	device := peerDevice{link: *raw}
-	stats, err := device.control().Stats(r.Name)
+	raw, err := lookupIndex(r.Index)
 	if err != nil {
 		return nil, err
 	}
-	if link, _, err := m.linkForTeardown(r); err != nil || link == nil {
+	if raw == nil || raw.Name != r.Name || !raw.hasRecordMarker(r) {
+		return nil, ErrForeignLink
+	}
+	device := peerDevice{link: *raw}
+	control := device.control()
+	if raw.Kind == "tuntap" {
+		control.Userspace = true
+		control.Kind = vpn.WireGuard
+		if r.Env.Amnezia {
+			control.Kind = vpn.AmneziaWG
+		}
+		if daemon := m.tunnels[r.Name].daemon; daemon != nil {
+			control.Name = daemon.ControlName
+		}
+	} else if !vpn.ValidKind(raw.Kind) {
+		return nil, ErrForeignLink
+	}
+	stats, err := control.Stats(r.Name)
+	if err != nil {
 		return nil, err
+	}
+	link, _, err := m.linkForTeardown(r)
+	if err != nil {
+		return nil, err
+	}
+	if link == nil {
+		return nil, ErrForeignLink
 	}
 	return stats.Peers, nil
 }
@@ -156,7 +199,7 @@ func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
 // starts with the link already gone and a different replacement name.
 func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string) error {
 	var peers []vpn.PeerStat
-	if link != nil && r.Phase == state.HookReady && m.active[r.Name].index == 0 {
+	if link != nil && r.Phase == state.HookReady {
 		var err error
 		peers, err = m.recoveredPeers(r)
 		if err != nil {
@@ -240,6 +283,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 			runtime.stoppingFilter = runtime.record
 		}
 		runtime.record = nil
+		runtime.prepared = nil
 		m.tunnels[name] = runtime
 	}
 	journal, err := m.owner.OpenHookJournal()
@@ -251,9 +295,23 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 	if err != nil {
 		return m.journalFailure(name, err)
 	}
-	if old := m.pendingCleanup[name]; mode == resumeRecordedTeardown && old != nil &&
-		(record == nil || record.Index != old.Index || record.LinkGroup != old.LinkGroup || record.Namespace != old.Namespace) {
-		return fmt.Errorf("teardown journal for %s no longer matches the removed generation", name)
+	if old := m.pendingCleanup[name]; old != nil {
+		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
+			old.Gateway == nil && !old.Filtering && old.PostDown == "" && old.Failed == "" {
+			// Remove unlinked the journal before the directory sync failed.
+			return journal.Sync()
+		}
+		if record != nil && record.Index == old.Index && record.LinkGroup == old.LinkGroup && record.Namespace == old.Namespace {
+			if record.Phase == state.HookPostDown && old.Phase == state.HookPostDown && old.PostDown == "" {
+				// This manager observed the hook exit. Retry only its checkpoint.
+				if err := journal.Save(old, state.HookDeleting); err != nil {
+					return err
+				}
+				record = old
+			}
+		} else if mode == resumeRecordedTeardown {
+			return fmt.Errorf("teardown journal for %s no longer matches the removed generation", name)
+		}
 	}
 	if record == nil {
 		if _, tracked := m.active[name]; mode == resumeRecordedTeardown && !tracked {
@@ -389,7 +447,14 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string) (
 }
 
 func hookHold(record *state.HookRecord) error {
-	return fmt.Errorf("%s failed for %s. Check the hook's effects and explicitly restart the tunnel: %w", record.Failed, record.Name, ErrHookHold)
+	return fmt.Errorf("%s for %s. Check the hook's effects and explicitly restart the tunnel: %w", hookFailureMessage(record.Failed), record.Name, ErrHookHold)
+}
+
+func hookFailureMessage(failed string) string {
+	if strings.Contains(failed, "outcome unknown") {
+		return failed
+	}
+	return failed + " failed"
 }
 
 // HeldTunnelGone confirms access removal without acknowledging a hook hold.
@@ -486,7 +551,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 	case state.HookPreDown:
 		record.Failed = string(record.Phase)
 	case state.HookPostDown:
-		record.Failed, record.PostDown = joinFailure(record.Failed, string(record.Phase)), ""
+		record.Failed, record.PostDown = joinFailure(record.Failed, "PostDown outcome unknown"), ""
 	case state.HookReady:
 		// A dead userspace daemon removes its TUN in the same namespace.
 		// Its recorded firewall rules still need to be withdrawn.

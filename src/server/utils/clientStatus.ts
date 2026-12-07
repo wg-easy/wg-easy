@@ -1,5 +1,4 @@
-import { isExpired } from '#server/features/vpn/policies';
-import { isPeerConnected } from '#shared/utils/time';
+import { isExpired, isPeerConnected } from '#shared/utils/time';
 
 type StatusFields = {
   publicKey: string;
@@ -34,11 +33,13 @@ function connectionStatus(
   if (!client.enabled) {
     return 'disabled';
   }
+  if (statsAvailable && isExpired(client.expiresAt, now)) {
+    return 'expired';
+  }
   if (status) {
     return isPeerConnected(status, now) ? 'online' : 'offline';
   }
-  // Expiry is the only expected reason for an enabled peer to be absent.
-  return statsAvailable ? 'expired' : 'unavailable';
+  return 'unavailable';
 }
 
 export function mergeClientStatuses<T extends Client>(

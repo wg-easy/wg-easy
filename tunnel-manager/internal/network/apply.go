@@ -16,6 +16,7 @@ type configuredTunnel struct {
 	kind      string
 	preUpFile hookConfigFile
 	preUpMark uint32
+	postUp    string
 	addresses []netip.Prefix
 	table     tableSetting
 	network   *NetworkSettings
@@ -89,6 +90,10 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 	if !ok {
 		return errors.New("use tunnel.start before applying tunnel updates")
 	}
+	if tunnel := m.tunnels[name]; tunnel.prepared != nil {
+		tunnel.prepared = nil
+		m.tunnels[name] = tunnel
+	}
 	saved, err := input.parseConfig()
 	if err != nil {
 		return err
@@ -158,7 +163,14 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 			return nil, err
 		}
 	}
-	return m.startTunnel(name, kind, s, routes)
+	return m.startTunnel(name, kind, s, routes, true)
+}
+
+func (s tunnelConfig) automaticPadding() int {
+	if awg := s.Device.Amnezia; s.MTU == 0 && awg != nil && awg.S4 != nil {
+		return max(*awg.S4, 0)
+	}
+	return 0
 }
 
 func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePlan, updateMTU bool) (restart bool, routeErr, err error) {
@@ -167,13 +179,16 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	if routes.defaults != base.defaults {
 		liveTable = base.table
 	}
+	var previousPadding *int
 	var peerErr error
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
 		restart, applyErr = vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, func() error {
-			return m.checkLiveEndpoints(ctx, r.Name, s)
+			var err error
+			previousPadding, err = m.checkLiveEndpoints(ctx, r.Name, s)
+			return err
 		})
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {
@@ -231,6 +246,17 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		if mtuErr == nil {
 			base.mtu = s.MTU
 			m.configured[r.Name] = base
+		} else if previousPadding != nil && s.automaticPadding() != *previousPadding && s.MTU == 0 && s.Device.Amnezia != nil {
+			// A peer may roam after the last path check. Preserve revocations
+			// and restore just the transport configuration needed by the old MTU.
+			device, err := vpn.OpenDevice(m, r.Name)
+			if err == nil {
+				err = device.RestorePadding(*s.Device.Amnezia, *previousPadding)
+				device.Release()
+			}
+			if err != nil {
+				mtuErr = errors.Join(mtuErr, err, m.stopForRebuild(r.Name))
+			}
 		}
 	}
 	return restart, routeErr, errors.Join(err, peerErr, mtuErr)
