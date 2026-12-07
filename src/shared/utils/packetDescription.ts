@@ -102,8 +102,12 @@ export function parsePacketDescription(line: string) {
   }
   const [active] = line.split('#', 1);
   const spec = active?.match(/[^ ](?:.*[^ ])?/s)?.[0];
-  if (!spec?.includes('<') || new TextEncoder().encode(spec).length > 65530) {
+  if (!spec || new TextEncoder().encode(spec).length > 65530) {
     return null;
+  }
+  // The 15.5 userspace driver cleared the packet slot for tagless values.
+  if (!spec.includes('<')) {
+    return { spec: '', formats: [] };
   }
   const formats = (
     ['kernel', 'modern', 'legacy15', 'legacy20'] as const

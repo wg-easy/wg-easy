@@ -73,6 +73,40 @@ func TestClientSettings(t *testing.T) {
 	}
 }
 
+func TestWithdrawnAssignedHosts(t *testing.T) {
+	client := ClientSettings{
+		IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
+		WithdrawnHosts: []string{"10.8.0.2/32", "fd08:0::2/128"},
+	}
+	input := Startup{
+		Network: &NetworkSettings{}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{client},
+		Firewall: &firewall.Config{Enabled: new(true)},
+	}
+	cfg, err := input.parseConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.peers[0].AllowedIPs; got == nil || len(got) != 0 {
+		t.Fatalf("withdrawn hosts still granted: %v", got)
+	}
+	if got := cfg.Firewall.Clients[0]; got.IPv4Address != "" || got.IPv6Address != "" {
+		t.Fatalf("withdrawn firewall sources still granted: %+v", got)
+	}
+	if strings.Contains(cfg.peerConfig, client.IPv4Address) || strings.Contains(cfg.peerConfig, client.IPv6Address) {
+		t.Fatalf("withdrawn addresses still exported: %s", cfg.peerConfig)
+	}
+}
+
+func TestVerifySiteWithoutAssignedHosts(t *testing.T) {
+	key := wgtypes.Key{1}
+	sites := testPrefixes([]string{"192.0.2.0/24", "198.51.100.0/24"})
+	clients := []firewall.Client{{PublicKey: key.String(), SitePrefixes: sites}}
+	verified, reduced := verifiedClients(clients, vpn.SourceOwners{sites[0]: key})
+	if !reduced || len(verified) != 1 || !slices.Equal(verified[0].SitePrefixes, sites[:1]) {
+		t.Fatalf("verified routed sources = %+v, reduced = %v", verified, reduced)
+	}
+}
+
 func TestClientSourceOwnership(t *testing.T) {
 	a := ClientSettings{
 		ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",

@@ -3,6 +3,7 @@ package network
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -14,6 +15,7 @@ import (
 type ClientSettings struct {
 	firewall.Client
 	ServerAllowedIPs []string `json:"serverAllowedIps"`
+	WithdrawnHosts   []string `json:"withdrawnHosts,omitempty"`
 	PreSharedKey     *string  `json:"preSharedKey"`
 	ServerEndpoint   *string  `json:"serverEndpoint"`
 	ExportEndpoint   *string  `json:"exportEndpoint,omitempty"`
@@ -54,9 +56,19 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 	for i, c := range s.Clients {
 		p := &peers[i]
 		hosts := len(p.AllowedIPs)
-		values := []string{c.IPv4Address + "/32"}
-		if !s.DisableIPv6 {
-			values = append(values, c.IPv6Address+"/128")
+		var values []string
+		cfgClient := c.Client
+		// 15.5 prepended the assigned hosts to the same AllowedIPs line.
+		// A later subtraction can withdraw one of those hosts as well.
+		cfgClient.IPv4Address, cfgClient.IPv6Address = "", ""
+		for _, host := range p.AllowedIPs {
+			if host.Addr().Is6() {
+				values = append(values, c.IPv6Address+"/128")
+				cfgClient.IPv6Address = c.IPv6Address
+			} else {
+				values = append(values, c.IPv4Address+"/32")
+				cfgClient.IPv4Address = c.IPv4Address
+			}
 		}
 		for j, value := range c.ServerAllowedIPs {
 			site := sites[i][j]
@@ -71,11 +83,8 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 			values = append(values, value)
 		}
 		if filtering {
-			cfg.Clients[i] = c.Client
+			cfg.Clients[i] = cfgClient
 			cfg.Clients[i].SitePrefixes = p.AllowedIPs[hosts:]
-			if s.DisableIPv6 {
-				cfg.Clients[i].IPv6Address = ""
-			}
 		}
 		if c.ExportEndpoint != nil {
 			c.ServerEndpoint = c.ExportEndpoint
@@ -96,6 +105,12 @@ func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {
 	hosts := []netip.Prefix{iputil.HostPrefix(c.IPv4Address, false)}
 	if !disableIPv6 {
 		hosts = append(hosts, iputil.HostPrefix(c.IPv6Address, true))
+	}
+	for _, value := range c.WithdrawnHosts {
+		prefix, err := iputil.ParsePrefix(value)
+		if err == nil {
+			hosts = slices.DeleteFunc(hosts, func(host netip.Prefix) bool { return host == prefix })
+		}
 	}
 	return vpn.Peer{
 		ID:           c.ID,

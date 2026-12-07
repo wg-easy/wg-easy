@@ -109,30 +109,29 @@ func (cfg *Config) rules(name string, ipv6 bool) ([][]string, error) {
 		if ipv6 {
 			source = c.IPv6Address
 		}
-		if source == "" {
-			continue
-		}
 		hostPrefix := iputil.HostPrefix(source, ipv6)
-		if !hostPrefix.IsValid() {
-			return nil, fmt.Errorf("invalid firewall source %q for client %d", source, c.ID)
-		}
-		comment := fmt.Sprintf("client %d: %s", c.ID, unsafeComment.ReplaceAllString(c.Name, ""))
-		// xt_comment reserves one byte for the terminating NUL.
-		comment = comment[:min(len(comment), 255)]
-		for _, entry := range c.destinations(cfg.DefaultAllowedIPs) {
-			dest, port, protocols, err := destination(entry)
-			if err != nil {
-				return nil, fmt.Errorf("client %d: %w", c.ID, err)
+		if source != "" {
+			if !hostPrefix.IsValid() {
+				return nil, fmt.Errorf("invalid firewall source %q for client %d", source, c.ID)
 			}
-			if dest.Addr().Is6() != ipv6 {
-				continue
-			}
-			for _, proto := range protocols {
-				rule := addressMatch([]string{"-s", hostPrefix.String()}, "-d", dest)
-				if proto != "" {
-					rule = append(rule, "-p", proto, "-m", proto, "--dport", port)
+			comment := fmt.Sprintf("client %d: %s", c.ID, unsafeComment.ReplaceAllString(c.Name, ""))
+			// xt_comment reserves one byte for the terminating NUL.
+			comment = comment[:min(len(comment), 255)]
+			for _, entry := range c.destinations(cfg.DefaultAllowedIPs) {
+				dest, port, protocols, err := destination(entry)
+				if err != nil {
+					return nil, fmt.Errorf("client %d: %w", c.ID, err)
 				}
-				rules = append(rules, append(rule, "-m", "comment", "--comment", comment, "-j", "ACCEPT"))
+				if dest.Addr().Is6() != ipv6 {
+					continue
+				}
+				for _, proto := range protocols {
+					rule := addressMatch([]string{"-s", hostPrefix.String()}, "-d", dest)
+					if proto != "" {
+						rule = append(rule, "-p", proto, "-m", proto, "--dport", port)
+					}
+					rules = append(rules, append(rule, "-m", "comment", "--comment", comment, "-j", "ACCEPT"))
+				}
 			}
 		}
 		for _, p := range c.SitePrefixes {

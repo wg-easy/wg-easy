@@ -56,6 +56,7 @@ func TestClientRules(t *testing.T) {
 		{ID: 2, IPv4Address: "10.8.0.3", FirewallIPs: []string{}, AllowedIPs: []string{"10.0.0.1"}, SitePrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("10.8.0.3/32")}},
 		{ID: 3, IPv4Address: "10.8.0.4"},
 		{ID: 4, IPv4Address: "10.8.0.5", AllowedIPs: []string{}},
+		{ID: 5, SitePrefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}},
 	}}
 	rules, err := cfg.rules("wg0", false)
 	if err != nil {
@@ -70,6 +71,7 @@ func TestClientRules(t *testing.T) {
 		"-s 10.8.0.3/32 -d 10.0.0.1/32 -m comment --comment client 2:  -j ACCEPT",
 		"-s 192.0.2.0/24 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT",
 		"-s 10.8.0.4/32 -d 203.0.113.1/32 -m comment --comment client 3:  -j ACCEPT",
+		"-s 198.51.100.0/24 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT",
 		"-j DROP",
 	}
 	if !slices.Equal(got, want) {

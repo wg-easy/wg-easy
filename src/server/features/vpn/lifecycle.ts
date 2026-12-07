@@ -9,7 +9,7 @@ import {
   activeClients,
   activeSettings,
   readSettings,
-  savedSiteRoutes,
+  clientsWithSiteRoutes,
   tunnelSettings,
   peerAccessSettings,
   type CheckSavedSettings,
@@ -186,25 +186,26 @@ async function requiredReplyFamilies(tx: Repositories, now: number) {
   }
   const routes = await tx.clients.getEnabledRoutes();
   return replyFamilies(
-    routes.filter((peer) => !isExpired(peer.expiresAt, now))
+    clientsWithSiteRoutes(
+      routes.filter((peer) => !isExpired(peer.expiresAt, now)),
+      !WG_ENV.DISABLE_IPV6,
+      true
+    )
   );
 }
 
 function replyFamilies(
-  clients: Pick<
+  clients: (Pick<
     Saved['clients'][number],
     'ipv4Address' | 'ipv6Address' | 'serverAllowedIps' | 'expiresAt'
-  >[]
+  > & { withdrawnHosts?: string[] })[]
 ) {
   const siteExpiries = new Map<string, number>();
   for (const client of clients) {
     if (!Array.isArray(client.serverAllowedIps)) {
       continue;
     }
-    for (const prefix of savedSiteRoutes(
-      client.serverAllowedIps,
-      !WG_ENV.DISABLE_IPV6
-    )) {
+    for (const prefix of client.serverAllowedIps) {
       // A corrupt saved site grants no route. It must not block a revocation.
       if (!AllowedIpEntrySchema.safeParse(prefix).success) {
         continue;
@@ -233,7 +234,11 @@ function replyFamilies(
     const ipv6 = normalizeStoredAddress(client.ipv6Address);
     for (const host of [`${ipv4}/32`, `${ipv6}/128`]) {
       const siteExpiry = siteExpiries.get(host);
-      if (siteExpiry !== undefined && siteExpiry <= until) {
+      if (
+        siteExpiry !== undefined &&
+        siteExpiry <= until &&
+        !client.withdrawnHosts?.includes(host)
+      ) {
         siteExpiries.delete(host);
       }
     }
@@ -324,6 +329,7 @@ async function startSavedTunnel(
   // enough for a peer to expire. Maintenance reconciles subsequent expirations.
   const checkedAt = Date.now();
   let saved: Saved | undefined;
+  let preflightAddresses: ReturnType<typeof planStartupAddresses> | undefined;
   if (host.activeNetwork) {
     // Go needs the committed peers even when a restart prerequisite fails.
     saved = await database.transaction((tx) => readSettings(tx));
@@ -343,19 +349,18 @@ async function startSavedTunnel(
       );
       onAccessApplied?.();
     }
-    assertSubnetCapacity(saved.network, saved.clients.length);
-    const changes = replacementAddresses(saved.clients, saved.network);
-    const clients = settings.clients.map((peer) => ({
-      ...peer,
-      ...changes.get(peer.id),
-    }));
+    preflightAddresses = planStartupAddresses(saved);
+    const { changes, next } = preflightAddresses;
+    const clients = changes.size
+      ? tunnelSettings(next, options(), checkedAt).clients
+      : undefined;
     checkedEndpoints = await trackPeerUpdate(
       host,
       settings.clients,
       manager.prepareRestart(
         settings,
-        [...savedReplyFamilies(saved, checkedAt, changes)],
-        changes.size ? clients : undefined
+        [...savedReplyFamilies(next, checkedAt)],
+        clients
       ),
       'preflight'
     );
@@ -377,9 +382,8 @@ async function startSavedTunnel(
   }
   const original =
     saved ?? (await database.transaction((tx) => readSettings(tx)));
-  assertSubnetCapacity(original.network, original.clients.length);
-  const changes = replacementAddresses(original.clients, original.network);
-  const next = withReplacementAddresses(original, changes);
+  const { changes, next } =
+    preflightAddresses ?? planStartupAddresses(original);
   const now = preflighted ? checkedAt : Date.now();
   let settings;
   try {
@@ -525,6 +529,12 @@ function withReplacementAddresses(
     : saved;
 }
 
+function planStartupAddresses(saved: Saved) {
+  assertSubnetCapacity(saved.network, saved.clients.length);
+  const changes = replacementAddresses(saved.clients, saved.network);
+  return { changes, next: withReplacementAddresses(saved, changes) };
+}
+
 function repairState(saved: Saved, now: number) {
   const savedProblems = validationProblems(saved, now);
   let preview = saved;
@@ -567,19 +577,12 @@ function validateChange(
   return { saved, settings: tunnelSettings(saved, options(), now) };
 }
 
-function savedReplyFamilies(
-  saved: Saved,
-  now: number,
-  changes?: ReturnType<typeof replacementAddresses>
-) {
+function savedReplyFamilies(saved: Saved, now: number) {
   if (!saved.network.firewallEnabled) {
     return new Set<string>();
   }
-  const clients = activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6);
   return replyFamilies(
-    changes?.size
-      ? clients.map((client) => ({ ...client, ...changes.get(client.id) }))
-      : clients
+    activeClients(saved.clients, now, !WG_ENV.DISABLE_IPV6, true)
   );
 }
 

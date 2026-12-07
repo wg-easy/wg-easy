@@ -52,7 +52,7 @@ test('SIGTERM cancels a hook while its restart request is still open', async ({
 test('the production health probe follows an ephemeral HTTP listener', async ({
   app,
 }) => {
-  for (const setting of ['NITRO_PORT=0', 'PORT=0']) {
+  for (const setting of ['NITRO_PORT=0', 'NITRO_PORT=00', 'PORT=00']) {
     await app.stopProcess('TERM');
     await app.shell(
       `${setting} node server/index.mjs </dev/null >/proc/1/fd/1 2>/proc/1/fd/2 & echo $! > /tmp/e2e-node.pid`

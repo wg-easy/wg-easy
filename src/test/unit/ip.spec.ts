@@ -1,10 +1,10 @@
 import { parseCidr } from 'cidr-tools';
 import { stringifyIp } from 'ip-bigint';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import {
+  createClientAddressAllocator,
   isClientAddress,
-  nextIPFromUsedAddresses,
   normalizeAddress,
 } from '#server/utils/ip';
 
@@ -32,33 +32,34 @@ describe('client address pools', () => {
 
       const occupied = expected[1]!;
       const used = new Set([occupied]);
+      const checked = vi.spyOn(used, 'has');
+      const allocate = createClientAddressAllocator(cidr, used);
       for (const address of expected.filter((host) => host !== occupied)) {
-        const allocated = nextIPFromUsedAddresses(cidr, used);
-        expect(allocated).toBe(address);
-        used.add(allocated);
+        expect(allocate()).toBe(address);
       }
-      expect(() => nextIPFromUsedAddresses(cidr, used)).toThrow(
-        'Maximum number of clients reached'
-      );
+      expect(allocate).toThrow('Maximum number of clients reached');
+      // Bulk allocation checks each usable candidate only once.
+      expect(checked.mock.calls.flat()).toEqual(expected);
     }
   );
 
   test('treats equivalent IPv6 spellings as the same occupied or gateway address', () => {
     const cidr = parseCidr('::ffff:192.0.2.3/125');
     const used = new Set([normalizeAddress('::ffff:192.0.2.1')]);
-    const address = nextIPFromUsedAddresses(cidr, used);
-    expect(address).toBe('::ffff:c000:202');
-    used.add(address);
-    expect(nextIPFromUsedAddresses(cidr, used)).toBe('::ffff:c000:204');
+    const allocate = createClientAddressAllocator(cidr, used);
+    expect(allocate()).toBe('::ffff:c000:202');
+    expect(allocate()).toBe('::ffff:c000:204');
     expect(isClientAddress('::ffff:c000:203', cidr)).toBe(false);
   });
 
   test.each(['10.8.0.0/31', 'fd00::/128'])(
     'rejects allocation when the subnet has no usable hosts (%s)',
     (value) => {
-      expect(() =>
-        nextIPFromUsedAddresses(parseCidr(value), new Set())
-      ).toThrow('Maximum number of clients reached');
+      const allocate = createClientAddressAllocator(
+        parseCidr(value),
+        new Set()
+      );
+      expect(allocate).toThrow('Maximum number of clients reached');
     }
   );
 });

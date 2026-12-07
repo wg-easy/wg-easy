@@ -6,8 +6,8 @@ import type { Repositories } from '#db/store';
 import { changeCidr } from '#server/features/vpn/subnets';
 import { clientDefaults } from '#server/features/vpn/clients';
 import {
+  createClientAddressAllocator,
   isClientAddress,
-  nextIPFromUsedAddresses,
   normalizeAddress,
 } from '#server/utils/ip';
 import { KeySchema } from '#shared/contracts/validation';
@@ -109,6 +109,7 @@ export async function importLegacyConfiguration(
   const ipv6Addresses = new Set(
     existing.map((client) => normalizeAddress(client.ipv6Address))
   );
+  const allocateIpv6 = createClientAddressAllocator(ipv6Cidr, ipv6Addresses);
   const ipv4Addresses = new Set(existing.map((client) => client.ipv4Address));
   const publicKeys = new Set(existing.map((client) => client.publicKey));
   checkKeys(server, 'server.publicKey', publicKeys);
@@ -127,8 +128,6 @@ export async function importLegacyConfiguration(
       throw invalidBackup(`Duplicate address at clients.${index}.address`);
     }
     checkKeys(peer, `clients.${index}.publicKey`, publicKeys);
-    const ipv6Address = nextIPFromUsedAddresses(ipv6Cidr, ipv6Addresses);
-
     await tx.clients.insert({
       ...clientDefaults(defaults),
       ...peer,
@@ -136,9 +135,8 @@ export async function importLegacyConfiguration(
       interfaceId: network.name,
       i5: null,
       ipv4Address: address,
-      ipv6Address,
+      ipv6Address: allocateIpv6(),
     });
-    ipv6Addresses.add(ipv6Address);
     ipv4Addresses.add(address);
   }
 }

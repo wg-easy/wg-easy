@@ -95,6 +95,8 @@ export class ClientRepository {
 
   getTunnelPeers() {
     return this.db.query.client.findMany({
+      // Apply saved AllowedIPs in peer order, including legacy withdrawals.
+      orderBy: (t, { asc }) => asc(t.id),
       columns: {
         id: true,
         name: true,
@@ -118,6 +120,7 @@ export class ClientRepository {
 
   getEnabledRoutes() {
     return this.db.query.client.findMany({
+      orderBy: (t, { asc }) => asc(t.id),
       columns: {
         ipv4Address: true,
         ipv6Address: true,

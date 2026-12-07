@@ -51,7 +51,7 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
       data.serverAllowedIps,
       saved.serverAllowedIps
     )
-      ? savedSiteRoutes(data.serverAllowedIps, !WG_ENV.DISABLE_IPV6)
+      ? savedSiteRoutes(data.serverAllowedIps, !WG_ENV.DISABLE_IPV6).sites
       : data.serverAllowedIps;
     await validateZod(
       clientUpdateSchemas.wireguard.shape.serverAllowedIps,

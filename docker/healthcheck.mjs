@@ -44,7 +44,7 @@ const hostname =
   host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
 let port = process.env.NITRO_PORT || process.env.PORT || 51821;
 const socketPath = process.env.NITRO_UNIX_SOCKET;
-if (!dev && !socketPath && port === "0") {
+if (!dev && !socketPath && Number(port) === 0) {
   const file = "/etc/wireguard/.wg-easy-health-port";
   const record = JSON.parse(readFileSync(file, "utf8"));
   if (
