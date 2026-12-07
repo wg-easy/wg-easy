@@ -1,4 +1,5 @@
 import { readValidatedBody } from 'nuxt/server';
+import { z } from 'zod';
 
 import * as vpnSettings from '#server/features/vpn/interface';
 import { defineAuthenticatedEventHandler } from '#server/utils/handler';
@@ -8,7 +9,7 @@ import {
   dualStackInterfaceUpdateSchemas,
   interfaceUpdateSchemas,
 } from '#shared/contracts/interface';
-import { KeySchema } from '#shared/contracts/validation';
+import { ISchema, KeySchema, SavedISchema } from '#shared/contracts/validation';
 import { WG_ENV } from '#server/utils/config';
 
 export default defineAuthenticatedEventHandler(async ({ event, user }) => {
@@ -22,6 +23,11 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
         wireguard: schemas.wireguard,
         amneziawg: schemas.amneziawg.safeExtend({
           headerProtectionKey: KeySchema,
+          i1: SavedISchema,
+          i2: SavedISchema,
+          i3: SavedISchema,
+          i4: SavedISchema,
+          i5: SavedISchema,
         }),
       },
       event
@@ -30,6 +36,13 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
 
   await vpnSettings.update(user, data, async (saved) => {
     await checkSaved?.(saved);
+    if ('i1' in data) {
+      for (const field of ['i1', 'i2', 'i3', 'i4', 'i5'] as const) {
+        if (data[field] !== saved[field]) {
+          await validateZod(z.object({ [field]: ISchema }), event)(data);
+        }
+      }
+    }
     // A full form can echo the all-zero key accepted by 15.5.
     if (
       'headerProtectionKey' in data &&

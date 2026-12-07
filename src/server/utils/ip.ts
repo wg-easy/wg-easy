@@ -73,29 +73,34 @@ export function nextIP(cidr: ParsedCidr, clients: ClientNextIpType[]) {
       .filter((address) => address !== undefined)
   );
 
-  return nextIPFromUsedAddresses(cidr, usedAddresses);
+  const allocate = createClientAddressAllocator(cidr, usedAddresses);
+  return allocate();
 }
 
-export function nextIPFromUsedAddresses(
+export function createClientAddressAllocator(
   cidr: ParsedCidr,
-  usedAddresses: Set<string>
+  usedAddresses: ReadonlySet<string>
 ) {
   const { version } = cidr;
   const gateway = gatewayNumber(cidr);
-  for (let i = cidr.start + 1n; i < cidr.end; i++) {
-    if (i === gateway) {
-      continue;
-    }
-    const currentIp = stringifyIp({ number: i, version }, { hexify: true });
+  let next = cidr.start + 1n;
+  return () => {
+    while (next < cidr.end) {
+      const number = next++;
+      if (number === gateway) {
+        continue;
+      }
+      const address = stringifyIp({ number, version }, { hexify: true });
 
-    if (!usedAddresses.has(currentIp)) {
-      return currentIp;
+      if (!usedAddresses.has(address)) {
+        return address;
+      }
     }
-  }
 
-  throw new Error('Maximum number of clients reached', {
-    cause: `IPv${version} Address Pool exhausted`,
-  });
+    throw new Error('Maximum number of clients reached', {
+      cause: `IPv${version} Address Pool exhausted`,
+    });
+  };
 }
 
 // use opendns to get public ip

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { requestEvent } from '../helpers/request';
@@ -10,6 +12,7 @@ import { create } from '#server/features/vpn/clients';
 import { interfaceStatus, start } from '#server/features/vpn/lifecycle';
 import { download } from '#server/features/vpn/provisioning';
 import {
+  clientsWithSiteRoutes,
   peerAccessSettings,
   readSettings,
 } from '#server/features/vpn/tunnelSettings';
@@ -20,6 +23,7 @@ import { userConfigUpdateSchemas } from '#shared/contracts/userConfig';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
 
 const { getCurrentUser } = vi.hoisted(() => ({ getCurrentUser: vi.fn() }));
+vi.mock('node:fs', { spy: true });
 vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
 vi.mock('#server/http/translation', () => ({
   useRequestTranslation: () => (key: string) => key,
@@ -92,6 +96,37 @@ test('restores commented AmneziaWG signatures and preserves them through form ed
   expect((await download(admin, id)).contents.split('\n')).toContain(
     `I5 = ${i3}`
   );
+});
+
+test('restores tagless saved AmneziaWG signatures as empty slots and preserves them through unrelated edits', async () => {
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  WG_ENV.WG_KIND = 'amneziawg';
+  const { store, manager } = await vpnFixture();
+  const saved = { i1: '0', i2: ' off # <t>', i3: '<t>', i4: 'disabled' };
+  await store.interfaces.update(saved);
+
+  await start();
+  const expected = {
+    I1: null,
+    I2: null,
+    I3: '<t>',
+    I4: null,
+    packetFormats: { I3: ['kernel', 'modern', 'legacy15', 'legacy20'] },
+  };
+  expect(manager.startTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
+    expected
+  );
+  const form = await store.interfaces.get();
+  await updateInterface(post('admin/interface', { ...form, mtu: 1400 }));
+  expect(manager.applyTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
+    expected
+  );
+  expect(await store.interfaces.get()).toMatchObject({ ...saved, mtu: 1400 });
+  for (const i1 of ['off', 'off <unknown>', 'off\n<t>']) {
+    await expect(
+      updateInterface(post('admin/interface', { ...form, i1 }))
+    ).rejects.toMatchObject({ status: 400 });
+  }
 });
 
 test('preserves a saved all-zero AmneziaWG header key until the administrator replaces it', async () => {
@@ -192,7 +227,12 @@ test.each([true, false])(
     const ipv6 = '2001:db8::/64';
     const rows = ['192.0.2.0 / 24', '+198.51.100.0/024, + 2001:db 8::/0 64'];
     const expected = disableIpv6 ? ipv4 : [...ipv4, ipv6];
-    await store.clients.update(1, { serverAllowedIps: rows });
+    const signed = [
+      ...rows,
+      '+203.0.113.1/24, -203.0.113.0/024, -10.8.0.2',
+      '-198.51.100.27/25, -203.0.113.99/24, +203.0.113.0/24, -203.0.113.42/24',
+    ];
+    await store.clients.update(1, { serverAllowedIps: signed });
     await store.interfaces.update({ firewallEnabled: true });
     await start();
     expect(
@@ -202,6 +242,15 @@ test.each([true, false])(
       replyFamilies: disableIpv6 ? ['IPv4'] : ['IPv4', 'IPv6'],
     });
 
+    const accessBeforeEdit = peerAccessSettings(await readSettings(store), {
+      kind: 'wireguard',
+      enableIpv6: !disableIpv6,
+      uiPort: '51821',
+    });
+    expect(accessBeforeEdit.settings.clients[0]).toMatchObject({
+      serverAllowedIps: expected,
+      withdrawnHosts: ['10.8.0.2/32'],
+    });
     manager.check.mockClear();
     const form = (await store.clients.getPublic(1))!;
     getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
@@ -210,12 +259,13 @@ test.each([true, false])(
     expect(
       manager.applyTunnel.mock.lastCall?.[0].clients[0]?.serverAllowedIps
     ).toEqual(expected);
-    expect((await store.clients.get(1))?.serverAllowedIps).toEqual(rows);
+    expect((await store.clients.get(1))?.serverAllowedIps).toEqual(signed);
     getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
     for (const edit of [
       '192.0.2.0 /24',
       '198.51.100.0/024',
       '+203.0.113.0/24',
+      '-198.51.100.0/24',
       `${ipv6}, ${ipv4[0]}`,
     ]) {
       await expect(
@@ -241,7 +291,7 @@ test.each([true, false])(
     expect(access.settings.clients[0]?.serverAllowedIps).toEqual(expected);
     expect(access.exportFields[1]?.invalidSites).toEqual(invalid);
 
-    const subtraction = [...rows, '-198.51.100.0/24'];
+    const subtraction = [...rows, '-198.51.100.0/24', 'bad'];
     await store.clients.update(1, { serverAllowedIps: subtraction });
     const withheld = peerAccessSettings(await readSettings(store), {
       kind: 'wireguard',
@@ -254,6 +304,37 @@ test.each([true, false])(
     ]);
   }
 );
+
+test('a later signed route cannot restore a displaced owner or a withdrawn assigned host', () => {
+  const clients = [
+    {
+      expiresAt: null,
+      ipv4Address: '10.8.0.2',
+      ipv6Address: 'fd08::2',
+      serverAllowedIps: ['192.0.2.0/24', '198.51.100.0/24', '10.8.0.3'],
+    },
+    {
+      expiresAt: '2026-01-01',
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fd08::3',
+      serverAllowedIps: [
+        '+192.0.2.1/24, -192.0.2.0/24',
+        '-198.51.100.0/24',
+        '-10.8.0.3/32',
+        '-fd08:0::3, +fd08::3/128',
+      ],
+    },
+  ];
+  const [first, second] = clientsWithSiteRoutes(clients, true);
+  expect(first?.serverAllowedIps).toEqual(['198.51.100.0/24']);
+  expect(second).toMatchObject({
+    serverAllowedIps: ['fd08::3/128'],
+    withdrawnHosts: ['10.8.0.3/32'],
+  });
+  expect(
+    clientsWithSiteRoutes(clients, true, true)[0]?.serverAllowedIps
+  ).toEqual(clients[0]?.serverAllowedIps);
+});
 
 test.each([
   ['wireguard', 'vpn_peer:51820 # office', false],
@@ -391,6 +472,14 @@ test.each([true, false])(
       WG_ENV.DISABLE_IPV6 = previous;
     });
     const { store, manager } = await vpnFixture();
+    const hosts = vi
+      .mocked(readFileSync)
+      .mockReturnValue(
+        '192.0.2.15 files.internal\n192.0.2.25 files.internal\n::1 files.internal\n'
+      );
+    onTestFinished(() => {
+      hosts.mockReset();
+    });
     const ipv4 = [
       '192.0.2.0/24',
       '198.51.100.1',
@@ -398,6 +487,11 @@ test.each([true, false])(
       '192.0.2.10:443/tcp',
       '0.0.0.0/1',
       '198.51.100.0/24:53/udp',
+      '192.0.2.0/24',
+      '192.0.2.15:443/tcp',
+      '192.0.2.25:443/tcp',
+      '192.0.2.15/24',
+      '192.0.2.25/24',
     ];
     const ipv6 = [
       '2001:db8::/64',
@@ -411,6 +505,9 @@ test.each([true, false])(
       ipv4[3]!,
       '0.0.0.0/01',
       '198.51.100.0/030:053/udp',
+      '192.0.2.0/255.255.255.0',
+      'files.internal:443/tcp',
+      'files.internal/255.255.255.0',
       `${ipv6.slice(0, 2).join(',')} `,
       '[2001:db8:2::1]',
       '[2001:db8:3::/0100]:53',
@@ -472,6 +569,10 @@ test.each([true, false])(
       `${ipv6[0]} \n`,
       `${ipv4[0]}\u00a0`,
       '0.0.0.0/08',
+      '192.0.2.0/255.0.255.0',
+      'files.internal/255.255.255.256',
+      'FILES.INTERNAL',
+      '192.0.2.1,missing-host.invalid',
       '192.0.2.10:443/TCP',
       '192.0.2.10:443\n',
       '[2001:db8::1]:65536/udp',

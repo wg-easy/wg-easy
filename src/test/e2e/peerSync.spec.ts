@@ -194,10 +194,11 @@ test('disable, deletion and expiry revoke running peers despite a failing endpoi
   expect((await request.delete(remove, { headers })).ok()).toBe(true);
   expect((await json(iface)).syncReason).toContain('resolve endpoint');
   expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
-  await expect
-    .poll(() => app.peers(), { timeout: 75_000, intervals: [1000] })
-    .toEqual([enabled.publicKey]);
-  expect((await json(expire)).enabled).toBe(false);
+  // A peer update can revoke access before maintenance persists the expiry.
+  await expect(async () => {
+    expect((await json(expire)).enabled).toBe(false);
+    expect(await app.peers()).toEqual([enabled.publicKey]);
+  }).toPass({ timeout: 75_000, intervals: [1000] });
   expect(await app.pingFromClient('10.8.0.1', 3)).toBe(false);
   expect(await app.pingFromClient('10.8.0.1', 4)).toBe(true);
 });
