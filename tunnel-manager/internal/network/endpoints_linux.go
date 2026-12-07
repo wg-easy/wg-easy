@@ -118,21 +118,21 @@ func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (
 
 // A live update keeps learned endpoints when a saved address cannot be used.
 // ProposedEndpoints records each failure on its peer for the subsequent apply.
-func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) (*int, error) {
+func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) error {
 	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
 	if !checkPools && s.automaticPadding() == 0 {
-		return nil, nil
+		return nil
 	}
 	control, err := m.WireGuardControl(name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if s.automaticPadding() > 0 {
 		control.ResolveEndpoints(ctx, s.peers)
 	}
 	device, err := m.deviceStats(name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.tunnels[name].daemon != nil}
 	peerCount := len(s.peers)
@@ -145,7 +145,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
 		})
 	}
-	return &device.TransportPadding, s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
+	return s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
 }
 
 // A replacement link starts without learned endpoints. Resolve and check the
@@ -169,6 +169,9 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		return err
 	}
 	if padding := s.automaticPadding(); padding > 0 && hasHooks {
+		if s.Hooks.PreUp != "" && s.Hooks.PreUp != m.configured[name].preUpFile.command {
+			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
+		}
 		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.configured[name].postUp {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PostUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}

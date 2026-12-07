@@ -21,6 +21,35 @@ func enterNetworkNamespace(t *testing.T) {
 	network.EnterNetworkNamespace(t)
 }
 
+func TestMaintenanceReplacesWithdrawnOperatorSite(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, site = "wg-site", "198.51.100.0/24"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "add", site, "dev", name, "proto", "99")
+	original := runCommand(t, "ip", "route", "show", "exact", site)
+	s.Clients[0].ServerAllowedIPs = []string{site}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "exact", site); got != original {
+		t.Fatal("operator route changed:", got)
+	}
+	runCommand(t, "ip", "route", "del", site, "dev", name)
+	if err := m.MaintainRoutes(name); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "exact", site); !strings.Contains(got, "dev "+name) {
+		t.Fatal("missing saved site:", got)
+	}
+}
+
 func TestMaintenanceFollowsRoamingEndpoints(t *testing.T) {
 	for _, table := range []string{"auto", "254"} {
 		t.Run(table, func(t *testing.T) {
@@ -424,6 +453,33 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 	}
 }
 
+func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-down-roam"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	key := s.Clients[0].PublicKey
+	s.Hooks.PreDown = "wg set %i peer " + key + " endpoint 198.51.100.99:51821"
+	m := testManager(t, t.TempDir())
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
+	s.Network.IPv4CIDR = "198.51.100.0/24"
+	s.Clients[0].IPv4Address = "198.51.100.2"
+	checked, err := m.PrepareRestart(name, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	s.CheckedEndpoints = checked
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
+	}
+}
+
 func TestCleanShutdownChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, endpoint = "wg-staged", "198.51.100.99"
@@ -469,46 +525,77 @@ func TestCrashRecoveryChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
 		s.Clients = testClients(testKey(t))
 		key := s.Clients[0].PublicKey
 		s.Hooks.PreDown = "wg set %i peer " + key + " remove"
-		if _, err := network.NewManager(dir).StartTunnel(name, "wireguard", s); err != nil {
+		m := network.NewManager(dir)
+		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 			t.Fatal(err)
 		}
 		runCommand(t, "wg", "set", name, "peer", key, "endpoint", endpoint+":51821")
+		if os.Getenv("WG_TEST_SILENT_REPLACEMENT") == "true" {
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			m = network.NewManager(dir)
+			if err := m.Recover(name, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			if got := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(got, "(none)") {
+				t.Fatal(got)
+			}
+		}
+		backend, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "backend"), []byte(backend.Type()), 0600); err != nil {
+			t.Fatal(err)
+		}
 		// Exit without closing the manager, leaving the kernel generation intact.
 		return
 	}
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	child := exec.Command(os.Args[0], "-test.run=^TestCrashRecoveryChecksLearnedEndpointAgainstStagedPool$")
-	child.Env = append(os.Environ(), "WG_TEST_ENDPOINT_DIR="+dir)
-	if out, err := child.CombinedOutput(); err != nil {
-		t.Fatalf("start previous generation: %v: %s", err, out)
-	}
-	link, err := netlink.LinkByName(name)
-	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
-		t.Skip("requires a surviving kernel WireGuard interface")
-	}
-	if err != nil || link.Type() != "wireguard" {
-		t.Fatalf("surviving WireGuard link: %v, %v", link, err)
-	}
-	publicKey := runCommand(t, "wg", "show", name, "peers")
-	m := testManager(t, dir)
-	if err := m.Recover(name, false); err != nil {
-		t.Fatal(err)
-	}
-	s := testStartup(t)
-	s.Network.IPv4CIDR = "198.51.100.0/24"
-	s.Clients = []network.ClientSettings{{ID: 1, PublicKey: publicKey, IPv4Address: "198.51.100.2", IPv6Address: "fd08::2"}}
-	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
-		t.Fatalf("staged pool captured the learned endpoint after recovery: %v", err)
-	}
-	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
-	runCommand(t, "ip", "link", "set", "wan", "up")
-	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatalf("retry with an uplink route: %v", err)
-	}
-	if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
-		t.Fatalf("set a passive peer endpoint: %s", endpoints)
+	for _, silent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("silent=%t", silent), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			dir := t.TempDir()
+			child := exec.Command(os.Args[0], "-test.run=^TestCrashRecoveryChecksLearnedEndpointAgainstStagedPool$")
+			child.Env = append(os.Environ(), "WG_TEST_ENDPOINT_DIR="+dir, fmt.Sprintf("WG_TEST_SILENT_REPLACEMENT=%t", silent))
+			if out, err := child.CombinedOutput(); err != nil {
+				t.Fatalf("start previous generation: %v: %s", err, out)
+			}
+			backend, err := os.ReadFile(filepath.Join(dir, "backend"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(backend) == "tuntap" {
+				t.Skip("requires a surviving kernel WireGuard interface")
+			}
+			link, err := netlink.LinkByName(name)
+			if err != nil || link.Type() != "wireguard" {
+				t.Fatalf("surviving WireGuard link: %v, %v", link, err)
+			}
+			publicKey := runCommand(t, "wg", "show", name, "peers")
+			m := testManager(t, dir)
+			if err := m.Recover(name, false); err != nil {
+				t.Fatal(err)
+			}
+			s := testStartup(t)
+			s.Network.IPv4CIDR = "198.51.100.0/24"
+			s.Clients = []network.ClientSettings{{ID: 1, PublicKey: publicKey, IPv4Address: "198.51.100.2", IPv6Address: "fd08::2"}}
+			if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("staged pool captured the learned endpoint after recovery: %v", err)
+			}
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatalf("retry with an uplink route: %v", err)
+			}
+			if endpoints := runCommand(t, "wg", "show", name, "endpoints"); !strings.HasSuffix(endpoints, "(none)") {
+				t.Fatalf("set a passive peer endpoint: %s", endpoints)
+			}
+		})
 	}
 }
 
@@ -633,8 +720,8 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("retained a durable hint after removing its site: %v", err)
+			if hints, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); err != nil || !strings.Contains(string(hints), endpoint) {
+				t.Fatalf("lost the passive endpoint after removing its site: %v", err)
 			}
 			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
 			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {

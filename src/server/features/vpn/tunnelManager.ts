@@ -27,6 +27,7 @@ const reply = z.union([
     status: z.int().optional(),
     routingRestart: z.boolean().optional(),
     syncRequired: z.boolean().optional(),
+    restartRejected: z.boolean().optional(),
     tunnelGone: z.boolean().optional(),
   }),
 ]);
@@ -113,6 +114,7 @@ export function startTunnelManager(executable: string) {
             {
               routingRestart: message.routingRestart,
               syncRequired: message.syncRequired,
+              restartRejected: message.restartRejected,
               tunnelGone: message.tunnelGone,
             }
           )

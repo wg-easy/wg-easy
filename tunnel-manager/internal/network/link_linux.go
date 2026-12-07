@@ -134,8 +134,36 @@ func create(name, kind, control string, group uint32, crashes chan<- error) (*su
 	return supervisor.Start(name, kind, control, tun.Fds[0], crashes)
 }
 
-func setMTU(index, mtu int) error { return netlink.LinkSetMTU(&netlink.Device{Index: index}, mtu) }
-func bringUp(index int) error     { return netlink.LinkSetUp(&netlink.Device{Index: index}) }
+func (m *Manager) setMTU(link *Status, mtu int) error {
+	return m.updateLink(link, func(req *nl.NetlinkRequest, msg *nl.IfInfomsg) {
+		req.AddData(nl.NewRtAttr(unix.IFLA_MTU, nl.Uint32Attr(uint32(mtu))))
+	})
+}
+
+func (m *Manager) bringUp(link *Status) error {
+	return m.updateLink(link, func(_ *nl.NetlinkRequest, msg *nl.IfInfomsg) {
+		msg.Change, msg.Flags = unix.IFF_UP, unix.IFF_UP
+	})
+}
+
+func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.IfInfomsg)) error {
+	inspect := func() (*Status, error) { return m.activeLink(link.Name) }
+	err := changeTaggedLink(link, inspect, unix.RTM_SETLINK, update)
+	if errors.Is(err, unix.EOPNOTSUPP) && m.tunnels[link.Name].daemon != nil {
+		// Old kernels have no alternate names. The supervised daemon owns
+		// the nonpersistent TUN descriptor for the lifetime of this link.
+		if _, err := inspect(); err != nil {
+			return err
+		}
+		req := nl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
+		msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+		msg.Index = int32(link.Index)
+		req.AddData(msg)
+		update(req, msg)
+		_, err = req.Execute(unix.NETLINK_ROUTE, 0)
+	}
+	return err
+}
 
 // Select the candidate by name and attach a one-use tag in one kernel
 // operation, before inspecting its ownership. This also covers old links
@@ -156,12 +184,12 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 			return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
 		}
 	}
-	return changeTaggedLink(candidate, inspect, unix.RTM_DELLINK)
+	return changeTaggedLink(candidate, inspect, unix.RTM_DELLINK, nil)
 }
 
 // Kernel backends support alternate names. Recheck the generation after
 // tagging and select only the tag for the final DOWN or DELETE operation.
-func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int) (err error) {
+func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int, update func(*nl.NetlinkRequest, *nl.IfInfomsg)) (err error) {
 	name := candidate.Name
 	var index int
 	if op == unix.RTM_SETLINK {
@@ -194,17 +222,17 @@ func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int
 		}
 		// Inspection still recognizes the generation. Retry its firewall
 		// fallback if another process removed only the temporary tag.
-		return fmt.Errorf("could not confirm suspension of %s", name)
+		return fmt.Errorf("could not confirm link change for %s", name)
 	}
 	if !slices.Contains(checked.altNames, tag) {
 		return unconfirmed()
 	}
 	req := nl.NewNetlinkRequest(op, unix.NLM_F_ACK)
 	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
-	if op == unix.RTM_SETLINK {
-		msg.Change = unix.IFF_UP
-	}
 	req.AddData(msg)
+	if update != nil {
+		update(req, msg)
+	}
 	req.AddData(nl.NewRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag)))
 	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
 	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EINVAL) {
@@ -275,7 +303,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 	}
 	link, err := inspect()
 	if err == nil && link != nil && link.Up {
-		err = changeTaggedLink(link, inspect, unix.RTM_SETLINK)
+		err = changeTaggedLink(link, inspect, unix.RTM_SETLINK, func(_ *nl.NetlinkRequest, msg *nl.IfInfomsg) { msg.Change = unix.IFF_UP })
 	}
 	if err != nil && daemon != nil && !errors.Is(err, ErrForeignLink) {
 		// Its TUN is fd-owned, including on kernels without alternate names.

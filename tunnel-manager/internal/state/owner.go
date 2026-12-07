@@ -4,6 +4,7 @@ package state
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -61,7 +62,7 @@ func loadOrClaimOwnerID(f *os.File) (string, error) {
 		rand.Read(random[:])
 		data = []byte(hex.EncodeToString(random[:]))
 		if _, err := f.WriteAt(data, 0); err != nil {
-			return "", err
+			return "", errors.Join(err, f.Truncate(0))
 		}
 		if err := f.Sync(); err != nil {
 			return "", err

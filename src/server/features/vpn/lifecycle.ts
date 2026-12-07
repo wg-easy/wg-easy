@@ -103,9 +103,18 @@ export function interfaceStatus(saved: InterfaceType) {
 }
 
 /** Each caller waits for its own update; a failure must not block later updates. */
-async function enqueue<T>(operation: () => Promise<T>) {
-  assertOpen(getDatabase());
-  const result = pending.then(operation);
+async function enqueue<T>(
+  operation: () => Promise<T>,
+  allowQueuedRead = false
+) {
+  const database = getDatabase();
+  assertOpen(database);
+  const result = pending.then(() => {
+    if (!allowQueuedRead) {
+      assertOpen(database);
+    }
+    return operation();
+  });
   pending = result.catch(() => {});
   return result;
 }
@@ -336,8 +345,20 @@ async function startSavedTunnel(
       'preflight'
     );
   }
+  const previousRetry = host.retry;
   host.retry = 'start';
-  await manager.recover(network.name, manual);
+  try {
+    await manager.recover(network.name, manual);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      'restartRejected' in error &&
+      error.restartRejected
+    ) {
+      host.retry = previousRetry;
+    }
+    throw error;
+  }
   onAccessApplied?.();
   const preflighted = checkedEndpoints != null;
   delete host.activeNetwork;
@@ -564,9 +585,10 @@ function mayReadTunnelErrors(actor: Actor | undefined) {
 
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'restart' | 'peer',
+  mode?: 'restart' | 'peer' | 'live',
   actor?: Actor
 ) {
+  let changed = false;
   let phase: 'validation' | 'change' | 'apply' = 'validation';
   return enqueue(async () => {
     const database = getDatabase();
@@ -585,6 +607,9 @@ export function commit<T>(
       const value = await change(tx);
       phase = 'validation';
       if (value !== unchanged) {
+        // A callback that can return unchanged is allowed to drain a read.
+        // Roll back any write if shutdown started inside the transaction.
+        assertOpen(database);
         const next = validateChange(await readSettings(tx), previous, now);
         committed = next.saved;
         remainingProblems = next.remainingProblems;
@@ -599,6 +624,7 @@ export function commit<T>(
       }
       return value;
     });
+    changed = result !== unchanged;
     if (host && remainingProblems) {
       host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
       return result;
@@ -608,7 +634,10 @@ export function commit<T>(
       await apply(database, { restart: mode === 'restart', committed });
     }
     return result;
-  }).catch((error: unknown) => {
+  }, mode === undefined).catch((error: unknown) => {
+    if (changed && phase === 'apply' && closing.has(getDatabase())) {
+      throw shutdownAfterCommit();
+    }
     // The change callback reports errors for the caller's own input and access.
     // Tunnel validation and synchronization can identify unrelated peers.
     if (phase === 'change' || mayReadTunnelErrors(actor)) {
@@ -627,6 +656,14 @@ export function commit<T>(
         : 'The tunnel could not validate the client settings.',
       data: saved ? { committed: true } : undefined,
     });
+  });
+}
+
+function shutdownAfterCommit() {
+  return createError({
+    status: 503,
+    message: 'Change saved. VPN shutdown interrupted synchronization.',
+    data: { committed: true },
   });
 }
 
@@ -845,7 +882,14 @@ export function commitInterface(
       };
       return;
     }
-    await apply(database, { committed: next.saved });
+    try {
+      await apply(database, { committed: next.saved });
+    } catch (error) {
+      if (closing.has(database)) {
+        throw shutdownAfterCommit();
+      }
+      throw error;
+    }
   });
 }
 

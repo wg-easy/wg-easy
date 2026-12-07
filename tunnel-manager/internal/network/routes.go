@@ -63,7 +63,6 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 type routePlan struct {
 	learned       map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
 	passive       map[wgtypes.Key]bool
-	pools         []netip.Prefix
 	entries       routeState
 	explicitSites map[netip.Prefix]bool
 	table         tableSetting
@@ -87,7 +86,7 @@ func (d defaultRoutes) automatic() policy.Families {
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
-	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites, pools: s.addresses, passive: make(map[wgtypes.Key]bool)}
+	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites, passive: make(map[wgtypes.Key]bool)}
 	for _, peer := range s.peers {
 		if peer.Endpoint == nil {
 			if key, err := wgtypes.ParseKey(peer.PublicKey); err == nil {
@@ -241,49 +240,28 @@ func (m *Manager) routingStats(name string) (*vpn.DeviceStats, error) {
 	return device, nil
 }
 
-func (link managedLink) inheritEndpoints(device *vpn.DeviceStats) map[wgtypes.Key]netip.AddrPort {
-	remaining := make(map[wgtypes.Key]netip.AddrPort)
+func (link managedLink) inheritEndpoints(device *vpn.DeviceStats) {
 	if len(link.learned) == 0 {
-		return remaining
+		return
 	}
 	for i := range device.Peers {
 		peer := &device.Peers[i]
 		if addr, ok := link.learned[peer.PublicKey]; ok && peer.Endpoint == nil {
 			peer.Endpoint = &addr
-			remaining[peer.PublicKey] = addr
 		}
 	}
-	return remaining
 }
 
-// An uplink exception can disappear between generations. Remember each passive
-// endpoint covered by a proposed site or pool even while that exception exists.
+// A future startup may use a different pool or site. Retain the last transport
+// for every passive peer until it is removed or gets a configured endpoint.
 func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.AddrPort {
 	hints := make(map[wgtypes.Key]netip.AddrPort)
 	for _, peer := range peers {
-		if peer.Endpoint != nil && p.passive[peer.PublicKey] && p.coversEndpoint(peer.Endpoint.Addr().WithZone("")) {
+		if peer.Endpoint != nil && p.passive[peer.PublicKey] {
 			hints[peer.PublicKey] = *peer.Endpoint
 		}
 	}
 	return hints
-}
-
-func (p *routePlan) coversEndpoint(addr netip.Addr) bool {
-	for _, pool := range p.pools {
-		if pool.Contains(addr) {
-			return true
-		}
-	}
-	prefixes := p.entries[routeTable{mainTable, addr.Is6()}]
-	if len(prefixes) == 0 {
-		return false
-	}
-	for bits := addr.BitLen(); bits > 0; bits-- {
-		if prefixes[netip.PrefixFrom(addr, bits).Masked()] {
-			return true
-		}
-	}
-	return false
 }
 
 // The next startup may use a pool that was staged only in the database. Keep
@@ -343,7 +321,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	}
 	var paths routeEndpoints
 	current := m.active[name]
-	var inherited, durable map[wgtypes.Key]netip.AddrPort
+	var durable map[wgtypes.Key]netip.AddrPort
 	// A site in the main table or a connected pool can capture a
 	// peer's transport. A save can also remove the last inherited hint.
 	checkSites := desired.table.id == mainTable && len(desired.entries) > 0
@@ -354,7 +332,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 				return nil, err
 			}
 		}
-		inherited = current.inheritEndpoints(device)
+		current.inheritEndpoints(device)
 		durable = desired.durableHints(device.Peers)
 		if checkSites {
 			paths = m.deviceEndpoints(name, device)
@@ -365,9 +343,8 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		return pending, err
 	}
 	// The kernel is already serving these routes, even if persisting their hints fails.
-	maps.Copy(inherited, durable)
-	current.learned, current.routePlan = inherited, desired
-	current.watchSites = desired.table.id == mainTable && (pending != nil || current.routes.hasMainSite())
+	current.learned, current.routePlan = durable, desired
+	current.watchSites = desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
 	if base, ok := m.configured[name]; ok {
 		base.table = desired.table
 		m.configured[name] = base

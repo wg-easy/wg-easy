@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strings"
@@ -28,11 +29,41 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule) 
 		return false, nil
 	}
 	// Legacy xtables can also report a missing target on the first check.
-	// A fresh listing without this generation's tag confirms absence even
-	// then. If the tag remains, keep the cleanup obligation for a retry.
+	// Tagged rules sharing a chain have distinct targets, except the DROP
+	// rules for individual protected addresses. iptables may add /32 or /128.
 	listing, listErr := g.run(ctx, name, r, "-S")
-	if listErr != nil || strings.Contains(listing, g.Tag) {
+	if listErr != nil {
 		return false, errors.Join(err, listErr)
+	}
+	args, _ := r.args(name, g, "-C")
+	target := args[slices.Index(args, "-j")+1]
+	for line := range strings.SplitSeq(listing, "\n") {
+		if !strings.Contains(line, g.Tag) {
+			continue
+		}
+		fields := ruleArgs(line)
+		jump := slices.Index(fields, "-j")
+		if jump < 0 || jump+1 == len(fields) {
+			return false, err
+		}
+		if fields[jump+1] != target {
+			continue
+		}
+		if r.Kind == ProtectAddress {
+			dst := slices.Index(fields, "-d")
+			if dst < 0 || dst+1 == len(fields) {
+				return false, err
+			}
+			addr, _, _ := strings.Cut(fields[dst+1], "/")
+			ip, parseErr := netip.ParseAddr(addr)
+			if parseErr != nil {
+				return false, err
+			}
+			if ip.String() != r.Address {
+				continue
+			}
+		}
+		return false, err
 	}
 	return false, nil
 }

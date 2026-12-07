@@ -91,8 +91,7 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	}
 	ctx, cancel := m.operationContext(m.lifetime(r.Name))
 	defer cancel()
-	_, err := m.checkLiveEndpoints(ctx, r.Name, s)
-	return err
+	return m.checkLiveEndpoints(ctx, r.Name, s)
 }
 
 func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, input Startup, prepare bool) (map[string]vpn.CheckedEndpoint, error) {
@@ -165,8 +164,10 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 	if applyErr != nil {
 		applyErr = m.reconcileRejectedUpdate(name, running, applyErr)
 	}
-	if deviceRestart {
+	if deviceRestart || applyErr != nil || routeErr != nil {
 		plan = nil
+	} else {
+		plan = m.active[name].routePlan
 	}
 	return nil, errors.Join(err, applyErr, routeErr, m.exportUpdate(name, running, plan))
 }

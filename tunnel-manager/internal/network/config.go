@@ -141,8 +141,27 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	if staged {
 		s.hookConfig = s.renderConfig()
 	}
-	if downEnv != nil && (downEnv.MTU != s.MTU || downEnv.Table != s.RoutingTable) {
+	if downEnv != nil {
+		pending4 := s.RoutingTable != "off" && s.explicitSites[defaultIPv4] && !running.defaults.families.IPv4
+		pending6 := s.RoutingTable != "off" && s.explicitSites[defaultIPv6] && !running.defaults.families.IPv6
+		if !pending4 && !pending6 && downEnv.MTU == s.MTU && downEnv.Table == s.RoutingTable {
+			return s, nil
+		}
 		down := s
+		if pending4 || pending6 {
+			var peers strings.Builder
+			for i, peer := range s.peers {
+				var allowed []string
+				for _, prefix := range peer.AllowedIPs {
+					if (pending4 && prefix == defaultIPv4) || (pending6 && prefix == defaultIPv6) {
+						continue
+					}
+					allowed = append(allowed, prefix.String())
+				}
+				writePeer(&peers, s.Clients[i], allowed)
+			}
+			down.peerConfig = peers.String()
+		}
 		down.MTU, values.MTU = downEnv.MTU, downEnv.MTU
 		down.RoutingTable, values.Table = downEnv.Table, downEnv.Table
 		down.Hooks = values.Expand(templates)

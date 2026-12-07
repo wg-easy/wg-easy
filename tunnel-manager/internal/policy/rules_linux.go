@@ -28,8 +28,23 @@ type rule struct {
 	permanent                 bool
 	lookup, l3mdev            bool
 	ipProtocol                uint8
-	otherSelector             bool
+	sourcePort, destPort      portSelector
+	unknownSelector           bool
 	unknownFlow               bool // Lookup depends on more than the observed UDP socket tuple.
+}
+
+type portSelector struct {
+	low, high, mask uint16
+}
+
+func (p portSelector) matches(port uint16) bool {
+	if port == 0 || p == (portSelector{}) {
+		return true
+	}
+	if p.mask != 0 {
+		return port&p.mask == p.low&p.mask
+	}
+	return port >= p.low && port <= p.high
 }
 
 func family(ipv6 bool) int {
@@ -75,6 +90,7 @@ func readRules(ipv6 bool) ([]rule, error) {
 		r.permanent = msg.Flags&unix.FIB_RULE_PERMANENT != 0
 		r.unknownFlow = msg.Type != nl.FR_ACT_TO_TBL || msg.Src_len != 0 || msg.Tos != 0 ||
 			msg.Flags&^uint32(netlink.FibRuleInvert|unix.FIB_RULE_PERMANENT) != 0
+		r.unknownSelector = r.unknownFlow
 		otherSelector := r.unknownFlow || msg.Dst_len != 0
 		attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 		if err != nil {
@@ -121,9 +137,24 @@ func readRules(ipv6 bool) ([]rule, error) {
 				r.destination = netip.PrefixFrom(addr, int(msg.Dst_len))
 				otherSelector = true
 			case nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
-				otherSelector = true
+				port := &r.sourcePort
+				if attr.Attr.Type == nl.FRA_DPORT_RANGE || attr.Attr.Type == fraDportMask {
+					port = &r.destPort
+				}
+				if attr.Attr.Type == fraSportMask || attr.Attr.Type == fraDportMask {
+					if len(attr.Value) != 2 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					port.mask = nl.NativeEndian().Uint16(attr.Value)
+				} else {
+					if len(attr.Value) != 4 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					port.low, port.high = nl.NativeEndian().Uint16(attr.Value), nl.NativeEndian().Uint16(attr.Value[2:])
+				}
+				r.extra = true
 			default:
-				otherSelector, r.unknownFlow = true, true
+				r.unknownSelector, otherSelector, r.unknownFlow = true, true, true
 			}
 			if dest != nil {
 				if len(attr.Value) != 4 {
@@ -132,7 +163,6 @@ func readRules(ipv6 bool) ([]rule, error) {
 				*dest = nl.NativeEndian().Uint32(attr.Value)
 			}
 		}
-		r.otherSelector = otherSelector
 		r.extra = r.extra || otherSelector || r.ipProtocol != 0
 		rules = append(rules, r)
 	}
@@ -142,13 +172,14 @@ func readRules(ipv6 bool) ([]rule, error) {
 // PrefixLookups records the shortest eligible prefix for ordinary rules and
 // l3mdev rules. The latter look up only the table of the socket's VRF.
 type PrefixLookups struct {
-	tables map[uint32][]prefixLookup
+	tables     map[uint32][]prefixLookup
+	mark       *uint32
+	sourcePort uint16
 }
 
 type prefixLookup struct {
-	destination netip.Prefix
-	shortest    uint32
-	vrf         bool
+	rule     rule
+	shortest uint32
 }
 
 const maxSocketMarks = 64
@@ -225,12 +256,12 @@ func representativeMarks(selectors []markSelector) []uint32 {
 	return marks
 }
 
-func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.Addr, vrf uint32) bool {
+func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.AddrPort, vrf uint32) bool {
 	for _, lookup := range p.tables[table] {
 		if uint32(bits) < lookup.shortest {
 			continue
 		}
-		if endpoint.IsValid() && ((lookup.destination.IsValid() && !lookup.destination.Contains(endpoint)) || (lookup.vrf && vrf != table)) {
+		if (endpoint.IsValid() && lookup.rule.l3mdev && vrf != table) || !lookup.rule.canMatchUDP(p.mark, p.sourcePort, endpoint) {
 			continue
 		}
 		return true
@@ -240,29 +271,28 @@ func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.Addr, vrf 
 
 // A live socket has a known mark even for a passive peer. A startup hook
 // can choose any mark on a replacement. Linux inverts the entire match.
-func (r rule) canMatchUDP(mark *uint32) bool {
-	matches := r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP
-	if r.hasMark && r.mask != 0 {
-		if mark == nil {
-			// Some marks match the selector and others do not.
-			return r.invert || matches
-		}
-		matches = matches && (r.mark^*mark)&r.mask == 0
+func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPort) bool {
+	matches := (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP) &&
+		r.sourcePort.matches(sourcePort) && r.destPort.matches(endpoint.Port()) &&
+		(!r.destination.IsValid() || !endpoint.IsValid() || r.destination.Contains(endpoint.Addr())) &&
+		(!r.hasMark || mark == nil || (r.mark^*mark)&r.mask == 0)
+	if !r.invert {
+		return matches
 	}
-	if r.invert {
-		return !matches || r.otherSelector
-	}
-	return matches
+	// An unknown selector may make the combined match false.
+	return !matches || r.unknownSelector || r.l3mdev || (r.hasMark && mark == nil && r.mask != 0) ||
+		(r.sourcePort != (portSelector{}) && sourcePort == 0) ||
+		(!endpoint.IsValid() && (r.destination.IsValid() || r.destPort != (portSelector{})))
 }
 
-func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32) (PrefixLookups, error) {
+func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (PrefixLookups, error) {
 	rules, err := readRules(ipv6)
 	if err != nil {
 		return PrefixLookups{}, err
 	}
-	lookups := PrefixLookups{tables: make(map[uint32][]prefixLookup)}
+	lookups := PrefixLookups{tables: make(map[uint32][]prefixLookup), mark: mark, sourcePort: sourcePort}
 	for _, rule := range rules {
-		if !rule.lookup || !rule.canMatchUDP(mark) {
+		if !rule.lookup || !rule.canMatchUDP(mark, sourcePort, netip.AddrPort{}) {
 			continue
 		}
 		shortest := uint32(0)
@@ -273,13 +303,9 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32) (PrefixLookups, erro
 		if rule.l3mdev {
 			ids = vrfs
 		}
-		dst := rule.destination
-		if rule.invert {
-			dst = netip.Prefix{}
-		} // Other selectors can independently make an inverted rule match.
 		for _, id := range ids {
 			if id != 0 {
-				lookups.tables[id] = append(lookups.tables[id], prefixLookup{dst, shortest, rule.l3mdev})
+				lookups.tables[id] = append(lookups.tables[id], prefixLookup{rule, shortest})
 			}
 		}
 	}
@@ -349,15 +375,15 @@ func (g *Gateway) hostRules(rules []rule, ipv6 bool) []rule {
 // Only the two slots immediately before the unconditional main lookup leave
 // all earlier host policy ahead of the tunnel.
 func priorities(rules []rule, ipv6 bool) ([]RoutingRule, error) {
-	for _, main := range rules {
+	for i, main := range rules {
 		if main.table != unix.RT_TABLE_MAIN || main.extra || main.hasMark || main.invert || main.suppress != math.MaxUint32 {
 			continue
 		}
 		if main.priority <= 2 {
 			return nil, fmt.Errorf("%w. The %s main table lookup at priority %d leaves fewer than two usable priorities", ErrPriorities, familyName(ipv6), main.priority)
 		}
-		for _, r := range rules {
-			if r.priority == main.priority-2 || r.priority == main.priority-1 {
+		for j, r := range rules {
+			if (j < i && r.priority == main.priority) || r.priority == main.priority-2 || r.priority == main.priority-1 {
 				return nil, occupiedPriority(ipv6, r.priority)
 			}
 		}

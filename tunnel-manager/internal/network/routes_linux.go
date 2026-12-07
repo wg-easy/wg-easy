@@ -368,12 +368,12 @@ func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]
 func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable, proposedMetric uint32) map[netip.Prefix]netip.Addr {
 	var watch *nl.NetlinkSocket
 	earlyTables := sync.OnceValue(func() map[uint32]bool {
-		group := uint(unix.RTNLGRP_IPV4_RULE)
+		ruleGroup, routeGroup := uint(unix.RTNLGRP_IPV4_RULE), uint(unix.RTNLGRP_IPV4_ROUTE)
 		if table.ipv6 {
-			group = unix.RTNLGRP_IPV6_RULE
+			ruleGroup, routeGroup = unix.RTNLGRP_IPV6_RULE, unix.RTNLGRP_IPV6_ROUTE
 		}
 		var err error
-		watch, err = nl.Subscribe(unix.NETLINK_ROUTE, group)
+		watch, err = nl.Subscribe(unix.NETLINK_ROUTE, ruleGroup, routeGroup)
 		if err != nil {
 			return nil
 		}
@@ -451,7 +451,7 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 		}
 	}
 	if watch != nil {
-		// Any rule notification (or lost notification) invalidates the proof,
+		// Any rule or route notification (or lost notification) invalidates the proof,
 		// including an order change reverted before the last endpoint lookup.
 		var buf [1]byte
 		_, _, err := unix.Recvfrom(watch.GetFd(), buf[:], unix.MSG_DONTWAIT)
