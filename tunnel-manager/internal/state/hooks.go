@@ -118,19 +118,20 @@ type rollbackMarker struct {
 
 // The Node manager removed its per-interface JSON file only after teardown.
 // Its policy tags and link ownership cannot be inferred from a Go journal.
-func checkNodeTeardown(dir *os.File) error {
-	entries, err := dir.ReadDir(-1)
+func readJournalEntries(dir *os.File) ([]fs.DirEntry, error) {
+	path := fdPath(dir)
+	entries, err := os.ReadDir(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, entry := range entries {
 		name, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || entry.IsDir() {
 			continue
 		}
-		file, err := openPrivate(filepath.Join(fdPath(dir), entry.Name()), false)
+		file, err := openPrivate(filepath.Join(path, entry.Name()), false)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var record struct {
 			Version int
@@ -138,13 +139,13 @@ func checkNodeTeardown(dir *os.File) error {
 		}
 		err = json.NewDecoder(file).Decode(&record)
 		if err := errors.Join(err, file.Close()); err != nil {
-			return fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
 		}
 		if record.Version == 1 && record.Name == name {
-			return fmt.Errorf("unfinished Node tunnel teardown for %s: use the previous development image in its original network namespace to finish cleanup before upgrading", name)
+			return nil, fmt.Errorf("unfinished Node tunnel teardown for %s: use the previous development image in its original network namespace to finish cleanup before upgrading", name)
 		}
 	}
-	return nil
+	return entries, nil
 }
 
 func (j *HookJournal) LegacyHookPending() (bool, error) {
@@ -231,10 +232,13 @@ func (j *HookJournal) OwnsLegacyHook(r *HookRecord) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	data, err := io.ReadAll(io.LimitReader(file, 4097))
+	if err := errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
 	var marker rollbackMarker
-	decodeErr := json.NewDecoder(io.LimitReader(file, 4096)).Decode(&marker)
-	err = file.Close()
-	return decodeErr == nil && !marker.Retired && marker.Name == r.Name && marker.Generation == j.generation(r), err
+	return len(data) <= 4096 && json.Unmarshal(data, &marker) == nil &&
+		!marker.Retired && marker.Name == r.Name && marker.Generation == j.generation(r), nil
 }
 
 // Keep the previous Node manager's volume-wide inspection hold on rollback.
@@ -274,6 +278,39 @@ func (j *HookJournal) Names() ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// SoleHeldGeneration identifies a completed Go teardown whose rollback marker
+// accounts for the hold. A Node journal or a retired generation may describe
+// another serving interface, even in a different network namespace.
+func (j *HookJournal) SoleHeldGeneration() *HookRecord {
+	entries, err := readJournalEntries(j.File)
+	if err != nil {
+		return nil
+	}
+	var held *HookRecord
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "retired-wg-easy-") {
+			return nil
+		}
+		name, ok := strings.CutPrefix(entry.Name(), hookPrefix)
+		if !ok {
+			continue
+		}
+		if held != nil {
+			return nil
+		}
+		held, err = j.Read(name)
+		if err != nil || held == nil || held.Phase != HookHeld || held.Filtering || held.PostUpGuard || held.Gateway != nil {
+			return nil
+		}
+	}
+	if held != nil {
+		if ours, err := j.OwnsLegacyHook(held); err != nil || !ours {
+			return nil
+		}
+	}
+	return held
 }
 
 func (j *HookJournal) Read(name string) (*HookRecord, error) {

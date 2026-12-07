@@ -42,6 +42,7 @@ type response struct {
 	Error          string `json:"error,omitempty"`
 	RoutingRestart bool   `json:"routingRestart,omitempty"`
 	SyncRequired   bool   `json:"syncRequired,omitempty"`
+	TunnelGone     bool   `json:"tunnelGone,omitempty"`
 }
 
 const peerStatsMethod = "tunnel.peerStats"
@@ -82,6 +83,8 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 		return reply, nil
 	case "tunnel.apply":
 		return true, manager.ApplySettings(p.Name, p.Startup)
+	case "tunnel.maintainRoutes":
+		return true, manager.MaintainRoutes(p.Name)
 	case "tunnel.reconcileAccess":
 		return true, manager.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
 	case "tunnel.check":
@@ -110,6 +113,7 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	switch {
 	case errors.Is(err, network.ErrHookHold), errors.Is(err, hooks.ErrUnconfirmedGroup):
 		reply.Status = http.StatusServiceUnavailable
+		reply.TunnelGone = errors.Is(err, network.ErrHookHold) && manager.HeldTunnelGone(req.Params.Name)
 	case errors.Is(err, firewall.ErrMissingTool):
 		reply.Status = http.StatusBadRequest
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),

@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"testing"
@@ -89,6 +90,90 @@ func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 	}
 	if link, err := lookup(old); err != nil || link != nil {
 		t.Fatalf("interrupted creation left the old link: %+v (%v)", link, err)
+	}
+}
+
+func TestHeldTunnelGone(t *testing.T) {
+	for _, scenario := range []string{
+		"held", "new name", "name collision", "old name collision", "recorded index", "other namespace",
+		"legacy marker", "corrupt marker", "Node journal", "other Go journal", "unreadable journal", "retired generation",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			EnterNetworkNamespace(t)
+			dir := t.TempDir()
+			m := NewManager(dir)
+			if _, err := m.owner.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := m.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			j, err := m.owner.OpenHookJournal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Release()
+			ns, err := networkNamespace()
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := "wg-new"
+			r := &state.HookRecord{Name: "wg-old", Namespace: ns, Index: 42, LinkGroup: 87, Failed: "PostDown"}
+			switch scenario {
+			case "held":
+				name = r.Name
+			case "name collision":
+				name = "lo"
+			case "old name collision":
+				r.Name = "lo"
+			case "recorded index":
+				r.Index = 1 // The recorded index exists under another name.
+			case "other namespace":
+				r.Namespace = "previous namespace"
+			}
+			if err := j.Save(r, state.HookHeld); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.MarkLegacyHook(r); err != nil {
+				t.Fatal(err)
+			}
+			var file, data string
+			switch scenario {
+			case "legacy marker":
+				file, data = "failed-post-up", `{"failedDownHook":"PostDown"}`
+			case "corrupt marker":
+				file = "failed-post-up"
+				marker, err := os.ReadFile(filepath.Join(dir, ".wg-easy", file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				data = string(marker) + "{"
+			case "Node journal":
+				file, data = "wg-node.json", `{"version":1,"name":"wg-node"}`
+			case "other Go journal":
+				other := &state.HookRecord{Name: "wg-active", Namespace: ns, Index: 43}
+				if err := j.Save(other, state.HookReady); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable journal":
+				file, data = "go-hooks-wg-bad", "{"
+			case "retired generation":
+				file = "retired-wg-easy-archive"
+			}
+			if file != "" {
+				if err := os.WriteFile(filepath.Join(dir, ".wg-easy", file), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, want := m.HeldTunnelGone(name), scenario == "held" || scenario == "new name"; got != want {
+				t.Fatalf("confirmed absent = %t, want %t", got, want)
+			}
+			if after, err := j.Read(r.Name); err != nil || after == nil || after.Phase != state.HookHeld {
+				t.Fatalf("lost hold: %+v (%v)", after, err)
+			}
+		})
 	}
 }
 

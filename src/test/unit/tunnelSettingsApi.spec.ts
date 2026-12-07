@@ -6,7 +6,9 @@ import { vpnFixture } from '../helpers/vpn';
 import updateInterface from '#server/api/admin/interface/index.post';
 import updateDefaults from '#server/api/admin/userconfig.post';
 import updateClient from '#server/api/client/[clientId]/index.post';
+import { create } from '#server/features/vpn/clients';
 import { interfaceStatus, start } from '#server/features/vpn/lifecycle';
+import { download } from '#server/features/vpn/provisioning';
 import {
   peerAccessSettings,
   readSettings,
@@ -42,6 +44,79 @@ async function settingsFixture(kind: typeof WG_ENV.WG_KIND) {
   return store;
 }
 
+test('restores commented AmneziaWG signatures and preserves them through form edits and client exports', async () => {
+  const admin = { id: 1, role: 1 };
+  getCurrentUser.mockResolvedValue(admin);
+  WG_ENV.WG_KIND = 'amneziawg';
+  const { store, manager } = await vpnFixture();
+  const i1 = '  <c>  # <dz 2> # legacy counter';
+  const i2 = '<r 3># <r 400>';
+  const i3 = '<t> # <unknown>';
+  await store.interfaces.update({ i1, i2, i3 });
+  await store.clients.update(1, { i4: i1 });
+  await store.userConfigs.update({ host: 'vpn.example', defaultI5: i3 });
+
+  await start();
+  const expected = {
+    I1: '<c>',
+    I2: '<r 3>',
+    I3: '<t>',
+    packetFormats: {
+      I1: ['kernel', 'legacy15', 'legacy20'],
+      I2: ['kernel', 'modern', 'legacy15', 'legacy20'],
+      I3: ['kernel', 'modern', 'legacy15', 'legacy20'],
+    },
+  };
+  expect(manager.startTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
+    expected
+  );
+  const network = await store.interfaces.get();
+  await updateInterface(post('admin/interface', { ...network, mtu: 1400 }));
+  expect(await store.interfaces.get()).toMatchObject({ i1, i2, i3, mtu: 1400 });
+  expect(manager.check.mock.lastCall?.[1].device?.amnezia).toMatchObject(
+    expected
+  );
+  expect(manager.applyTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
+    expected
+  );
+
+  const client = await store.clients.getPublic(1);
+  await updateClient(post('client/1', { ...client, name: 'Renamed' }));
+  const defaults = await store.userConfigs.get();
+  await updateDefaults(post('admin/userconfig', { ...defaults, port: 52000 }));
+  expect((await download(admin, 1)).contents.split('\n')).toContain(
+    `I4 = ${i1}`
+  );
+  const id = await create(admin, { name: 'New client', expiresAt: null });
+  expect((await download(admin, id)).contents.split('\n')).toContain(
+    `I5 = ${i3}`
+  );
+});
+
+test('repairs invalid active packet content without changing an adjacent commented signature', async () => {
+  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  WG_ENV.WG_KIND = 'amneziawg';
+  const { store, manager } = await vpnFixture();
+  const i1 = '<t> # <unknown>';
+  await store.interfaces.update({ i1, i2: '<unknown> # <t>' });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await start();
+  expect(manager.startTunnel).not.toHaveBeenCalled();
+  const network = await store.interfaces.get();
+  expect(interfaceStatus(network).restartReason).toContain('I2');
+  await expect(
+    updateInterface(
+      post('admin/interface', { ...network, i2: '<r 1> # note\n<t>' })
+    )
+  ).rejects.toMatchObject({ status: 400 });
+  await updateInterface(post('admin/interface', { ...network, i2: '<r 1>' }));
+  expect(manager.startTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject({
+    I1: '<t>',
+    I2: '<r 1>',
+  });
+  expect((await store.interfaces.get()).i1).toBe(i1);
+});
+
 test('a stale client form cannot undo a newer repair and the owner check runs first', async () => {
   const store = await settingsFixture('wireguard');
   await store.clients.update(1, { jMin: 20, jMax: null });
@@ -63,7 +138,7 @@ test('a stale client form cannot undo a newer repair and the owner check runs fi
 });
 
 test.each([true, false])(
-  'restores comma-separated site rows with IPv6 disabled=%s',
+  'restores saved wg site route syntax with IPv6 disabled=%s',
   async (disableIpv6) => {
     const previous = WG_ENV.DISABLE_IPV6;
     WG_ENV.DISABLE_IPV6 = disableIpv6;
@@ -71,11 +146,11 @@ test.each([true, false])(
       WG_ENV.DISABLE_IPV6 = previous;
     });
     const { store, manager } = await vpnFixture();
-    const ipv4 = '192.0.2.0/24';
+    const ipv4 = ['192.0.2.0/24', '198.51.100.0/24'];
     const ipv6 = '2001:db8::/64';
-    const row = `${ipv4},  ${ipv6}`;
-    const expected = disableIpv6 ? [ipv4] : [ipv4, ipv6];
-    await store.clients.update(1, { serverAllowedIps: [row] });
+    const rows = ['192.0.2.0 / 24', '198.51.100.0/024,  2001:db 8::/0 64'];
+    const expected = disableIpv6 ? ipv4 : [...ipv4, ipv6];
+    await store.clients.update(1, { serverAllowedIps: rows });
     await store.interfaces.update({ firewallEnabled: true });
     await start();
     expect(
@@ -93,16 +168,27 @@ test.each([true, false])(
     expect(
       manager.applyTunnel.mock.lastCall?.[0].clients[0]?.serverAllowedIps
     ).toEqual(expected);
-    expect((await store.clients.get(1))?.serverAllowedIps).toEqual([row]);
+    expect((await store.clients.get(1))?.serverAllowedIps).toEqual(rows);
     getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
-    await expect(
-      updateClient(
-        post('client/1', { ...form, serverAllowedIps: [`${ipv6}, ${ipv4}`] })
-      )
-    ).rejects.toMatchObject({ status: 400 });
+    for (const edit of [
+      '192.0.2.0 /24',
+      '198.51.100.0/024',
+      `${ipv6}, ${ipv4[0]}`,
+    ]) {
+      await expect(
+        updateClient(post('client/1', { ...form, serverAllowedIps: [edit] }))
+      ).rejects.toMatchObject({ status: 400 });
+    }
 
-    const invalid = [`${ipv4},\n${ipv6}`, `${ipv4}, malformed`];
-    await store.clients.update(1, { serverAllowedIps: [row, ...invalid] });
+    const invalid = [
+      `${ipv4[0]},\n${ipv6}`,
+      '203.0.113.0 / 24, malformed',
+      '192.0.2.0 / 033',
+      '2001:db8:: / 0129',
+      '192.0.2.0 / 0x18',
+      '192.0.2.0\u00a0/24',
+    ];
+    await store.clients.update(1, { serverAllowedIps: [...rows, ...invalid] });
     const access = peerAccessSettings(await readSettings(store), {
       kind: 'wireguard',
       enableIpv6: !disableIpv6,
@@ -232,7 +318,7 @@ test.each([true, false])(
 );
 
 test.each([true, false])(
-  'restores legacy xtables destination lists with IPv6 disabled=%s',
+  'restores saved xtables destination arguments with IPv6 disabled=%s',
   async (disableIpv6) => {
     const previous = WG_ENV.DISABLE_IPV6;
     WG_ENV.DISABLE_IPV6 = disableIpv6;
@@ -240,12 +326,19 @@ test.each([true, false])(
       WG_ENV.DISABLE_IPV6 = previous;
     });
     const { store, manager } = await vpnFixture();
-    const ipv4 = ['192.0.2.0/24', '198.51.100.1'];
+    const ipv4 = ['192.0.2.0/24', '198.51.100.1', '203.0.113.1'];
     const ipv6 = ['2001:db8::/64', '2001:db8:1::1'];
-    const rows = [ipv4.join(','), ipv6.join(',')];
+    const rows = [
+      `${ipv4[0]} `,
+      `  ${ipv4.slice(1).join(',')}  `,
+      `${ipv6.join(',')} `,
+    ];
     const expected = disableIpv6 ? ipv4 : [...ipv4, ...ipv6];
     await store.interfaces.update({ firewallEnabled: true });
-    await store.userConfigs.update({ defaultAllowedIps: rows });
+    await store.userConfigs.update({
+      host: 'vpn.example',
+      defaultAllowedIps: rows,
+    });
     await store.clients.update(1, { allowedIps: null });
     await start();
     expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
@@ -253,6 +346,19 @@ test.each([true, false])(
       clients: [{ allowedIps: null }],
     });
 
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    const defaults = await store.userConfigs.get();
+    await updateDefaults(
+      post('admin/userconfig', { ...defaults, port: 51900 })
+    );
+    await expect(
+      updateDefaults(
+        post('admin/userconfig', {
+          ...defaults,
+          defaultAllowedIps: ['192.0.2.1 '],
+        })
+      )
+    ).rejects.toMatchObject({ status: 400 });
     await store.clients.update(1, { allowedIps: rows });
     getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
     const form = (await store.clients.getPublic(1))!;
@@ -262,20 +368,48 @@ test.each([true, false])(
     ).toEqual(expected);
     expect((await store.clients.get(1))?.allowedIps).toEqual(rows);
     expect((await store.userConfigs.get()).defaultAllowedIps).toEqual(rows);
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    await expect(
+      updateClient(post('client/1', { ...form, allowedIps: ['192.0.2.1 '] }))
+    ).rejects.toMatchObject({ status: 400 });
+    const saved = await readSettings(store);
+    const client = saved.clients[0]!;
+    const options = {
+      kind: 'wireguard',
+      enableIpv6: !disableIpv6,
+      uiPort: '51821',
+    } as const;
     for (const invalid of [
-      [ipv4[0], ipv6[0]].join(','),
+      `${ipv4[0]},${ipv6[0]} `,
+      `${ipv6[0]},${ipv4[0]} `,
       ipv4.join(', '),
-      [ipv4[0], 'invalid'].join(','),
+      `${ipv4[0]},invalid `,
+      `${ipv4[0]} ${ipv4[1]}`,
+      `${ipv4[0]}\t`,
+      `${ipv6[0]} \n`,
+      `${ipv4[0]}\u00a0`,
+      // These used iptables because the original text before '/' wasn't IPv6.
+      ` ${ipv6[0]}`,
+      `${ipv6[1]} `,
+      `${ipv6[1]},${ipv6[0]}`,
     ]) {
-      await store.clients.update(1, { allowedIps: [invalid] });
-      const saved = await readSettings(store);
       expect(() =>
-        peerAccessSettings(saved, {
-          kind: 'wireguard',
-          enableIpv6: !disableIpv6,
-          uiPort: '51821',
-        })
+        peerAccessSettings(
+          { ...saved, clients: [{ ...client, allowedIps: [invalid] }] },
+          options
+        )
       ).toThrow('invalid allowedIps');
+      expect(() =>
+        peerAccessSettings(
+          {
+            ...saved,
+            defaultAllowedIps: [invalid],
+            clients: [{ ...client, allowedIps: null }],
+          },
+          options
+        )
+      ).toThrow('firewall defaults');
     }
   }
 );

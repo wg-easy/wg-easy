@@ -253,34 +253,61 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 	}
 }
 
-func TestSavedServiceEndpoint(t *testing.T) {
-	const endpoint = " [192.0.2.10] : domain # office "
-	want := netip.MustParseAddrPort("192.0.2.10:53")
-	peers := []Peer{{PublicKey: (wgtypes.Key{1}).String(), AllowedIPs: []netip.Prefix{}, Endpoint: new(endpoint)}}
-	if err := ValidatePeers(peers); err != nil {
-		t.Fatal(err)
+func TestSavedEndpoint(t *testing.T) {
+	for _, tc := range []struct{ endpoint, address string }{
+		{" [192.0.2.10] : domain # office ", "192.0.2.10:53"},
+		{"192.0.2.10:0000053", "192.0.2.10:53"},
+		{"2001:db8::1:51820", "[2001:db8::1]:51820"},
+		{"fe80::1%1:domain", "[fe80::1%1]:53"},
+		{"::ffff:192.0.2.1:53", "192.0.2.1:53"},
+		{"192.0.2.01:51820", "192.0.2.1:51820"},
+		{"0300.0.2.010:51820", "192.0.2.8:51820"},
+		{"0xC0.0x0201:51820", "192.0.2.1:51820"},
+		{"192.0.513:51820", "192.0.2.1:51820"},
+		{"3221225985:51820", "192.0.2.1:51820"},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			want := netip.MustParseAddrPort(tc.address)
+			peers := []Peer{{PublicKey: (wgtypes.Key{1}).String(), AllowedIPs: []netip.Prefix{}, Endpoint: &tc.endpoint}}
+			if err := ValidatePeers(peers); err != nil {
+				t.Fatal(err)
+			}
+			if addr, err := resolveEndpoint(tc.endpoint, nil); err != nil || addr != want {
+				t.Fatalf("literal endpoint without DNS = %v, error %v", addr, err)
+			}
+			paths, err := ProposedEndpoints(t.Context(), peers, nil, nil)
+			if err != nil || len(paths) != 1 || paths[0] != want {
+				t.Fatalf("preflight endpoints = %v, error %v", paths, err)
+			}
+			checked, ok := peers[0].CheckedEndpoint()
+			replacement := Peer{Endpoint: &tc.endpoint}
+			if !ok || checked.Endpoint != tc.endpoint || replacement.UseCheckedEndpoint(checked) != nil {
+				t.Fatalf("could not reuse checked endpoint %+v", checked)
+			}
+			peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &replacement}
+			update, _, err := peer.changes(nil)
+			if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
+				t.Fatalf("live endpoint = %v, error %v", update.Endpoint, err)
+			}
+		})
 	}
-	paths, err := ProposedEndpoints(t.Context(), peers, nil, nil)
-	if err != nil || len(paths) != 1 || paths[0] != want {
-		t.Fatalf("preflight endpoints = %v, error %v", paths, err)
-	}
-	checked, ok := peers[0].CheckedEndpoint()
-	replacement := Peer{Endpoint: new(endpoint)}
-	if !ok || replacement.UseCheckedEndpoint(checked) != nil {
-		t.Fatalf("could not reuse checked endpoint %+v", checked)
-	}
-	peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &replacement}
-	update, _, err := peer.changes(nil)
-	if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
-		t.Fatalf("live endpoint = %v, error %v", update.Endpoint, err)
-	}
-	if addr, err := resolveEndpoint("192.0.2.10:0000053", nil); err != nil || addr != want {
-		t.Fatalf("zero-padded endpoint = %v, error %v", addr, err)
+}
+
+func TestNumericLookingEndpointAliases(t *testing.T) {
+	for _, alias := range []string{"0xC0.edge", "0x100000000"} {
+		host, _, err := splitEndpoint(alias + ":51820")
+		if err != nil || host != alias {
+			t.Errorf("DNS alias %q parsed as %q, error %v", alias, host, err)
+		}
 	}
 }
 
 func TestInvalidEndpointRejectedByValidationAndPreflight(t *testing.T) {
-	for _, endpoint := range []string{"", ":51820", "192.0.2.1:0", "[::1]:65536", "127.0.0.1:wg-unknown-udp-service", "127.0.0.1:domain\n"} {
+	for _, endpoint := range []string{
+		"", ":51820", "192.0.2.1:0", "[::1]:65536", "127.0.0.1:wg-unknown-udp-service", "127.0.0.1:domain\n",
+		"999.1.1.1:51820", "192.0.2.08:51820", "192.65535.1:51820", "4294967296:51820",
+		"2001:db8::g:51820", "2001:db8::1:65536", "fe80::1%bad%scope:51820", "[2001:db8::1:51820",
+	} {
 		peers := []Peer{{PublicKey: (wgtypes.Key{1}).String(), AllowedIPs: []netip.Prefix{}, Endpoint: &endpoint}}
 		if _, ok := errors.AsType[PeerConfigError](ValidatePeers(peers)); !ok {
 			t.Errorf("expected peer validation error for %q", endpoint)
