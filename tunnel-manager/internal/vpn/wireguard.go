@@ -25,7 +25,7 @@ var ErrPartialPeerUpdate = errors.New("could not reconcile all WireGuard peers")
 // requires a fresh link requests a restart after the peer updates finish. The
 // first callback guards source ownership before any write. The second checks
 // the proposed device settings after revoked peers have been removed.
-func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checkDevice func() error) (restart bool, err error) {
+func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checkDevice func(*Device) error) (restart bool, err error) {
 	if peers == nil {
 		return false, errors.New("peers must be an array")
 	}
@@ -49,7 +49,7 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	return restart, nil
 }
 
-func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, checkDevice func() error) (restart bool, err error) {
+func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, checkDevice func(*Device) error) (restart bool, err error) {
 	private, public, err := settings.validate(desired)
 	if err != nil {
 		return false, err
@@ -72,7 +72,7 @@ func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, c
 		return false, errPlainWireGuard
 	}
 	if checkDevice != nil {
-		if err := checkDevice(); err != nil {
+		if err := checkDevice(d); err != nil {
 			return false, err
 		}
 	}

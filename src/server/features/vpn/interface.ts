@@ -47,7 +47,7 @@ export function getHooks(actor: Actor) {
 
 export async function updateHooks(actor: Actor, data: HooksUpdateType) {
   authorize(actor, 'admin', 'any');
-  await commit((tx) => tx.hooks.update(data));
+  await commit((tx) => tx.hooks.update(data), 'live');
 }
 
 export function getDefaults(actor: Actor) {
@@ -66,7 +66,7 @@ export async function updateDefaults(
       await checkSaved(await tx.userConfigs.get());
     }
     await tx.userConfigs.update(data);
-  });
+  }, 'live');
 }
 
 export function restart(actor: Actor) {

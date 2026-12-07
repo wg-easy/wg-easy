@@ -41,6 +41,10 @@ test('shutdown interrupts a startup hook and drains queued work without reconnec
     await tx.interfaces.get();
     return lifecycle.unchanged;
   });
+  const queuedMutation = vi.fn(async () => {});
+  const rejectedWrite = expect(
+    lifecycle.commit(queuedMutation, 'peer')
+  ).rejects.toThrow('shutting down');
   const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
     'shutting down'
   );
@@ -61,8 +65,49 @@ test('shutdown interrupts a startup hook and drains queued work without reconnec
   expect(onStopped).not.toHaveBeenCalled();
   await expect(lifecycle.restart()).rejects.toThrow('shutting down');
   httpDrained.resolve(undefined);
-  await Promise.all([stopped, queuedRestart]);
+  await Promise.all([stopped, queuedRestart, rejectedWrite]);
+  expect(queuedMutation).not.toHaveBeenCalled();
   expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
+});
+
+test('reports a committed change when shutdown interrupts apply', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  const applying = Promise.withResolvers<undefined>();
+  const applied = Promise.withResolvers<never>();
+  manager.applyTunnel.mockImplementationOnce(() => {
+    applying.resolve(undefined);
+    return applied.promise;
+  });
+  const result = expect(
+    lifecycle.commit(
+      (tx) => tx.clients.update(1, { name: 'Saved' }),
+      'peer',
+      admin
+    )
+  ).rejects.toMatchObject({
+    status: 503,
+    data: { committed: true },
+  });
+  await applying.promise;
+  const stopped = lifecycle.stop();
+  applied.reject(new Error('manager closed'));
+  await Promise.all([result, stopped]);
+  expect((await store.clients.get(1))?.name).toBe('Saved');
+});
+
+test('a second preflight rejection keeps a manual restart pending', async () => {
+  const { manager } = await vpnFixture();
+  await lifecycle.start();
+  manager.recover.mockRejectedValueOnce(
+    Object.assign(new Error('listen port is occupied'), {
+      restartRejected: true,
+    })
+  );
+  await expect(lifecycle.restart()).rejects.toThrow('listen port is occupied');
+  await lifecycle.maintain();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.maintainRoutes).toHaveBeenCalledOnce();
 });
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {

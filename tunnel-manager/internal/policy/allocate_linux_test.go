@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"errors"
+	"golang.org/x/sys/unix"
 	"math"
 	"testing"
 )
@@ -20,6 +22,7 @@ func TestAvailableMark(t *testing.T) {
 		{"inverted exemption", []rule{masked, high, inverted}, inverted.mark},
 		{"conflicting exemptions", []rule{inverted, {hasMark: true, invert: true, mark: 1, mask: 1}}, 0},
 		{"every mark excluded", []rule{{hasMark: true, mask: 1}, {hasMark: true, mark: 1, mask: 1}}, 0},
+		{"TCP-only rules", []rule{{hasMark: true, mask: 1, ipProtocol: unix.IPPROTO_TCP}, {hasMark: true, mark: 1, mask: 1, ipProtocol: unix.IPPROTO_TCP}}, preferred},
 		{"only zero allowed", []rule{{hasMark: true, invert: true, mask: math.MaxUint32}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,6 +31,17 @@ func TestAvailableMark(t *testing.T) {
 				t.Fatalf("got %#x (%v), want %#x", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestHostRuleBeforeMainAtSamePriority(t *testing.T) {
+	main := rule{priority: 32766, table: unix.RT_TABLE_MAIN, suppress: math.MaxUint32, lookup: true}
+	host := rule{priority: 32766, table: 100, lookup: true}
+	if _, err := priorities([]rule{host, main}, false); !errors.Is(err, ErrPriorities) {
+		t.Fatalf("shared priority: %v", err)
+	}
+	if _, err := priorities([]rule{main, host}, false); err != nil {
+		t.Fatal(err)
 	}
 }
 

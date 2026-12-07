@@ -25,6 +25,8 @@ type configuredTunnel struct {
 	autoMTU   *mtuInputs
 	defaults  defaultRoutes
 	rebuild   bool
+	// Kept across partial saves until the matching MTU has been installed.
+	previousPadding *vpn.AmneziaSettings
 }
 
 var ErrAutomaticMTU = errors.New("automatic MTU")
@@ -118,9 +120,13 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 	if routes.defaults != base.defaults {
 		pendingDefaults = ErrPendingDefaultRoutes
 	}
+	var servingRoutes *routePlan
 	if r := m.tunnels[name].record; r != nil && !base.rebuild {
 		var deviceRestart bool
 		deviceRestart, routeErr, err = m.applyLive(r, s, routes, s.MTU == 0 || s.MTU != base.mtu)
+		if !deviceRestart && err == nil && routeErr == nil {
+			servingRoutes = m.active[name].routePlan
+		}
 		if err != nil || (pendingDefaults == nil && !deviceRestart) {
 			if deviceRestart {
 				routes = nil // Preserve the current generation's down-hook settings.
@@ -135,7 +141,7 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 			err = errors.Join(err, routeErr)
 		}
 		// Publish the save even when the restart failed before writing it.
-		return errors.Join(pendingDefaults, err, m.exportUpdate(name, s, nil))
+		return errors.Join(pendingDefaults, err, m.exportUpdate(name, s, servingRoutes))
 	}
 	return link.PendingRoutes
 }
@@ -159,7 +165,8 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		if err := m.rememberLearned(old, routes.learned); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
-		if err := m.Stop(name); err != nil {
+		delete(m.configured, name)
+		if err := m.teardown(name, automaticTeardown, name, true); err != nil {
 			return nil, err
 		}
 	}
@@ -179,16 +186,20 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	if routes.defaults != base.defaults {
 		liveTable = base.table
 	}
-	var previousPadding *int
 	var peerErr error
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
-		restart, applyErr = vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, func() error {
-			var err error
-			previousPadding, err = m.checkLiveEndpoints(ctx, r.Name, s)
-			return err
+		restart, applyErr = vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, func(device *vpn.Device) error {
+			if err := m.checkLiveEndpoints(ctx, r.Name, s); err != nil {
+				return err
+			}
+			if device.IsAmnezia && s.MTU == 0 && base.previousPadding == nil {
+				base.previousPadding = new(device.PaddingSettings())
+				m.configured[r.Name] = base
+			}
+			return nil
 		})
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {
@@ -245,19 +256,20 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
 		if mtuErr == nil {
 			base.mtu = s.MTU
+			base.previousPadding = nil
 			m.configured[r.Name] = base
-		} else if previousPadding != nil && s.automaticPadding() != *previousPadding && s.MTU == 0 && s.Device.Amnezia != nil {
-			// A peer may roam after the last path check. Preserve revocations
-			// and restore just the transport configuration needed by the old MTU.
-			device, err := vpn.OpenDevice(m, r.Name)
-			if err == nil {
-				err = device.RestorePadding(*s.Device.Amnezia, *previousPadding)
-				device.Release()
-			}
-			if err != nil {
-				mtuErr = errors.Join(mtuErr, err, m.stopForRebuild(r.Name))
+		} else if s.MTU == 0 && base.previousPadding != nil {
+			if rollbackErr := m.restoreServingMTU(r.Name, s, *base.previousPadding); rollbackErr != nil {
+				mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
+			} else {
+				base.autoMTU, base.previousPadding = nil, nil
+				m.configured[r.Name] = base
 			}
 		}
+	} else if err == nil && !restart && s.MTU != 0 && base.previousPadding != nil {
+		current := m.configured[r.Name]
+		current.previousPadding = nil
+		m.configured[r.Name] = current
 	}
 	return restart, routeErr, errors.Join(err, peerErr, mtuErr)
 }

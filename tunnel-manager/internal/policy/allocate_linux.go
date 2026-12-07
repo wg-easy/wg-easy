@@ -14,7 +14,7 @@ func availableMark(preferred uint32, rules []rule) (uint32, error) {
 	excluded := []markSelector{{0, math.MaxUint32}} // Zero disables the socket mark.
 	var fixed uint32
 	for _, r := range rules {
-		if !r.hasMark {
+		if !r.hasMark || !r.invert && r.ipProtocol != 0 && r.ipProtocol != unix.IPPROTO_UDP {
 			continue
 		}
 		if !r.invert {

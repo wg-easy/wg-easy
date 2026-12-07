@@ -28,8 +28,8 @@ func create(string, string, string, uint32, chan<- error) (*supervisor.Process, 
 func recoverLegacyStagedLink(string, string) error                 { return errLinuxRequired }
 func recoverSockets(string, string) error                          { return errLinuxRequired }
 func (*Manager) suspendGeneration(string, *state.HookRecord) error { return errLinuxRequired }
-func bringUp(int) error                                            { return errLinuxRequired }
-func setMTU(int, int) error                                        { return errLinuxRequired }
+func (*Manager) bringUp(*Status) error                             { return errLinuxRequired }
+func (*Manager) setMTU(*Status, int) error                         { return errLinuxRequired }
 func removeCheckedLink(string, func() (*Status, error)) error      { return errLinuxRequired }
 
 func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
@@ -43,8 +43,11 @@ func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpo
 func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) (*int, error) {
-	return nil, errLinuxRequired
+func (m *Manager) restoreServingMTU(string, tunnelConfig, vpn.AmneziaSettings) error {
+	return errLinuxRequired
+}
+func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error {
+	return errLinuxRequired
 }
 func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired
