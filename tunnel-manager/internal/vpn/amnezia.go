@@ -148,7 +148,7 @@ func (s AmneziaSettings) savedChanges(cfg *wgtypes.Config, live *wgtypes.Device,
 			return false, errors.New("HeaderProtectionKey requires AmneziaWG 3.0 or newer")
 		}
 		key, err := wgtypes.ParseKey(*s.HeaderProtectionKey)
-		if err != nil {
+		if err != nil || key == (wgtypes.Key{}) {
 			return false, errors.New("invalid AmneziaWG header protection key")
 		}
 		if live.HeaderProtectionKey == nil || *live.HeaderProtectionKey != key {

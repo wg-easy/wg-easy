@@ -42,7 +42,6 @@ func TestPartialUnfilteredPeerWriteSuspendsUnreachableDevice(t *testing.T) {
 	var disconnect sync.Once
 	resolver := net.DefaultResolver
 	defer func() { net.DefaultResolver = resolver }()
-	t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", "0")
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		disconnect.Do(func() {
 			if err := os.Remove(socket); err != nil {

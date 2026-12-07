@@ -2,7 +2,7 @@ import z from 'zod';
 import { isIP, isIPv4, isIPv6 } from 'is-ip';
 import isCidr from 'is-cidr';
 
-import { parsePacketDescription } from '#shared/utils/packetDescription';
+import { packetFormats } from '#shared/utils/packetDescription';
 import { wireGuardKeyPattern } from '#shared/utils/wireguard';
 import { parseRoutingTableId } from '#shared/utils/routingTable';
 
@@ -181,23 +181,15 @@ export const KeySchema = z
   )
   .nullable();
 
-function packetDescriptionSchema(saved: boolean) {
-  return z
-    .string()
-    .pipe(safeStringRefine)
-    .pipe(controlStringRefine)
-    .refine((spec) => {
-      if (spec === '') {
-        return true;
-      }
-      const packet = parsePacketDescription(spec);
-      return packet !== null && (saved || packet.spec !== '');
-    }, t('validation.messages.validPacketDescription'))
-    .nullable();
-}
-
-export const ISchema = packetDescriptionSchema(false);
-export const SavedISchema = packetDescriptionSchema(true);
+export const ISchema = z
+  .string()
+  .pipe(safeStringRefine)
+  .pipe(controlStringRefine)
+  .refine(
+    (spec) => spec === '' || packetFormats(spec).length > 0,
+    t('validation.messages.validPacketDescription')
+  )
+  .nullable();
 
 export const PortSchema = z
   .int({ message: t('validation.portInteger') })
@@ -224,87 +216,45 @@ export const AddressSchema = z
   .pipe(safeStringRefine)
   .pipe(controlStringRefine);
 
-// wg(8) stripped comments and ASCII spaces before parsing the address.
-export function savedEndpointValue(value: string) {
-  return value.split('#', 1)[0]!.replaceAll(' ', '');
-}
-
-function endpointSchema(saved: boolean) {
-  const hostLabel = saved
-    ? /^[a-z\d_](?:[a-z\d_-]{0,61}[a-z\d_])?$/i
-    : /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i;
-  return AddressSchema.refine(
-    (value) => {
-      // Validate the effective endpoint while retaining the exact saved value.
-      const endpoint = saved ? savedEndpointValue(value) : value;
-      // wg(8) split unbracketed IPv6 endpoints at the last colon.
-      const separator = endpoint.lastIndexOf(':');
-      if (separator <= 0) {
-        return false;
+/** WireGuard endpoints require a host and a numeric UDP port. */
+export const EndpointSchema = AddressSchema.refine(
+  (value) => {
+    const match = /^(\[[^\]]+\]|[^:\s]+):(\d{1,5})$/.exec(value);
+    if (!match) {
+      return false;
+    }
+    const host = match[1]!;
+    const port = Number(match[2]);
+    if (port < 1 || port > 65535) {
+      return false;
+    }
+    if (host.startsWith('[')) {
+      const literal = host.slice(1, -1);
+      const separator = literal.indexOf('%');
+      if (separator === -1) {
+        return isIPv6(literal);
       }
-      let host = endpoint.slice(0, separator);
-      const port = endpoint.slice(separator + 1);
-      if (/^\d+$/.test(port)) {
-        if (
-          (!saved && (port.length > 5 || Number(port) === 0)) ||
-          Number(port) > 65535
-        ) {
-          return false;
-        }
-      } else if (
-        !saved ||
-        !/^[a-z\d][a-z\d._-]*$/i.test(port) ||
-        !/[a-z]/i.test(port)
-      ) {
-        return false;
-      }
-      const bracketed = host.startsWith('[') && host.endsWith(']');
-      if (bracketed) {
-        host = host.slice(1, -1);
-      }
-      if (host.includes(':')) {
-        if (!bracketed && !saved) {
-          return false;
-        }
-        const zoneStart = host.indexOf('%');
-        if (zoneStart !== -1) {
-          const zone = host.slice(zoneStart + 1);
-          return (
-            isIPv6(host.slice(0, zoneStart)) && /^[a-z\d_=+.-]+$/i.test(zone)
-          );
-        }
-        return isIPv6(host);
-      }
-      if (bracketed && !saved) {
-        return false;
-      }
-      if (isIPv4(host)) {
-        return true;
-      }
-      // A URL host uses the same component widths and bases as inet_aton.
-      // Restrict it to numeric components so DNS names keep their own rules.
-      if (
-        /^(?:\d+|0x[\da-f]+)(?:\.(?:\d+|0x[\da-f]+))*$/i.test(host) &&
-        URL.canParse(`http://${host}`)
-      ) {
-        return saved;
-      }
-      if (/^[\d.]+$/.test(host)) {
-        return false;
-      }
-      const hostname = host.endsWith('.') ? host.slice(0, -1) : host;
+      const zone = literal.slice(separator + 1);
       return (
-        hostname.length <= 253 &&
-        hostname.split('.').every((label) => hostLabel.test(label))
+        isIPv6(literal.slice(0, separator)) && /^[a-z\d_=+.-]+$/i.test(zone)
       );
-    },
-    { message: t('validation.endpointInvalid') }
-  );
-}
-
-export const EndpointSchema = endpointSchema(false);
-// Existing peers may use Docker or hosts-file aliases containing underscores.
-export const SavedEndpointSchema = endpointSchema(true);
+    }
+    if (isIPv4(host)) {
+      return true;
+    }
+    if (/^(?:\d+|0x[\da-f]+)(?:\.(?:\d+|0x[\da-f]+))*\.?$/i.test(host)) {
+      return false;
+    }
+    const hostname = host.endsWith('.') ? host.slice(0, -1) : host;
+    return (
+      hostname.length <= 253 &&
+      hostname
+        .split('.')
+        .every((label) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(label))
+    );
+  },
+  { message: t('validation.endpointInvalid') }
+);
 
 export const DnsSchema = z.array(AddressSchema, {
   message: t('validation.dns'),
@@ -324,32 +274,30 @@ export const AllowedIpsSchema = z
   .array(AllowedIpEntrySchema, { message: t('validation.allowedIps') })
   .min(1, { message: t('validation.allowedIps') });
 
-export function matchesFirewallDestination(
-  entry: string,
-  matchesPrefix: (value: string) => boolean,
-  protocolSuffix = /\/(tcp|udp)$/i
-) {
-  const address = entry.replace(protocolSuffix, '');
-  if (address === entry) {
-    const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
-    if (matchesPrefix(bare)) {
-      return true;
-    }
-  }
-  const match = /^(?:\[([^\]]+)\]|([^:\]]+)):(\d+)$/.exec(address);
-  if (!match) {
-    return false;
-  }
-  const port = Number(match[3]);
-  return port > 0 && port <= 65535 && matchesPrefix((match[1] ?? match[2])!);
-}
-
+// Validation for firewall IP entries
 const FirewallIpEntrySchema = z
   .string({ message: t('validation.client.firewallIps') })
   .min(1, { message: t('validation.client.firewallIps') })
-  .refine((entry) => matchesFirewallDestination(entry, isPrefix), {
-    message: t('validation.client.firewallIpsInvalid'),
-  });
+  .refine(
+    (entry) => {
+      const address = entry.replace(/\/(tcp|udp)$/i, '');
+      if (address === entry) {
+        const bare = /^\[([^\]]+)\]$/.exec(address)?.[1] ?? address;
+        if (isPrefix(bare)) {
+          return true;
+        }
+      }
+      const match = /^(?:\[([^\]]+)\]|([^:\]]+)):(\d+)$/.exec(address);
+      if (!match) {
+        return false;
+      }
+      const port = Number(match[3]);
+      return port > 0 && port <= 65535 && isPrefix((match[1] ?? match[2])!);
+    },
+    {
+      message: t('validation.client.firewallIpsInvalid'),
+    }
+  );
 
 export const FirewallIpsSchema = z.array(FirewallIpEntrySchema, {
   message: t('validation.client.firewallIps'),

@@ -26,6 +26,7 @@ func TestAmneziaChanges(t *testing.T) {
 		{"unsupported toggle", wgtypes.AWG30, AmneziaSettings{RandomTrailers: new(false)}, "3.1"},
 		{"range overflow", wgtypes.AWG31, AmneziaSettings{RekeyTimeout: new("65535-65536")}, "invalid RekeyTimeout"},
 		{"invalid key", wgtypes.AWG31, AmneziaSettings{HeaderProtectionKey: new("secret-material")}, "invalid AmneziaWG header protection key"},
+		{"zero key", wgtypes.AWG31, AmneziaSettings{HeaderProtectionKey: new(wgtypes.Key{}.String())}, "invalid AmneziaWG header protection key"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			live := &wgtypes.Device{IsAmnezia: tt.version != wgtypes.AWGNone, AmneziaVersion: tt.version}

@@ -2,12 +2,10 @@ package vpn
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,74 +22,39 @@ const (
 	maxEndpointLookups        = 8
 )
 
-const ipv4Component = `(?:[0-9]+|0[xX][[:xdigit:]]+)`
+var (
+	numericHost  = regexp.MustCompile(`(?i)^(?:[0-9]+|0x[0-9a-f]+)(?:\.(?:[0-9]+|0x[0-9a-f]+))*$`)
+	hostLabel    = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	endpointZone = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]+$`)
+)
 
-var numericIPv4Host = regexp.MustCompile("^" + ipv4Component + `(?:\.` + ipv4Component + `)*$`)
-var endpointZone = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]+$`)
-
-// wg(8) used libc's inet_aton for numeric IPv4 hosts. Each component
-// uses C integer notation, and the final one fills the remaining bytes.
-func parseSavedIPv4(host string) (netip.Addr, error) {
-	parts := strings.SplitN(host, ".", 5)
-	if len(parts) > 4 {
-		return netip.Addr{}, errors.New("too many IPv4 components")
+func validEndpointHost(host string, bracketed bool) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is6() == bracketed && (addr.Zone() == "" || endpointZone.MatchString(addr.Zone()))
 	}
-	var packed uint32
-	for i, part := range parts {
-		bits := 8
-		if i == len(parts)-1 {
-			bits = (4 - i) * 8
-		}
-		n, err := strconv.ParseUint(part, 0, bits)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		packed = packed<<bits | uint32(n)
+	name := strings.TrimSuffix(host, ".")
+	if bracketed || len(name) > 253 || numericHost.MatchString(name) {
+		return false
 	}
-	var addr [4]byte
-	binary.BigEndian.PutUint32(addr[:], packed)
-	return netip.AddrFrom4(addr), nil
+	for label := range strings.SplitSeq(name, ".") {
+		if !hostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
 }
 
 func splitEndpoint(endpoint string) (string, uint16, error) {
-	if strings.ContainsFunc(endpoint, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-		return "", 0, errors.New("invalid endpoint")
-	}
-	endpoint, _, _ = strings.Cut(endpoint, "#")
-	endpoint = strings.ReplaceAll(endpoint, " ", "")
-	// wg(8) took the final colon as the port separator even for bare IPv6.
-	separator := strings.LastIndexByte(endpoint, ':')
-	if separator <= 0 {
-		return "", 0, errors.New("invalid endpoint")
-	}
-	host, port := endpoint[:separator], endpoint[separator+1:]
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-	if host == "" || strings.ContainsAny(host, "[]") {
-		return "", 0, errors.New("invalid endpoint host")
-	}
-	if strings.Contains(host, ":") {
-		addr, err := netip.ParseAddr(host)
-		if err != nil || (addr.Zone() != "" && !endpointZone.MatchString(addr.Zone())) {
-			return "", 0, errors.New("invalid IPv6 endpoint host")
-		}
-	} else if numericIPv4Host.MatchString(host) {
-		addr, err := parseSavedIPv4(host)
-		// An alphanumeric name outside the IPv4 range can be a DNS alias.
-		if err == nil {
-			host = addr.String()
-		} else if !strings.ContainsAny(host, "xX") {
-			return "", 0, fmt.Errorf("invalid IPv4 endpoint host: %w", err)
-		}
-	}
-	// Legacy wg(8) configurations can name a UDP service from /etc/services.
-	n, err := net.LookupPort("udp", port)
+	host, port, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return "", 0, err
 	}
-	if n == 0 {
-		return "", 0, errors.New("endpoint port must be positive")
+	if !validEndpointHost(host, strings.HasPrefix(endpoint, "[")) {
+		return "", 0, errors.New("invalid endpoint host")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || len(port) > 5 || n == 0 {
+		return "", 0, errors.New("invalid endpoint port")
 	}
 	return host, uint16(n), nil
 }
@@ -134,102 +97,45 @@ type hostAnswer struct {
 
 type endpointHosts map[string]*hostAnswer
 
-func endpointRetries() (int, error) {
-	value, set := os.LookupEnv("WG_ENDPOINT_RESOLUTION_RETRIES")
-	switch {
-	case !set:
-		return 15, nil
-	case value == "infinity":
-		return -1, nil
-	case value == "":
-		return 0, nil
-	}
-	n, err := strconv.ParseInt(strings.TrimLeft(value, " \t\r\n\v\f"), 10, 32)
-	if err != nil || n < 0 {
-		return 0, errors.New("WG_ENDPOINT_RESOLUTION_RETRIES must be a nonnegative integer or infinity")
-	}
-	return int(n), nil
-}
-
 type lookupIP func(context.Context, string, string) ([]netip.Addr, error)
 
-func lookupEndpointHost(ctx context.Context, host string, retries int, lookup lookupIP) hostAnswer {
-	for delay := time.Second; ; delay = min(20*time.Second, delay*6/5) {
-		if err := ctx.Err(); err != nil {
-			return hostAnswer{err: err}
-		}
-		addrs, err := lookup(ctx, "ip", host)
-		if err == nil {
-			if len(addrs) == 0 {
-				return hostAnswer{err: &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}}
-			}
-			// Take the resolver's first address, as wg(8) does.
-			return hostAnswer{addr: addrs[0]}
-		}
-		dnsErr, ok := errors.AsType[*net.DNSError](err)
-		if retries == 0 || !ok || dnsErr.IsNotFound || !dnsErr.Temporary() {
-			return hostAnswer{err: err}
-		}
-		if retries > 0 {
-			retries--
-		}
-		select {
-		case <-ctx.Done():
-			return hostAnswer{err: errors.Join(err, ctx.Err())}
-		case <-time.After(delay):
-		}
-	}
-}
-
-// Share the DNS budget among distinct hosts in saved order. This leaves time
-// for peer reconciliation and restart checks within the five-minute manager RPC.
+// Resolve each distinct hostname once per snapshot, within the manager request deadline.
 func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup lookupIP) endpointHosts {
+	ctx, cancel := context.WithTimeout(ctx, endpointBatchTimeout)
+	defer cancel()
 	answers := make(endpointHosts)
-	var pending []string
-	for _, p := range peers {
-		if p.Endpoint == nil || p.resolved != nil {
+	slots := make(chan struct{}, maxEndpointLookups)
+	var workers sync.WaitGroup
+	for _, peer := range peers {
+		if peer.Endpoint == nil || peer.resolved != nil {
 			continue
 		}
-		host, _, err := splitEndpoint(*p.Endpoint)
+		host, _, err := splitEndpoint(*peer.Endpoint)
 		if err != nil || answers[host] != nil {
 			continue
 		}
 		if _, err := netip.ParseAddr(host); err == nil {
 			continue
 		}
-		answers[host] = new(hostAnswer)
-		pending = append(pending, host)
-	}
-	if len(pending) == 0 {
-		return answers
-	}
-	retries, err := endpointRetries()
-	if err != nil {
-		for _, answer := range answers {
-			answer.err = err
-		}
-		return answers
-	}
-	deadline := time.Now().Add(endpointBatchTimeout)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	var workers sync.WaitGroup
-	slots := make(chan struct{}, maxEndpointLookups)
-	for i, host := range pending {
-		answer := answers[host]
+		answer := new(hostAnswer)
+		answers[host] = answer
 		slots <- struct{}{}
-		if answer.err = ctx.Err(); answer.err != nil {
-			<-slots
-			continue
-		}
-		// Reserve a window for hosts still waiting behind slow lookups.
-		waves := (len(pending) - i + maxEndpointLookups - 1) / maxEndpointLookups
-		window := min(endpointResolutionTimeout, time.Until(deadline)/time.Duration(waves))
 		workers.Go(func() {
 			defer func() { <-slots }()
-			query, cancel := context.WithTimeout(ctx, window)
+			query, cancel := context.WithTimeout(ctx, endpointResolutionTimeout)
 			defer cancel()
-			*answer = lookupEndpointHost(query, host, retries, lookup)
+			if answer.err = query.Err(); answer.err != nil {
+				return
+			}
+			addrs, err := lookup(query, "ip", host)
+			switch {
+			case err != nil:
+				answer.err = err
+			case len(addrs) == 0:
+				answer.err = &net.DNSError{Name: host, Err: "no addresses", IsNotFound: true}
+			default:
+				answer.addr = addrs[0]
+			}
 		})
 	}
 	workers.Wait()

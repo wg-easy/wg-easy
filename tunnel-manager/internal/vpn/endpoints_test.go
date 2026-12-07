@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -20,9 +19,9 @@ func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 	v4 := netip.MustParseAddr("192.0.2.1")
 	v6 := netip.MustParseAddr("2001:db8::1")
 	for _, answers := range [][]netip.Addr{{v6, v4}, {v4, v6}} {
-		peers := []Peer{{Endpoint: new("vpn_peer:51820")}}
+		peers := []Peer{{Endpoint: new("vpn-peer:51820")}}
 		hosts := lookupEndpointHosts(t.Context(), peers, func(_ context.Context, network, host string) ([]netip.Addr, error) {
-			if network != "ip" || host != "vpn_peer" {
+			if network != "ip" || host != "vpn-peer" {
 				t.Errorf("unexpected lookup %s %s", network, host)
 			}
 			return answers, nil
@@ -30,77 +29,6 @@ func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 		addr, err := peers[0].endpointAddress(hosts)
 		if err != nil || addr != netip.AddrPortFrom(answers[0], 51820) {
 			t.Fatalf("resolve %v: got %v, %v", answers, addr, err)
-		}
-	}
-}
-
-func TestEndpointResolutionRetries(t *testing.T) {
-	addr := netip.MustParseAddr("192.0.2.1")
-	temporary := &net.DNSError{Name: "peer.test", Err: "server misbehaving", IsTemporary: true}
-	missing := &net.DNSError{Name: "peer.test", Err: "no such host", IsNotFound: true}
-	for _, tc := range []struct {
-		name, setting string
-		failure       error
-		wantCalls     int
-		wantErr       error
-	}{
-		{"default", "unset", temporary, 3, nil},
-		{"two retries", "2", temporary, 3, nil},
-		{"one retry", "1", temporary, 2, temporary},
-		{"no retries", "0", temporary, 1, temporary},
-		{"unlimited retries", "infinity", temporary, 3, nil},
-		{"permanent failure", "infinity", missing, 1, missing},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", tc.setting)
-			if tc.setting == "unset" {
-				if err := os.Unsetenv("WG_ENDPOINT_RESOLUTION_RETRIES"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			synctest.Test(t, func(t *testing.T) {
-				calls := 0
-				peers := []Peer{{Endpoint: new("peer.test:53")}, {Endpoint: new("peer.test:51820")}}
-				answers := lookupEndpointHosts(t.Context(), peers, func(context.Context, string, string) ([]netip.Addr, error) {
-					calls++
-					if calls < 3 {
-						return nil, tc.failure
-					}
-					return []netip.Addr{addr}, nil
-				})
-				got := answers["peer.test"]
-				if calls != tc.wantCalls || !errors.Is(got.err, tc.wantErr) || (tc.wantErr == nil && got.addr != addr) {
-					t.Fatalf("got %d calls, address %s, error %v", calls, got.addr, got.err)
-				}
-			})
-		})
-	}
-}
-
-func TestEndpointRetryBudget(t *testing.T) {
-	t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", "infinity")
-	synctest.Test(t, func(t *testing.T) {
-		start := time.Now()
-		calls := 0
-		answers := lookupEndpointHosts(t.Context(), []Peer{{Endpoint: new("peer.test:53")}}, func(context.Context, string, string) ([]netip.Addr, error) {
-			calls++
-			return nil, &net.DNSError{IsTemporary: true}
-		})
-		if calls < 2 || time.Since(start) != endpointResolutionTimeout || !errors.Is(answers["peer.test"].err, context.DeadlineExceeded) {
-			t.Fatalf("unlimited retries took %s, calls %d, error %v", time.Since(start), calls, answers["peer.test"].err)
-		}
-	})
-}
-
-func TestInvalidEndpointRetrySetting(t *testing.T) {
-	for _, invalid := range []string{"-1", "3s", "2147483648"} {
-		t.Setenv("WG_ENDPOINT_RESOLUTION_RETRIES", invalid)
-		answers := lookupEndpointHosts(t.Context(), []Peer{{Endpoint: new("peer.test:53")}}, func(context.Context, string, string) ([]netip.Addr, error) {
-			t.Fatal("looked up a host with an invalid retry count")
-			return nil, nil
-		})
-		if err := answers["peer.test"].err; err == nil || !strings.Contains(err.Error(), "WG_ENDPOINT_RESOLUTION_RETRIES") {
-			t.Fatalf("invalid setting %q produced %v", invalid, err)
 		}
 	}
 }
@@ -176,20 +104,17 @@ func TestEndpointLookupsHonorCancellation(t *testing.T) {
 	})
 }
 
-func TestLargeEndpointBatchLeavesTimeForReconciliation(t *testing.T) {
+func TestEndpointBatchDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const slowHosts = 161
 		peers := make([]Peer, slowHosts)
 		for i := range peers {
 			peers[i].Endpoint = new("slow" + strconv.Itoa(i) + ".example:51820")
 		}
-		peers = append(peers, Peer{Endpoint: new("ready.example:51820")}, Peer{Endpoint: new("192.0.2.1:51820")})
+		peers = append(peers, Peer{Endpoint: new("192.0.2.1:51820")})
 		ready := netip.MustParseAddrPort("192.0.2.1:51820")
 		start := time.Now()
 		hosts := lookupEndpointHosts(t.Context(), peers, func(ctx context.Context, _, host string) ([]netip.Addr, error) {
-			if host == "ready.example" {
-				return []netip.Addr{ready.Addr()}, nil
-			}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		})
@@ -253,58 +178,10 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 	}
 }
 
-func TestSavedEndpoint(t *testing.T) {
-	for _, tc := range []struct{ endpoint, address string }{
-		{" [192.0.2.10] : domain # office ", "192.0.2.10:53"},
-		{"192.0.2.10:0000053", "192.0.2.10:53"},
-		{"2001:db8::1:51820", "[2001:db8::1]:51820"},
-		{"fe80::1%1:domain", "[fe80::1%1]:53"},
-		{"::ffff:192.0.2.1:53", "192.0.2.1:53"},
-		{"192.0.2.01:51820", "192.0.2.1:51820"},
-		{"0300.0.2.010:51820", "192.0.2.8:51820"},
-		{"0xC0.0x0201:51820", "192.0.2.1:51820"},
-		{"192.0.513:51820", "192.0.2.1:51820"},
-		{"3221225985:51820", "192.0.2.1:51820"},
-	} {
-		t.Run(tc.endpoint, func(t *testing.T) {
-			want := netip.MustParseAddrPort(tc.address)
-			peers := []Peer{{PublicKey: (wgtypes.Key{1}).String(), AllowedIPs: []netip.Prefix{}, Endpoint: &tc.endpoint}}
-			if err := ValidatePeers(peers); err != nil {
-				t.Fatal(err)
-			}
-			if addr, err := resolveEndpoint(tc.endpoint, nil); err != nil || addr != want {
-				t.Fatalf("literal endpoint without DNS = %v, error %v", addr, err)
-			}
-			paths, err := ProposedEndpoints(t.Context(), peers, nil, nil)
-			if err != nil || len(paths) != 1 || paths[0] != want {
-				t.Fatalf("preflight endpoints = %v, error %v", paths, err)
-			}
-			checked, ok := peers[0].CheckedEndpoint()
-			replacement := Peer{Endpoint: &tc.endpoint}
-			if !ok || checked.Endpoint != tc.endpoint || replacement.UseCheckedEndpoint(checked) != nil {
-				t.Fatalf("could not reuse checked endpoint %+v", checked)
-			}
-			peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &replacement}
-			update, _, err := peer.changes(nil)
-			if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
-				t.Fatalf("live endpoint = %v, error %v", update.Endpoint, err)
-			}
-		})
-	}
-}
-
-func TestNumericLookingEndpointAliases(t *testing.T) {
-	for _, alias := range []string{"0xC0.edge", "0x100000000"} {
-		host, _, err := splitEndpoint(alias + ":51820")
-		if err != nil || host != alias {
-			t.Errorf("DNS alias %q parsed as %q, error %v", alias, host, err)
-		}
-	}
-}
-
 func TestInvalidEndpointRejectedByValidationAndPreflight(t *testing.T) {
 	for _, endpoint := range []string{
 		"", ":51820", "192.0.2.1:0", "[::1]:65536", "127.0.0.1:wg-unknown-udp-service", "127.0.0.1:domain\n",
+		"192.0.2.1:domain", "0xc0.0x201:53", "vpn_peer:53", "[localhost]:53", "192.0.2.1:53 # comment",
 		"999.1.1.1:51820", "192.0.2.08:51820", "192.65535.1:51820", "4294967296:51820",
 		"2001:db8::g:51820", "2001:db8::1:65536", "fe80::1%bad%scope:51820", "[2001:db8::1:51820",
 	} {
