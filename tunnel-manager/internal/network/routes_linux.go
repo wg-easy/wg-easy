@@ -133,6 +133,32 @@ func (e routeInstallConflict) Error() string {
 
 func (routeInstallConflict) Unwrap() error { return ErrRouteConflict }
 
+func (p *routePlan) filterServingRoutes(r *state.HookRecord, verified vpn.SourceOwners) error {
+	if p.table.id == 0 {
+		return nil // Table=off only configures WireGuard's cryptokey routing.
+	}
+	entries, err := p.routesFor(r.Gateway)
+	if err != nil {
+		return err
+	}
+	serving := make(map[netip.Prefix]bool)
+	for table, prefixes := range entries {
+		live, err := table.read(r.Index, false)
+		if err != nil {
+			return err
+		}
+		for prefix := range prefixes {
+			match, routes := live.match(prefix, p.table.automatic)
+			direct, _ := preferred(routes)
+			if direct && (match == prefix || !p.explicitSites[prefix]) {
+				serving[prefix] = true
+			}
+		}
+	}
+	maps.DeleteFunc(verified, func(prefix netip.Prefix, _ wgtypes.Key) bool { return !serving[prefix] })
+	return nil
+}
+
 func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
 	live, err := t.read(index, false)
 	if err != nil {
@@ -188,6 +214,15 @@ func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[n
 		current, err := t.read(index, false)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("verify added routes in table %d: %w", t.id, err))
+			if t.id == mainTable && len(paths.endpoints) > 0 {
+				remaining := maps.Clone(wanted)
+				for _, prefix := range added {
+					if slices.ContainsFunc(paths.endpoints, func(ep netip.AddrPort) bool { return prefix.Contains(ep.Addr().WithZone("")) }) {
+						delete(remaining, prefix)
+					}
+				}
+				failures = append(failures, t.removeStaleRoutes(index, live, owned, remaining)...)
+			}
 		} else {
 			if t.id == unix.RT_TABLE_MAIN && len(paths.endpoints) > 0 {
 				captured := current.siteEndpointConflicts(index, wanted, paths, t)

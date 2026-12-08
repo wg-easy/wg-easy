@@ -25,7 +25,10 @@ test('uses the same counts and peer status for both monitoring formats', async (
   const { store, manager } = await fixture();
   const now = 1_800_000_000_000;
   vi.spyOn(Date, 'now').mockReturnValue(now);
-  await store.clients.update(1, { name: 'home\\office\n"peer"' });
+  await store.clients.update(1, {
+    name: 'home\\office\n"peer"',
+    enabled: false,
+  });
   await store.clients.insert({
     ...(await store.clients.get(1))!,
     id: 2,
@@ -50,7 +53,7 @@ test('uses the same counts and peer status for both monitoring formats', async (
   const json = await jsonMetrics(requestEvent('http://localhost/metrics/json'));
   expect(json).toMatchObject({
     wireguard_configured_peers: 2,
-    wireguard_enabled_peers: 1,
+    wireguard_enabled_peers: 0,
     wireguard_connected_peers: 1,
   });
   expect(
@@ -76,7 +79,7 @@ test('uses the same counts and peer status for both monitoring formats', async (
   const text = await prometheusMetrics(event);
   expect(event.res.headers.get('content-type')).toBe('text/plain');
   expect(text).toContain('wireguard_configured_peers{interface="wg0"} 2');
-  expect(text).toContain('wireguard_enabled_peers{interface="wg0"} 1');
+  expect(text).toContain('wireguard_enabled_peers{interface="wg0"} 0');
   expect(text).toContain('wireguard_connected_peers{interface="wg0"} 1');
   expect(text).toContain(String.raw`name="home\\office\n\"peer\""`);
   expect(text).toMatch(/wireguard_sent_bytes\{[^\n]+\} 34/);

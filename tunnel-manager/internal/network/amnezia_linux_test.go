@@ -346,18 +346,21 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	// The device accepts S4 before the final link MTU write. A kernel failure
 	// must restore the previous padding without replaying the peer snapshot.
 	s.Device.Amnezia.S4 = new(80)
-	network.FailNextMTUWrite(m)
-	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EINVAL) {
-		t.Fatalf("expected rejected link MTU write: %v", err)
-	}
-	device, err := vpn.OpenDevice(m, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	padding := device.S4
-	closeTestResource(t, device)
-	if padding != 64 {
-		t.Fatalf("failed MTU write left S4=%d, want 64", padding)
+	for _, mtu := range []int{1280, 0} {
+		s.MTU = mtu
+		network.FailNextMTUWrite(m)
+		if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("expected rejected link MTU write: %v", err)
+		}
+		device, err := vpn.OpenDevice(m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		padding := device.S4
+		closeTestResource(t, device)
+		if padding != 64 {
+			t.Fatalf("failed MTU %d write left S4=%d, want 64", mtu, padding)
+		}
 	}
 
 	// The admin save runs before SQLite publishes this setting to clients.
@@ -483,6 +486,33 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 	defer closeTestResource(t, d)
 	if d.S4 != 0 || d.HeaderProtectionKey != nil || len(d.Peers) != 1 || d.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
 		t.Fatalf("rollback did not restore unprotected transport with the retained endpoint (S4=%d)", d.S4)
+	}
+}
+
+func TestRestartMTUBehindDepartingPool(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "10.8.0.0/16", "dev", "wan", "mtu", "1340")
+	m := testManager(t, t.TempDir())
+	const name = "wg-masked-mtu"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Clients[0].ServerEndpoint = new("10.8.0.99:51820")
+	s.Network.IPv4CIDR = "10.9.0.0/24"
+	s.Clients[0].IPv4Address = "10.9.0.2"
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("missed narrow uplink route behind the serving pool: %v", err)
+	}
+	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "dev", "wan", "mtu", "1400")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("rejected usable surviving uplink: %v", err)
 	}
 }
 

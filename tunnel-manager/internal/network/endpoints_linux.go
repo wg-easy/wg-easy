@@ -168,7 +168,13 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, hasHooks, m.active[name].hookRoutes); err != nil {
 		return err
 	}
-	if padding := s.automaticPadding(); padding > 0 && hasHooks {
+	padding := s.automaticPadding()
+	if padding == 0 {
+		return nil
+	}
+	inputs := paths.mtuInputs(len(s.peers), padding)
+	inputs.departingIndex = r.Index
+	if hasHooks {
 		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.configured[name].preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
@@ -177,20 +183,21 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		}
 		// Down hooks can withdraw host routes. Up hooks can choose a mark,
 		// and teardown can change which automatic mark is available.
-		inputs := paths.mtuInputs(len(s.peers), padding)
-		inputs.routesMayDisappear = r.HasDownHooks()
-		if inputs.routesMayDisappear {
-			inputs.firewallMark = 0
+		after := *inputs
+		after.routesMayDisappear = r.HasDownHooks()
+		if after.routesMayDisappear {
+			after.firewallMark = 0
 			if s.Hooks.PostUp != "" {
-				inputs.listenPort = 0
+				after.listenPort = 0
 			}
 		}
-		inputs.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
-		if _, err := inputs.detect(name, s.DisableIPv6); err != nil {
+		after.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
+		if _, err := after.detect(name, s.DisableIPv6); err != nil {
 			return err
 		}
 	}
-	return s.checkPadding(name, paths, len(s.peers), nil)
+	_, err = inputs.detect(name, s.DisableIPv6)
+	return err
 }
 
 func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {

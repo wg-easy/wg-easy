@@ -298,6 +298,9 @@ func TestAutomaticMTUAfterPostUp(t *testing.T) {
 			if link.MTU != tc.want {
 				t.Errorf("MTU after PostUp = %d, want %d", link.MTU, tc.want)
 			}
+			if tc.extraHook != "" {
+				s.Clients[0].ServerEndpoint = new("192.0.2.3:51820")
+			}
 			s.Clients[0].Name = "Renamed peer"
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Fatal(err)
@@ -410,10 +413,12 @@ func TestDownHookAutomaticMTU(t *testing.T) {
 
 func TestRejectedLiveDeviceAppliesRetainedPeerAccess(t *testing.T) {
 	enterNetworkNamespace(t)
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
+	m := testManager(t, dir)
 	const name = "wg-live-access"
 	s := testStartup(t)
 	s.DisableIPv6 = true
+	s.Hooks.PostDown = "true"
 	s.Clients = testClients(testKey(t), "192.0.2.0/24")
 	s.Clients[0].PreSharedKey = new(testKey(t).String())
 	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
@@ -447,6 +452,10 @@ func TestRejectedLiveDeviceAppliesRetainedPeerAccess(t *testing.T) {
 		if got := runCommand(t, "wg", "show", name, "endpoints"); got != peer.PublicKey+"\t198.51.100.1:51820" {
 			t.Fatalf("serving endpoint after rejected update: %s", got)
 		}
+	}
+	privateConfig := filepath.Join(dir, ".wg-easy", "down-configs", name+".conf")
+	if contents, err := os.ReadFile(privateConfig); err != nil || !bytes.Contains(contents, []byte("192.0.2.0/24")) || bytes.Contains(contents, []byte(next.PublicKey)) {
+		t.Fatalf("rejected device settings changed the down-hook snapshot: %v", err)
 	}
 	s.Device.PrivateKey = private
 	if err := m.ApplySettings(name, s); err != nil {
@@ -1140,7 +1149,9 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	removedKey := s.Clients[0].PublicKey
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
 	s.Clients = s.Clients[1:]
-	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	runCommand(t, "ip", "link", "set", "lo", "up")
+	runCommand(t, "ip", "route", "add", "198.51.100.0/24", "dev", "lo")
+	s.Clients[0].ServerAllowedIPs = []string{"::/0", "198.51.100.0/24", "203.0.113.0/24"}
 	if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrPriorities) {
 		t.Fatalf("restart preflight missed the occupied priority: %v", err)
 	}
@@ -1157,7 +1168,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	if err := m.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}
-	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || bytes.Contains(seen, []byte("::/0")) || strings.Contains(string(seen), removedKey) || !strings.Contains(string(seen), s.Clients[0].PublicKey) {
+	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || bytes.Contains(seen, []byte("::/0")) || bytes.Contains(seen, []byte("198.51.100.0/24")) || !bytes.Contains(seen, []byte("203.0.113.0/24")) || strings.Contains(string(seen), removedKey) || !strings.Contains(string(seen), s.Clients[0].PublicKey) {
 		t.Fatal("recovered PostDown did not see the last live edit:", err)
 	}
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, saved) {

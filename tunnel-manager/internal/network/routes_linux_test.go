@@ -464,22 +464,27 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	key := s.Clients[0].PublicKey
 	s.Hooks.PreDown = "wg set %i peer " + key + " endpoint 198.51.100.99:51821"
 	m := testManager(t, t.TempDir())
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
 		t.Fatal(err)
 	}
 	runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
 	s.Network.IPv4CIDR = "198.51.100.0/24"
 	s.Clients[0].IPv4Address = "198.51.100.2"
-	checked, err := m.PrepareRestart(name, nil, s)
-	if err != nil {
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
-	}
-	s.CheckedEndpoints = checked
-	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !m.Ready(name) || got.Index != original.Index {
+		t.Fatalf("rejected replacement lost the serving link: %+v (%v)", got, err)
+	}
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("retry forgot the roamed endpoint: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
 	}
 	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
 	runCommand(t, "ip", "link", "set", "wan", "up")
