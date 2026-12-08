@@ -123,10 +123,10 @@ test('rolls back a client edit when shutdown starts during its reply check', asy
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
   await lifecycle.start();
-  const checking = Promise.withResolvers<void>();
+  const checking = Promise.withResolvers<undefined>();
   const finish = Promise.withResolvers<true>();
   manager.check.mockImplementationOnce(() => {
-    checking.resolve();
+    checking.resolve(undefined);
     return finish.promise;
   });
   const result = expect(
