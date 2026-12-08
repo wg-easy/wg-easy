@@ -70,7 +70,7 @@ func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gatewa
 	return gateway, additions, nil
 }
 
-func (g *Gateway) filters(index int) ([]firewall.GatewayRule, error) {
+func (g *Gateway) filters(index int, deferred []netip.Prefix) ([]firewall.GatewayRule, error) {
 	var filters []firewall.GatewayRule
 	link := &netlink.Device{Index: index}
 	for _, ipv6 := range []bool{false, true} {
@@ -87,6 +87,14 @@ func (g *Gateway) filters(index int) ([]firewall.GatewayRule, error) {
 				return nil, fmt.Errorf("invalid tunnel address %v", addr)
 			}
 			filters = append(filters, firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: ip.String()})
+		}
+		for _, prefix := range deferred {
+			if addr := prefix.Addr(); addr.Is6() == ipv6 {
+				rule := firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: addr.String()}
+				if !slices.Contains(filters, rule) {
+					filters = append(filters, rule)
+				}
+			}
 		}
 		if !ipv6 {
 			filters = append(filters, firewall.GatewayRule{Kind: firewall.MarkListener})
@@ -106,9 +114,9 @@ func enableSourceMark() error {
 	return os.WriteFile(path, []byte("1\n"), 0)
 }
 
-func (g *Gateway) Install(ctx context.Context, name string, index int, port uint16, rules []RoutingRule, save func() error) error {
+func (g *Gateway) Install(ctx context.Context, name string, index int, port uint16, rules []RoutingRule, deferred []netip.Prefix, save func() error) error {
 	g.Tag, g.Port = "wg-easy-"+rand.Text(), port
-	filters, err := g.filters(index)
+	filters, err := g.filters(index, deferred)
 	if err != nil {
 		return err
 	}
@@ -133,6 +141,14 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			return err
 		}
 		if err := netlink.RuleAdd(g.selector(r)); err != nil {
+			// EEXIST is a definitive refusal. With a lost acknowledgement,
+			// retain the journal entry until the exact selector is confirmed absent.
+			if !errors.Is(err, unix.EEXIST) {
+				live, readErr := readRules(r.IPv6)
+				if readErr != nil || slices.ContainsFunc(live, func(other rule) bool { return g.matches(other, r) }) {
+					return errors.Join(err, readErr)
+				}
+			}
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}

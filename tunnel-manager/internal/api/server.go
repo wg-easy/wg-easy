@@ -136,7 +136,7 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	case statusErr != nil:
 		reply.Error += "Could not verify whether the tunnel is running."
 	case link != nil && link.Owned && link.Up:
-		reply.Error += "The tunnel is still running with its previous routing policy."
+		reply.Error += "The tunnel is still running. Some routing changes may have been applied."
 	default:
 		reply.Error += "The wg-easy tunnel is down."
 	}

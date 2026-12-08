@@ -159,7 +159,8 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if err != nil {
 		return nil, err
 	}
-	if err := m.configureNewLink(name, s); err != nil {
+	deferred, err := m.configureNewLink(name, s)
+	if err != nil {
 		return nil, err
 	}
 	beforePostUp := *routes
@@ -168,7 +169,7 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		// more specific route. Reconcile all explicit sites after the hook.
 		beforePostUp.explicitSites = nil
 	}
-	pendingRoutes, err := m.startRoutes(&beforePostUp, record, journal)
+	pendingRoutes, err := m.startRoutes(&beforePostUp, record, journal, deferred)
 	if err != nil {
 		return nil, err
 	}
@@ -204,10 +205,38 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 		if err := m.checkPostUpSources(record, s); err != nil {
 			return nil, err
 		}
-		pendingRoutes, err = m.syncRoutePlan(name, routes, record.Gateway)
+	}
+	if len(s.peers) > 0 || s.Hooks.PostUp != "" {
+		device, err := m.routingStats(name)
 		if err != nil {
 			return nil, err
 		}
+		paths := m.deviceEndpoints(name, device)
+		hints := routes.durableHints(device.Peers)
+		// Record this observation even when a pool conflict rolls back startup.
+		if len(hints) > 0 {
+			if err := saveLearned(journal, record, hints); err != nil {
+				return nil, err
+			}
+		}
+		if len(deferred) > 0 {
+			if err := checkPoolRoutes(record.Index, deferred, paths, false, hookRouteChanges{}); err != nil {
+				return nil, err
+			}
+			if err := m.EnsureAddresses(name, deferred); err != nil {
+				return nil, err
+			}
+		}
+		siteErr, err := m.syncRoutePlanWithStats(name, routes, record.Gateway, device)
+		if err != nil {
+			return nil, err
+		}
+		pendingRoutes = siteErr
+		if err := paths.checkStartedPools(record.Index, s.addresses); err != nil {
+			return nil, err
+		}
+	}
+	if s.Hooks.PostUp != "" {
 		if mtuBeforeHook != 0 {
 			autoMTU, err = m.refreshPostUpMTU(name, s.DisableIPv6, mtuBeforeHook)
 			if replacing && errors.Is(err, ErrAutomaticMTU) {
@@ -223,11 +252,6 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 			if err := firewall.Apply(m.lifetime(name), name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
 				return nil, err
 			}
-		}
-	}
-	if len(s.peers) > 0 {
-		if err := m.checkStartedPools(name, s.addresses); err != nil {
-			return nil, err
 		}
 	}
 	tunnel := m.tunnels[name]
@@ -265,22 +289,45 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	return link, nil
 }
 
-func (m *Manager) configureNewLink(name string, s tunnelConfig) error {
+func (m *Manager) configureNewLink(name string, s tunnelConfig) ([]netip.Prefix, error) {
 	ctx, cancel := m.operationContext(m.lifetime(name))
 	defer cancel()
 	restart, err := vpn.ApplySaved(ctx, m, name, *s.Device, s.peers, nil, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if restart {
-		return errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
+		return nil, errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
 	}
-	finishObservation := m.observePoolBroadcast(name, s.addresses)
+	addresses := s.addresses
+	var deferred []netip.Prefix
+	link := m.active[name]
+	if len(link.learned) > 0 {
+		device, err := m.routingStats(name)
+		if err != nil {
+			return nil, err
+		}
+		paths := m.deviceEndpoints(name, device)
+		addresses = make([]netip.Prefix, 0, len(s.addresses))
+		for _, address := range s.addresses {
+			// A peer may have roamed during PreDown. Let PostUp establish
+			// an uplink exception before bringing up a conflicting pool.
+			if err := checkPoolRoutes(link.index, []netip.Prefix{address}, paths, false, hookRouteChanges{}); err != nil {
+				if !errors.Is(err, ErrRouteConflict) {
+					return nil, err
+				}
+				deferred = append(deferred, address)
+			} else {
+				addresses = append(addresses, address)
+			}
+		}
+	}
+	finishObservation := m.observePoolBroadcast(name, addresses)
 	defer finishObservation()
-	if err := m.EnsureAddresses(name, s.addresses); err != nil {
-		return err
+	if err := m.EnsureAddresses(name, addresses); err != nil {
+		return nil, err
 	}
-	return m.raise(name)
+	return deferred, m.raise(name)
 }
 
 func (m *Manager) guardStartingLink(record *state.HookRecord) error {

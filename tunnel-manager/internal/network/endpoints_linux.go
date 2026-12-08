@@ -169,7 +169,7 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		return err
 	}
 	if padding := s.automaticPadding(); padding > 0 && hasHooks {
-		if s.Hooks.PreUp != "" && s.Hooks.PreUp != m.configured[name].preUpFile.command {
+		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.configured[name].preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
 		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.configured[name].postUp {
@@ -180,7 +180,10 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		inputs := paths.mtuInputs(len(s.peers), padding)
 		inputs.routesMayDisappear = r.HasDownHooks()
 		if inputs.routesMayDisappear {
-			inputs.listenPort, inputs.firewallMark = 0, 0
+			inputs.firewallMark = 0
+			if s.Hooks.PostUp != "" {
+				inputs.listenPort = 0
+			}
 		}
 		inputs.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
 		if _, err := inputs.detect(name, s.DisableIPv6); err != nil {

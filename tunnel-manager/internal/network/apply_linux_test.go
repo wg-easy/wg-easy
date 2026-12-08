@@ -351,8 +351,8 @@ func TestStagedPortHookConfig(t *testing.T) {
 	s.DisableIPv6 = true
 	s.RoutingTable = "100"
 	s.MTU = 1420
-	s.Hooks.PreUp = `grep -Fxq "ListenPort = {{port}}" "$CONFIG_FILE"; grep -Fxq "MTU = $MTU" "$CONFIG_FILE" # mtu={{mtu}}`
-	s.Hooks.PreDown = `grep -Fxq "ListenPort = {{port}}" "$CONFIG_FILE"; [[ $(wg show "$INTERFACE" listen-port) == {{port}} ]]; grep -q "198.51.100.0/24" "$CONFIG_FILE"; grep -Fxq "MTU = $MTU" "$CONFIG_FILE"; grep -q "^PreUp = .* # mtu=$MTU$" "$CONFIG_FILE"`
+	s.Hooks.PreUp = `grep -Fxq "ListenPort = {{port}}" "$CONFIG_FILE" && grep -Fxq "MTU = $MTU" "$CONFIG_FILE" # mtu={{mtu}}`
+	s.Hooks.PreDown = `grep -Fxq "ListenPort = {{port}}" "$CONFIG_FILE" && [[ $(wg show "$INTERFACE" listen-port) == {{port}} ]] && grep -q "198.51.100.0/24" "$CONFIG_FILE" && grep -Fxq "MTU = $MTU" "$CONFIG_FILE" && grep -q "^PreUp = .* # mtu=$MTU$" "$CONFIG_FILE"`
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}

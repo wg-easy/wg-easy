@@ -92,7 +92,7 @@ func TestMappedPeerBatches(t *testing.T) {
 	}
 	check("")
 	// Replace the large prefix list again and verify later chunks only append.
-	s.Clients[0].ServerAllowedIPs = s.Clients[0].ServerAllowedIPs[:150]
+	s.Clients[0].ServerAllowedIPs = s.Clients[0].ServerAllowedIPs[:280]
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}

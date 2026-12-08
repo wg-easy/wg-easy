@@ -96,6 +96,48 @@ test('reports a committed change when shutdown interrupts apply', async () => {
   expect((await store.clients.get(1))?.name).toBe('Saved');
 });
 
+test('rolls back a revocation when shutdown starts inside its transaction', async () => {
+  const { store } = await vpnFixture();
+  await lifecycle.start();
+  const mutated = Promise.withResolvers<undefined>();
+  const finish = Promise.withResolvers<undefined>();
+  const revocation = lifecycle.commitClientAccess(
+    admin,
+    async (tx) => {
+      const result = await tx.clients.setEnabled([1], false);
+      mutated.resolve(undefined);
+      await finish.promise;
+      return { result, peers: [{ id: 1, publicKey: testKey(31) }] };
+    },
+    'revoke'
+  );
+  await mutated.promise;
+  const stopped = lifecycle.stop();
+  finish.resolve(undefined);
+  await expect(revocation).rejects.toThrow('shutting down');
+  await stopped;
+  expect((await store.clients.get(1))?.enabled).toBe(true);
+});
+
+test('a live retry keeps the failed restart reason until the staged port is withdrawn', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  const { port } = await store.interfaces.get();
+  await store.interfaces.update({ port: port + 1 });
+  manager.prepareRestart.mockRejectedValueOnce(
+    Object.assign(new Error('occupied port'), { syncRequired: true })
+  );
+  await expect(lifecycle.restart()).rejects.toThrow('occupied port');
+  await lifecycle.maintain();
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    { restartReason: 'occupied port', syncReason: undefined }
+  );
+  await store.interfaces.update({ port });
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+  ).toBeUndefined();
+});
+
 test('a second preflight rejection keeps a manual restart pending', async () => {
   const { manager } = await vpnFixture();
   await lifecycle.start();

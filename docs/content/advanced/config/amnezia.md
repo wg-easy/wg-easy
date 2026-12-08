@@ -18,7 +18,7 @@ Set server parameters under **Admin Panel → Interface**. The table below shows
 
 - Use whole numbers for `Jc`, `Jmin`, `Jmax` and `S1`–`S4`. When clearing `Jmax`, also clear `Jmin` or set it to zero.
 - The `I1`–`I5` signatures are optional. When entering bytes, use two hexadecimal digits per byte, such as `<b 0x01ff>`. [AmneziaWG signature guide](https://docs.amnezia.org/documentation/instructions/new-amneziawg-selfhosted/#how-to-extract-a-protocol-signature-for-amneziawg-15-manually)
-- Clear a server parameter to restore its default. Some resets restart the tunnel and briefly disconnect clients, including clearing the header protection key on a kernel interface.
+- Clear a server parameter to restore its default. Some resets restart the tunnel and briefly disconnect clients, including clearing the header protection key on a kernel interface. After changing or clearing a shared parameter such as `S1` or `S2`, update each device’s profile to match the server so it can reconnect.
 
 ### Parameter Compatibility Table
 

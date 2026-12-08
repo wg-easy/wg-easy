@@ -383,6 +383,5 @@ func (m *Manager) Close() error {
 	}
 	clear(m.active)
 	clear(m.pendingCleanup)
-	clear(m.hookOutcomes)
 	return errors.Join(err, m.owner.Close())
 }

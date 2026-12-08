@@ -329,6 +329,7 @@ func (p *routePlan) checkNumericDefaults(index int) error {
 }
 
 type liveRoute struct {
+	index           int    // Outgoing interface for a single-path route.
 	removedWithLink bool   // Linux removes this route when unregistering the old link.
 	nextHopID       uint32 // A compact nexthop-object route whose devices need a separate lookup.
 	metric          uint32

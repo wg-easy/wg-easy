@@ -46,7 +46,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
 - **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
-With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
+With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
 ### Change the VPN address range
 
@@ -119,7 +119,7 @@ The admin panel stays available when a failed or interrupted hook leaves the VPN
 
 If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
 
-If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to start in the current namespace. wg-easy saves the original teardown record under `/etc/wireguard/.wg-easy/retired-wg-easy-*` for inspection. The matching `.conf` file contains the configuration available to that generation’s down hooks.
+If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to start in the current namespace. wg-easy saves the original teardown record under `/etc/wireguard/.wg-easy/retired-wg-easy-*` for inspection. When the generation still has down-hook configuration, the matching `.conf` file preserves it. A generation already held for inspection can have just the retired record.
 
 The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. A rollback to the previous Node manager will report unfinished work. Once you finish cleaning up the old generation, delete its retired record and matching `.conf`, select **Restart Interface**, and stop the container cleanly before rolling back.
 

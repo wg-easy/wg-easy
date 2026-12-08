@@ -74,19 +74,20 @@ export function startTunnelManager(executable: string) {
   const observations = new Map<string, Promise<z.infer<typeof peerStats>>>();
   const pendingProbes = new Map<string, Promise<boolean>>();
   let closing = false;
+  let teardownTimer: NodeJS.Timeout | undefined;
+  const teardownTimeout = Promise.withResolvers<Error>();
   let failure: Error | undefined;
 
-  function fail(error: Error) {
-    if (failure) {
-      return;
+  function fail(error: Error, signal: NodeJS.Signals = 'SIGTERM') {
+    if (!failure) {
+      failure = error;
+      for (const request of pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(failure);
+      }
+      pending.clear();
     }
-    failure = error;
-    for (const request of pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(failure);
-    }
-    pending.clear();
-    child.kill();
+    child.kill(signal);
   }
 
   child.once('error', fail);
@@ -130,6 +131,7 @@ export function startTunnelManager(executable: string) {
 
   const exited = new Promise<Error | undefined>((resolve) => {
     child.once('close', (code, signal) => {
+      clearTimeout(teardownTimer);
       if (code !== 0) {
         fail(new Error(`Tunnel manager exited (${signal ?? code})`));
       }
@@ -281,9 +283,17 @@ export function startTunnelManager(executable: string) {
     async close() {
       if (!closing) {
         closing = true;
+        // Go gives teardown eight seconds. Leave time to report its outcome.
+        teardownTimer = setTimeout(() => {
+          const error = new Error(
+            'Tunnel manager teardown timed out. Cleanup is incomplete.'
+          );
+          fail(error, 'SIGKILL');
+          teardownTimeout.resolve(error);
+        }, 10_000).unref();
         child.stdin.end();
       }
-      const error = await exited;
+      const error = await Promise.race([exited, teardownTimeout.promise]);
       if (error) {
         throw error;
       }

@@ -11,7 +11,7 @@ Each client card shows its name, VPN address, connection status, last handshake,
 - **Enabled** means the client is allowed to connect. The switch on the card saves immediately.
 - **Online** means an enabled client has completed a handshake within the last 10 minutes. This is based on handshake activity, not a continuous connectivity check.
 - **Offline** means the running tunnel reports the enabled peer and its last handshake was at least 10 minutes ago, or it has never completed a handshake.
-- **Expired** appears when the tunnel has removed an expired peer and wg-easy still shows its switch as enabled. Maintenance then disables the client.
+- **Expired** appears when an enabled client passes its expiry time and wg-easy can read tunnel statistics. Maintenance runs every 60 seconds to disable expired clients and remove their peers from the tunnel.
 - **Live status unavailable** means wg-easy could not read statistics for the enabled client. This can happen while the tunnel is down or while a peer is waiting for its endpoint to resolve.
 
 ### Search, Filter, and Sort

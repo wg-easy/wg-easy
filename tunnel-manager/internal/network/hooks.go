@@ -166,13 +166,9 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 
 // A kernel link can outlive its manager. Snapshot its transport addresses while
 // the journal still describes a ready generation, before a down hook can change them.
-func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
-	if m.active[r.Name].index != 0 {
-		device, err := m.deviceStats(r.Name)
-		if err != nil {
-			return nil, err
-		}
-		return device.Peers, nil
+func (m *Manager) recoveredStats(r *state.HookRecord) (*vpn.DeviceStats, error) {
+	if _, registered := m.peerDevices.Load(r.Name); registered {
+		return m.deviceStats(r.Name)
 	}
 	raw, err := lookupIndex(r.Index)
 	if err != nil {
@@ -206,7 +202,7 @@ func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
 	if link == nil {
 		return nil, ErrForeignLink
 	}
-	return stats.Peers, nil
+	return stats, nil
 }
 
 // Keep durable hints through every phase of teardown, including a retry that
@@ -214,9 +210,10 @@ func (m *Manager) recoveredPeers(r *state.HookRecord) ([]vpn.PeerStat, error) {
 func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string, manual bool) error {
 	var peers []vpn.PeerStat
 	if link != nil && (r.Phase == state.HookReady || r.Phase == state.HookDeleting) {
-		var err error
-		peers, err = m.recoveredPeers(r)
-		if err != nil {
+		device, err := m.recoveredStats(r)
+		if err == nil {
+			peers = device.Peers
+		} else {
 			if !manual {
 				return err
 			}
@@ -377,10 +374,8 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 				return fmt.Errorf("%s: %w", name, ErrForeignLink)
 			}
 		}
-		if record.Phase != state.HookHeld {
-			if err := journal.ArchiveTeardown(record); err != nil {
-				return err
-			}
+		if err := journal.ArchiveTeardown(record); err != nil {
+			return err
 		}
 	}
 	if sameNamespace && replacement != "" {
@@ -439,7 +434,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 		// removal so startup checks the new address as well as silent peers.
 		if replacement != "" && link != nil && record.Phase == state.HookDeleting && hadPreDown {
 			if err := m.saveRecoveredEndpoints(journal, record, link, replacement, manual); err != nil {
-				return err
+				return errors.Join(err, m.suspendGeneration(name, record))
 			}
 		}
 		if link != nil {
@@ -586,6 +581,15 @@ func (m *Manager) saveHookOutcome(j *state.HookJournal, r *state.HookRecord, pha
 	return nil
 }
 
+// A failed directory sync can publish the in-flight marker before the hook launches.
+func (m *Manager) markDownHook(j *state.HookJournal, r *state.HookRecord, phase state.HookPhase) error {
+	if err := j.Save(r, phase); err != nil {
+		m.hookOutcomes[r.Name] = hookCheckpoint{from: phase, next: *r}
+		return err
+	}
+	return nil
+}
+
 // Only a successful PostUp arms the down hooks. Never replay a command that
 // was already in flight when its manager disappeared.
 func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool, configDir string) error {
@@ -607,7 +611,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 		// A dead userspace daemon removes its TUN in the same namespace.
 		// Its recorded firewall rules still need to be withdrawn.
 		if sameNamespace && record.PreDown != "" {
-			if err := journal.Save(record, state.HookPreDown); err != nil {
+			if err := m.markDownHook(journal, record, state.HookPreDown); err != nil {
 				return err
 			}
 			ctx := m.lifetime(record.Name)
@@ -663,7 +667,7 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 	if err := m.checkLinkGone(name, "PostDown"); err != nil {
 		return err
 	}
-	if err := journal.Save(record, state.HookPostDown); err != nil {
+	if err := m.markDownHook(journal, record, state.HookPostDown); err != nil {
 		return err
 	}
 	if err := m.runHook(context.Background(), record, record.PostDown, configDir, journal); err != nil {

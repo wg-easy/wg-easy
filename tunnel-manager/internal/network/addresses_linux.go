@@ -155,11 +155,6 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		covered := paths
 		covered.endpoints = nil
 		for _, ep := range paths.endpoints {
-			// A scoped link-local lookup is bound to the surviving interface
-			// verified above, even when both links have the same pool metric.
-			if ep.Addr().IsLinkLocalUnicast() && paths.socketAddress(ep.Addr()).Zone() != "" {
-				continue
-			}
 			if pool.Contains(ep.Addr().WithZone("")) {
 				covered.endpoints = append(covered.endpoints, ep)
 			}
@@ -167,46 +162,113 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		if len(covered.endpoints) == 0 {
 			continue
 		}
-		localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange, paths.noLowerBroadcast)
-		if err != nil {
+		if err := checkCoveredPool(index, gateway, covered, forwardingMayChange, hookRoutes); err != nil {
 			return err
 		}
-		local := routeTable{unix.RT_TABLE_LOCAL, pool.Addr().Is6()}
-		if blocked := routeSnapshot(nil).endpointConflicts(index, localRoutes, covered, local, 0); len(blocked) != 0 {
-			return fmt.Errorf("address pool %s would install a %w to peer endpoint %s in the local table", pool, ErrRouteConflict, sortedPrefixes(blocked)[0].Addr())
-		}
-		// Linux omits the IPv4 connected route for a host address or when
-		// the network address is zero.
-		if pool.Addr().Is4() && (pool.IsSingleIP() || pool.Addr().IsUnspecified()) {
-			continue
-		}
-		table := routeTable{unix.RT_TABLE_MAIN, pool.Addr().Is6()}
+	}
+	return nil
+}
+
+// Subscribe before the dump. A more-specific route can disappear even when
+// endpointConflicts succeeds without consulting an earlier policy table.
+func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hooks bool, hookRoutes hookRouteChanges) error {
+	table := routeTable{unix.RT_TABLE_MAIN, gateway.Addr().Is6()}
+	group := uint(unix.RTNLGRP_IPV4_ROUTE)
+	if table.ipv6 {
+		group = unix.RTNLGRP_IPV6_ROUTE
+	}
+	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, group)
+	if err != nil {
+		return err
+	}
+	defer watch.Close()
+	for range 2 {
 		live, err := table.readAfterTeardown(index, hookRoutes)
 		if err != nil {
 			return err
 		}
-		var metric uint32
-		if table.ipv6 {
-			metric = 256 // Linux IP6_RT_PRIO_ADDRCONF.
+		if err := checkPoolSnapshot(index, gateway, paths, hooks, live, table); err != nil {
+			return err
 		}
-		blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, metric)
-		if endpoint, ok := blocked[pool]; ok {
-			return fmt.Errorf("address pool %s would install a %w to peer endpoint %s", pool, ErrRouteConflict, endpoint)
+		if readRouteChanges(watch, func(event syscall.NetlinkMessage) bool {
+			if len(event.Data) < unix.SizeofRtMsg {
+				return false
+			}
+			route, err := parseMTURoute(event.Data, nl.DeserializeRtMsg(event.Data))
+			return err == nil && !slices.ContainsFunc(paths.endpoints, func(ep netip.AddrPort) bool {
+				return route.prefix.Contains(ep.Addr().WithZone(""))
+			})
+		}) {
+			return nil
 		}
+	}
+	return fmt.Errorf("%w: routes covering address pool %s changed during preflight", ErrRouteConflict, gateway.Masked())
+}
+
+func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, forwardingMayChange bool, live routeSnapshot, table routeTable) error {
+	pool := gateway.Masked()
+	covered := paths
+	covered.endpoints = nil
+	for _, ep := range paths.endpoints {
+		addr := paths.socketAddress(ep.Addr())
+		if !addr.IsLinkLocalUnicast() || addr.Zone() == "" {
+			covered.endpoints = append(covered.endpoints, ep)
+			continue
+		}
+		route, err := paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+		if err != nil {
+			return fmt.Errorf("%w: no scoped route to %s: %v", ErrRouteConflict, ep, err)
+		}
+		if forwardingMayChange {
+			// A bound socket can still use an equal-metric uplink route.
+			// Require a surviving route on that interface after the hooks.
+			survives := false
+			for prefix, entries := range live {
+				if prefix.Contains(addr.WithZone("")) && slices.ContainsFunc(entries, func(r liveRoute) bool {
+					return r.offTunnel && r.index == route.index
+				}) {
+					survives = true
+					break
+				}
+			}
+			if !survives {
+				return fmt.Errorf("%w: no surviving scoped route to %s", ErrRouteConflict, ep)
+			}
+		}
+	}
+	if len(covered.endpoints) == 0 {
+		return nil
+	}
+	localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange, paths.noLowerBroadcast)
+	if err != nil {
+		return err
+	}
+	local := routeTable{unix.RT_TABLE_LOCAL, pool.Addr().Is6()}
+	if blocked := routeSnapshot(nil).endpointConflicts(index, localRoutes, covered, local, 0); len(blocked) != 0 {
+		return fmt.Errorf("address pool %s would install a %w to peer endpoint %s in the local table", pool, ErrRouteConflict, sortedPrefixes(blocked)[0].Addr())
+	}
+	// Linux omits the IPv4 connected route for a host address or when
+	// the network address is zero.
+	if pool.Addr().Is4() && (pool.IsSingleIP() || pool.Addr().IsUnspecified()) {
+		return nil
+	}
+
+	var metric uint32
+	if table.ipv6 {
+		metric = 256 // Linux IP6_RT_PRIO_ADDRCONF.
+	}
+	blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, metric)
+	if endpoint, ok := blocked[pool]; ok {
+		return fmt.Errorf("address pool %s would install a %w to peer endpoint %s", pool, ErrRouteConflict, endpoint)
 	}
 	return nil
 }
 
 // PostUp can install an uplink exception or change the socket mark. Check the
 // final path after those hooks and the automatic routing rules are in effect.
-func (m *Manager) checkStartedPools(name string, addresses []netip.Prefix) error {
-	device, err := m.routingStats(name)
-	if err != nil {
-		return err
-	}
-	paths := m.deviceEndpoints(name, device)
+func (paths routeEndpoints) checkStartedPools(index int, addresses []netip.Prefix) error {
 	for _, ep := range paths.endpoints {
-		if err := paths.checkPoolEndpoint(m.active[name].index, addresses, ep); err != nil {
+		if err := paths.checkPoolEndpoint(index, addresses, ep); err != nil {
 			return err
 		}
 	}
