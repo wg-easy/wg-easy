@@ -45,6 +45,29 @@ func TestMTUFallbackEndpointScope(t *testing.T) {
 	}
 }
 
+func TestPassiveMTUUsesUsableDefaultsPerFamily(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %s (%v)", args, out, err)
+		}
+	}
+	ip("link", "add", "wan", "type", "dummy")
+	ip("link", "set", "wan", "up")
+	ip("route", "add", "default", "dev", "wan", "mtu", "1400")
+	ip("-6", "route", "add", "default", "dev", "wan", "mtu", "1500")
+	ip("-6", "route", "add", "default", "from", "2001:db8:55::/64", "dev", "wan", "mtu", "1280")
+	inputs := routeEndpoints{}.mtuInputs(1, 60)
+	if got, err := inputs.detect("wg-mtu", false); err != nil || got != 1280 {
+		t.Fatalf("passive inner MTU = %d (%v), want 1280", got, err)
+	}
+	ip("-6", "addr", "add", "2001:db8:55::1/64", "dev", "wan", "nodad")
+	if _, err := inputs.detect("wg-mtu", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Fatalf("missed usable source-specific default: %v", err)
+	}
+}
+
 func TestMTUPreflightUsesVRFDefault(t *testing.T) {
 	EnterNetworkNamespace(t)
 	ip := func(args ...string) {

@@ -202,6 +202,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	if !prefix.IsValid() {
 		return errors.New("invalid route prefix length")
 	}
+	route.index = index
 	route.removedWithLink = index == linkIndex && index != 0
 	route.direct = route.direct && route.removedWithLink
 	if prefix.Bits() == 0 && len(multipath) > 0 {

@@ -46,6 +46,10 @@ type Host = {
   previousKeys?: Map<number, Set<string>>;
   retry?: 'start' | 'sync' | 'repair' | 'held';
   failure?: { kind: 'restart' | 'routing' | 'sync'; message: string };
+  stagedFailure?: {
+    settings: ReturnType<typeof stagedSettings>;
+    message: string;
+  };
   routeMaintenanceError?: string;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -55,6 +59,15 @@ let pending: Promise<unknown> = Promise.resolve();
 
 function stagedSettings({ port, device, ipv4Cidr, ipv6Cidr }: InterfaceType) {
   return { port, device, ipv4Cidr, ipv6Cidr };
+}
+
+function changedStagedFields(
+  active: ReturnType<typeof stagedSettings>,
+  saved: InterfaceType
+) {
+  return (Object.keys(active) as (keyof typeof active)[]).filter(
+    (field) => active[field] !== saved[field]
+  );
 }
 
 export function runningSettings(saved: InterfaceType) {
@@ -81,11 +94,14 @@ export function interfaceStatus(saved: InterfaceType) {
   const failure = host?.failure;
   const restartFailure = failure?.kind === 'sync' ? undefined : failure;
   const active = host?.activeNetwork;
-  const pendingFields = active
-    ? (Object.keys(active) as (keyof typeof active)[]).filter(
-        (field) => active[field] !== saved[field]
-      )
-    : [];
+  const pendingFields = active ? changedStagedFields(active, saved) : [];
+  const stagedFailure = host?.stagedFailure;
+  const stagedReason =
+    stagedFailure &&
+    pendingFields.length > 0 &&
+    !changedStagedFields(stagedFailure.settings, saved).length
+      ? stagedFailure.message
+      : undefined;
   return {
     pendingFields,
     restartRequired:
@@ -94,7 +110,7 @@ export function interfaceStatus(saved: InterfaceType) {
       host?.retry === 'repair' ||
       host?.retry === 'held' ||
       pendingFields.length > 0,
-    restartReason: restartFailure?.message,
+    restartReason: restartFailure?.message ?? stagedReason,
     routingRestartReason:
       failure?.kind === 'routing' ? failure.message : undefined,
     syncReason:
@@ -451,6 +467,12 @@ async function apply(
         settings.clients,
         manager.applyTunnel(settings)
       );
+      if (
+        host.stagedFailure &&
+        changedStagedFields(host.stagedFailure.settings, saved.network).length
+      ) {
+        delete host.stagedFailure;
+      }
       host.servingInterface = { network: saved.network, hooks: saved.hooks };
     }
   } catch (error) {
@@ -485,7 +507,16 @@ async function apply(
       kind: routing && !held ? 'routing' : startup || held ? 'restart' : 'sync',
       message: error instanceof Error ? error.message : String(error),
     };
+    if (startup && host.activeNetwork && host.failure.kind === 'restart') {
+      host.stagedFailure = {
+        settings: stagedSettings(await database.interfaces.get()),
+        message: host.failure.message,
+      };
+    }
     throw error;
+  }
+  if (startup) {
+    delete host.stagedFailure;
   }
   if (pendingRoutes) {
     host.failure = { kind: 'sync', message: pendingRoutes };
@@ -685,7 +716,11 @@ export function commitClientAccess<T>(
   // Removing access must succeed even if a different saved row needs repair.
   return enqueue(async () => {
     const database = getDatabase();
-    const { result, peers } = await database.transaction(change);
+    const { result, peers } = await database.transaction(async (tx) => {
+      const changed = await change(tx);
+      assertOpen(database);
+      return changed;
+    });
     await applyRevocation(database, result, peers, actor);
     return result;
   });
@@ -872,7 +907,9 @@ export function commitInterface(
 
     await database.transaction(async (tx) => {
       assertSameSnapshot(snapshot, await readSnapshot(tx));
+      assertOpen(database);
       await tx.interfaces.update(update);
+      assertOpen(database);
     });
     const host = hosts.get(database);
     if (host && next.remainingProblems) {

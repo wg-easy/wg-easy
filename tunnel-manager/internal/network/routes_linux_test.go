@@ -376,6 +376,9 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPath()
+	if route := siteRoute(); !strings.Contains(route, "dev "+name) {
+		t.Fatalf("missing site route after restart: %q", route)
+	}
 }
 
 func TestNumericMainTableProtectsPeerEndpoint(t *testing.T) {
@@ -477,6 +480,17 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	s.CheckedEndpoints = checked
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
+	}
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	s.CheckedEndpoints = nil
+	s.Hooks.PostUp = "ip route get 198.51.100.99 | grep -q 'dev wan' && ip route add 198.51.100.99/32 dev wan"
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("pool diverted the passive endpoint before PostUp installed its exception: %v", err)
+	}
+	if route := runCommand(t, "ip", "route", "get", "198.51.100.42"); !strings.Contains(route, "dev "+name) {
+		t.Fatalf("missing connected pool after PostUp: %s", route)
 	}
 }
 

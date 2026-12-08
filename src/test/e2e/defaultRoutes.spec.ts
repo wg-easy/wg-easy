@@ -373,7 +373,7 @@ test('keeps host routing precedence when automatic policy has no free priorities
   expect(failed.status()).toBe(409);
   const reason = (await failed.json()).message;
   expect(reason).toContain('IPv6 host rule priority 32765 is occupied');
-  expect(reason).toContain('still running with its previous routing policy');
+  expect(reason).toContain('The tunnel is still running.');
   await reload(page);
   await expect(notice).toBeVisible();
   await expect(page.getByText(reason, { exact: true })).toBeVisible();

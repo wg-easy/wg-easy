@@ -194,6 +194,10 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("equal-metric pool captured a peer scoped to the uplink: %v", err)
 	}
+	runCommand(t, "ip", "-6", "route", "flush", "dev", "uplink")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("preflight accepted a scoped endpoint without an uplink route: %v", err)
+	}
 	s.Clients[0].ServerEndpoint = new("[fe80::2%" + name + "]:51820")
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart accepted a peer scoped to the departing tunnel: %v", err)
