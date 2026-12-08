@@ -119,6 +119,48 @@ test('rolls back a revocation when shutdown starts inside its transaction', asyn
   expect((await store.clients.get(1))?.enabled).toBe(true);
 });
 
+test.each(['stage', 'restart'])(
+  'rolls back the %s address write if shutdown begins before commit',
+  async (operation) => {
+    const { store, manager } = await vpnFixture();
+    const previous = await store.interfaces.get();
+    const cidrs = { ipv4Cidr: '10.9.0.1/24', ipv6Cidr: previous.ipv6Cidr };
+    if (operation === 'restart') {
+      await store.interfaces.update(cidrs);
+    }
+    let stopped: Promise<void> | undefined;
+    const transaction = store.transaction;
+    store.transaction = (run) =>
+      transaction((tx) => {
+        if (operation === 'stage') {
+          const update = tx.interfaces.update.bind(tx.interfaces);
+          tx.interfaces.update = async (...args) => {
+            const result = await update(...args);
+            stopped = lifecycle.stop();
+            return result;
+          };
+        } else {
+          const update = tx.clients.update.bind(tx.clients);
+          tx.clients.update = async (...args) => {
+            const result = await update(...args);
+            stopped = lifecycle.stop();
+            return result;
+          };
+        }
+        return run(tx);
+      });
+    const request =
+      operation === 'stage' ? lifecycle.stageCidrs(cidrs) : lifecycle.restart();
+    await expect(request).rejects.toThrow('shutting down');
+    await stopped;
+    if (operation === 'stage') {
+      expect((await store.interfaces.get()).ipv4Cidr).toBe(previous.ipv4Cidr);
+    }
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+  }
+);
+
 test('rolls back a client edit when shutdown starts during its reply check', async () => {
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });

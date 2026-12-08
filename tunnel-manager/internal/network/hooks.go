@@ -40,7 +40,7 @@ func networkNamespace() (string, error) {
 	return strings.TrimSpace(string(boot)) + "/" + ns, err
 }
 
-var ErrRestartRejected = errors.New("replacement rejected before teardown")
+var ErrRestartRejected = errors.New("replacement rejected while retaining the serving network")
 
 var ErrHookHold = errors.New("VPN hook needs inspection")
 
@@ -275,8 +275,15 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 			}
 			peers = append(peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
 		}
-		paths := routeEndpoints{noLowerBroadcast: m.active[r.Name].noLowerBroadcast, userspace: m.tunnels[r.Name].daemon != nil}
+		paths, err := m.restartPaths(r, s, plan)
+		if err != nil {
+			return err
+		}
 		if err := plan.checkLearnedRoutes(r, s, paths, peers, m.active[r.Name].hookRoutes); err != nil {
+			return err
+		}
+		paths.endpoints = s.checkedPoolEndpoints(nil)
+		if err := s.checkReplacementPools(r, paths, m.active[r.Name].hookRoutes); err != nil {
 			return err
 		}
 	}
@@ -292,6 +299,23 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 		hints = existing
 	}
 	return j.SaveLearned(replacement, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
+}
+
+// The serving device supplies passive hints. Configured peers use the exact
+// address that passed preflight, including when DNS changes during a hook.
+func (s tunnelConfig) checkedPoolEndpoints(hints map[string]netip.AddrPort) []netip.AddrPort {
+	var endpoints []netip.AddrPort
+	for _, peer := range s.peers {
+		if checked, ok := peer.CheckedEndpoint(); ok {
+			endpoints = append(endpoints, checked.Address)
+		} else if peer.Endpoint == nil && len(hints) != 0 {
+			key, _ := wgtypes.ParseKey(peer.PublicKey)
+			if addr, ok := hints[key.String()]; ok {
+				endpoints = append(endpoints, addr)
+			}
+		}
+	}
+	return endpoints
 }
 
 func (m *Manager) Stop(name string) error {
@@ -454,6 +478,8 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 			return err
 		}
 	}
+	checkPostDown := sameNamespace && proposal != nil && record.PostDown != ""
+	postDownPaths := routeEndpoints{userspace: m.tunnels[name].daemon != nil, noLowerBroadcast: m.active[name].noLowerBroadcast}
 	hadPreDown := record.PreDown != "" || record.Phase == state.HookDeleting
 	if err := m.beforeDelete(journal, record, sameNamespace, configDir); err != nil {
 		// The command was never launched without its marker. Keep the journal
@@ -476,12 +502,9 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 					}
 					tunnel := m.tunnels[name]
 					tunnel.record, tunnel.stoppingFilter = record, nil
+					tunnel.preDownCompleted = true
 					m.tunnels[name] = tunnel
-					cause := m.reconcileRejectedUpdate(name, proposal.running, errors.Join(err, ErrRestartRejected))
-					if !errors.Is(cause, ErrAccessPending) {
-						m.setReady(name, true)
-					}
-					return cause
+					return m.reconcileRejectedUpdate(name, proposal.running, errors.Join(err, ErrRestartRejected))
 				}
 				return errors.Join(err, m.suspendGeneration(name, record))
 			}
@@ -505,7 +528,14 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 				return err
 			}
 		}
-		return journal.Remove(name)
+		if err := journal.Remove(name); err != nil {
+			return err
+		}
+		delete(m.pendingCleanup, name)
+		if checkPostDown {
+			return m.checkPoolsAfterPostDown(journal, record, proposal, postDownPaths)
+		}
+		return nil
 	}
 	if err := journal.MarkLegacyHook(record); err != nil {
 		return err
@@ -524,15 +554,46 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 	return hookHold(record)
 }
 
+// PostDown runs after link removal and can withdraw even an independently
+// installed endpoint route. Recover the serving pools before the application
+// commits replacement client addresses if that route actually disappeared.
+func (m *Manager) checkPoolsAfterPostDown(j *state.HookJournal, r *state.HookRecord, proposal *preparedRestart, paths routeEndpoints) error {
+	hints, err := j.ReadLearned(r.Name, r.Namespace)
+	if err != nil {
+		return err
+	}
+	paths.endpoints = proposal.next.checkedPoolEndpoints(hints)
+	// The old index can already have been reused. No link is departing now.
+	err = checkPoolRoutes(0, proposal.next.addresses, paths, proposal.next.Hooks.PreUp != "" || proposal.next.Hooks.PostUp != "", hookRouteChanges{})
+	if !errors.Is(err, ErrRouteConflict) {
+		return err
+	}
+	routes, planErr := proposal.running.routePlan()
+	if planErr != nil {
+		return errors.Join(err, planErr)
+	}
+	link, startErr := m.startTunnel(r.Name, m.configured[r.Name].kind, proposal.running, routes, true)
+	if startErr != nil {
+		return errors.Join(err, fmt.Errorf("restore serving tunnel: %w", startErr))
+	}
+	return errors.Join(err, ErrRestartRejected, link.PendingRoutes)
+}
+
 func hookHold(record *state.HookRecord) error {
 	return fmt.Errorf("%s for %s. Check the hook's effects and explicitly restart the tunnel: %w", hookFailureMessage(record.Failed), record.Name, ErrHookHold)
 }
 
 func hookFailureMessage(failed string) string {
-	if strings.Contains(failed, "outcome unknown") {
-		return failed
+	if !strings.Contains(failed, " outcome unknown") {
+		return failed + " failed"
 	}
-	return failed + " failed"
+	hooks := strings.Split(failed, " and ")
+	for i, hook := range hooks {
+		if !strings.HasSuffix(hook, " outcome unknown") {
+			hooks[i] = hook + " failed"
+		}
+	}
+	return strings.Join(hooks, " and ")
 }
 
 // HeldTunnelGone confirms access removal without acknowledging a hook hold.

@@ -542,10 +542,13 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 	if len(paths.endpoints) == 0 {
 		return nil
 	}
+	if err := s.checkReplacementPools(r, paths, hookRoutes); err != nil {
+		return err
+	}
 	hasHooks := s.hasRestartHooks(r)
 	paths = paths.beforeRestart(hasHooks)
-	if err := checkPoolRoutes(r.Index, s.addresses, paths, hasHooks, hookRoutes); err != nil {
-		return err
+	if !hasHooks {
+		hookRoutes = hookRouteChanges{}
 	}
 	for _, table := range p.entries.sortedTables() {
 		if table.id != unix.RT_TABLE_MAIN {

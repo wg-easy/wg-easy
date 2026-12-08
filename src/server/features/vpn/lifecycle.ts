@@ -80,11 +80,14 @@ export function isRepairingSavedSettings() {
 }
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
+  const database = getDatabase();
   return enqueue(() =>
-    getDatabase().transaction(async (tx) => {
+    database.transaction(async (tx) => {
       InterfaceCidrUpdateSchema.parse(cidrs);
       assertSubnetCapacity(cidrs, await tx.clients.count());
+      assertOpen(database);
       await tx.interfaces.update(cidrs);
+      assertOpen(database);
     })
   );
 }
@@ -407,10 +410,12 @@ async function startSavedTunnel(
   await checkReplies(manager, network.name, families);
   if (changes.size || families.size) {
     await database.transaction(async (tx) => {
+      assertOpen(database);
       if (!saved) {
         assertSameSnapshot(original, await readSettings(tx));
       }
       await renumberClients(tx, original.clients, changes);
+      assertOpen(database);
     });
   }
   const link = await trackPeerUpdate(

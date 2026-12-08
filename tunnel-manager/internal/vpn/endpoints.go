@@ -240,11 +240,12 @@ func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, erro
 		}
 		addr = answer.addr
 	}
+	// WireGuard transports mapped endpoints over IPv4, which has no scope ID.
+	addr = addr.Unmap()
 	if _, err := iputil.ZoneIndex(addr.Zone()); err != nil {
 		return netip.AddrPort{}, fmt.Errorf("IPv6 zone %q: %w", addr.Zone(), err)
 	}
-	// WireGuard transports mapped endpoints over IPv4, which has no scope ID.
-	return netip.AddrPortFrom(addr.Unmap(), port), nil
+	return netip.AddrPortFrom(addr, port), nil
 }
 
 func sameEndpoint(live *net.UDPAddr, want netip.AddrPort) bool {

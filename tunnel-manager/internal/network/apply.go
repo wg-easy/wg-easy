@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -26,8 +27,6 @@ type configuredTunnel struct {
 	autoMTU   *mtuInputs
 	defaults  defaultRoutes
 	rebuild   bool
-	// Kept across partial saves until the matching MTU has been installed.
-	previousPadding *vpn.AmneziaSettings
 }
 
 var ErrAutomaticMTU = errors.New("automatic MTU")
@@ -91,12 +90,18 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
 	r := m.tunnels[name].record
 	if partial && plan != nil && r.HasDownHooks() {
-		verified, err := vpn.VerifiedSources(m, name, s.peers)
+		verified, live, err := vpn.VerifiedPeers(m, name, s.peers)
 		if err == nil {
 			err = plan.filterServingRoutes(r, verified)
 		}
 		if err != nil {
 			return errors.Join(err, m.exportUpdate(name, s, nil))
+		}
+		endpoints := make(map[wgtypes.Key]string, len(live))
+		for _, peer := range live {
+			if peer.Endpoint != nil {
+				endpoints[peer.PublicKey] = peer.Endpoint.String()
+			}
 		}
 		var peers strings.Builder
 		for i, peer := range s.peers {
@@ -108,7 +113,12 @@ func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan,
 				}
 			}
 			if len(allowed) > 0 {
-				writePeer(&peers, s.Clients[i], allowed)
+				client := s.Clients[i]
+				if client.ServerEndpoint != nil {
+					key, _ := wgtypes.ParseKey(peer.PublicKey) // VerifiedPeers validated each key.
+					client.ServerEndpoint = new(endpoints[key])
+				}
+				writePeer(&peers, client, allowed)
 			}
 		}
 		header := s.downHeader
@@ -265,6 +275,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		liveTable = base.table
 	}
 	var peerErr error
+	var previousPadding *vpn.AmneziaSettings
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
@@ -273,9 +284,8 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			if err := m.checkLiveEndpoints(ctx, r.Name, s); err != nil {
 				return err
 			}
-			if device.IsAmnezia && updateMTU && base.previousPadding == nil && (s.MTU == 0 || device.S4 != s.transportPadding()) {
-				base.previousPadding = new(device.PaddingSettings())
-				m.configured[r.Name] = base
+			if device.IsAmnezia && updateMTU && (s.MTU == 0 || device.S4 != s.transportPadding()) {
+				previousPadding = new(device.PaddingSettings())
 			}
 			return nil
 		})
@@ -329,26 +339,23 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		peerErr = applyErr
 		return nil
 	})
+	// Only a live device write can change S4. Its matching MTU is still
+	// required when a later peer verification or filter update failed.
+	if restart || !updateMTU || m.tunnels[r.Name].record != r || (err != nil && previousPadding == nil) {
+		return serving, restart, routeErr, errors.Join(err, peerErr)
+	}
 	var mtuErr error
-	if err == nil && !restart && updateMTU {
-		base := m.configured[r.Name]
-		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
-		if mtuErr == nil {
-			base.mtu = s.MTU
-			base.previousPadding = nil
+	base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
+	if mtuErr == nil {
+		base.mtu = s.MTU
+		m.configured[r.Name] = base
+	} else if previousPadding != nil {
+		if rollbackErr := m.restoreServingMTU(r.Name, s, *previousPadding); rollbackErr != nil {
+			mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
+		} else {
+			base.autoMTU = nil
 			m.configured[r.Name] = base
-		} else if base.previousPadding != nil {
-			if rollbackErr := m.restoreServingMTU(r.Name, s, *base.previousPadding); rollbackErr != nil {
-				mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
-			} else {
-				base.autoMTU, base.previousPadding = nil, nil
-				m.configured[r.Name] = base
-			}
 		}
-	} else if err == nil && !restart && s.MTU != 0 && base.previousPadding != nil {
-		current := m.configured[r.Name]
-		current.previousPadding = nil
-		m.configured[r.Name] = current
 	}
 	return serving, restart, routeErr, errors.Join(err, peerErr, mtuErr)
 }

@@ -436,6 +436,82 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	}
 }
 
+func TestPrepareRestartRejectsDuplicateReplacementPeer(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-dup-key"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := s.Clients[0]
+	duplicate.ID, duplicate.IPv4Address, duplicate.IPv6Address = 2, "10.8.0.3", "fd08::3"
+	s.ReplacementClients = []network.ClientSettings{s.Clients[0], duplicate}
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "duplicate public key") {
+		t.Fatalf("invalid replacement accepted: %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(name) {
+		t.Fatalf("invalid replacement disturbed the serving link: %+v (%v)", current, err)
+	}
+}
+
+func TestStagedPoolLosesUplinkDuringTeardown(t *testing.T) {
+	for _, hook := range []string{"PreDown", "PostDown"} {
+		t.Run(hook, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name, endpoint = "wg-pool-hook", "198.51.100.99"
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			remove := "ip route del " + endpoint + "/32 dev wan"
+			if hook == "PreDown" {
+				s.Firewall.Enabled = new(true)
+				s.Hooks.PreDown = remove
+				s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+			} else {
+				s.Hooks.PostDown = remove
+			}
+			link, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hook == "PostDown" {
+				runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint+":51821")
+			}
+			next := *s.Network
+			next.IPv4CIDR = "198.51.100.0/24"
+			s.Network = &next
+			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
+			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("restart after %s removed the uplink route: %v", hook, err)
+			}
+			if route := runCommand(t, "ip", "route", "get", "10.8.0.2"); !strings.Contains(route, "dev "+name) {
+				t.Fatalf("lost serving client pool: %s", route)
+			}
+			if got, err := m.Status(name); err != nil || got == nil || !got.Up || (hook == "PreDown" && got.Index != link.Index) {
+				t.Fatalf("serving tunnel: %+v (%v)", got, err)
+			}
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Fatal(err)
+			}
+			if m.Ready(name) != (hook == "PostDown") {
+				t.Fatalf("unexpected readiness after %s and a successful peer save", hook)
+			}
+		})
+	}
+}
+
 func TestLiveEndpointUsesRunningPool(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-live-pool"

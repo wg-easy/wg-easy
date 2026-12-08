@@ -163,7 +163,7 @@ func TestScopedEndpointChanges(t *testing.T) {
 }
 
 func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
-	peers := []Peer{{Endpoint: new("[::ffff:192.0.2.1%1]:51820")}}
+	peers := []Peer{{Endpoint: new("[::ffff:192.0.2.1%missing-uplink]:51820")}}
 	want := netip.MustParseAddrPort("192.0.2.1:51820")
 	paths, err := (Control{}).ProposedEndpoints(t.Context(), peers, nil, nil)
 	if err != nil || len(paths) != 1 || paths[0] != want {

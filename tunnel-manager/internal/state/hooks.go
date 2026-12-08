@@ -287,7 +287,7 @@ func (j *HookJournal) MarkLegacyHook(r *HookRecord) error {
 
 func (j *HookJournal) writeRollbackMarker(r *HookRecord, retired bool) error {
 	marker := rollbackMarker{Name: r.Name, Generation: j.generation(r), Retired: retired}
-	switch hook := strings.TrimSuffix(r.Failed, " outcome unknown"); hook {
+	switch hook := strings.ReplaceAll(r.Failed, " outcome unknown", ""); hook {
 	case "PreDown", "PostDown", "PreDown and PostDown":
 		marker.DownHook = hook
 	}

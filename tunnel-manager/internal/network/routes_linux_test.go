@@ -477,7 +477,7 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
 	}
-	if got, err := m.Status(name); err != nil || got == nil || !m.Ready(name) || got.Index != original.Index {
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || m.Ready(name) || got.Index != original.Index {
 		t.Fatalf("rejected replacement lost the serving link: %+v (%v)", got, err)
 	}
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
