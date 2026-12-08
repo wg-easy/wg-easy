@@ -514,12 +514,21 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	for _, stop := range []func() error{func() error { return m.Stop(name) }, func() error { return m.Recover(name, false) }, func() error { return m.Recover(name, true) }} {
-		if err := stop(); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+	if err := m.Stop(name); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+		t.Fatalf("expected supervisor inspection hold: %v", err)
+	}
+	if err := m.Close(); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
+		t.Fatalf("close lost the hold: %v", err)
+	}
+	m = testManager(t, dir)
+	for _, manual := range []bool{false, true} {
+		// Model an old manager that died before it could suspend the link.
+		runCommand(t, "ip", "link", "set", name, "up")
+		if err := m.Recover(name, manual); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 			t.Fatalf("expected supervisor inspection hold: %v", err)
 		}
-		if link, err := m.Status(name); err != nil || link == nil {
-			t.Fatalf("teardown advanced before acknowledgement: %v %v", link, err)
+		if link, err := m.Status(name); err != nil || link == nil || link.Up {
+			t.Fatalf("recovery failed to suspend the held generation: %v %v", link, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, name+".conf.log")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("PostDown ran: %v", err)

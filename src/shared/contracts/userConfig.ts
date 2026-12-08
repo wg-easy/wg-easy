@@ -1,7 +1,7 @@
 import z from 'zod';
 
 import {
-  AllowedIpsSchema,
+  AllowedIpEntrySchema,
   DnsSchema,
   ISchema,
   JcSchema,
@@ -30,7 +30,9 @@ const wireGuardUserConfigUpdateSchema = UserConfigSetupSchema.extend({
   defaultPersistentKeepalive: PersistentKeepaliveSchema,
   defaultGeneratePreSharedKey: z.boolean(),
   defaultDns: DnsSchema,
-  defaultAllowedIps: AllowedIpsSchema,
+  defaultAllowedIps: z.array(AllowedIpEntrySchema, {
+    message: t('validation.allowedIps'),
+  }),
 });
 
 export const UserConfigUpdateSchema = wireGuardUserConfigUpdateSchema

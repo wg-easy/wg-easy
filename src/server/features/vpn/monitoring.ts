@@ -1,5 +1,6 @@
 import { peerStats } from './lifecycle';
 
+import { isPeerConnected } from '#shared/utils/time';
 import { getDatabase } from '#db';
 import { mergeClientStatuses } from '#server/utils/clientStatus';
 
@@ -18,8 +19,8 @@ async function read() {
     counts: {
       wireguard_configured_peers: status.length,
       wireguard_enabled_peers: status.filter((client) => client.enabled).length,
-      wireguard_connected_peers: status.filter(
-        (client) => client.connectionStatus === 'online'
+      wireguard_connected_peers: status.filter((client) =>
+        isPeerConnected(client, now)
       ).length,
     },
   };

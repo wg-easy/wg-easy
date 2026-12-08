@@ -77,7 +77,7 @@ func (o *Owner) OpenHookJournal() (*HookJournal, error) {
 	return o.OpenRecoveryJournal(false)
 }
 
-func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
+func (o *Owner) openJournal() (*HookJournal, error) {
 	if !o.Held() {
 		return nil, errors.New("reading hook state requires the volume lease")
 	}
@@ -86,12 +86,44 @@ func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A previous manager can die while its hook supervisor is still reaping
-	// the foreground group. Wait before reading or advancing the journal.
-	if err := hooks.WaitForHook(d, acknowledge); err != nil {
-		return nil, errors.Join(err, d.Close())
-	}
 	return &HookJournal{File: d, path: fdPath(d), owner: o.id}, nil
+}
+
+// InterruptedPreDown reads only the identities needed to contain a serving
+// link. It cannot acknowledge a hook group or advance any journal phase.
+func (o *Owner) InterruptedPreDown() ([]*HookRecord, error) {
+	j, err := o.openJournal()
+	if err != nil {
+		return nil, err
+	}
+	defer j.Release()
+	names, err := j.Names()
+	if err != nil {
+		return nil, err
+	}
+	var records []*HookRecord
+	for _, name := range names {
+		r, err := j.Read(name)
+		if err != nil {
+			return records, err
+		}
+		if r != nil && r.Phase == HookPreDown {
+			records = append(records, r)
+		}
+	}
+	return records, nil
+}
+
+func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
+	j, err := o.openJournal()
+	if err != nil {
+		return nil, err
+	}
+	// A previous manager can die while its supervisor is reaping the hook.
+	if err := hooks.WaitForHook(j.File, acknowledge); err != nil {
+		return nil, errors.Join(err, j.Close())
+	}
+	return j, nil
 }
 
 func openPrivate(path string, directory bool) (*os.File, error) {

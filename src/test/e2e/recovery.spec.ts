@@ -297,10 +297,18 @@ while [ ! -f /tmp/locked ]; do sleep 0.05; done`);
       expect(await rules()).toContain('old-hook');
       const namespace = await app.execServer(['readlink', '/proc/self/ns/net']);
       await app.startProcess(true);
-      // The new generation records its down hooks after PostUp finishes.
       await expect
-        .poll(() => app.read(record).catch(() => ''), { timeout: 12000 })
-        .toContain('new-hook');
+        .poll(
+          async () => {
+            const value = await app.read(record).catch(() => '');
+            return value ? JSON.parse(value) : null;
+          },
+          { timeout: 12000 }
+        )
+        .toMatchObject({
+          phase: 'ready',
+          postDown: expect.stringContaining('new-hook'),
+        });
       expect(await app.execServer(['readlink', '/proc/self/ns/net'])).toBe(
         namespace
       );

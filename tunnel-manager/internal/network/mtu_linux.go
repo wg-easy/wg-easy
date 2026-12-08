@@ -28,6 +28,7 @@ type mtuInputs struct {
 	unknownEndpoint    bool
 	markMayChange      bool
 	routesMayDisappear bool
+	departingIndex     int
 	transportPadding   int
 }
 
@@ -111,7 +112,7 @@ func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.Am
 
 func (m *Manager) applyAutomaticMTU(name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
 	// Unrelated saves preserve the MTU selected for these paths and padding.
-	if inputs.samePaths(previous) {
+	if previous != nil && previous.hookOverride || inputs.samePaths(previous) {
 		return previous, nil
 	}
 	mtu, err := inputs.detect(name, disableIPv6)
@@ -245,6 +246,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 	unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
 	uncertainPaths := inputs.routesMayDisappear || inputs.markMayChange
 	fallback := make(map[int][]mtuEndpoint)
+	masked := make(map[int][]mtuEndpoint)
 	for _, endpoint := range inputs.endpoints {
 		family, headers := unix.AF_INET6, ipv6Overhead
 		if endpoint.Addr().Is4() {
@@ -258,7 +260,11 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if path == 0 || uncertainPaths {
 			ep := fallbackEndpoint(inputs.socketAddress(endpoint.Addr()), vrfs, underlays)
 			ep.port = endpoint.Port()
-			fallback[family] = append(fallback[family], ep)
+			if inputs.departingIndex != 0 && route.index == inputs.departingIndex {
+				masked[family] = append(masked[family], ep)
+			} else {
+				fallback[family] = append(fallback[family], ep)
+			}
 		}
 	}
 	var defaultPaths [2]int
@@ -266,7 +272,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		ipv6 := family == unix.AF_INET6
 		endpoints := fallback[family]
 		known := len(endpoints) > 0
-		if !known && !unknown {
+		if !known && !unknown && len(masked[family]) == 0 {
 			continue
 		}
 		mark := new(uint32(inputs.firewallMark))
@@ -280,6 +286,31 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if err != nil {
 			return 0, fmt.Errorf("read routing policy for MTU detection: %w", err)
 		}
+		headers := ipv4Overhead
+		if ipv6 {
+			headers = ipv6Overhead
+		}
+		// Deleting the tunnel can expose a less-specific uplink route in
+		// any eligible table. Verify a surviving path for each masked peer.
+		for _, ep := range masked[family] {
+			var limit int
+			for _, defaults := range []bool{false, true} {
+				path, err := smallestRouteMTU(underlays, family, tables, []mtuEndpoint{ep}, defaults)
+				if err != nil {
+					return 0, err
+				}
+				if path > 0 && (limit == 0 || path < limit) {
+					limit = path
+				}
+			}
+			if limit == 0 {
+				return 0, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, ep.addr)
+			}
+			consider(limit, headers)
+		}
+		if !known && !unknown {
+			continue
+		}
 		defaultEndpoints := endpoints
 		if unknown {
 			// A roaming peer can use any default, including one outside
@@ -292,10 +323,6 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		}
 		defaultPaths[i] = path
 		if known {
-			headers := ipv4Overhead
-			if ipv6 {
-				headers = ipv6Overhead
-			}
 			path = cmp.Or(path, 1500)
 			if uncertainPaths {
 				// Without a surviving default the replacement starts at 1500.
