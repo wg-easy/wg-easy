@@ -213,7 +213,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 			return stop(err)
 		}
 	}
-	m.setReady(name, true)
+	m.setReady(name, !m.tunnels[name].preDownCompleted)
 	return nil
 }
 

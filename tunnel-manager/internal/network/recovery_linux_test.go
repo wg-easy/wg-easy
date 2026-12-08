@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -201,7 +202,11 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			}
 			defer j.Release()
 			// A dead daemon or interrupted teardown can leave only the journal and hints.
-			if err := j.Save(&state.HookRecord{Name: old, Index: 2000, LinkGroup: 87, Namespace: ns}, phase); err != nil {
+			record := &state.HookRecord{Name: old, Index: 2000, LinkGroup: 87, Namespace: ns}
+			if phase == state.HookPreDown {
+				record.PostDown = "exit 1"
+			}
+			if err := j.Save(record, phase); err != nil {
 				t.Fatal(err)
 			}
 			oldHints := map[string]netip.AddrPort{"old peer": netip.MustParseAddrPort("192.0.2.1:51820")}
@@ -235,6 +240,13 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			if phase == state.HookPreDown || phase == state.HookPostDown {
 				if !errors.Is(err, ErrHookHold) {
 					t.Fatalf("interrupted hook was not held: %v", err)
+				}
+				if phase == state.HookPreDown {
+					data, readErr := os.ReadFile(filepath.Join(m.owner.Dir, ".wg-easy", "failed-post-up"))
+					if readErr != nil || !strings.Contains(string(data), `"failedDownHook":"PreDown and PostDown"`) ||
+						!strings.Contains(err.Error(), "PreDown outcome unknown and PostDown failed") {
+						t.Fatalf("lost down-hook outcomes for rollback: %s (%v, %v)", data, readErr, err)
+					}
 				}
 				// The operator chose a different name before acknowledging the
 				// interrupted hook. Its original journal now records a hold.

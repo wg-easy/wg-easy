@@ -280,7 +280,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 			mark = nil
 		}
 		tables, err := policy.LookupPrefixes(ipv6, slices.Collect(maps.Values(vrfs)), mark, uint16(inputs.listenPort))
-		if ipv6 && !known && errors.Is(err, unix.EAFNOSUPPORT) {
+		if ipv6 && !known && len(masked[family]) == 0 && errors.Is(err, unix.EAFNOSUPPORT) {
 			continue
 		}
 		if err != nil {
@@ -290,15 +290,16 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if ipv6 {
 			headers = ipv6Overhead
 		}
+		routes, err := readMTURoutes(underlays, family, tables, inputs.departingIndex, len(masked[family]) != 0 || known && uncertainPaths)
+		if err != nil {
+			return 0, err
+		}
 		// Deleting the tunnel can expose a less-specific uplink route in
 		// any eligible table. Verify a surviving path for each masked peer.
 		for _, ep := range masked[family] {
 			var limit int
 			for _, defaults := range []bool{false, true} {
-				path, err := smallestRouteMTU(underlays, family, tables, []mtuEndpoint{ep}, defaults)
-				if err != nil {
-					return 0, err
-				}
+				path := routes.smallest(tables, []mtuEndpoint{ep}, defaults)
 				if path > 0 && (limit == 0 || path < limit) {
 					limit = path
 				}
@@ -317,20 +318,14 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 			// the scope of all configured endpoints.
 			defaultEndpoints = nil
 		}
-		path, err := smallestRouteMTU(underlays, family, tables, defaultEndpoints, true)
-		if err != nil {
-			return 0, err
-		}
+		path := routes.smallest(tables, defaultEndpoints, true)
 		defaultPaths[i] = path
 		if known {
 			path = cmp.Or(path, 1500)
 			if uncertainPaths {
 				// Without a surviving default the replacement starts at 1500.
 				path = min(path, 1500)
-				alternate, err := smallestRouteMTU(underlays, family, tables, endpoints, false)
-				if err != nil {
-					return 0, err
-				}
+				alternate := routes.smallest(tables, endpoints, false)
 				if alternate > 0 {
 					path = min(path, alternate)
 				}
@@ -396,38 +391,66 @@ func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
 	return link.MTU
 }
 
-// Inspect defaults or more-specific alternatives. Each nexthop must be usable
-// by at least one endpoint, unless a roaming peer could use any default.
-func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables policy.PrefixLookups, endpoints []mtuEndpoint, defaultsOnly bool) (int, error) {
+type mtuPath struct {
+	route mtuRoute
+	index int
+	mtu   int
+}
+
+type mtuPaths []mtuPath
+
+func (paths mtuPaths) smallest(tables policy.PrefixLookups, endpoints []mtuEndpoint, defaults bool) int {
+	var smallest int
+	for _, path := range paths {
+		r := path.route
+		if (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
+			continue
+		}
+		if r.matchesEndpoint(endpoints, path.index, func(ep mtuEndpoint) bool {
+			return tables.Match(r.table, uint8(r.prefix.Bits()), netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
+		}) {
+			smallest = path.mtu
+		}
+	}
+	return smallest
+}
+
+// Read each family's eligible uplink paths once for all masked and roaming peers.
+func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.PrefixLookups, departing int, includeSpecific bool) (mtuPaths, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}})
 	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
 	if err != nil {
-		return 0, fmt.Errorf("list routes for MTU detection: %w", err)
+		return nil, fmt.Errorf("list routes for MTU detection: %w", err)
 	}
-	var smallest int
+	var paths mtuPaths
 	var objects map[uint32][]routeHop
 	var sources []netlink.Addr
 	for _, data := range messages {
 		if len(data) < unix.SizeofRtMsg {
-			return 0, io.ErrUnexpectedEOF
+			return nil, io.ErrUnexpectedEOF
 		}
 		msg := nl.DeserializeRtMsg(data)
-		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || (msg.Dst_len == 0) != defaultsOnly {
+		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || msg.Dst_len != 0 && !includeSpecific {
 			continue
 		}
 		route, err := parseMTURoute(data, msg)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if !tables.Match(route.table, msg.Dst_len, netip.AddrPort{}, 0) {
+			continue
+		}
+		// Removing one device flushes an inline IPv4 multipath route in full.
+		// Nexthop objects and IPv6 routes can retain their other paths.
+		if departing != 0 && family == unix.AF_INET && route.nhID == 0 && slices.ContainsFunc(route.hops, func(h routeHop) bool { return h.index == departing }) {
 			continue
 		}
 		if route.source.IsValid() {
 			if sources == nil {
 				sources, err = netlink.AddrList(nil, family)
 				if err != nil {
-					return 0, err
+					return nil, err
 				}
 			}
 			if !slices.ContainsFunc(sources, func(a netlink.Addr) bool {
@@ -441,33 +464,31 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 			if objects == nil {
 				objects, err = readNexthops()
 				if err != nil {
-					return 0, fmt.Errorf("read nexthops for MTU detection: %w", err)
+					return nil, fmt.Errorf("read nexthops for MTU detection: %w", err)
 				}
 			}
 			hops, ok := objects[route.nhID]
 			if !ok {
-				return 0, fmt.Errorf("route references missing nexthop %d during MTU detection", route.nhID)
+				return nil, fmt.Errorf("route references missing nexthop %d during MTU detection", route.nhID)
 			}
 			route.hops = hops
 		}
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
-			if path == 0 || smallest != 0 && path >= smallest || !route.matchesEndpoint(endpoints, hop.index, func(ep mtuEndpoint) bool {
-				return tables.Match(route.table, msg.Dst_len, netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
-			}) {
+			if path == 0 {
 				continue
 			}
 			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
 			if usable {
-				smallest = path
+				paths = append(paths, mtuPath{route, hop.index, path})
 			}
 		}
 	}
-	return smallest, nil
+	return paths, nil
 }
 
 type mtuRoute struct {

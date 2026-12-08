@@ -258,17 +258,23 @@ func (owners SourceOwners) ForPeer(public string) func(netip.Prefix) bool {
 // VerifiedSources checks the live cryptokey routing table after a partial apply.
 // A mismatched more-specific prefix can authenticate traffic inside a wider site.
 func VerifiedSources(manager Controller, name string, peers []Peer) (SourceOwners, error) {
+	owners, _, err := VerifiedPeers(manager, name, peers)
+	return owners, err
+}
+
+// VerifiedPeers returns the peer snapshot used to establish source ownership.
+func VerifiedPeers(manager Controller, name string, peers []Peer) (SourceOwners, []wgtypes.Peer, error) {
 	d, err := OpenDevice(manager, name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Open has already read the peer snapshot into memory.
 	d.Release()
 	desired, err := desiredPeers(peers, fullPeerConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return desired.verifiedSources(d.Peers)
+	owners, err := desired.verifiedSources(d.Peers)
+	return owners, d.Peers, err
 }
 
 func (desired *desiredPeerSet) verifiedSources(live []wgtypes.Peer) (SourceOwners, error) {

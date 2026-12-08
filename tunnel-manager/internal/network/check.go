@@ -126,6 +126,9 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
+	if err := vpn.ValidatePeers(next.peers); err != nil {
+		return nil, m.rejectSettings(name, running, err)
+	}
 	nextPlan, err := next.routePlan()
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
@@ -196,20 +199,24 @@ func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *rout
 			return err
 		}
 	}
-	mark, err := m.restartMark(r, s, routes)
-	if err != nil {
-		return err
-	}
 	if !routes.table.automatic {
 		if err := routes.checkNumericDefaults(r.Index); err != nil {
 			return err
 		}
 	}
-	paths := routeEndpoints{noLowerBroadcast: m.active[r.Name].noLowerBroadcast, listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: m.tunnels[r.Name].daemon != nil}
+	paths, err := m.restartPaths(r, s, routes)
+	if err != nil {
+		return err
+	}
 	if err := routes.checkLearnedRoutes(r, s, paths, live.Peers, m.active[r.Name].hookRoutes); err != nil {
 		return err
 	}
 	return m.checkRestartEndpoints(r, s, paths)
+}
+
+func (m *Manager) restartPaths(r *state.HookRecord, s tunnelConfig, routes *routePlan) (routeEndpoints, error) {
+	mark, err := m.restartMark(r, s, routes)
+	return routeEndpoints{noLowerBroadcast: m.active[r.Name].noLowerBroadcast, listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: m.tunnels[r.Name].daemon != nil}, err
 }
 
 func probeListenPort(name string, port uint16) error {

@@ -72,9 +72,10 @@ type preparedRestart struct {
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
-	prepared *preparedRestart // Explicit restart snapshot, with DNS already resolved.
-	daemon   *supervisor.Process
-	record   *state.HookRecord
+	preDownCompleted bool             // A rejected replacement kept the link after running PreDown.
+	prepared         *preparedRestart // Explicit restart snapshot, with DNS already resolved.
+	daemon           *supervisor.Process
+	record           *state.HookRecord
 	// Keep the serving filter's identity until stopLink removes this generation.
 	stoppingFilter *state.HookRecord
 }

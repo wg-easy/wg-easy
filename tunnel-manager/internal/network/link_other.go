@@ -55,6 +55,9 @@ func (m *Manager) restoreServingMTU(string, tunnelConfig, vpn.AmneziaSettings) e
 func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error {
 	return errLinuxRequired
 }
+func (tunnelConfig) checkReplacementPools(*state.HookRecord, routeEndpoints, hookRouteChanges) error {
+	return errLinuxRequired
+}
 func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired
 }
