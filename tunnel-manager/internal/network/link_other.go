@@ -40,7 +40,10 @@ func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
 func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpoints, []vpn.PeerStat, hookRouteChanges) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkStartedPools(string, []netip.Prefix) error {
+func checkPoolRoutes(int, []netip.Prefix, routeEndpoints, bool, hookRouteChanges) error {
+	return errLinuxRequired
+}
+func (routeEndpoints) checkStartedPools(int, []netip.Prefix) error {
 	return errLinuxRequired
 }
 func (m *Manager) restoreServingMTU(string, tunnelConfig, vpn.AmneziaSettings) error {

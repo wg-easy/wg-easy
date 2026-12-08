@@ -165,7 +165,7 @@ func (m *Manager) restartMark(r *state.HookRecord, s tunnelConfig, routes *route
 
 // Install the default routes before activating their lookup rules. The socket
 // mark is read after PreUp and device configuration on the verified link.
-func (m *Manager) startRoutes(routes *routePlan, r *state.HookRecord, j *state.HookJournal) (pending, err error) {
+func (m *Manager) startRoutes(routes *routePlan, r *state.HookRecord, j *state.HookJournal, deferred []netip.Prefix) (pending, err error) {
 	automatic := routes.defaults.automatic()
 	if automatic == (policy.Families{}) {
 		return m.syncRoutePlan(r.Name, routes, nil)
@@ -187,7 +187,7 @@ func (m *Manager) startRoutes(routes *routePlan, r *state.HookRecord, j *state.H
 		return pending, err
 	}
 	r.Gateway = gateway
-	return pending, gateway.Install(m.lifetime(r.Name), r.Name, r.Index, uint16(device.ListenPort), rules, func() error { return j.Save(r, r.Phase) })
+	return pending, gateway.Install(m.lifetime(r.Name), r.Name, r.Index, uint16(device.ListenPort), rules, deferred, func() error { return j.Save(r, r.Phase) })
 }
 
 // The gateway table belongs to the running link. Keep it out of the saved

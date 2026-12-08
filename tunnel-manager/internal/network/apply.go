@@ -122,9 +122,10 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 	}
 	var servingRoutes *routePlan
 	if r := m.tunnels[name].record; r != nil && !base.rebuild {
+		previousRoutes := m.active[name].routePlan
 		var deviceRestart bool
 		deviceRestart, routeErr, err = m.applyLive(r, s, routes, s.MTU == 0 || s.MTU != base.mtu)
-		if !deviceRestart && err == nil && routeErr == nil {
+		if !deviceRestart && err == nil && m.active[name].routePlan != previousRoutes {
 			servingRoutes = m.active[name].routePlan
 		}
 		if err != nil || (pendingDefaults == nil && !deviceRestart) {
@@ -152,7 +153,7 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 	if m.configured[name].rebuild {
 		// Deleting the link can succeed before its firewall or hook journal
 		// is cleaned up. Finish that generation before creating the next one.
-		if err := m.stop(name, resumeRecordedTeardown); err != nil {
+		if err := m.stopForReplacement(name, s, routes); err != nil {
 			if m.tunnels[name].stoppingFilter != nil {
 				err = errors.Join(err, m.suspendPendingAccess(name))
 			}
@@ -171,6 +172,44 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		}
 	}
 	return m.startTunnel(name, kind, s, routes, true)
+}
+
+// A failed teardown can leave its original link up after clearing the live
+// record. Recheck that generation before resuming the journaled deletion.
+func (m *Manager) stopForReplacement(name string, s tunnelConfig, routes *routePlan) error {
+	if m.active[name].index == 0 {
+		return m.stop(name, resumeRecordedTeardown)
+	}
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	r, err := j.Read(name)
+	if err != nil {
+		return err
+	}
+	if r != nil {
+		link, _, err := m.linkForTeardown(r)
+		if err != nil {
+			return err
+		}
+		if link != nil && link.Up {
+			if err := m.checkRestart(r, s, routes); err != nil {
+				if !r.Filtering {
+					if accessErr := m.applyPeerAccess(name, s, nil, true); accessErr != nil {
+						return errors.Join(err, accessErr, m.suspendGeneration(name, r))
+					}
+				}
+				return err
+			}
+			if err := m.rememberLearned(r, routes.learned); err != nil {
+				return err
+			}
+			return m.teardown(name, resumeRecordedTeardown, name, true)
+		}
+	}
+	return m.stop(name, resumeRecordedTeardown)
 }
 
 func (s tunnelConfig) automaticPadding() int {

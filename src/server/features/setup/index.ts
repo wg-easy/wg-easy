@@ -101,7 +101,11 @@ export function initialize(config: InitialSetup) {
     }
     if (config.allowedIps) {
       await tx.userConfigs.update({
-        defaultAllowedIps: AllowedIpsSchema.parse(config.allowedIps),
+        defaultAllowedIps:
+          config.allowedIps.length === 0 ||
+          (config.allowedIps.length === 1 && config.allowedIps[0] === '')
+            ? []
+            : AllowedIpsSchema.parse(config.allowedIps),
       });
     }
     if (config.port !== undefined) {

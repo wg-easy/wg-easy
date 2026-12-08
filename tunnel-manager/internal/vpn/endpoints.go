@@ -166,6 +166,14 @@ func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
 			addr, err := p.endpointAddress(hosts)
 			p.resolved = &endpointResolution{addr, err}
 		}
+		if p.resolved.err == nil && iputil.RequiresIPv6Scope(p.resolved.addr.Addr()) {
+			zone := p.resolved.addr.Addr().Zone()
+			if index, err := strconv.ParseUint(zone, 10, 32); err == nil && index != 0 {
+				if _, err := net.InterfaceByIndex(int(index)); err != nil {
+					p.resolved.err = fmt.Errorf("IPv6 zone %q: %w", zone, err)
+				}
+			}
+		}
 		if c.Userspace && c.Kind == AmneziaWG && p.resolved.err == nil {
 			// The stock daemon drops the interface zone on outgoing UDP packets.
 			addr := p.resolved.addr.Addr()

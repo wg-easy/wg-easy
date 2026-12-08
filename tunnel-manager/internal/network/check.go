@@ -191,10 +191,11 @@ func (m *Manager) checkRestart(r *state.HookRecord, s tunnelConfig, routes *rout
 			return err
 		}
 	}
-	live, err := m.routingStats(r.Name)
+	live, err := m.recoveredStats(r)
 	if err != nil {
 		return err
 	}
+	m.active[r.Name].inheritEndpoints(live)
 	if port := s.Device.ListenPort; live.ListenPort != int(port) {
 		if err := probeListenPort(r.Name, port); err != nil {
 			return err

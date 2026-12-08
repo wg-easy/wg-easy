@@ -5,6 +5,7 @@ package policy
 import (
 	"context"
 	"errors"
+	"net/netip"
 )
 
 var errLinux = errors.New("automatic default routes require Linux")
@@ -12,7 +13,7 @@ var errLinux = errors.New("automatic default routes require Linux")
 func (Families) Prepare(uint32, bool, *Gateway, int) (*Gateway, []RoutingRule, error) {
 	return nil, nil, errLinux
 }
-func (*Gateway) Install(context.Context, string, int, uint16, []RoutingRule, func() error) error {
+func (*Gateway) Install(context.Context, string, int, uint16, []RoutingRule, []netip.Prefix, func() error) error {
 	return errLinux
 }
 func (*Gateway) Remove(string, func() error) error { return errLinux }

@@ -401,8 +401,8 @@ func (j *HookJournal) Remove(name string) error {
 // outside its network namespace. A subsequent generation can reuse its name.
 func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	archive := "retired-" + j.generation(r)
-	if r.Phase == HookCreating {
-		// Startup may have ended before it wrote a configuration file.
+	if r.Phase == HookCreating || r.Phase == HookHeld {
+		// Creation can precede the config file, and a held record has finished its down hooks.
 		return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
 	}
 	// Publish the saved input before the journal. Removal can then clear the

@@ -22,6 +22,26 @@ func assertBlockedFilter(t *testing.T, name string) {
 		if err != nil || strings.TrimSpace(string(out)) != "-N "+chain+"\n-A "+chain+" -j DROP" {
 			t.Fatalf("%s blocked chain: %s (%v)", tool, out, err)
 		}
+		for _, parent := range []string{"INPUT", "FORWARD"} {
+			out, err := exec.Command(tool, "-S", parent).CombinedOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			jump := "-A " + parent + " -i " + name + " -j " + chain
+			found := false
+			for line := range strings.SplitSeq(string(out), "\n") {
+				if line == jump {
+					found = true
+					break
+				}
+				if strings.HasPrefix(line, "-A ") && !strings.HasSuffix(line, " -j DROP") {
+					t.Fatalf("%s %s precedes the inbound guard: %s", tool, parent, line)
+				}
+			}
+			if !found {
+				t.Fatalf("%s missing inbound jump: %s", tool, out)
+			}
+		}
 		for _, parent := range []string{"OUTPUT", "FORWARD"} {
 			if out, err := exec.Command(tool, "-C", parent, "-o", name, "-m", "comment", "--comment", "wg-easy rebuild "+name, "-j", "DROP").CombinedOutput(); err != nil {
 				t.Fatalf("%s %s outbound guard: %s (%v)", tool, parent, out, err)
@@ -114,18 +134,6 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := m.stop(name, automaticTeardown); !errors.Is(err, ErrForeignLink) || m.tunnels[name].record != nil {
 		t.Fatalf("expected unfinished teardown: %v", err)
 	}
-	// A saved record belonging to another generation or namespace cannot
-	// authorize altering the local filter, even if its anchor is present.
-	r.Namespace = "another namespace"
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
-		t.Fatalf("retry with a foreign namespace: %v", err)
-	}
-	r.Namespace = ns
-	m.active[name] = managedLink{index: r.Index, group: r.LinkGroup + 1}
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
-		t.Fatalf("retry with a foreign generation: %v", err)
-	}
-	m.active[name] = generation
 	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("changed policy on a replacement link: %v", err)
 	}
@@ -146,6 +154,18 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	// A saved record belonging to another generation or namespace cannot
+	// authorize altering the local filter, even if its anchor is present.
+	r.Namespace = "another namespace"
+	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+		t.Fatalf("retry with a foreign namespace: %v", err)
+	}
+	r.Namespace = ns
+	m.active[name] = managedLink{index: r.Index, group: r.LinkGroup + 1}
+	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+		t.Fatalf("retry with a foreign generation: %v", err)
+	}
+	m.active[name] = generation
 	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("access retry did not close the owned policy: %v", err)
 	}

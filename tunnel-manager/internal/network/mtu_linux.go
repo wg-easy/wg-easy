@@ -261,8 +261,8 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 			fallback[family] = append(fallback[family], ep)
 		}
 	}
-	var unknownDefault int
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+	var defaultPaths [2]int
+	for i, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		ipv6 := family == unix.AF_INET6
 		endpoints := fallback[family]
 		known := len(endpoints) > 0
@@ -290,9 +290,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if err != nil {
 			return 0, err
 		}
-		if unknown && path > 0 && (unknownDefault == 0 || path < unknownDefault) {
-			unknownDefault = path
-		}
+		defaultPaths[i] = path
 		if known {
 			headers := ipv4Overhead
 			if ipv6 {
@@ -314,11 +312,16 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		}
 	}
 	if unknown {
-		path := cmp.Or(unknownDefault, 1500)
-		if uncertainPaths {
-			path = min(path, 1500)
+		v4, v6 := defaultPaths[0], defaultPaths[1]
+		if v4 == 0 || v6 == 0 {
+			// A roaming peer may use either outer header on the only measured path.
+			v4, v6 = cmp.Or(v4, v6, 1500), cmp.Or(v6, v4, 1500)
 		}
-		consider(path, ipv6Overhead)
+		if uncertainPaths {
+			v4, v6 = min(v4, 1500), min(v6, 1500)
+		}
+		consider(v4, ipv4Overhead)
+		consider(v6, ipv6Overhead)
 	}
 	overhead += inputs.transportPadding
 	mtu := underlay - overhead
@@ -377,6 +380,7 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 	}
 	var smallest int
 	var objects map[uint32][]routeHop
+	var sources []netlink.Addr
 	for _, data := range messages {
 		if len(data) < unix.SizeofRtMsg {
 			return 0, io.ErrUnexpectedEOF
@@ -391,6 +395,20 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 		}
 		if !tables.Match(route.table, msg.Dst_len, netip.AddrPort{}, 0) {
 			continue
+		}
+		if route.source.IsValid() {
+			if sources == nil {
+				sources, err = netlink.AddrList(nil, family)
+				if err != nil {
+					return 0, err
+				}
+			}
+			if !slices.ContainsFunc(sources, func(a netlink.Addr) bool {
+				addr, ok := netip.AddrFromSlice(a.IP)
+				return ok && links[a.LinkIndex] != nil && a.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 && route.source.Contains(addr.Unmap())
+			}) {
+				continue
+			}
 		}
 		if route.nhID != 0 && len(route.hops) == 0 {
 			if objects == nil {
@@ -426,10 +444,10 @@ func smallestRouteMTU(links map[int]*netlink.LinkAttrs, family int, tables polic
 }
 
 type mtuRoute struct {
-	table, nhID uint32
-	mtu         int
-	prefix      netip.Prefix
-	hops        []routeHop
+	table, nhID    uint32
+	mtu            int
+	prefix, source netip.Prefix
+	hops           []routeHop
 }
 
 func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
@@ -456,6 +474,12 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 				route.nhID = n
 			case unix.RTA_OIF:
 				route.hops = append(route.hops, routeHop{index: int(n)})
+			}
+		case unix.RTA_SRC:
+			addr, ok := netip.AddrFromSlice(v)
+			route.source = netip.PrefixFrom(addr, int(msg.Src_len))
+			if !ok || !route.source.IsValid() {
+				return route, errors.New("invalid MTU route source")
 			}
 		case unix.RTA_DST:
 			addr, ok := netip.AddrFromSlice(v)

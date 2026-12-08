@@ -122,6 +122,7 @@ describe('setup', () => {
       ipv4Cidr: '10.9.0.15/24',
       ipv6Cidr: 'fd00::f/64',
       dns: ['1.1.1.1'],
+      allowedIps: [''],
     };
     await setup.initialize(config);
     expect(await setup.status()).toEqual({ step: 0, done: true });
@@ -133,6 +134,7 @@ describe('setup', () => {
     expect(await store.userConfigs.get()).toMatchObject({
       host: config.host,
       defaultDns: config.dns,
+      defaultAllowedIps: [],
     });
     await setup.initialize({
       ...config,
