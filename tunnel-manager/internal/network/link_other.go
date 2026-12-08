@@ -36,6 +36,9 @@ func ensureAddress(int, netip.Prefix) error { return errLinuxRequired }
 func (*routePlan) syncRoutes(int, routeState, routeState, routeEndpoints) (error, error) {
 	return nil, errLinuxRequired
 }
+func (*routePlan) filterServingRoutes(*state.HookRecord, vpn.SourceOwners) error {
+	return errLinuxRequired
+}
 func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
 func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpoints, []vpn.PeerStat, hookRouteChanges) error {
 	return errLinuxRequired

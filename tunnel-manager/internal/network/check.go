@@ -160,16 +160,11 @@ func (m *Manager) checkSavedRestart(r *state.HookRecord, families []string, inpu
 		return nil, m.rejectSettings(name, running, err)
 	}
 	// A routing conflict still permits live updates on the serving link.
-	deviceRestart, routeErr, applyErr := m.applyLive(r, running, plan, running.MTU == 0)
+	serving, _, routeErr, applyErr := m.applyLive(r, running, plan)
 	if applyErr != nil {
 		applyErr = m.reconcileRejectedUpdate(name, running, applyErr)
 	}
-	if deviceRestart || applyErr != nil || routeErr != nil {
-		plan = nil
-	} else {
-		plan = m.active[name].routePlan
-	}
-	return nil, errors.Join(err, applyErr, routeErr, m.exportUpdate(name, running, plan))
+	return nil, errors.Join(err, applyErr, routeErr, m.exportLiveUpdate(name, running, serving, applyErr != nil || routeErr != nil))
 }
 
 // A running device exposes the backend capabilities for a save or restart.

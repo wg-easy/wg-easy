@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"net/netip"
+	"strings"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -85,6 +86,40 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 	return m.owner.WriteConfig(name, s.config)
 }
 
+// A partial apply can change both peer ownership and a subset of the routes.
+// Only publish prefixes that the running peer and routing table both confirm.
+func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
+	r := m.tunnels[name].record
+	if partial && plan != nil && r.HasDownHooks() {
+		verified, err := vpn.VerifiedSources(m, name, s.peers)
+		if err == nil {
+			err = plan.filterServingRoutes(r, verified)
+		}
+		if err != nil {
+			return errors.Join(err, m.exportUpdate(name, s, nil))
+		}
+		var peers strings.Builder
+		for i, peer := range s.peers {
+			owns := verified.ForPeer(peer.PublicKey)
+			var allowed []string
+			for _, prefix := range peer.AllowedIPs {
+				if owns(prefix) {
+					allowed = append(allowed, prefix.String())
+				}
+			}
+			if len(allowed) > 0 {
+				writePeer(&peers, s.Clients[i], allowed)
+			}
+		}
+		header := s.downHeader
+		if header == "" {
+			header = s.renderInterface()
+		}
+		s.downConfig = header + peers.String()
+	}
+	return m.exportUpdate(name, s, plan)
+}
+
 // ApplySettings accepts the application's complete snapshot. The running addresses
 // and port stay with this generation until an explicit restart.
 func (m *Manager) ApplySettings(name string, input Startup) (err error) {
@@ -122,17 +157,10 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 	}
 	var servingRoutes *routePlan
 	if r := m.tunnels[name].record; r != nil && !base.rebuild {
-		previousRoutes := m.active[name].routePlan
 		var deviceRestart bool
-		deviceRestart, routeErr, err = m.applyLive(r, s, routes, s.MTU == 0 || s.MTU != base.mtu)
-		if !deviceRestart && err == nil && m.active[name].routePlan != previousRoutes {
-			servingRoutes = m.active[name].routePlan
-		}
+		servingRoutes, deviceRestart, routeErr, err = m.applyLive(r, s, routes)
 		if err != nil || (pendingDefaults == nil && !deviceRestart) {
-			if deviceRestart {
-				routes = nil // Preserve the current generation's down-hook settings.
-			}
-			return errors.Join(pendingDefaults, err, routeErr, m.exportUpdate(name, s, routes))
+			return errors.Join(pendingDefaults, err, routeErr, m.exportLiveUpdate(name, s, servingRoutes, err != nil || routeErr != nil))
 		}
 	}
 	link, err := m.restartTunnel(name, base.kind, s, routes)
@@ -142,7 +170,7 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 			err = errors.Join(err, routeErr)
 		}
 		// Publish the save even when the restart failed before writing it.
-		return errors.Join(pendingDefaults, err, m.exportUpdate(name, s, servingRoutes))
+		return errors.Join(pendingDefaults, err, m.exportLiveUpdate(name, s, servingRoutes, routeErr != nil))
 	}
 	return link.PendingRoutes
 }
@@ -166,8 +194,11 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		if err := m.rememberLearned(old, routes.learned); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
-		delete(m.configured, name)
-		if err := m.teardown(name, automaticTeardown, name, true); err != nil {
+		err := m.teardown(name, automaticTeardown, name, true, &preparedRestart{running: s, next: s})
+		if !errors.Is(err, ErrRestartRejected) {
+			delete(m.configured, name)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -206,21 +237,29 @@ func (m *Manager) stopForReplacement(name string, s tunnelConfig, routes *routeP
 			if err := m.rememberLearned(r, routes.learned); err != nil {
 				return err
 			}
-			return m.teardown(name, resumeRecordedTeardown, name, true)
+			return m.teardown(name, resumeRecordedTeardown, name, true, &preparedRestart{running: s, next: s})
 		}
 	}
 	return m.stop(name, resumeRecordedTeardown)
 }
 
 func (s tunnelConfig) automaticPadding() int {
-	if awg := s.Device.Amnezia; s.MTU == 0 && awg != nil && awg.S4 != nil {
+	if s.MTU != 0 {
+		return 0
+	}
+	return s.transportPadding()
+}
+
+func (s tunnelConfig) transportPadding() int {
+	if awg := s.Device.Amnezia; awg != nil && awg.S4 != nil {
 		return max(*awg.S4, 0)
 	}
 	return 0
 }
 
-func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePlan, updateMTU bool) (restart bool, routeErr, err error) {
+func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePlan) (serving *routePlan, restart bool, routeErr, err error) {
 	base := m.configured[r.Name]
+	updateMTU := s.MTU == 0 || s.MTU != base.mtu
 	liveTable := routes.table
 	if routes.defaults != base.defaults {
 		liveTable = base.table
@@ -234,7 +273,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			if err := m.checkLiveEndpoints(ctx, r.Name, s); err != nil {
 				return err
 			}
-			if device.IsAmnezia && s.MTU == 0 && base.previousPadding == nil {
+			if device.IsAmnezia && updateMTU && base.previousPadding == nil && (s.MTU == 0 || device.S4 != s.transportPadding()) {
 				base.previousPadding = new(device.PaddingSettings())
 				m.configured[r.Name] = base
 			}
@@ -242,9 +281,10 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		})
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {
-				routeErr = m.syncLiveSites(r, s, liveTable, nil)
+				serving, routeErr = m.syncLiveSites(r, s, liveTable, nil)
 			} else if !restart {
 				// A route conflict must still allow verified peers' permissions.
+				serving = routes
 				routeErr = errors.Join(m.syncRoutePlan(r.Name, routes, r.Gateway))
 			}
 			return nil
@@ -269,7 +309,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			return errors.Join(applyErr, verifyErr)
 		}
 		if partial && !restart {
-			routeErr = m.syncLiveSites(r, s, liveTable, verified)
+			serving, routeErr = m.syncLiveSites(r, s, liveTable, verified)
 		}
 		if filtering {
 			allowed, reduced := verifiedClients(s.Firewall.Clients, verified)
@@ -297,7 +337,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			base.mtu = s.MTU
 			base.previousPadding = nil
 			m.configured[r.Name] = base
-		} else if s.MTU == 0 && base.previousPadding != nil {
+		} else if base.previousPadding != nil {
 			if rollbackErr := m.restoreServingMTU(r.Name, s, *base.previousPadding); rollbackErr != nil {
 				mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
 			} else {
@@ -310,16 +350,16 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		current.previousPadding = nil
 		m.configured[r.Name] = current
 	}
-	return restart, routeErr, errors.Join(err, peerErr, mtuErr)
+	return serving, restart, routeErr, errors.Join(err, peerErr, mtuErr)
 }
 
 // Reconcile sites under the running defaults. After a partial update only
 // prefixes owned by their intended live peer may receive a route.
-func (m *Manager) syncLiveSites(r *state.HookRecord, s tunnelConfig, table tableSetting, verified vpn.SourceOwners) error {
+func (m *Manager) syncLiveSites(r *state.HookRecord, s tunnelConfig, table tableSetting, verified vpn.SourceOwners) (*routePlan, error) {
 	defaults := m.configured[r.Name].defaults
 	plan, err := s.desiredRoutes(table, &defaults, verified)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return errors.Join(m.syncRoutePlan(r.Name, plan, r.Gateway))
+	return plan, errors.Join(m.syncRoutePlan(r.Name, plan, r.Gateway))
 }

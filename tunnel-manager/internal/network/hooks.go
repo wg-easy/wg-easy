@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -71,6 +72,15 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 		return err
 	}
 	j, err := m.owner.OpenRecoveryJournal(manual)
+	if errors.Is(err, hooks.ErrUnconfirmedGroup) {
+		// A supervisor can die with its kernel tunnel still serving. Reading
+		// its identity permits suspension while the hook journal stays held.
+		records, readErr := m.owner.InterruptedPreDown()
+		for _, record := range records {
+			readErr = errors.Join(readErr, m.suspendGeneration(record.Name, record))
+		}
+		return errors.Join(err, readErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -140,13 +150,17 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 	}
 	beforeTeardown = false
 	var teardownErr error
-	clear(m.configured)
 	for _, old := range names {
 		mode := otherMode
 		if old == name {
 			mode = currentMode
 		}
-		teardownErr = errors.Join(teardownErr, m.teardown(old, mode, name, m.tunnels[old].prepared != nil))
+		proposal := m.tunnels[old].prepared
+		err := m.teardown(old, mode, name, proposal != nil, proposal)
+		if !errors.Is(err, ErrRestartRejected) {
+			delete(m.configured, old)
+		}
+		teardownErr = errors.Join(teardownErr, err)
 	}
 	if teardownErr != nil {
 		return teardownErr
@@ -154,7 +168,7 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 	// Legacy recovery can adopt an unmarked kernel link by name. Only do
 	// that once every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
-		if err := m.teardown(name, currentMode, name, false); err != nil {
+		if err := m.teardown(name, currentMode, name, false, nil); err != nil {
 			return err
 		}
 	}
@@ -207,14 +221,14 @@ func (m *Manager) recoveredStats(r *state.HookRecord) (*vpn.DeviceStats, error) 
 
 // Keep durable hints through every phase of teardown, including a retry that
 // starts with the link already gone and a different replacement name.
-func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string, manual bool) error {
+func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string, manual bool, proposal *preparedRestart) error {
 	var peers []vpn.PeerStat
 	if link != nil && (r.Phase == state.HookReady || r.Phase == state.HookDeleting) {
 		device, err := m.recoveredStats(r)
 		if err == nil {
 			peers = device.Peers
 		} else {
-			if !manual {
+			if !manual || proposal != nil {
 				return err
 			}
 			// An explicit recovery can remove a verified but unresponsive
@@ -222,7 +236,7 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 			slog.Warn("using saved peer endpoints for manual recovery", "interface", r.Name, "error", err)
 		}
 	}
-	if len(peers) == 0 && r.Name == replacement {
+	if len(peers) == 0 && r.Name == replacement && proposal == nil {
 		return nil
 	}
 	hints, err := j.ReadLearned(r.Name, r.Namespace)
@@ -244,6 +258,26 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
 				return err
 			}
+		}
+	}
+	if proposal != nil {
+		s := proposal.next
+		plan, err := s.routePlan()
+		if err != nil {
+			return err
+		}
+		// Check the same merged hints that replacement startup will consume.
+		peers = nil
+		for public, addr := range hints {
+			key, err := wgtypes.ParseKey(public)
+			if err != nil {
+				return err
+			}
+			peers = append(peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
+		}
+		paths := routeEndpoints{noLowerBroadcast: m.active[r.Name].noLowerBroadcast, userspace: m.tunnels[r.Name].daemon != nil}
+		if err := plan.checkLearnedRoutes(r, s, paths, peers, m.active[r.Name].hookRoutes); err != nil {
+			return err
 		}
 	}
 	if r.Name == replacement || len(hints) == 0 {
@@ -275,10 +309,10 @@ func (m *Manager) journalFailure(name string, cause error) error {
 }
 
 func (m *Manager) stop(name string, mode teardownMode) error {
-	return m.teardown(name, mode, "", false)
+	return m.teardown(name, mode, "", false, nil)
 }
 
-func (m *Manager) teardown(name string, mode teardownMode, replacement string, endpointsChecked bool) (err error) {
+func (m *Manager) teardown(name string, mode teardownMode, replacement string, endpointsChecked bool, proposal *preparedRestart) (err error) {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -383,7 +417,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 		if endpointsChecked {
 			snapshotLink = nil
 		}
-		if err := m.saveRecoveredEndpoints(journal, record, snapshotLink, replacement, manual); err != nil {
+		if err := m.saveRecoveredEndpoints(journal, record, snapshotLink, replacement, manual, nil); err != nil {
 			if link != nil && record.Index > 0 {
 				return errors.Join(err, m.suspendGeneration(name, record))
 			}
@@ -433,7 +467,22 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 		// A peer can roam during PreDown. Merge its final observation before
 		// removal so startup checks the new address as well as silent peers.
 		if replacement != "" && link != nil && record.Phase == state.HookDeleting && hadPreDown {
-			if err := m.saveRecoveredEndpoints(journal, record, link, replacement, manual); err != nil {
+			if err := m.saveRecoveredEndpoints(journal, record, link, replacement, manual, proposal); err != nil {
+				if proposal != nil && errors.Is(err, ErrRouteConflict) && record.Failed == "" {
+					// PreDown completed. Keep its effects and never run it twice.
+					// Restore management of this link so a corrected save can retry.
+					if saveErr := journal.Save(record, state.HookReady); saveErr != nil {
+						return errors.Join(err, saveErr, m.suspendGeneration(name, record))
+					}
+					tunnel := m.tunnels[name]
+					tunnel.record, tunnel.stoppingFilter = record, nil
+					m.tunnels[name] = tunnel
+					cause := m.reconcileRejectedUpdate(name, proposal.running, errors.Join(err, ErrRestartRejected))
+					if !errors.Is(cause, ErrAccessPending) {
+						m.setReady(name, true)
+					}
+					return cause
+				}
 				return errors.Join(err, m.suspendGeneration(name, record))
 			}
 		}

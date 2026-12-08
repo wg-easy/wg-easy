@@ -390,16 +390,17 @@ async function startSavedTunnel(
   }
   const original =
     saved ?? (await database.transaction((tx) => readSettings(tx)));
-  const { changes, next } =
-    preflightAddresses ?? planStartupAddresses(original);
+  let addresses;
   const now = preflighted ? checkedAt : Date.now();
   let settings;
   try {
-    settings = tunnelSettings(next, options(), now);
+    addresses = preflightAddresses ?? planStartupAddresses(original);
+    settings = tunnelSettings(addresses.next, options(), now);
   } catch (error) {
     host.retry = 'repair';
     throw error;
   }
+  const { changes, next } = addresses;
   const families = preflighted
     ? new Set<string>()
     : savedReplyFamilies(next, now);
@@ -652,6 +653,7 @@ export function commit<T>(
             added
           );
         }
+        assertOpen(database);
       }
       return value;
     });

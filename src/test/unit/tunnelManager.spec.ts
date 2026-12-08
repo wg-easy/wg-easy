@@ -119,6 +119,49 @@ test('rolls back a revocation when shutdown starts inside its transaction', asyn
   expect((await store.clients.get(1))?.enabled).toBe(true);
 });
 
+test('rolls back a client edit when shutdown starts during its reply check', async () => {
+  const { store, manager } = await vpnFixture();
+  await store.interfaces.update({ firewallEnabled: true });
+  await lifecycle.start();
+  const checking = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<true>();
+  manager.check.mockImplementationOnce(() => {
+    checking.resolve();
+    return finish.promise;
+  });
+  const result = expect(
+    lifecycle.commitClient(admin, (tx) =>
+      tx.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] })
+    )
+  ).rejects.toThrow('shutting down');
+  await checking.promise;
+  const stopped = lifecycle.stop();
+  finish.resolve(true);
+  await Promise.all([result, stopped]);
+  expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
+});
+
+test('an exhausted saved pool waits for repair before another startup', async () => {
+  const { store, manager } = await vpnFixture();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await store.clients.insert({
+    ...(await store.clients.get(1))!,
+    id: 2,
+    name: 'Second peer',
+    publicKey: testKey(32),
+    ipv4Address: '10.8.0.3',
+    ipv6Address: 'fd00::3',
+  });
+  await store.interfaces.update({ ipv4Cidr: '10.8.0.0/30' });
+  await lifecycle.start();
+  expect(lifecycle.isRepairingSavedSettings()).toBe(true);
+  await lifecycle.maintain();
+  expect(manager.recover).toHaveBeenCalledOnce();
+  await store.interfaces.update({ ipv4Cidr: '10.8.0.0/24' });
+  await lifecycle.restart();
+  expect(manager.startTunnel).toHaveBeenCalledOnce();
+});
+
 test('a live retry keeps the failed restart reason until the staged port is withdrawn', async () => {
   const { store, manager } = await vpnFixture();
   await lifecycle.start();
