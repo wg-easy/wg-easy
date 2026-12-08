@@ -346,6 +346,8 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	if restart || !updateMTU || m.tunnels[r.Name].record != r {
 		return serving, restart, routeErr, errors.Join(err, peerErr)
 	}
+	// Route reconciliation may have moved sites to a new serving table.
+	base = m.configured[r.Name]
 	var mtuErr error
 	if deviceApplied {
 		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
