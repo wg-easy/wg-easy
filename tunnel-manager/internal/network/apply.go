@@ -276,6 +276,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	}
 	var peerErr error
 	var previousPadding *vpn.AmneziaSettings
+	var deviceApplied bool
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		var applyErr error
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
@@ -289,6 +290,8 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			}
 			return nil
 		})
+		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
+		deviceApplied = applyErr == nil || partial
 		if applyErr == nil {
 			if routes.defaults != m.configured[r.Name].defaults {
 				serving, routeErr = m.syncLiveSites(r, s, liveTable, nil)
@@ -300,7 +303,6 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			return nil
 		}
 
-		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
 		if beforePeers == nil {
 			// An unfiltered link has no packet guards. A failed peer write can
 			// leave the old key or source prefixes active, even with Table=off.
@@ -341,15 +343,21 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	})
 	// Only a live device write can change S4. Its matching MTU is still
 	// required when a later peer verification or filter update failed.
-	if restart || !updateMTU || m.tunnels[r.Name].record != r || (err != nil && previousPadding == nil) {
+	if restart || !updateMTU || m.tunnels[r.Name].record != r {
 		return serving, restart, routeErr, errors.Join(err, peerErr)
 	}
 	var mtuErr error
-	base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
-	if mtuErr == nil {
-		base.mtu = s.MTU
-		m.configured[r.Name] = base
-	} else if previousPadding != nil {
+	if deviceApplied {
+		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
+		if mtuErr == nil {
+			base.mtu = s.MTU
+			m.configured[r.Name] = base
+			return serving, restart, routeErr, errors.Join(err, peerErr)
+		}
+	}
+	// A rejected device write can leave the old padding in place. In
+	// particular, raising a manual MTU could exceed that transport's limit.
+	if previousPadding != nil {
 		if rollbackErr := m.restoreServingMTU(r.Name, s, *previousPadding); rollbackErr != nil {
 			mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
 		} else {
