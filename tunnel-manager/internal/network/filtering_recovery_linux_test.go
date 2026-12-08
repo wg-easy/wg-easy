@@ -1,10 +1,13 @@
 package network
 
 import (
+	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +16,17 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"golang.org/x/sys/unix"
 )
+
+func allowOutbound(t *testing.T, name string) {
+	t.Helper()
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		for _, parent := range []string{"OUTPUT", "FORWARD"} {
+			if out, err := exec.Command(tool, "-A", parent, "-o", name, "-j", "ACCEPT").CombinedOutput(); err != nil {
+				t.Fatalf("%s %s: %s (%v)", tool, parent, out, err)
+			}
+		}
+	}
+}
 
 func assertBlockedFilter(t *testing.T, name string) {
 	t.Helper()
@@ -43,8 +57,15 @@ func assertBlockedFilter(t *testing.T, name string) {
 			}
 		}
 		for _, parent := range []string{"OUTPUT", "FORWARD"} {
-			if out, err := exec.Command(tool, "-C", parent, "-o", name, "-m", "comment", "--comment", "wg-easy rebuild "+name, "-j", "DROP").CombinedOutput(); err != nil {
-				t.Fatalf("%s %s outbound guard: %s (%v)", tool, parent, out, err)
+			out, err := exec.Command(tool, "-S", parent).CombinedOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules := strings.Split(strings.TrimSpace(string(out)), "\n")
+			guard := slices.Index(rules, fmt.Sprintf(`-A %s -o %s -m comment --comment "wg-easy rebuild %s" -j DROP`, parent, name, name))
+			accept := slices.Index(rules, "-A "+parent+" -o "+name+" -j ACCEPT")
+			if guard < 0 || accept <= guard {
+				t.Fatalf("%s %s outbound guard must precede ACCEPT: %s", tool, parent, out)
 			}
 		}
 	}
@@ -54,6 +75,7 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 	EnterNetworkNamespace(t)
 	const name = "wg-filter"
 	const owner = 42
+	allowOutbound(t, name)
 	cfg := firewall.Config{
 		Enabled: new(true), IPv4CIDR: "10.8.0.1/24", IPv6CIDR: "fd08::1/64",
 		DefaultAllowedIPs: []string{"0.0.0.0/0", "::/0"},
@@ -87,8 +109,9 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 
 func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	EnterNetworkNamespace(t)
-	const name = "wg-pending"
+	name := "wgp" + rand.Text()[:9]
 	const owner = 42
+	allowOutbound(t, name)
 	ctx := t.Context()
 	cfg := firewall.Config{
 		Enabled: new(true), IPv4CIDR: "10.8.0.1/24", IPv6CIDR: "fd08::1/64",
@@ -183,7 +206,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	}
 	// The tracked index can remain unreadable after a rename, while a
 	// different device becomes visible at the filter's original name.
-	const renamed = "wg-pending-tun"
+	renamed := name + "-r"
 	if err := netlink.LinkSetDown(replacement); err != nil {
 		t.Fatal(err)
 	}

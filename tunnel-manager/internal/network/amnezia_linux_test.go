@@ -439,6 +439,21 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wide", "table", "601")
 	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "narrow")
 	assertRejected(m.ApplySettings(name, s), 100, 1340)
+
+	// No new peer can be verified, so the firewall keeps its guards. The
+	// device already accepted S4 and still needs the matching manual MTU.
+	s.RoutingTable, s.MTU = "off", 1280
+	s.Firewall.Enabled = new(true)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("10.8.0.77:51820")
+	s.Device.Amnezia.S4 = new(160)
+	if err := m.ApplySettings(name, s); !errors.Is(err, vpn.ErrPartialPeerUpdate) {
+		t.Fatalf("missing rejected peer after the padding write: %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.MTU != 1280 {
+		t.Fatalf("peer failure left an incompatible serving MTU: %+v (%v)", current, err)
+	}
+
 }
 
 func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
@@ -513,6 +528,11 @@ func TestRestartMTUBehindDepartingPool(t *testing.T) {
 	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "dev", "wan", "mtu", "1400")
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("rejected usable surviving uplink: %v", err)
+	}
+	runCommand(t, "ip", "route", "del", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "nexthop", "dev", name, "nexthop", "dev", "wan")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("counted an inline IPv4 route removed with the serving device: %v", err)
 	}
 }
 

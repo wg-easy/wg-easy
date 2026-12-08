@@ -164,8 +164,7 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 	}
 	paths.endpoints = endpoints
 	hasHooks := s.hasRestartHooks(r)
-	afterHooks := paths.beforeRestart(hasHooks)
-	if err := checkPoolRoutes(r.Index, s.addresses, afterHooks, hasHooks, m.active[name].hookRoutes); err != nil {
+	if err := s.checkReplacementPools(r, paths, m.active[name].hookRoutes); err != nil {
 		return err
 	}
 	padding := s.automaticPadding()
@@ -198,6 +197,14 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 	}
 	_, err = inputs.detect(name, s.DisableIPv6)
 	return err
+}
+
+func (s tunnelConfig) checkReplacementPools(r *state.HookRecord, paths routeEndpoints, history hookRouteChanges) error {
+	hooks := s.hasRestartHooks(r)
+	if !hooks {
+		history = hookRouteChanges{}
+	}
+	return checkPoolRoutes(r.Index, s.addresses, paths.beforeRestart(hooks), hooks, history)
 }
 
 func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {

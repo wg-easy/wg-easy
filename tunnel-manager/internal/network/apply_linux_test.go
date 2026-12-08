@@ -379,6 +379,9 @@ func TestStagedPortHookConfig(t *testing.T) {
 	// A route-induced restart uses the old port for both generations' hooks.
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
 	saved()
+	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
+		t.Fatalf("listen port on replacement generation: %s", port)
+	}
 	if link, err := m.Status(name); err != nil || link == nil || link.MTU != 1400 {
 		t.Fatalf("MTU on replacement generation: %+v (%v)", link, err)
 	}
@@ -475,13 +478,16 @@ func TestPartialPeerRoutes(t *testing.T) {
 	for _, filtering := range []bool{false, true} {
 		t.Run(fmt.Sprintf("filtering=%t", filtering), func(t *testing.T) {
 			enterNetworkNamespace(t)
-			m := testManager(t, t.TempDir())
+			dir := t.TempDir()
+			m := testManager(t, dir)
 			const name = "wg-partial"
 			const old, next, unresolved = "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"
 			s := testStartup(t)
 			s.RoutingTable, s.DisableIPv6, s.Firewall.Enabled = "100", true, &filtering
 			key := testKey(t)
+			s.Hooks.PostDown = "true"
 			s.Clients = testClients(key, old, "0.0.0.0/0")
+			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
@@ -497,11 +503,23 @@ func TestPartialPeerRoutes(t *testing.T) {
 				s.Clients = append(s.Clients, c)
 			}
 			s.Clients[0].ServerAllowedIPs = []string{next, "0.0.0.0/0"}
+			s.Clients[0].ServerEndpoint = new("retained.invalid:51820")
 			for _, table := range []string{"100", "200"} {
 				s.RoutingTable = table
 				err := m.ApplySettings(name, s)
 				if err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 					t.Fatalf("expected a peer DNS failure: %v", err)
+				}
+				if table == "100" {
+					for path, endpoint := range map[string]string{
+						filepath.Join(dir, name+".conf"):                             "retained.invalid:51820",
+						filepath.Join(dir, ".wg-easy", "down-configs", name+".conf"): "192.0.2.1:51820",
+					} {
+						data, err := os.ReadFile(path)
+						if err != nil || !bytes.Contains(data, []byte("Endpoint = "+endpoint+"\n")) || !bytes.Contains(data, []byte(next)) {
+							t.Fatalf("incorrect peer snapshot in %s: %v", path, err)
+						}
+					}
 				}
 				if !m.Ready(name) {
 					t.Fatal("partial peer update left the serving tunnel unready")
@@ -529,6 +547,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 				}
 			}
 			s.Clients = s.Clients[:1]
+			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Fatal(err)
 			}
