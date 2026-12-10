@@ -317,42 +317,40 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
-	err = m.checkRestart(r, &next, nextPlan)
-	if err == nil {
-		if prepare {
-			if err := m.rememberLearned(r, nextPlan.learned); err != nil {
-				return nil, m.rejectSettings(name, running, err)
-			}
+	if err := m.checkRestart(r, &next, nextPlan); err != nil {
+		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
+			return nil, m.rejectSettings(name, running, err)
 		}
-		checked := make(map[string]vpn.CheckedEndpoint)
-		for _, peer := range next.peers {
-			key, err := wgtypes.ParseKey(peer.PublicKey)
-			if err != nil {
-				return nil, err
-			}
-			if endpoint, ok := peer.CheckedEndpoint(); ok {
-				checked[key.String()] = endpoint
-			} else if addr, ok := nextPlan.learned[key]; ok {
-				checked[key.String()] = vpn.CheckedEndpoint{Address: addr}
-			}
+		// A routing conflict still permits live updates on the serving link.
+		serving, deviceRestart, routeErr, applyErr := m.applyLive(r, running, plan)
+		if applyErr != nil {
+			applyErr = m.reconcileRejectedUpdate(name, running, applyErr)
 		}
-		if prepare {
-			tunnel := m.tunnels[name]
-			next.replyFamilies = slices.Clone(families)
-			tunnel.prepared = &preparedRestart{running: running, next: next, learned: nextPlan.learned}
-			m.tunnels[name] = tunnel
-		}
-		return checked, nil
+		return nil, errors.Join(err, applyErr, routeErr, m.exportLiveUpdate(name, running, serving, deviceRestart || applyErr != nil || routeErr != nil))
 	}
-	if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
+	if !prepare {
+		return nil, nil
+	}
+	if err := m.rememberLearned(r, nextPlan.learned); err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
-	// A routing conflict still permits live updates on the serving link.
-	serving, deviceRestart, routeErr, applyErr := m.applyLive(r, running, plan)
-	if applyErr != nil {
-		applyErr = m.reconcileRejectedUpdate(name, running, applyErr)
+	checked := make(map[string]vpn.CheckedEndpoint)
+	for _, peer := range next.peers {
+		key, err := wgtypes.ParseKey(peer.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		if endpoint, ok := peer.CheckedEndpoint(); ok {
+			checked[key.String()] = endpoint
+		} else if addr, ok := nextPlan.learned[key]; ok {
+			checked[key.String()] = vpn.CheckedEndpoint{Address: addr}
+		}
 	}
-	return nil, errors.Join(err, applyErr, routeErr, m.exportLiveUpdate(name, running, serving, deviceRestart || applyErr != nil || routeErr != nil))
+	tunnel := m.tunnels[name]
+	next.replyFamilies = slices.Clone(families)
+	tunnel.prepared = &preparedRestart{running: running, next: next, learned: nextPlan.learned}
+	m.tunnels[name] = tunnel
+	return checked, nil
 }
 
 // A running device exposes the backend capabilities for a save or restart.
@@ -411,20 +409,28 @@ func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filte
 
 // A remaining PostDown can repair replacement-only requirements. It must still
 // be possible to withdraw the serving filter and run that hook after deletion.
-func (s tunnelConfig) checkAfterDown(ctx context.Context, name string, r *state.HookRecord) error {
+func (m *Manager) checkAfterDown(ctx context.Context, name string, s tunnelConfig, r *state.HookRecord) error {
 	if err := s.checkHookCommands(r); err != nil {
 		return err
 	}
 	if r != nil && r.PostDown != "" {
 		if r.Filtering {
-			return firewall.Check(ctx, name, !r.Env.DisableIPv6, r.FilterID)
+			if err := firewall.Check(ctx, name, !r.Env.DisableIPv6, r.FilterID); err != nil {
+				return err
+			}
 		}
-		return nil
+	} else {
+		if err := s.driver.checkAfterDown(s.Device.Amnezia); err != nil {
+			return err
+		}
+		if err := s.checkFilterTransition(ctx, name, r); err != nil {
+			return err
+		}
+		if err := m.recheckReplyFamilies(ctx, &s, false); err != nil {
+			return err
+		}
 	}
-	if err := s.driver.checkAfterDown(s.Device.Amnezia); err != nil {
-		return err
-	}
-	return s.checkFilterTransition(ctx, name, r)
+	return s.checkFilterRules(ctx, name, r)
 }
 
 func (s tunnelConfig) checkFilterTransition(ctx context.Context, name string, r *state.HookRecord) error {
