@@ -36,6 +36,27 @@ Follow the Docs here: <https://docs.docker.com/engine/install/> and install Dock
      sudo docker compose up -d
     ```
 
+## Verify the installation
+
+After starting `wg-easy`, check the container status
+from the same directory:
+
+```bash
+sudo docker compose ps -a
+```
+
+The `wg-easy` container should be running.
+
+If the container is stopped or repeatedly restarting,
+check its logs:
+
+```bash
+sudo docker compose logs wg-easy
+```
+
+The logs can help identify startup or configuration issues.
+
+
 ## Setup Firewall
 
 If you are using a firewall, you need to open the following ports:
