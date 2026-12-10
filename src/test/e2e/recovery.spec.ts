@@ -6,6 +6,10 @@ import { clientCard, goto, login } from './helpers';
 const iface = '/api/admin/interface';
 const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
 
+function stagedSubnet(ipv6Cidr: string) {
+  return { ipv4Cidr: '10.91.0.0/24', ipv6Cidr };
+}
+
 async function liveHookPid(
   app: {
     read(path: string): Promise<string>;
@@ -41,10 +45,7 @@ test('preserves a manual address when cold recovery blocks socket cleanup for th
     postDown: `if test -f /tmp/block-recovery; then rm /tmp/block-recovery && mkdir -p ${stage} && rmdir ${stage} && touch ${stage}; fi`,
   });
   await post(iface + '/restart');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: (await json(iface)).ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
   await app.execServer(['touch', '/tmp/block-recovery']);
   await app.stopProcess('KILL');
   await app.startProcess();
@@ -76,10 +77,7 @@ test('preserves the manual address when PostDown assigns the interface name to a
       'if test -f /tmp/take-name; then ip link add %i type dummy && cat /sys/class/net/%i/ifindex > /tmp/foreign-index; fi',
   });
   await post(iface + '/restart');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   await app.execServer(['touch', '/tmp/take-name']);
   await expect(post(iface + '/restart')).rejects.toThrow();
   expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(
@@ -95,19 +93,22 @@ test('preserves the manual address when PostDown assigns the interface name to a
 test.describe('AmneziaWG socket recovery', () => {
   test.use({ backend: 'awg' });
 
+  test.beforeEach(async ({ app }) => {
+    const link = await app.execServer([
+      'ip',
+      '-details',
+      'link',
+      'show',
+      'wg0',
+    ]);
+    test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
+  });
+
   for (const kind of ['amneziawg', 'wireguard'] as const) {
     test(`retains the serving daemon when PreDown occupies a freed ${kind} staging name`, async ({
       app,
       api: { post, json, create },
     }) => {
-      const link = await app.execServer([
-        'ip',
-        '-details',
-        'link',
-        'show',
-        'wg0',
-      ]);
-      test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
       const client = await create('Peer with a staged subnet');
       const peer = await json(client);
       await post(client, { ...peer, ipv4Address: '10.8.0.42' });
@@ -127,10 +128,7 @@ test.describe('AmneziaWG socket recovery', () => {
       });
       await post(iface + '/restart');
       const index = await app.read('/sys/class/net/wg0/ifindex');
-      await post(iface + '/cidr', {
-        ipv4Cidr: '10.91.0.0/24',
-        ipv6Cidr: (await json(iface)).ipv6Cidr,
-      });
+      await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
       await app.execServer(['touch', '/tmp/take-stage']);
       await expect(post(iface + '/restart')).rejects.toThrow();
       expect(await app.read(staging)).toBe('operator');
@@ -149,14 +147,6 @@ test.describe('AmneziaWG socket recovery', () => {
       app,
       api: { post, json, create },
     }) => {
-      const link = await app.execServer([
-        'ip',
-        '-details',
-        'link',
-        'show',
-        'wg0',
-      ]);
-      test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
       const client = await create('Peer with cross-mount socket staging');
       const peer = await json(client);
       await post(client, { ...peer, ipv4Address: '10.8.0.42' });
@@ -170,10 +160,7 @@ test.describe('AmneziaWG socket recovery', () => {
       });
       await post(iface + '/restart');
       const index = await app.read('/sys/class/net/wg0/ifindex');
-      await post(iface + '/cidr', {
-        ipv4Cidr: '10.91.0.0/24',
-        ipv6Cidr: (await json(iface)).ipv6Cidr,
-      });
+      await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
       await app.shell('mkdir /dev/shm/wg-stage && touch /tmp/move-stage');
       await expect(post(iface + '/restart')).rejects.toThrow();
       expect((await json(client)).ipv4Address).toBe('10.8.0.42');
@@ -194,14 +181,6 @@ test.describe('AmneziaWG socket recovery', () => {
     app,
     api: { post, json, create },
   }) => {
-    const link = await app.execServer([
-      'ip',
-      '-details',
-      'link',
-      'show',
-      'wg0',
-    ]);
-    test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
     const client = await create('Peer with a staged subnet');
     const peer = await json(client);
     await post(client, { ...peer, ipv4Address: '10.8.0.42' });
@@ -213,10 +192,7 @@ test.describe('AmneziaWG socket recovery', () => {
       postDown: `if test -f /tmp/take-socket; then ln /var/run/amneziawg/operator ${socket}; fi`,
     });
     await post(iface + '/restart');
-    await post(iface + '/cidr', {
-      ipv4Cidr: '10.91.0.0/24',
-      ipv6Cidr: (await json(iface)).ipv6Cidr,
-    });
+    await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
     await app.shell('touch /var/run/amneziawg/operator /tmp/take-socket');
     await expect(post(iface + '/restart')).rejects.toThrow();
     await app.shell(`test /var/run/amneziawg/operator -ef ${socket}`);
@@ -265,10 +241,7 @@ test('preserves the serving peer when PreDown removes the route to a cached pass
   expect(await app.show('endpoints')).toContain('(none)');
   expect(await app.read(journal)).toContain(endpoint);
   const index = await app.read('/sys/class/net/wg0/ifindex');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   await app.execServer(['touch', '/tmp/remove-route']);
   await expect(post(iface + '/restart')).rejects.toThrow();
   expect((await json(client)).ipv4Address).toBe('10.8.0.42');
@@ -296,10 +269,7 @@ test('preserves the serving peer and manual address while a host chain reference
     postDown: 'true',
   });
   await post(iface + '/restart');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   const index = await app.read('/sys/class/net/wg0/ifindex');
   await app.shell(
     'ip6tables -N host_filter && ip6tables -A host_filter -g WG_CLIENTS_wg0'
@@ -336,10 +306,7 @@ for (const start of ['warm', 'cold'] as const) {
       postDown: '',
     });
     await post(iface + '/restart');
-    await post(iface + '/cidr', {
-      ipv4Cidr: '10.91.0.0/24',
-      ipv6Cidr: saved.ipv6Cidr,
-    });
+    await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
     const index = await app.read('/sys/class/net/wg0/ifindex');
     if (start === 'cold') {
       await app.stopProcess('TERM');
@@ -381,10 +348,7 @@ test('preserves a manual address while the server configuration export is blocke
     postDown: '',
   });
   await post(iface + '/restart');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   const originalIndex = await app.read('/sys/class/net/wg0/ifindex');
   await app.shell(
     'cd /etc/wireguard && mv wg0.conf saved.conf && mkdir wg0.conf'
@@ -436,10 +400,7 @@ for (const [feature, match] of [
       postDown: `if [ -f /tmp/remove-match ]; then mv ${extension} /tmp/match.so && rm /tmp/remove-match; fi`,
     });
     await post(iface + '/restart');
-    await post(iface + '/cidr', {
-      ipv4Cidr: '10.91.0.0/24',
-      ipv6Cidr: saved.ipv6Cidr,
-    });
+    await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
 
     await app.execServer(['touch', '/tmp/remove-match']);
     await expect(post(iface + '/restart')).rejects.toThrow();
@@ -476,10 +437,7 @@ test('requires a free staged port on warm restart and allows PreUp handoff on co
   });
   const saved = await json(iface);
   await post(iface, { ...saved, port: 51901 });
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   const index = await app.read('/sys/class/net/wg0/ifindex');
   await expect(post(iface + '/restart')).rejects.toThrow();
   expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
@@ -514,10 +472,7 @@ test('keeps client addresses while the previous listen port is occupied after Po
     postDown: 'wg set wg-holder listen-port {{port}}',
   });
   await post(iface + '/restart');
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   for (let attempt = 0; attempt < 2; attempt++) {
     await expect(post(iface + '/restart')).rejects.toThrow();
     expect(
@@ -567,10 +522,7 @@ test('keeps client addresses across a cold restart after PostDown removes a peer
     ...original,
     serverEndpoint: '[fe80::2%scope-wan]:51820',
   });
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   await expect(post(iface + '/restart')).rejects.toThrow();
   expect((await json(client)).ipv4Address).toBe(original.ipv4Address);
   await app.execServer(['test', '!', '-e', '/sys/class/net/scope-wan']);
@@ -609,10 +561,7 @@ test('preserves a manual address until a cold subnet change can resolve and rout
     ipv4Address: '10.8.0.42',
     serverEndpoint: 'cold-peer.invalid:51821',
   });
-  await post(iface + '/cidr', {
-    ipv4Cidr: '10.91.0.0/24',
-    ipv6Cidr: saved.ipv6Cidr,
-  });
+  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
   await app.stopProcess('TERM');
   await app.shell(
     'grep -v cold-peer.invalid /etc/hosts > /tmp/hosts.fixture && cat /tmp/hosts.fixture > /etc/hosts'

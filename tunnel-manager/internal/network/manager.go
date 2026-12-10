@@ -453,7 +453,7 @@ func (m *Manager) Close() error {
 		err = errors.Join(err, m.stop(name, resumeRecordedTeardown))
 	}
 	for name, link := range m.active {
-		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, shutdownTeardown, name, true, nil))
+		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, shutdownTeardown, name, nil))
 	}
 	clear(m.active)
 	clear(m.pendingCleanup)

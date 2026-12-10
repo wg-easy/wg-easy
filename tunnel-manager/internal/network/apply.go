@@ -230,7 +230,7 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 		if err := m.rememberLearned(old, routes.learned); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
-		err := m.teardown(name, automaticTeardown, name, true, &preparedRestart{running: s, next: s, learned: routes.learned})
+		err := m.teardown(name, automaticTeardown, name, &preparedRestart{running: s, next: s, learned: routes.learned})
 		if !errors.Is(err, ErrRestartRejected) {
 			delete(m.configured, name)
 		}
@@ -273,7 +273,7 @@ func (m *Manager) stopForReplacement(name string, s *tunnelConfig, routes *route
 			if err := m.rememberLearned(r, routes.learned); err != nil {
 				return err
 			}
-			return m.teardown(name, resumeRecordedTeardown, name, true, &preparedRestart{running: *s, next: *s, learned: routes.learned})
+			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: *s, next: *s, learned: routes.learned})
 		}
 	}
 	return m.stop(name, resumeRecordedTeardown)
