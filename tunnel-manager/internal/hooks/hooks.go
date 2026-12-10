@@ -38,12 +38,19 @@ type Environment struct {
 // partial hook. Restore the stdin and command string hooks see under bash -c.
 const bashHook = `IFS= read -r -d '' BASH_EXECUTION_STRING && eval "$BASH_EXECUTION_STRING" </dev/null`
 
+func ValidateCommand(command string) error {
+	if strings.IndexByte(command, 0) >= 0 {
+		return ErrInvalidCommand
+	}
+	return nil
+}
+
 func (e Environment) Run(ctx context.Context, phase, command, name, configDir string, journal *os.File) error {
 	if command == "" {
 		return nil
 	}
-	if strings.IndexByte(command, 0) >= 0 {
-		return fmt.Errorf("%s for %s: %w", phase, name, ErrInvalidCommand)
+	if err := ValidateCommand(command); err != nil {
+		return fmt.Errorf("%s for %s: %w", phase, name, err)
 	}
 	tool := "wg"
 	if e.Amnezia {

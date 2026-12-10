@@ -18,8 +18,8 @@ const migrations = readMigrationFiles({
   ),
 }).flatMap((migration) => migration.sql);
 
-export async function databaseFixture() {
-  const connection = createClient({ url: ':memory:' });
+export async function databaseFixture(url = ':memory:') {
+  const connection = createClient({ url });
   onTestFinished(() => connection.close());
   const db = drizzle({ client: connection, schema });
   await connection.migrate(migrations);

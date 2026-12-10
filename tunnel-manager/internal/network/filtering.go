@@ -1,7 +1,6 @@
 package network
 
 import (
-	"context"
 	"errors"
 	"math/rand/v2"
 	"net/netip"
@@ -33,7 +32,7 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 }
 
 func (m *Manager) applyPeerAccess(name string, s tunnelConfig, beforePeers func(bool) error, retainedOnly bool) error {
-	device, err := vpn.OpenDevice(m, name)
+	device, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err == nil {
 		err = device.ApplyPeerAccess(s.peers, beforePeers, retainedOnly)
 		device.Release()
@@ -91,7 +90,7 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 		if named != nil && (named.Name != name || named.Index != r.Index || !named.hasRecordMarker(r)) {
 			return errors.Join(err, ErrForeignLink)
 		}
-		err = errors.Join(err, firewall.BlockOwned(context.Background(), name, !r.Env.DisableIPv6, r.FilterID))
+		err = errors.Join(err, firewall.BlockOwned(m.sessionContext, m.cleanupContext, name, !r.Env.DisableIPv6, r.FilterID))
 	}
 	return err
 }
@@ -126,7 +125,8 @@ func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]P
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
-	return errors.Join(m.reconcileRejectedUpdate(name, s, cause), m.exportUpdate(name, s, nil))
+	err := m.reconcileRejectedUpdate(name, s, cause)
+	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
 }
 
 // UpdatePeers guards source-address reassignment and filtering as one IPC
@@ -148,7 +148,8 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		m.setReady(name, false)
 		return errors.Join(cause, m.suspendPeerAccess(name, r), m.stopForRebuild(name))
 	}
-	ctx := m.lifetime(name)
+	ctx, cancel := m.operationContext(m.lifetime(name))
+	defer cancel()
 	ipv6 := !r.Env.DisableIPv6
 	if _, err := m.activeLink(name); err != nil {
 		return stop(err)

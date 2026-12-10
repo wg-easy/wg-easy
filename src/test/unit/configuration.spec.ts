@@ -5,6 +5,7 @@ import { vpnDatabaseFixture } from '../helpers/database';
 
 import { generateClientConfig } from '#server/features/vpn/configuration';
 import { ClientUpdateSchema } from '#shared/contracts/client';
+import { HooksUpdateSchema } from '#shared/contracts/hooks';
 import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
 import {
   readSettings,
@@ -19,6 +20,29 @@ async function fixture() {
     client: (await store.clients.get(1))!,
   };
 }
+
+test('preserves invalid saved hook bytes for correction and refuses a partial client profile', async () => {
+  const { store } = await vpnDatabaseFixture();
+  const command = 'echo café\0echo next';
+  await store.hooks.update({ postUp: command });
+  await store.clients.update(1, { postDown: command });
+  expect((await store.hooks.get()).postUp).toBe(command);
+  const client = (await store.clients.get(1))!;
+  expect(client.postDown).toBe(command);
+  expect((await store.clients.getPublic(1))?.postDown).toBe(command);
+  const network = await store.interfaces.get();
+  const defaults = await store.userConfigs.get();
+  expect(() => generateClientConfig(network, defaults, client)).toThrow(
+    /PostDown/
+  );
+  for (const field of [
+    HooksUpdateSchema.shape.postUp,
+    ClientUpdateSchema.shape.postDown,
+  ]) {
+    expect(field.safeParse(command).success).toBe(false);
+    expect(field.safeParse('echo café\r\necho next').success).toBe(true);
+  }
+});
 
 test('clients and defaults accept whole keepalive seconds from 0 to 65535', () => {
   for (const field of [

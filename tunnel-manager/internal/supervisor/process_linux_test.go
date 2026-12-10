@@ -34,7 +34,11 @@ func TestPublishSocketKeepsExistingPublicName(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := publishSocket(staging, private, public); !errors.Is(err, os.ErrExist) {
+			inode, err := os.Lstat(staging)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := publishSocket(staging, private, public, inode); !errors.Is(err, os.ErrExist) {
 				t.Fatalf("publish with existing public name: %v", err)
 			}
 			if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {

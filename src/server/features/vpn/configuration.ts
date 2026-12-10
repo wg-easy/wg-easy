@@ -47,6 +47,9 @@ export function generateClientConfig(
 }
 
 function hookLine(phase: string, command: string) {
+  if (command.includes('\0')) {
+    throw new Error(`${phase} contains a NUL byte`);
+  }
   return command ? `${phase} = ${command.replace(/\r\n|\r|\n/g, ' ')}` : null;
 }
 

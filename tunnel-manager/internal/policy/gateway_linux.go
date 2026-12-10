@@ -62,6 +62,11 @@ func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gatewa
 			return nil, nil, err
 		}
 	}
+	if f.IPv4 {
+		if err := sourceMark(false); err != nil {
+			return nil, nil, err
+		}
+	}
 	gateway := &Gateway{
 		Mark:     mark,
 		Families: f,
@@ -70,23 +75,25 @@ func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gatewa
 	return gateway, additions, nil
 }
 
-func (g *Gateway) filters(index int, deferred []netip.Prefix) ([]firewall.GatewayRule, error) {
+func (g *Gateway) prepareFilters(index int, port uint16, deferred []netip.Prefix) ([]firewall.GatewayRule, error) {
+	g.Tag, g.Port = "wg-easy-"+rand.Text(), port
 	var filters []firewall.GatewayRule
-	link := &netlink.Device{Index: index}
 	for _, ipv6 := range []bool{false, true} {
 		if !g.Families.wants(ipv6) {
 			continue
 		}
-		addrs, err := netlink.AddrList(link, family(ipv6))
-		if err != nil {
-			return nil, err
-		}
-		for _, addr := range addrs {
-			ip, ok := netip.AddrFromSlice(addr.IP)
-			if !ok {
-				return nil, fmt.Errorf("invalid tunnel address %v", addr)
+		if index != 0 {
+			addrs, err := netlink.AddrList(&netlink.Device{Index: index}, family(ipv6))
+			if err != nil {
+				return nil, err
 			}
-			filters = append(filters, firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: ip.String()})
+			for _, addr := range addrs {
+				ip, ok := netip.AddrFromSlice(addr.IP)
+				if !ok {
+					return nil, fmt.Errorf("invalid tunnel address %v", addr)
+				}
+				filters = append(filters, firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: ip.String()})
+			}
 		}
 		for _, prefix := range deferred {
 			if addr := prefix.Addr(); addr.Is6() == ipv6 {
@@ -105,23 +112,41 @@ func (g *Gateway) filters(index int, deferred []netip.Prefix) ([]firewall.Gatewa
 	return filters, nil
 }
 
-func enableSourceMark() error {
+// Check the planned addresses before the replacement link exists. Both now
+// and during installation, xtables parses the exact matches and targets.
+func (g *Gateway) CheckFirewall(ctx context.Context, name string, port uint16, addresses []netip.Prefix) error {
+	filters, err := g.prepareFilters(0, port, addresses)
+	if err != nil {
+		return err
+	}
+	return g.GatewayFilter.CheckInstall(ctx, name, filters)
+}
+
+// A prepared replacement must be able to set this knob after teardown.
+// Merely opening it for writing leaves the serving namespace unchanged.
+func sourceMark(enable bool) error {
 	const path = "/proc/sys/net/ipv4/conf/all/src_valid_mark"
 	current, err := os.ReadFile(path)
 	if err != nil || strings.TrimSpace(string(current)) == "1" {
 		return err
 	}
-	return os.WriteFile(path, []byte("1\n"), 0)
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if enable {
+		_, err = file.WriteString("1\n")
+	}
+	return errors.Join(err, file.Close())
 }
 
 func (g *Gateway) Install(ctx context.Context, name string, index int, port uint16, rules []RoutingRule, deferred []netip.Prefix, save func() error) error {
-	g.Tag, g.Port = "wg-easy-"+rand.Text(), port
-	filters, err := g.filters(index, deferred)
+	filters, err := g.prepareFilters(index, port, deferred)
 	if err != nil {
 		return err
 	}
 	if g.Families.IPv4 {
-		if err := enableSourceMark(); err != nil {
+		if err := sourceMark(true); err != nil {
 			return err
 		}
 	}
@@ -180,7 +205,7 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 	return nil
 }
 
-func (g *Gateway) Remove(name string, save func() error) error {
+func (g *Gateway) Remove(ctx context.Context, name string, save func() error) error {
 	for len(g.Rules) > 0 {
 		last := len(g.Rules) - 1
 		if err := g.removeRule(g.Rules[last]); err != nil {
@@ -191,5 +216,5 @@ func (g *Gateway) Remove(name string, save func() error) error {
 			return err
 		}
 	}
-	return g.GatewayFilter.Remove(name)
+	return g.GatewayFilter.Remove(ctx, name)
 }

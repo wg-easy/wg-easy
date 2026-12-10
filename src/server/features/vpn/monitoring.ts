@@ -5,10 +5,11 @@ import { getDatabase } from '#db';
 import { mergeClientStatuses } from '#server/utils/clientStatus';
 
 async function read() {
-  const { network, clients } = await getDatabase().transaction(async (tx) => ({
-    network: await tx.interfaces.get(),
-    clients: await tx.clients.getAllPublic(),
-  }));
+  const db = getDatabase();
+  const [network, clients] = await Promise.all([
+    db.interfaces.get(),
+    db.clients.getAllPublic(),
+  ]);
   const peers = await peerStats(network.name);
   const now = Date.now();
   const status = mergeClientStatuses(clients, peers, now);

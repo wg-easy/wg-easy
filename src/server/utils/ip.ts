@@ -6,6 +6,7 @@ import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
 import { cacheFunction } from '#server/utils/cache';
+import { gatewayNumber } from '#shared/utils/ip';
 import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
 import type { ClientNextIpType } from '#db/repositories/client/types';
 
@@ -29,12 +30,6 @@ export function normalizeStoredAddress(address: string) {
   if (!address.includes('%') && ipVersion(address)) {
     return normalizeIp(address, { hexify: true, validate: false });
   }
-}
-
-function gatewayNumber(cidr: ParsedCidr) {
-  const { number } = parseIp(cidr.ip);
-  // Network-address CIDRs keep the first host as the gateway for older setups.
-  return number === cidr.start && number < cidr.end ? cidr.start + 1n : number;
 }
 
 export function assertSubnetCapacity(

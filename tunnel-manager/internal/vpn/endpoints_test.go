@@ -162,6 +162,32 @@ func TestScopedEndpointChanges(t *testing.T) {
 	}
 }
 
+func TestCheckedEndpointRevalidatesRemovedZone(t *testing.T) {
+	for _, kind := range []string{WireGuard, AmneziaWG} {
+		for _, userspace := range []bool{false, true} {
+			control := Control{Kind: kind, Userspace: userspace}
+			for _, zone := range []string{"removed-test-interface", "2147483647"} {
+				for _, host := range []string{"2001:db8::2", "fe80::2"} {
+					endpoint := "[" + host + "%" + zone + "]:51821"
+					peers := []Peer{{Endpoint: &endpoint}}
+					addr := netip.MustParseAddrPort(endpoint)
+					if err := peers[0].UseCheckedEndpoint(CheckedEndpoint{endpoint, addr}); err != nil {
+						t.Fatal(err)
+					}
+					got, err := control.ProposedEndpoints(t.Context(), peers, nil, nil)
+					if userspace && host == "2001:db8::2" {
+						if err != nil || len(got) != 1 || got[0] != addr {
+							t.Errorf("userspace %s lost checked endpoint %s: %v (%v)", kind, addr, got, err)
+						}
+					} else if err == nil || len(got) != 0 {
+						t.Errorf("%s (userspace %t) accepted unavailable zone on %s: %v (%v)", kind, userspace, addr, got, err)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 	peers := []Peer{{Endpoint: new("[::ffff:192.0.2.1%missing-uplink]:51820")}}
 	want := netip.MustParseAddrPort("192.0.2.1:51820")

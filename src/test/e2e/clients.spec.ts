@@ -1,5 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 
+import { encodeQRCodeTerm } from '../../server/utils/qr';
+
 import { expect, test } from './fixtures';
 import {
   clientCard,
@@ -9,6 +11,105 @@ import {
   login,
   reload,
 } from './helpers';
+
+for (const backend of ['wg', 'awg'] as const) {
+  test.describe(backend, () => {
+    test.use({ backend, keepNamespace: true, interfaceName: 'wg1' });
+
+    test('CLI QR matches the serving protocol after automatic detection changes', async ({
+      app,
+      api,
+    }) => {
+      const client = await api.create('QR protocol');
+      const id = client.split('/').at(-1)!;
+      const profile = await api.download(client);
+      expect(
+        profile.includes('PublicKey = ' + (await app.serverPublicKey()))
+      ).toBe(true);
+      expect(/^H1 = /m.test(profile)).toBe(backend === 'awg');
+      const expected = encodeQRCodeTerm(profile).trim();
+      const other = backend === 'wg' ? 'amneziawg' : 'wireguard';
+      // Change the probe seen by a new CLI process without changing host modules.
+      await app.shell(`mkdir /tmp/qr-bin
+        printf '#!/bin/sh\n[ "$1" = --detect-kind ] && echo ${other}\n' > /tmp/qr-bin/tunnel-manager
+        chmod +x /tmp/qr-bin/tunnel-manager`);
+      const qr = (override: string) =>
+        app.execServer([
+          'sh',
+          '-ec',
+          'PATH=/tmp/qr-bin:$PATH OVERRIDE_AUTO_AWG="$1" cli clients:qr "$2" --no-ipv6',
+          'sh',
+          override,
+          id,
+        ]);
+      // Compare inside the assertion so a failure cannot print the private key's QR.
+      expect((await qr('')).endsWith(expected)).toBe(true);
+      const standaloneQr = () => app.volumeCli(['clients:qr', id, '--no-ipv6']);
+      expect((await standaloneQr()).endsWith(expected)).toBe(true);
+      await expect(
+        app
+          .execServer(['env', 'WG_INTERFACE=wg0', 'cli', 'clients:qr', id])
+          .then(() => undefined)
+      ).rejects.toMatchObject({
+        code: 1,
+        stdout: expect.not.stringContaining('[40m  '),
+        stderr: expect.stringContaining('does not belong to interface wg0'),
+      });
+      const oppositeQr = await qr(backend === 'wg' ? 'awg' : 'wg');
+      expect(oppositeQr.endsWith(expected)).toBe(false);
+      const offlineDefault = await qr('wg');
+      await app.stopProcess('KILL');
+      // An offline volume can contain another interface named wg0.
+      await app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+         db.exec("INSERT INTO interfaces_table (name, device, port, private_key, public_key, ipv4_cidr, ipv6_cidr, enabled) SELECT 'wg0', device, 51822, private_key, public_key, ipv4_cidr, ipv6_cidr, enabled FROM interfaces_table WHERE name = 'wg1'");
+         db.exec("INSERT INTO user_configs_table (id, default_persistent_keepalive, default_dns, default_allowed_ips, host, port) SELECT 'wg0', default_persistent_keepalive, default_dns, default_allowed_ips, 'other.example.test', port FROM user_configs_table WHERE id = 'wg1'");`,
+      ]);
+      expect((await qr('')) === oppositeQr).toBe(true);
+      expect((await standaloneQr()) === offlineDefault).toBe(true);
+
+      await app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+         db.exec("PRAGMA foreign_keys = ON; UPDATE interfaces_table SET name = 'wg0' || char(0) || '/invalid' WHERE name = 'wg1'");`,
+      ]);
+      await expect(standaloneQr().then(() => undefined)).rejects.toMatchObject({
+        code: 1,
+        stdout: expect.not.stringContaining('[40m  '),
+        stderr: expect.stringContaining('Invalid interface name'),
+      });
+    });
+  });
+}
+
+test('CLI QR refuses a stored client hook containing a NUL', async ({
+  app,
+  page,
+}) => {
+  await login(page);
+  const card = await createClient(page, 'QR fixture');
+  await card.getByRole('link', { name: 'QR fixture', exact: true }).click();
+  await expect(page).toHaveURL(/\/clients\/\d+$/);
+  const id = page.url().split('/').at(-1)!;
+  await app.execServer([
+    'node',
+    '-e',
+    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+     db.prepare("UPDATE clients_table SET post_down = 'true' || char(0) || 'false' WHERE id = ?").run(process.argv[1]);`,
+    id,
+  ]);
+  // Exclude the profile's QR code from test output if the command succeeds unexpectedly.
+  await expect(
+    app.execServer(['cli', 'clients:qr', id]).then(() => undefined)
+  ).rejects.toMatchObject({
+    code: 1,
+    stdout: expect.not.stringContaining('[40m  '),
+    stderr: expect.stringContaining('PostDown contains a NUL byte'),
+  });
+});
 
 test('a device-held key connects using the template and can be replaced', async ({
   page,

@@ -1,0 +1,149 @@
+package state
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestConfigExportDirectoryAccess(t *testing.T) {
+	for _, mode := range []os.FileMode{0500, 0600, 0700} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			o := &Owner{Dir: t.TempDir()}
+			if _, err := o.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			cleanupCloser(t, o)
+			if err := os.Chmod(o.Dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(o.Dir, 0700); err != nil {
+					t.Error(err)
+				}
+			})
+			checkExportAgainstWrite(t, o)
+		})
+	}
+}
+
+func TestConfigExportStickyDirectory(t *testing.T) {
+	for _, owned := range []string{"directory", "export", "neither"} {
+		t.Run(owned, func(t *testing.T) {
+			o := &Owner{Dir: t.TempDir()}
+			if _, err := o.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			cleanupCloser(t, o)
+			target := filepath.Join(o.Dir, "wg0.conf")
+			if err := os.WriteFile(target, []byte("old"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(o.Dir, os.ModeSticky|0777); err != nil {
+				t.Fatal(err)
+			}
+			for label, path := range map[string]string{"directory": o.Dir, "export": target} {
+				if label == owned {
+					continue
+				}
+				if err := os.Chown(path, os.Geteuid()+1, -1); err != nil {
+					if errors.Is(err, os.ErrPermission) && os.Getenv("WG_TEST_STICKY_EXPORT") == "" {
+						t.Skip("creating foreign-owned fixtures requires CAP_CHOWN")
+					}
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Chown(path, os.Geteuid(), -1); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			checkExportAgainstWrite(t, o)
+		})
+	}
+}
+
+func checkExportAgainstWrite(t *testing.T, o *Owner) {
+	t.Helper()
+	check := o.CheckConfigTarget("wg0")
+	write := o.WriteConfig("wg0", "new")
+	if (check == nil && write == nil) || (errors.Is(check, os.ErrPermission) && errors.Is(write, os.ErrPermission)) {
+		return
+	}
+	t.Fatalf("preflight = %v, write = %v", check, write)
+}
+
+func TestConfigExportAttributes(t *testing.T) {
+	t.Run("unreadable export", func(t *testing.T) {
+		o := &Owner{Dir: t.TempDir()}
+		if _, err := o.Claim(); err != nil {
+			t.Fatal(err)
+		}
+		cleanupCloser(t, o)
+		if err := os.WriteFile(filepath.Join(o.Dir, "wg0.conf"), []byte("old"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.CheckConfigTarget("wg0"); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.WriteConfig("wg0", "new"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, attribute := range []string{"i", "a"} {
+		for _, protect := range []string{"export", "parent", "symlink destination"} {
+			t.Run(attribute+"/"+protect, func(t *testing.T) {
+				o := &Owner{Dir: t.TempDir()}
+				if _, err := o.Claim(); err != nil {
+					t.Fatal(err)
+				}
+				cleanupCloser(t, o)
+				export := filepath.Join(o.Dir, "wg0.conf")
+				path := export
+				switch protect {
+				case "parent":
+					// Even an absent target needs a temporary file renamed in this directory.
+					path = o.Dir
+				case "symlink destination":
+					path = filepath.Join(o.Dir, "operator-file")
+					if err := os.Symlink(path, export); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if path != o.Dir {
+					if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if out, err := exec.Command("chattr", "+"+attribute, path).CombinedOutput(); err != nil {
+					if os.Getenv("WG_TEST_CONFIG_ATTRIBUTES") == "" {
+						t.Skipf("setting inode flags requires filesystem support and CAP_LINUX_IMMUTABLE: %v %s", err, out)
+					}
+					t.Fatalf("chattr: %v %s", err, out)
+				}
+				t.Cleanup(func() {
+					if out, err := exec.Command("chattr", "-"+attribute, path).CombinedOutput(); err != nil {
+						t.Errorf("clear inode flag: %v %s", err, out)
+					}
+				})
+				checkErr := o.CheckConfigTarget("wg0")
+				writeErr := o.WriteConfig("wg0", "replacement")
+				var want error = unix.EPERM
+				if protect == "symlink destination" {
+					want = nil
+					if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+						t.Fatalf("symlink destination changed: %q, %v", data, err)
+					}
+				}
+				if !errors.Is(checkErr, want) || !errors.Is(writeErr, want) {
+					t.Fatalf("check = %v, write = %v, want %v", checkErr, writeErr, want)
+				}
+			})
+		}
+	}
+}

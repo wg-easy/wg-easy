@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 )
 
 func TestFilterCheckDistinguishesMissingToolsFromCommandFailures(t *testing.T) {
@@ -83,7 +85,7 @@ func waitForCommand(t *testing.T, ready string, done <-chan error) {
 }
 
 func TestCheckReplyCleansUpAfterCancellation(t *testing.T) {
-	for _, action := range []string{"-N", "-A", "-F"} {
+	for _, action := range []string{"-N", "-A", "-F", "-X"} {
 		t.Run(action, func(t *testing.T) { testCancelReplyProbe(t, action) })
 	}
 }
@@ -93,11 +95,7 @@ func testCancelReplyProbe(t *testing.T, action string) {
 	binary := filepath.Join(dir, "iptables")
 	script := `#!/bin/sh
 echo "$3 $4" >> "$0.log"
-if [ "$3" = "$WG_PROBE_PAUSE" ]; then
-	touch "$0.ready"
-	if [ "$3" != "-F" ]; then exec sleep 30; fi
-	while [ ! -e "$0.resume" ]; do sleep 0.01; done
-fi
+if [ "$3" = "$WG_PROBE_PAUSE" ] && mkdir "$0.ready" 2>/dev/null; then exec sleep 30; fi
 if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 `
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
@@ -108,12 +106,9 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- CheckReply(ctx, "IPv4") }()
+	go func() { done <- CheckReply(ctx, t.Context(), "IPv4") }()
 	waitForCommand(t, binary+".ready", done)
 	cancel()
-	if err := os.WriteFile(binary+".resume", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := <-done; !errors.Is(err, context.Canceled) || strings.Count(err.Error(), context.Canceled.Error()) != 1 {
 		t.Errorf("expected a single context cancellation in the probe error, got %v", err)
 	}
@@ -124,10 +119,45 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	chain := strings.TrimPrefix(lines[0], "-N ")
 	want := []string{"-N " + chain, "-A " + chain, "-F " + chain, "flushed", "-X " + chain}
-	if action == "-N" {
+	switch action {
+	case "-N":
 		want = []string{"-N " + chain, "-X " + chain}
+	case "-F":
+		want = slices.Insert(want, 2, "-F "+chain)
+	case "-X":
+		want = append(want, "-X "+chain)
 	}
 	if !slices.Equal(lines, want) {
 		t.Errorf("iptables calls = %q, want %q", lines, want)
+	}
+}
+
+func TestBlockOwnedTriesBothFamiliesAfterDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	v4 := filepath.Join(dir, "iptables-restore")
+	v6 := filepath.Join(dir, "ip6tables-restore")
+	// The wrapper waits for a child holding the output pipe. Both processes
+	// must retire before the second family loses its chance to close traffic.
+	script := "#!/bin/sh\n(sleep 3; : > \"$0.late\") &\n: > \"$0.ready\"\nwait\n"
+	if err := os.WriteFile(v4, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v6, []byte("#!/bin/sh\ncat > \"$0.rules\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	session, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	cleanup, cancel := shutdown.WithGrace(session, t.Context(), shutdown.CleanupGrace)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- BlockOwned(session, cleanup, "wg0", true, 1) }()
+	waitForCommand(t, v4+".ready", done)
+	disconnect()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted IPv4 guard: %v", err)
+	}
+	if rules, err := os.ReadFile(v6 + ".rules"); err != nil || !strings.Contains(string(rules), "-A WG_CLIENTS_wg0 -j DROP") {
+		t.Fatalf("IPv6 guard after stalled IPv4 helper: %s (%v)", rules, err)
 	}
 }

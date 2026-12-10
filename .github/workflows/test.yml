@@ -39,6 +39,17 @@ jobs:
         working-directory: tunnel-manager
         run: |
           go test ./...
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/state.test" ./internal/state
+          for filter in '' '~statx'; do
+            sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \
+              -p AmbientCapabilities=CAP_LINUX_IMMUTABLE -p CapabilityBoundingSet=CAP_LINUX_IMMUTABLE \
+              -p PrivateTmp=yes -p "SystemCallFilter=$filter" -p SystemCallErrorNumber=ENOSYS \
+              -E WG_TEST_CONFIG_ATTRIBUTES=1 "$RUNNER_TEMP/state.test" -test.v -test.run='^TestConfigExportAttributes$'
+          done
+          sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \
+            -p AmbientCapabilities=CAP_CHOWN -p CapabilityBoundingSet=CAP_CHOWN -p PrivateTmp=yes \
+            -p 'SystemCallFilter=~faccessat2' -p SystemCallErrorNumber=ENOSYS -E WG_TEST_STICKY_EXPORT=1 \
+            "$RUNNER_TEMP/state.test" -test.v -test.run='^TestConfigExport(DirectoryAccess|StickyDirectory)$'
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/network.test" ./internal/network
           network_test() {
             local selector=$1
@@ -49,10 +60,10 @@ jobs:
               -v "$RUNNER_TEMP/network.test:/network.test:ro" \
               wg-easy-e2e:local iptables-backend /network.test -test.v "$selector"
           }
-          sysctl_tests='^(TestPoolLocalRoutes|TestAutomaticMTUFallbackNexthops)$'
-          network_test "-test.skip=$sysctl_tests"
-          # These tests mount procfs to change sysctls in their private network namespaces.
-          network_test "-test.run=$sysctl_tests" --security-opt apparmor=unconfined
+          mount_tests='^(TestColdConfigExportTarget|TestDownHookChangesDriver|TestPoolLocalRoutes|TestColdPoolWithMultipathUplinks|TestAutomaticMTUFallbackNexthops|TestRestartChecksGatewaySourceMark|TestRestartChecksNewLinkIPv6|TestRestartChecksUserspaceSocketMounts)$'
+          network_test "-test.skip=$mount_tests"
+          # These tests mount procfs or bind-mount test paths inside the container.
+          network_test "-test.run=$mount_tests" --security-opt apparmor=unconfined
       - name: Test WireGuard lifecycle and recovery without the kernel driver
         env:
           E2E_WG_DRIVER: userspace
@@ -61,11 +72,12 @@ jobs:
           trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT
           echo 'install wireguard /bin/false' | sudo tee "$config" >/dev/null
           sudo modprobe -r wireguard
+          userspace_tests='^(TestDaemonReadiness|TestColdEndpointZonesMatchStartup|TestRecoverInterruptedReplacementProbe|TestRestartRechecksUserspaceExecutable|TestAutomaticMTUUsesScopedEndpointUplink|TestRestartChecksScopedEndpointInterface|TestPoolUsesTransportEndpointScope|TestAutomaticSiteWithScopedEndpointPolicy)$'
           docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
             -e E2E_WG_DRIVER \
             --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
             -v "$RUNNER_TEMP/network.test:/network.test:ro" \
-            wg-easy-e2e:local iptables-backend /network.test -test.v -test.run='^TestDaemonReadiness$/^wireguard$'
+            wg-easy-e2e:local iptables-backend /network.test -test.v "-test.run=$userspace_tests"
           pnpm test:e2e --grep '(^| )wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)'
       - name: Upload browser traces, screenshots and container logs
         if: always()

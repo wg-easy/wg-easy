@@ -91,6 +91,44 @@ func TestEnsureInterfaceAddresses(t *testing.T) {
 	}
 }
 
+func TestRestartRejectsUnassignableIPv6Gateway(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-gateway"
+	s := testStartup(t)
+	key := testKey(t)
+	s.Clients = testClients(key)
+	old, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := *s.Network
+	s.Network = &next
+	for _, pool := range []string{"ff02::10/120", "::/120", "::1/128"} {
+		s.Network.IPv6CIDR = pool
+		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "IPv6 gateway") {
+			t.Errorf("restart preflight for %s: %v", pool, err)
+		}
+		if current, err := m.Status(name); err != nil || current == nil || current.Index != old.Index || !m.Ready(t.Context(), name) {
+			t.Fatalf("serving tunnel after rejected %s: %+v, %v", pool, current, err)
+		}
+		if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey != key.PublicKey() {
+			t.Fatalf("serving peers after rejected %s: %+v, %v", pool, peers, err)
+		}
+	}
+	s.DisableIPv6 = true
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("IPv4-only restart with unused pool %s: %v", s.Network.IPv6CIDR, err)
+	}
+	s.DisableIPv6 = false
+	for _, pool := range []string{"::2/120", "fe80::/64", "::ffff:127.0.0.1/128", "::ffff:e000:1/128"} {
+		s.Network.IPv6CIDR = pool
+		if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			t.Errorf("restart preflight for assignable gateway %s: %v", pool, err)
+		}
+	}
+}
+
 func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
 	enterNetworkNamespace(t)
 	runCommand(t, "ip", "link", "add", "lan0", "type", "veth", "peer", "name", "lan1")
@@ -139,13 +177,13 @@ func TestAutomaticMTUUsesScopedEndpointUplink(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "interface zone") {
 				t.Fatalf("expected unsupported zone: %v", err)
 			}
-			peers, err := m.PeerStats("wg-mtu")
+			peers, err := m.PeerStats(t.Context(), "wg-mtu")
 			if err != nil || len(peers) != 1 || peers[0].Endpoint == nil || peers[0].Endpoint.Addr().WithZone("").String() != "2001:db8::2" {
 				t.Fatalf("rejected endpoint disturbed serving peer: %v (%v)", peers, err)
 			}
 		} else if err != nil {
 			t.Fatal(err)
-		} else if link, err := m.Status("wg-mtu"); err != nil || link == nil || link.MTU != 1520 {
+		} else if link, err := m.Status("wg-mtu"); err != nil || link == nil || link.MTU != want {
 			t.Fatalf("%s endpoint with zone %s: %+v (%v)", tc.kind, tc.zone, link, err)
 		}
 		if err := m.Stop("wg-mtu"); err != nil {
@@ -191,8 +229,20 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 		t.Fatalf("pool preflight treated a zero scope as a bound uplink: %v", err)
 	}
 	s.Clients[0].ServerEndpoint = new("[fe80::2%uplink]:51820")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatalf("equal-metric pool captured a peer scoped to the uplink: %v", err)
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.PrepareRestart(name, nil, s)
+	if control.Userspace {
+		if !errors.Is(err, network.ErrRouteConflict) {
+			t.Fatalf("equal-metric pool could capture the unbound userspace send: %v", err)
+		}
+		runCommand(t, "ip", "-6", "route", "add", "fe80::2/128", "dev", "uplink")
+		_, err = m.PrepareRestart(name, nil, s)
+	}
+	if err != nil {
+		t.Fatalf("uplink protects the scoped transport: %v", err)
 	}
 	runCommand(t, "ip", "-6", "route", "flush", "dev", "uplink")
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
@@ -201,6 +251,217 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 	s.Clients[0].ServerEndpoint = new("[fe80::2%" + name + "]:51820")
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart accepted a peer scoped to the departing tunnel: %v", err)
+	}
+}
+
+func TestColdEndpointZonesMatchStartup(t *testing.T) {
+	for _, kind := range []string{"wireguard", "amneziawg"} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.MTU = 1400
+			s.Clients = testClients(testKey(t))
+			const name = "wg-cold-scope"
+			if _, err := m.StartTunnel(name, kind, s); err != nil {
+				t.Fatal(err)
+			}
+			control, err := m.WireGuardControl(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name, endpoint string
+				allowed        bool
+			}{
+				{name, "[fe80::2%absent]:51820", false},
+				{name, "[2001:db8::2%absent]:51820", control.Userspace},
+				{name, "[::ffff:192.0.2.1%absent]:51820", true},
+				{name, "[fe80::2%000]:51820", true},
+				{name, "[fe80::2%1]:51820", !control.Userspace || kind == "wireguard"},
+				{name, "[fe80::2%" + name + "]:51820", !control.Userspace || kind == "wireguard"},
+				{"999999", "[fe80::2%999999]:51820", false},
+			} {
+				s.Clients[0].ServerEndpoint = &tc.endpoint
+				checkErr := m.CheckStart(tc.name, kind, nil, s)
+				_, startErr := m.StartTunnel(tc.name, kind, s)
+				if (checkErr == nil) != tc.allowed || (startErr == nil) != tc.allowed {
+					t.Errorf("%s on %s: cold check %v, start %v, expected allowed=%t", tc.endpoint, tc.name, checkErr, startErr, tc.allowed)
+				}
+				if startErr == nil {
+					if err := m.Stop(tc.name); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			s.Clients[0].ServerEndpoint = new("unavailable.invalid.:51820")
+			if err := m.CheckStart(name, kind, nil, s); err != nil {
+				t.Fatalf("cold preflight needs no DNS answer: %v", err)
+			}
+			s.ResolveEndpoints = true
+			s.Hooks.PreUp = "true"
+			if err := m.CheckStart(name, kind, nil, s); err != nil {
+				t.Fatalf("PreUp can supply DNS before configuring the peer: %v", err)
+			}
+			s.ResolveEndpoints = false
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/missing-vpn-driver")
+			for _, preUp := range []string{"", "true"} {
+				s.Hooks.PreUp = preUp
+				err := m.CheckStart(name, kind, nil, s)
+				if control.Userspace && (err == nil || !strings.Contains(err.Error(), "missing-vpn-driver")) || !control.Userspace && err != nil {
+					t.Fatalf("cold check for userspace=%t, PreUp=%q with missing executable: %v", control.Userspace, preUp, err)
+				}
+			}
+			if control.Userspace {
+				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "")
+				s.Clients[0].ServerEndpoint = nil
+				if err := m.CheckStart(name, kind, nil, s); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/bin/false")
+				if _, err := m.StartTunnel(name, kind, s); err == nil || !strings.Contains(err.Error(), "changed after restart preflight") {
+					t.Fatalf("cold startup used an executable it had not checked: %v", err)
+				}
+				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "")
+				if _, err := m.StartTunnel(name, kind, s); err != nil {
+					t.Fatalf("cold retry with the restored executable: %v", err)
+				}
+				if err := m.Stop(name); err != nil {
+					t.Fatal(err)
+				}
+				binary := filepath.Join(t.TempDir(), "broken-vpn")
+				if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
+				if err := m.CheckStart(name, kind, nil, s); err == nil {
+					t.Fatal("accepted an executable that cannot start the userspace driver")
+				}
+				if got, err := m.Status(name); err != nil || got != nil {
+					t.Fatalf("driver probe left an interface: %+v (%v)", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
+	for _, numeric := range []bool{false, true} {
+		t.Run("numeric="+strconv.FormatBool(numeric), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-stage-zone"
+			runCommand(t, "ip", "link", "add", "uplink", "type", "dummy")
+			uplink, err := netlink.LinkByName("uplink")
+			if err != nil {
+				t.Fatal(err)
+			}
+			zone := "uplink"
+			if numeric {
+				zone = strconv.Itoa(uplink.Attrs().Index)
+			}
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.MTU = 1400
+			s.Clients = testClients(testKey(t))
+			s.Hooks.PreDown = "ip link del uplink"
+			original, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Clients[0].ServerEndpoint = new("[fe80::2%" + zone + "]:51820")
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+				t.Errorf("restart after removal of the replacement endpoint zone: %v", err)
+			}
+			link, err := m.Status(name)
+			if err != nil || link == nil || link.Index != original.Index || !link.Up || m.Ready(t.Context(), name) {
+				t.Fatalf("serving generation after rejection: %+v (%v)", link, err)
+			}
+			if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+				t.Fatal("serving peer was lost")
+			}
+			s.Clients[0].ServerEndpoint = nil
+			s.Hooks.PreDown = ""
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(name, true); err != nil {
+				t.Fatalf("corrected retry after completed PreDown: %v", err)
+			}
+		})
+	}
+}
+
+func TestRestartChecksZoneAfterPostDown(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		t.Run("restore="+strconv.FormatBool(restore), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-stage-zone"
+			runCommand(t, "ip", "link", "add", "uplink", "type", "dummy")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.MTU = 1400
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new("[fe80::2%uplink]:51820")
+			if restore {
+				s.Hooks.PreUp = "ip link show uplink >/dev/null 2>&1 || ip link add uplink type dummy"
+			}
+			s.Hooks.PostDown = "ip link del uplink"
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			device := *s.Device
+			device.ListenPort++
+			s.Device = &device
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			err := m.Recover(name, true)
+			if !errors.Is(err, network.ErrRouteConflict) || errors.Is(err, network.ErrRestartRejected) != restore {
+				t.Fatalf("recovery after PostDown removed the endpoint zone: %v", err)
+			}
+			if restore {
+				if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "listen-port") != "51820" ||
+					runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
+					t.Fatal("previous port and peer were not restored")
+				}
+			} else if m.Ready(t.Context(), name) {
+				t.Fatal("reported a serving generation without its required zone")
+			}
+		})
+	}
+}
+
+func TestLiveKernelEndpointRejectsMissingGlobalZone(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-numeric-zone"
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t))
+	const previous = "[2001:db8:55::5]:51820"
+	s.Clients[0].ServerEndpoint = new(previous)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control.Userspace {
+		t.Skip("requires a kernel transport with a scoped global destination")
+	}
+	s.Clients[0].ServerEndpoint = new("[2001:db8:55::6%123456]:51820")
+	if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "123456") {
+		t.Fatalf("applying a missing numeric interface: %v", err)
+	}
+	if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].Endpoint == nil || peers[0].Endpoint.String() != previous {
+		t.Fatalf("serving peer lost its previous endpoint: %+v (%v)", peers, err)
 	}
 }
 
@@ -276,6 +537,9 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.MTU = 1400 // Manual MTU also checks the socket path after startup.
+			if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+				t.Fatalf("cold check with uplink policy: %v", err)
+			}
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatalf("cold start with uplink policy: %v", err)
 			}
@@ -286,6 +550,7 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			runCommand(t, "ip", tc.family, "rule", "del", "pref", "100")
+			checkConflict(m.CheckStart(name, "wireguard", nil, s))
 			_, err = m.StartTunnel(name, "wireguard", s)
 			checkConflict(err)
 			if got, err := m.Status(name); err != nil || got != nil {
@@ -358,12 +623,84 @@ func TestPoolUsesTransportEndpointScope(t *testing.T) {
 				}
 			}
 			check(m.ApplySettings(name, s))
+			_, err = m.PrepareRestart(name, nil, s)
+			check(err)
+			if !userspace {
+				// FIB_MATCH returns the whole ECMP route. A UDP lookup selects
+				// one of its two gateways on the bound uplink.
+				runCommand(t, "ip", "-6", "addr", "add", "2001:db8:11::1/64", "dev", "wan", "nodad")
+				runCommand(t, "ip", "-6", "route", "add", "2001:db8:5::99/128",
+					"nexthop", "via", "2001:db8:11::2", "dev", "wan",
+					"nexthop", "via", "2001:db8:11::3", "dev", "wan")
+				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+					t.Fatalf("scoped endpoint on a multipath uplink: %v", err)
+				}
+			}
 			if err := m.Stop(name); err != nil {
 				t.Fatal(err)
 			}
 			_, err = m.StartTunnel(name, kind, s)
 			check(err)
 		})
+	}
+}
+
+func TestPoolWithVRFScopedEndpoint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-pool-vrf"
+	if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "blue"}, Table: 1234}); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("requires kernel VRF support")
+		}
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "set", "blue", "up")
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "master", "blue", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:11::1/64", "dev", "wan", "nodad")
+	runCommand(t, "ip", "-6", "route", "add", "default", "vrf", "blue", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t))
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control.Userspace {
+		t.Skip("requires a kernel transport that passes the VRF scope")
+	}
+	s.Network.IPv6CIDR = "2001:db8:5::/64"
+	s.Clients[0].IPv6Address = "2001:db8:5::2"
+	s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%blue]:51821")
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("VRF's enslaved uplink protects the endpoint: %v", err)
+	}
+	runCommand(t, "ip", "-6", "rule", "add", "pref", "900", "table", "main")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("new pool would win before the VRF lookup: %v", err)
+	}
+	runCommand(t, "ip", "-6", "rule", "del", "pref", "900")
+	s.Clients[0].ServerEndpoint = new("[2001:db8:5::1%blue]:51821")
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("new gateway would win in the local table: %v", err)
+	}
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
+		t.Fatalf("preflight disturbed the serving tunnel: %+v (%v)", got, err)
+	}
+	s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%blue]:51821")
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("start with the VRF uplink: %v", err)
+	}
+	if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8:5::99", "oif", "blue", "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan table 1234") {
+		t.Fatalf("scoped socket path after pool installation: %s", got)
 	}
 }
 
@@ -425,7 +762,7 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	if got := runCommand(t, "ip", "route", "get", "198.51.100.99"); !strings.Contains(got, "dev wan") {
 		t.Fatal("replacement captured the endpoint:", got)
 	}
-	peers, err := m.PeerStats(name)
+	peers, err := m.PeerStats(t.Context(), name)
 	if err != nil || len(peers) != 1 || peers[0].Endpoint != nil {
 		t.Fatalf("passive routing hint became a configured endpoint: %+v (%v)", peers, err)
 	}
@@ -452,7 +789,7 @@ func TestPrepareRestartRejectsDuplicateReplacementPeer(t *testing.T) {
 	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "duplicate public key") {
 		t.Fatalf("invalid replacement accepted: %v", err)
 	}
-	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(name) {
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
 		t.Fatalf("invalid replacement disturbed the serving link: %+v (%v)", current, err)
 	}
 }
@@ -505,7 +842,7 @@ func TestStagedPoolLosesUplinkDuringTeardown(t *testing.T) {
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Fatal(err)
 			}
-			if m.Ready(name) != (hook == "PostDown") {
+			if m.Ready(t.Context(), name) != (hook == "PostDown") {
 				t.Fatalf("unexpected readiness after %s and a successful peer save", hook)
 			}
 		})

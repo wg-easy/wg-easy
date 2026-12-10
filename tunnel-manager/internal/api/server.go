@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -49,15 +50,15 @@ type response struct {
 const peerStatsMethod = "tunnel.peerStats"
 const readyMethod = "tunnel.ready"
 
-func handle(req *request, manager *network.Manager) response {
-	result, err := req.execute(manager)
+func handle(ctx context.Context, req *request, manager *network.Manager) response {
+	result, err := req.execute(ctx, manager)
 	if err != nil {
 		return errorResponse(req, manager, err)
 	}
 	return response{ID: req.ID, Result: result}
 }
 
-func (req *request) execute(manager *network.Manager) (any, error) {
+func (req *request) execute(ctx context.Context, manager *network.Manager) (any, error) {
 	if req.ID == 0 || req.Method == "" {
 		return nil, errors.New("invalid request")
 	}
@@ -66,9 +67,9 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 	case "ping":
 		return "pong", nil
 	case peerStatsMethod:
-		return readPeerStats(manager, p.Name)
+		return readPeerStats(ctx, manager, p.Name)
 	case readyMethod:
-		return manager.Ready(p.Name), nil
+		return manager.Ready(ctx, p.Name), nil
 	case "tunnel.start":
 		link, err := manager.StartTunnel(p.Name, p.Kind, p.Startup)
 		if err != nil {
@@ -90,6 +91,8 @@ func (req *request) execute(manager *network.Manager) (any, error) {
 		return true, manager.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
 	case "tunnel.check":
 		return true, manager.Check(p.Name, p.FilterTables, p.ReplyFamilies, p.Startup)
+	case "tunnel.checkStart":
+		return true, manager.CheckStart(p.Name, p.Kind, p.ReplyFamilies, p.Startup)
 	case "tunnel.prepareRestart":
 		return manager.PrepareRestart(p.Name, p.ReplyFamilies, p.Startup)
 	case "tunnel.saveHeldConfig":
@@ -178,18 +181,19 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	defer func() { err = errors.Join(err, input.Close()) }()
 	ctx, cancelSession := context.WithCancel(context.Background())
 	defer cancelSession()
-	manager.SetSessionContext(ctx)
-	defer manager.SetSessionContext(context.Background())
+	reads, cancelReads := context.WithCancel(context.Background())
+	defer cancelReads()
+	defer manager.BeginSession(ctx)()
 	done := make(chan struct{})
 	commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
 	replies := make(chan completedRequest)
-	worker := func(jobs <-chan *request) {
+	worker := func(ctx context.Context, jobs <-chan *request) {
 		for {
 			select {
 			case <-done:
 				return
 			case req := <-jobs:
-				reply := handle(req, manager)
+				reply := handle(ctx, req, manager)
 				select {
 				case replies <- completedRequest{reply: reply, method: req.Method}:
 				case <-done:
@@ -204,7 +208,7 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		readers.Add(1)
 		err := startReadWorker(func() {
 			defer readers.Done()
-			worker(jobs)
+			worker(reads, jobs)
 		})
 		if err != nil {
 			readers.Done()
@@ -214,15 +218,23 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	}
 	inputs := make(chan readResult)
 	go func() {
-		defer cancelSession() // EOF interrupts active hooks and endpoint lookups while dispatch drains.
 		readRequests(input, inputs, done)
+		cancelSession()
+		// EOF drains one accepted poll per reader. Give responsive devices time
+		// to reply while keeping stalled reads within the shutdown budget.
+		select {
+		case <-time.After(250 * time.Millisecond):
+			cancelReads()
+		case <-done:
+		}
 	}()
 	finished := make(chan error, 1)
 	go func() {
 		finished <- dispatch(inputs, commands, stats, probes, replies, json.NewEncoder(output), manager.Crashes())
 		cancelSession() // A failed reply or daemon exit ends the session even with stdin open.
+		cancelReads()
 		close(done)
 	}()
-	worker(commands)
+	worker(ctx, commands)
 	return <-finished
 }

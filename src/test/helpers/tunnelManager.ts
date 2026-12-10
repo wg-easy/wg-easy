@@ -25,6 +25,7 @@ export function mockTunnelManager() {
     applyTunnel: vi.fn<Manager['applyTunnel']>().mockResolvedValue(true),
     maintainRoutes: vi.fn<Manager['maintainRoutes']>().mockResolvedValue(true),
     prepareRestart: vi.fn<Manager['prepareRestart']>().mockResolvedValue({}),
+    checkStart: vi.fn<Manager['checkStart']>().mockResolvedValue(true),
     check: vi.fn<Manager['check']>().mockResolvedValue(true),
     close: vi.fn<Manager['close']>().mockResolvedValue(undefined),
   };

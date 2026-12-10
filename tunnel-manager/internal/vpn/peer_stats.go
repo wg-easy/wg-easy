@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"context"
 	"net/netip"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -34,15 +35,18 @@ func (d *DeviceStats) Endpoints() []netip.AddrPort {
 	return endpoints
 }
 
-func (c Control) Stats(name string) (*DeviceStats, error) {
+func (c Control) Stats(ctx context.Context, name string) (*DeviceStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.Userspace {
 		return c.kernelStats(name)
 	}
-	device, err := c.socket().readDevice(c, false)
+	dump, err := c.socket().readDevice(ctx, c, false)
 	if err != nil {
 		return nil, err
 	}
-	return publicStats(device), nil
+	return publicStats(&dump.device), nil
 }
 
 func publicStats(device *wgtypes.Device) *DeviceStats {

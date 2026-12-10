@@ -97,8 +97,7 @@ func TestSessionEndInterruptsEndpointLookup(t *testing.T) {
 			// already in flight. Only the lookup's context can unblock it.
 			ctx, endSession := context.WithCancel(t.Context())
 			defer endSession()
-			m.SetSessionContext(ctx)
-			defer m.SetSessionContext(context.Background())
+			defer m.BeginSession(ctx)()
 			original := net.DefaultResolver
 			defer func() { net.DefaultResolver = original }()
 			net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(query context.Context, _, _ string) (net.Conn, error) {
@@ -124,13 +123,24 @@ func TestSessionEndInterruptsEndpointLookup(t *testing.T) {
 }
 
 func TestExplicitRestartUsesCheckedDNSAnswer(t *testing.T) {
+	testStartUsesCheckedDNSAnswer(t, false)
+}
+
+func TestColdAddressCommitUsesCheckedDNSAnswer(t *testing.T) {
+	testStartUsesCheckedDNSAnswer(t, true)
+}
+
+func testStartUsesCheckedDNSAnswer(t *testing.T, cold bool) {
+	t.Helper()
 	enterNetworkNamespace(t)
 	const name, endpoint = "wg-check", "peer.example.test:51821"
 	dir := t.TempDir()
 	m := testManager(t, dir)
 	s := testStartup(t)
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatal(err)
+	if !cold {
+		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var dnsRequests sync.WaitGroup
 	defer dnsRequests.Wait()
@@ -166,22 +176,30 @@ func TestExplicitRestartUsesCheckedDNSAnswer(t *testing.T) {
 	}}
 	s.Clients = testClients(wgtypes.Key{1})
 	s.Clients[0].ServerEndpoint = new(endpoint)
-	checked, err := m.PrepareRestart(name, nil, s)
 	want := netip.MustParseAddrPort("192.0.2.42:51821")
-	if err != nil || checked[s.Clients[0].PublicKey] != (vpn.CheckedEndpoint{Endpoint: endpoint, Address: want}) {
-		t.Fatalf("restart preflight = %v, %v", checked, err)
-	}
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
+	if cold {
+		check := s
+		check.ResolveEndpoints = true
+		if err := m.CheckStart(name, "wireguard", nil, check); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		checked, err := m.PrepareRestart(name, nil, s)
+		if err != nil || checked[s.Clients[0].PublicKey] != (vpn.CheckedEndpoint{Endpoint: endpoint, Address: want}) {
+			t.Fatalf("restart preflight = %v, %v", checked, err)
+		}
+		if err := m.Recover(name, true); err != nil {
+			t.Fatal(err)
+		}
+		s.CheckedEndpoints = checked
 	}
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("DNS is unavailable after teardown")
+		return nil, errors.New("DNS is unavailable after preflight")
 	}}
-	s.CheckedEndpoints = checked
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	peers, err := m.PeerStats(name)
+	peers, err := m.PeerStats(t.Context(), name)
 	if err != nil || len(peers) != 1 || peers[0].Endpoint == nil || *peers[0].Endpoint != want {
 		t.Fatalf("replacement peers = %v, %v", peers, err)
 	}
@@ -265,7 +283,7 @@ func TestRecoverPreservesUntrackedTUNWithPublicSocket(t *testing.T) {
 
 	// The socket remains visible after entering a different network namespace.
 	enterNetworkNamespace(t)
-	if _, err := vpn.ProbeUserspace(socket); err != nil {
+	if _, err := vpn.ProbeUserspace(t.Context(), socket, nil); err != nil {
 		t.Fatal(err)
 	}
 	m := testManager(t, t.TempDir())
@@ -484,6 +502,84 @@ func TestPrepareRestartAfterSocketCleanupFailure(t *testing.T) {
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		foreign  bool
+		postDown string
+		want     error
+	}{
+		{"owned socket before PostDown", false, "true", unix.EBUSY},
+		{"foreign public name before startup", true, "", os.ErrExist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-mnt-sock"
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			public := "/var/run/amneziawg/" + name + ".sock"
+			source := public
+			if tc.foreign {
+				source = filepath.Join(dir, "operator")
+				if err := os.WriteFile(source, []byte("operator"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			marker := filepath.Join(dir, "mount-socket")
+			s.Hooks.PreDown = fmt.Sprintf("if test -f %q; then rm %q && mount -o bind %q %q; fi", marker, marker, source, public)
+			s.Hooks.PostDown = tc.postDown
+			link, err := m.StartTunnel(name, vpn.AmneziaWG, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, err := m.WireGuardControl(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !control.Userspace {
+				t.Skip("requires userspace AmneziaWG")
+			}
+			if err := os.WriteFile(marker, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Hooks = hooks.Commands{}
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			err = m.Recover(name, true)
+			t.Cleanup(func() {
+				if err := unix.Unmount(public, 0); err != nil && err != unix.EINVAL && err != unix.ENOENT {
+					t.Error(err)
+				}
+			})
+			if !errors.Is(err, tc.want) || !errors.Is(err, network.ErrRestartRejected) {
+				t.Fatalf("recovery = %v, want retained generation and %v", err, tc.want)
+			}
+			current, err := m.Status(name)
+			if err != nil || current == nil || !current.Up || current.Index != link.Index {
+				t.Fatalf("serving tunnel = %+v, %v", current, err)
+			}
+			if err := unix.Unmount(public, 0); err != nil {
+				t.Fatal(err)
+			}
+			if got := runCommand(t, "awg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+				t.Fatalf("serving peer = %s", got)
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(name, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel(name, vpn.AmneziaWG, s); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

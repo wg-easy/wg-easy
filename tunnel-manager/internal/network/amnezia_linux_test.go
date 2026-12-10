@@ -3,6 +3,8 @@ package network_test
 import (
 	"crypto/rand"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -28,7 +30,7 @@ func amneziaVersion(client *wgctrl.Client, device *wgtypes.Device) wgtypes.Amnez
 
 func requireAmneziaS4(t *testing.T, m *network.Manager, name string) {
 	t.Helper()
-	device, err := vpn.OpenDevice(m, name)
+	device, err := vpn.OpenDevice(t.Context(), m, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,6 +244,140 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	check(1420)
 }
 
+func TestColdAmneziaMTUMatchesStartup(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "set", "lo", "up")
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/32", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "1390")
+	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	const name = "wg-cold-mtu"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	runCommand(t, "awg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "192.0.2.2:51821")
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	check := func(label string, wantMTU int) {
+		t.Helper()
+		checkErr := m.CheckStart(name, "amneziawg", nil, s)
+		link, err := m.StartTunnel(name, "amneziawg", s)
+		if wantMTU == 0 {
+			if !errors.Is(checkErr, network.ErrAutomaticMTU) || !errors.Is(err, network.ErrAutomaticMTU) {
+				t.Errorf("%s: check = %v, start = %v, want automatic MTU error", label, checkErr, err)
+			}
+		} else if checkErr != nil || err != nil || link.MTU != wantMTU {
+			t.Errorf("%s: check = %v, start = %+v (%v), want MTU %d", label, checkErr, link, err, wantMTU)
+		}
+		if err == nil {
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check("passive peer with a remembered wide path", 0)
+	s.Hooks.PostUp = "ip route replace default dev wan mtu 1500"
+	check("PostUp runs after initial MTU", 0)
+	s.Hooks.PreUp, s.Hooks.PostUp = s.Hooks.PostUp, ""
+	check("PreUp widens the default", 1356)
+	s.Hooks.PreUp = ""
+	runCommand(t, "ip", "route", "replace", "default", "dev", "wan", "mtu", "1390")
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51821")
+	check("wide host route", 1376)
+	s.Clients[0].ServerEndpoint = new("localhost:51821")
+	// Local delivery uses loopback. DNS must not imply a roaming peer.
+	if err := m.CheckStart(name, "amneziawg", nil, s); err != nil {
+		t.Fatalf("DNS peer was constrained by the narrow default: %v", err)
+	}
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].ServerEndpoint = new("198.51.100.2:51821")
+	s.RoutingTable = "auto"
+	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "table", "600")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "0/0xffffffff", "table", "600")
+	check("gateway mark selects narrow path", 0)
+	runCommand(t, "ip", "route", "replace", "default", "dev", "wan", "mtu", "1500")
+	runCommand(t, "ip", "route", "replace", "198.51.100.2/32", "dev", "wan", "table", "600", "mtu", "1390")
+	check("initial unmarked path is narrow", 1376)
+	s.RoutingTable = "600"
+	s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/24"}
+	runCommand(t, "ip", "route", "del", "198.51.100.2/32", "table", "600")
+	runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "mtu", "1390")
+	check("numeric site changes the initial lookup to the tunnel", 1376)
+	s.RoutingTable = "off"
+	s.Clients[0].ServerAllowedIPs = nil
+	s.Network.IPv4CIDR, s.Clients[0].IPv4Address = "198.51.100.0/24", "198.51.100.2"
+	s.Clients[0].ServerEndpoint = new("198.51.100.8:51821")
+	runCommand(t, "ip", "route", "add", "198.51.100.8/32", "dev", "wan", "mtu", "1390")
+	check("narrow host route protects a pool endpoint", 0)
+	runCommand(t, "ip", "route", "del", "198.51.100.8/32")
+	runCommand(t, "ip", "route", "add", "198.51.0.0/16", "dev", "wan", "mtu", "1390")
+	s.Hooks.PostUp = "ip route add 198.51.100.8/32 dev wan"
+	check("PostUp installs the final host route after a pool captures the initial path", 1376)
+	s.Hooks.PostUp = ""
+	s.Clients[0].ServerEndpoint = new("203.0.113.2:51821")
+	runCommand(t, "ip", "route", "del", "198.51.100.2/32")
+	runCommand(t, "ip", "route", "del", "default")
+	check("missing route uses the startup fallback", 1376)
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8::1/64", "dev", "wan", "nodad")
+	s.Clients[0].ServerEndpoint = new("[fd08::77]:51821")
+	s.Hooks.PostUp = "ip -6 route replace fd08::77/128 dev wan"
+	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wan", "mtu", "1390")
+	runCommand(t, "ip", "-6", "route", "add", "fd08::/64", "dev", "wan", "metric", "512")
+	check("connected pool displaces the operator route before PostUp", 0)
+	runCommand(t, "ip", "-6", "route", "add", "fd08::/64", "dev", "wan", "metric", "128")
+	check("preferred operator route survives pool assignment", 1356)
+	runCommand(t, "ip", "-6", "route", "del", "fd08::77/128", "dev", "wan")
+	runCommand(t, "ip", "-6", "route", "replace", "fd08::/64", "dev", "wan", "metric", "128", "mtu", "1390")
+	runCommand(t, "ip", "-6", "route", "replace", "default", "dev", "wan", "mtu", "1500")
+	check("preferred narrow operator route constrains startup", 0)
+	runCommand(t, "ip", "-6", "route", "del", "fd08::/64", "dev", "wan", "metric", "128")
+	runCommand(t, "ip", "-6", "route", "add", "fd08::/64", "dev", "wan", "metric", "256", "mtu", "1390")
+	check("existing narrow route at the connected metric still constrains startup", 0)
+	passive := testClients(testKey(t))[0]
+	passive.ID, passive.IPv4Address, passive.IPv6Address = 2, "198.51.100.3", "fd08::3"
+	s.Clients = append(s.Clients, passive)
+	check("existing narrow route still wins with an unrelated passive peer", 0)
+	runCommand(t, "ip", "-6", "route", "del", "fd08::/64", "dev", "wan", "metric", "256")
+	runCommand(t, "ip", "-6", "route", "replace", "fd08::/64", "dev", "wan", "metric", "512", "mtu", "1390")
+	check("pool captures the narrow operator route with an unlearned passive peer", 1356)
+	s.MTU = 1400
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "awg", "set", name, "peer", passive.PublicKey, "endpoint", "[2001:db8::11]:51821")
+	if err := m.MaintainRoutes(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "-6", "route", "del", "fd08::77/128", "dev", "wan")
+	s.MTU = 0
+	check("remembered passive peer defers the pool and exposes the narrow route", 0)
+	s.Clients = s.Clients[:1]
+	s.Clients[0].ServerEndpoint = new("203.0.113.2:51821")
+	s.Hooks.PostUp = ""
+	s.Device.Amnezia = nil
+	s.DisableIPv6 = true
+	runCommand(t, "ip", "route", "add", "203.0.113.2/32", "dev", "wan", "mtu", "100")
+	check("unpadded path below the IPv4 minimum", 0)
+	s.MTU = 1280
+	check("explicit MTU", 1280)
+}
+
 func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 	enterNetworkNamespace(t)
 	runCommand(t, "ip", "link", "add", "wide", "type", "dummy")
@@ -333,7 +469,7 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 		if err != nil || current == nil || !current.Up || current.Index != link.Index || current.MTU != mtu {
 			t.Fatalf("rejected update disturbed serving link: %+v (%v)", current, err)
 		}
-		d, err := vpn.OpenDevice(m, name)
+		d, err := vpn.OpenDevice(t.Context(), m, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,7 +488,7 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 		if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EINVAL) {
 			t.Fatalf("expected rejected link MTU write: %v", err)
 		}
-		device, err := vpn.OpenDevice(m, name)
+		device, err := vpn.OpenDevice(t.Context(), m, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -463,14 +599,18 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
 	runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "mtu", "1400")
 	const name = "wg-mtu-rollback"
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
 	s := testStartup(t)
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	m := testManager(t, dir)
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
 	s.Clients = testClients(testKey(t))
 	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
 	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
 		t.Fatal(err)
 	}
-	d, err := vpn.OpenDevice(m, name)
+	d, err := vpn.OpenDevice(t.Context(), m, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +620,11 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 		t.Skip("restoring disabled header protection requires userspace AmneziaWG")
 	}
 	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
-	s.Device.Amnezia = &vpn.AmneziaSettings{S1: new(12), S2: new(12), S3: new(12), S4: new(12), HeaderProtectionKey: new(testKey(t).String())}
+	s.Device.Amnezia = &vpn.AmneziaSettings{H1: new("0"), H2: new("9"), H3: new("7"), H4: new("8")}
+	s.Device.Amnezia.S1, s.Device.Amnezia.S2, s.Device.Amnezia.S3, s.Device.Amnezia.S4 = new(12), new(12), new(12), new(12)
+	s.Device.Amnezia.HeaderProtectionKey = new(testKey(t).String())
+	s.Device.PrivateKey = testKey(t).String()
+	s.Device.ListenPort = 51830
 	if err := m.Check(name, false, nil, s); errors.Is(err, vpn.ErrAmneziaSettings) {
 		t.Skipf("backend lacks header protection: %v", err)
 	} else if err != nil {
@@ -494,13 +638,83 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 	if err != nil || current == nil || !current.Up || current.MTU != 1340 {
 		t.Fatalf("serving MTU: %+v (%v)", current, err)
 	}
-	d, err = vpn.OpenDevice(m, name)
+	d, err = vpn.OpenDevice(t.Context(), m, name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeTestResource(t, d)
-	if d.S4 != 0 || d.HeaderProtectionKey != nil || len(d.Peers) != 1 || d.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
+	if d.S4 != 0 || d.HeaderProtectionKey != nil || d.H1.String() != "0" || d.H2.String() != "9" || len(d.Peers) != 1 || d.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
 		t.Fatalf("rollback did not restore unprotected transport with the retained endpoint (S4=%d)", d.S4)
+	}
+	s.Device.ListenPort = 51831
+	if err := m.ReconcileAccess(name, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		path, port string
+		protected  bool
+	}{{captured, "51820", false}, {filepath.Join(dir, name+".conf"), "51831", true}} {
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf := string(data)
+		for _, line := range []string{"PrivateKey = " + s.Device.PrivateKey, "ListenPort = " + file.port, "H1 = 0", "H2 = 9", "Endpoint = " + *s.Clients[0].ServerEndpoint} {
+			if !strings.Contains(conf, "\n"+line+"\n") {
+				t.Errorf("%s has the wrong %s", filepath.Base(file.path), strings.SplitN(line, " ", 2)[0])
+			}
+		}
+		for _, field := range []string{"S1", "S2", "S3", "S4", "HeaderProtectionKey"} {
+			if strings.Contains(conf, "\n"+field+" = ") != file.protected {
+				t.Errorf("%s has the wrong transport field %s", filepath.Base(file.path), field)
+			}
+		}
+	}
+}
+
+func TestBlockedRestartExportsServingAmneziaSettings(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-awg-default"
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Hooks.PostDown = "true"
+	s.Device.Amnezia = &vpn.AmneziaSettings{S1: new(16)}
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy daemons require a fresh device to clear S1. A conflicting
+	// routing priority keeps the original generation serving either way.
+	s.Device.Amnezia = nil
+	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
+	for _, operation := range []string{"apply", "prepare restart"} {
+		var err error
+		if operation == "apply" {
+			err = m.ApplySettings(name, s)
+		} else {
+			_, err = m.PrepareRestart(name, nil, s)
+		}
+		if !errors.Is(err, policy.ErrPriorities) {
+			t.Fatalf("%s: expected priority conflict: %v", operation, err)
+		}
+		live, err := vpn.OpenDevice(t.Context(), m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		live.Release()
+		private, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "down-configs", name+".conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(private), "\nS1 = 16\n") != (live.S1 == 16) {
+			t.Errorf("%s exported the wrong serving S1 (device has %d)", operation, live.S1)
+		}
 	}
 }
 
@@ -748,6 +962,13 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 		restartErr := m.Check(name, false, nil, s)
 		// Ask the actual daemon after both checks have finished.
 		writeErr := client.ConfigureDevice(name, wgtypes.Config{I1: &spec})
+		cold := s
+		device := *s.Device
+		device.ListenPort++
+		cold.Device = &device
+		if err := m.CheckStart(name+"-c", "amneziawg", nil, cold); (err == nil) != (writeErr == nil) {
+			t.Fatalf("%q: cold preflight %v, daemon %v", spec, err, writeErr)
+		}
 		canSave := writeErr == nil && (control.PacketSyntax != vpn.PacketSyntaxUnknown || spec == "<r 8>")
 		if canSave {
 			if saveErr != nil || restartErr != nil {
