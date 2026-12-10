@@ -164,7 +164,7 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 		if proposal != nil {
 			driver = proposal.next.driver
 		}
-		err := m.teardown(old, mode, name, proposal != nil, proposal)
+		err := m.teardown(old, mode, name, proposal)
 		if !errors.Is(err, ErrRestartRejected) {
 			delete(m.configured, old)
 		}
@@ -176,7 +176,7 @@ func (m *Manager) Recover(name string, manual bool) (err error) {
 	// Legacy recovery can adopt an unmarked kernel link by name. Only do
 	// that once every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
-		if err := m.teardown(name, currentMode, name, false, nil); err != nil {
+		if err := m.teardown(name, currentMode, name, nil); err != nil {
 			return err
 		}
 	}
@@ -315,62 +315,9 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 		}
 	}
 	if proposal != nil {
-		if err := m.checkSocketCleanup(r.Name, r.Owner); err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
 		hints = proposal.startupHints(hints)
-		s := proposal.next
-		if r.PostDown == "" {
-			if err := s.checkNewLinkIPv6(); err != nil {
-				return errors.Join(ErrRestartRejected, err)
-			}
-			if err := m.owner.CheckConfigTarget(replacement); err != nil {
-				return errors.Join(ErrRestartRejected, err)
-			}
-			if err := m.checkSocketPublication(r, s.driver, true); err != nil {
-				return errors.Join(ErrRestartRejected, err)
-			}
-		}
-		plan, err := s.routePlan()
-		if err != nil {
+		if err := m.checkAfterPreDown(r, proposal.next, replacement, hints, servingPort); err != nil {
 			return err
-		}
-		// Check the same merged hints that replacement startup will consume.
-		peers = nil
-		for public, addr := range hints {
-			key, err := wgtypes.ParseKey(public)
-			if err != nil {
-				return err
-			}
-			peers = append(peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
-		}
-		ctx, cancel := m.operationContext(m.lifetime(r.Name))
-		defer cancel()
-		if err := s.checkAfterDown(ctx, r.Name, r); err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
-		if err := m.recheckReplyFamilies(ctx, &s, r.PostDown != ""); err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
-		if err := s.checkFilterRules(ctx, r.Name, r); err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
-		paths, err := m.restartPaths(ctx, r, s, plan, r.PostDown == "" && s.Hooks.PreUp == "")
-		if err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
-		if err := plan.checkLearnedRoutes(r, s, paths, peers, m.active[r.Name].hookRoutes); err != nil {
-			return err
-		}
-		paths.endpoints = s.checkedPoolEndpoints(nil)
-		if err := s.checkReplacementPools(r, paths, m.active[r.Name].hookRoutes); err != nil {
-			return err
-		}
-		if err := m.checkRestartMTU(r, s, paths); err != nil {
-			return errors.Join(ErrRestartRejected, err)
-		}
-		if err := checkReplacementPort(r.Name, s.Device.ListenPort, servingPort); err != nil {
-			return errors.Join(ErrRestartRejected, err)
 		}
 	}
 	if r.Name == replacement || len(hints) == 0 {
@@ -385,6 +332,60 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 		hints = existing
 	}
 	return j.SaveLearned(replacement, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
+}
+
+// PreDown has finished, but the old link and its port are still in use.
+func (m *Manager) checkAfterPreDown(r *state.HookRecord, s tunnelConfig, replacement string, hints map[string]netip.AddrPort, servingPort int) error {
+	if err := m.checkSocketCleanup(r.Name, r.Owner); err != nil {
+		return errors.Join(ErrRestartRejected, err)
+	}
+	if r.PostDown == "" {
+		if err := s.checkNewLinkIPv6(); err != nil {
+			return errors.Join(ErrRestartRejected, err)
+		}
+		if err := m.owner.CheckConfigTarget(replacement); err != nil {
+			return errors.Join(ErrRestartRejected, err)
+		}
+		if err := m.checkSocketPublication(r, s.driver, true); err != nil {
+			return errors.Join(ErrRestartRejected, err)
+		}
+	}
+	plan, err := s.routePlan()
+	if err != nil {
+		return err
+	}
+	// Check the same merged hints that replacement startup will consume.
+	var peers []vpn.PeerStat
+	for public, addr := range hints {
+		key, err := wgtypes.ParseKey(public)
+		if err != nil {
+			return err
+		}
+		peers = append(peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
+	}
+	ctx, cancel := m.operationContext(m.lifetime(r.Name))
+	defer cancel()
+	if err := m.checkAfterDown(ctx, r.Name, s, r); err != nil {
+		return errors.Join(ErrRestartRejected, err)
+	}
+	paths, err := m.restartPaths(ctx, r, s, plan, r.PostDown == "" && s.Hooks.PreUp == "")
+	if err != nil {
+		return errors.Join(ErrRestartRejected, err)
+	}
+	if err := plan.checkLearnedRoutes(r, s, paths, peers, m.active[r.Name].hookRoutes); err != nil {
+		return err
+	}
+	paths.endpoints = s.checkedPoolEndpoints(nil)
+	if err := s.checkReplacementPools(r, paths, m.active[r.Name].hookRoutes); err != nil {
+		return err
+	}
+	if err := m.checkRestartMTU(r, s, paths); err != nil {
+		return errors.Join(ErrRestartRejected, err)
+	}
+	if err := checkReplacementPort(r.Name, s.Device.ListenPort, servingPort); err != nil {
+		return errors.Join(ErrRestartRejected, err)
+	}
+	return nil
 }
 
 // The serving device supplies passive hints. Configured peers use the exact
@@ -419,10 +420,10 @@ func (m *Manager) journalFailure(name string, cause error) error {
 }
 
 func (m *Manager) stop(name string, mode teardownMode) error {
-	return m.teardown(name, mode, "", false, nil)
+	return m.teardown(name, mode, "", nil)
 }
 
-func (m *Manager) teardown(name string, mode teardownMode, replacement string, endpointsChecked bool, proposal *preparedRestart) (err error) {
+func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *preparedRestart) (err error) {
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -524,7 +525,8 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, e
 	}
 	if sameNamespace && replacement != "" {
 		snapshotLink := link
-		if endpointsChecked {
+		// Restart preflight and shutdown already captured the live endpoints.
+		if proposal != nil || mode == shutdownTeardown {
 			snapshotLink = nil
 		}
 		if err := m.saveRecoveredEndpoints(journal, record, snapshotLink, replacement, mode, nil); err != nil {
@@ -667,16 +669,10 @@ func (m *Manager) checkAfterPostDown(j *state.HookJournal, r *state.HookRecord, 
 	if err := m.owner.CheckConfigTarget(r.Name); err != nil {
 		return err
 	}
-	if err := s.checkAfterDown(m.sessionContext, r.Name, nil); err != nil {
+	if err := m.checkAfterDown(m.sessionContext, r.Name, s, nil); err != nil {
 		return m.restoreAfterPostDown(r, proposal, err)
 	}
-	if err := m.recheckReplyFamilies(m.sessionContext, &s, false); err != nil {
-		return m.restoreAfterPostDown(r, proposal, err)
-	}
-	if err := s.checkFilterRules(m.sessionContext, r.Name, nil); err != nil {
-		return m.restoreAfterPostDown(r, proposal, err)
-	}
-	if err := proposal.next.checkNewLinkIPv6(); err != nil {
+	if err := s.checkNewLinkIPv6(); err != nil {
 		// Both configurations need a new interface with the same IPv6 setting.
 		return err
 	}
@@ -712,26 +708,23 @@ func (m *Manager) checkAfterPostDown(j *state.HookJournal, r *state.HookRecord, 
 		paths.listenPort, paths.firewallMark = 0, 0
 	}
 	// The old index can already have been reused. No link is departing now.
-	err = checkPoolRoutes(0, s.addresses, paths, upHooks, hookRouteChanges{})
-	if err != nil && !errors.Is(err, ErrRouteConflict) {
+	if err := checkPoolRoutes(0, s.addresses, paths, upHooks, hookRouteChanges{}); err != nil {
+		if errors.Is(err, ErrRouteConflict) {
+			return m.restoreAfterPostDown(r, proposal, err)
+		}
 		return err
 	}
-	if err == nil {
-		// The old socket has been released, including on an unchanged port.
-		// A replacement PreUp can complete a deliberate handoff on that port.
-		samePort := proposal.next.Device.ListenPort == proposal.running.Device.ListenPort
-		if samePort && proposal.next.Hooks.PreUp != "" {
-			return nil
-		}
-		err = CheckListenPort(r.Name, proposal.next.Device.ListenPort)
-		if err == nil {
-			return nil
-		}
-		if samePort {
-			return err
-		}
+	// The old socket has been released, including on an unchanged port.
+	// A replacement PreUp can complete a deliberate handoff on that port.
+	samePort := s.Device.ListenPort == proposal.running.Device.ListenPort
+	if samePort && s.Hooks.PreUp != "" {
+		return nil
 	}
-	return m.restoreAfterPostDown(r, proposal, err)
+	err = CheckListenPort(r.Name, s.Device.ListenPort)
+	if err != nil && !samePort {
+		return m.restoreAfterPostDown(r, proposal, err)
+	}
+	return err
 }
 
 // Both the explicit RPC handoff and an automatic replacement retain the
