@@ -14,7 +14,6 @@ test.describe('AmneziaWG padding', () => {
     const profile = await download(peer);
     await app.connectClient(profile);
     await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
-    await app.execServer(['ip', 'link', 'set', 'eth0', 'mtu', '1500']);
     const index = await app.read('/sys/class/net/wg0/ifindex');
     const mtu = await app.read('/sys/class/net/wg0/mtu');
 
@@ -115,7 +114,8 @@ test('invalid interface settings preserve filtered traffic', async ({
 
 for (const backend of ['wg', 'awg'] as const) {
   test.describe(backend, () => {
-    test.use({ backend });
+    // Set the bridge and veth MTU before the API connection negotiates its MSS.
+    test.use({ backend, networkMtu: 1480 });
     test('saving the server MTU tunes the connected tunnel in place', async ({
       app,
       api: { post, json, create, download },
@@ -130,8 +130,6 @@ for (const backend of ['wg', 'awg'] as const) {
       const hooks = () => app.read('/tmp/mtu-hooks');
       const before = await hooks();
       expect(before).toContain('preUp\npostUp');
-      // Docker networks can use jumbo frames. Pin the underlay for automatic MTU.
-      await app.execServer(['ip', 'link', 'set', 'dev', 'eth0', 'mtu', '1480']);
       const url = '/api/admin/interface';
       const settings = await json(url);
       const saveMtu = (mtu: number | null) => post(url, { ...settings, mtu });

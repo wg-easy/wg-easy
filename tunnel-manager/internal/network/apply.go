@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -89,45 +90,69 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 // Only publish prefixes that the running peer and routing table both confirm.
 func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
 	r := m.tunnels[name].record
-	if partial && plan != nil && r.HasDownHooks() {
-		verified, live, err := vpn.VerifiedPeers(m, name, s.peers)
-		if err == nil {
-			err = plan.filterServingRoutes(r, verified)
-		}
+	if partial && r.HasDownHooks() {
+		var err error
+		plan, err = m.captureDownConfig(r, &s, plan)
 		if err != nil {
 			return errors.Join(err, m.exportUpdate(name, s, nil))
 		}
-		endpoints := make(map[wgtypes.Key]string, len(live))
-		for _, peer := range live {
-			if peer.Endpoint != nil {
-				endpoints[peer.PublicKey] = peer.Endpoint.String()
-			}
-		}
-		var peers strings.Builder
-		for i, peer := range s.peers {
-			owns := verified.ForPeer(peer.PublicKey)
-			var allowed []string
-			for _, prefix := range peer.AllowedIPs {
-				if owns(prefix) {
-					allowed = append(allowed, prefix.String())
-				}
-			}
-			if len(allowed) > 0 {
-				client := s.Clients[i]
-				if client.ServerEndpoint != nil {
-					key, _ := wgtypes.ParseKey(peer.PublicKey) // VerifiedPeers validated each key.
-					client.ServerEndpoint = new(endpoints[key])
-				}
-				writePeer(&peers, client, allowed)
-			}
-		}
-		header := s.downHeader
-		if header == "" {
-			header = s.renderInterface()
-		}
-		s.downConfig = header + peers.String()
 	}
 	return m.exportUpdate(name, s, plan)
+}
+
+func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *routePlan) (*routePlan, error) {
+	live, err := vpn.OpenDevice(m.sessionContext, m, r.Name)
+	if err != nil {
+		return nil, err
+	}
+	live.Release()
+	verified, err := live.VerifiedSources(s.peers)
+	if err != nil {
+		return nil, err
+	}
+
+	endpointPlan := plan
+	if plan == nil {
+		// Access reconciliation keeps this generation's interface and endpoint
+		// settings. Inspect its existing routes without installing staged sites.
+		base := m.configured[r.Name]
+		endpointPlan = m.active[r.Name].routePlan
+		table, err := parseRoutingTable(r.Env.Table)
+		if err != nil {
+			return nil, err
+		}
+		plan, err = s.desiredRoutes(table, &base.defaults, verified)
+		if err != nil {
+			return nil, err
+		}
+		s.addresses = base.addresses
+		s.downHooks = hooks.Commands{PreUp: base.preUpFile.command, PostUp: base.postUp, PreDown: r.PreDown, PostDown: r.PostDown}
+	}
+	if err := m.filterServingRoutes(plan, r, verified); err != nil {
+		return nil, err
+	}
+	endpoints := endpointPlan.observeConfiguredEndpoints(live.Peers)
+	var peers strings.Builder
+	for i, peer := range s.peers {
+		owns := verified.ForPeer(peer.PublicKey)
+		var allowed []string
+		for _, prefix := range peer.AllowedIPs {
+			if owns(prefix) {
+				allowed = append(allowed, prefix.String())
+			}
+		}
+		if len(allowed) > 0 {
+			client := s.Clients[i]
+			key, _ := wgtypes.ParseKey(peer.PublicKey) // VerifiedSources validated each key.
+			client.ServerEndpoint = endpoints[key]
+			writePeer(&peers, client, allowed)
+		}
+	}
+	// Read the device settings from the same observation as the retained peers.
+	s.Device = new(live.Settings())
+	s.MTU, s.RoutingTable, s.Hooks = r.Env.MTU, r.Env.Table, s.downHooks
+	s.downConfig = s.renderInterface() + peers.String()
+	return plan, nil
 }
 
 // ApplySettings accepts the application's complete snapshot. The running addresses
@@ -166,13 +191,14 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 		pendingDefaults = ErrPendingDefaultRoutes
 	}
 	var servingRoutes *routePlan
+	var deviceRestart bool
 	if r := m.tunnels[name].record; r != nil && !base.rebuild {
-		var deviceRestart bool
 		servingRoutes, deviceRestart, routeErr, err = m.applyLive(r, s, routes)
 		if err != nil || (pendingDefaults == nil && !deviceRestart) {
 			return errors.Join(pendingDefaults, err, routeErr, m.exportLiveUpdate(name, s, servingRoutes, err != nil || routeErr != nil))
 		}
 	}
+	s.replyFamilies = s.activeReplyFamilies()
 	link, err := m.restartTunnel(name, base.kind, s, routes)
 	if err != nil {
 		// A blocked preflight leaves the old generation serving its site routes.
@@ -180,7 +206,7 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 			err = errors.Join(err, routeErr)
 		}
 		// Publish the save even when the restart failed before writing it.
-		return errors.Join(pendingDefaults, err, m.exportLiveUpdate(name, s, servingRoutes, routeErr != nil))
+		return errors.Join(pendingDefaults, err, m.exportLiveUpdate(name, s, servingRoutes, deviceRestart || routeErr != nil))
 	}
 	return link.PendingRoutes
 }
@@ -191,20 +217,20 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 	if m.configured[name].rebuild {
 		// Deleting the link can succeed before its firewall or hook journal
 		// is cleaned up. Finish that generation before creating the next one.
-		if err := m.stopForReplacement(name, s, routes); err != nil {
+		if err := m.stopForReplacement(name, &s, routes); err != nil {
 			if m.tunnels[name].stoppingFilter != nil {
 				err = errors.Join(err, m.suspendPendingAccess(name))
 			}
 			return nil, err
 		}
 	} else if old := m.tunnels[name].record; old != nil {
-		if err := m.checkRestart(old, s, routes); err != nil {
+		if err := m.checkRestart(old, &s, routes); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
 		if err := m.rememberLearned(old, routes.learned); err != nil {
 			return nil, m.reconcileRejectedUpdate(name, s, err)
 		}
-		err := m.teardown(name, automaticTeardown, name, true, &preparedRestart{running: s, next: s})
+		err := m.teardown(name, automaticTeardown, name, true, &preparedRestart{running: s, next: s, learned: routes.learned})
 		if !errors.Is(err, ErrRestartRejected) {
 			delete(m.configured, name)
 		}
@@ -217,7 +243,7 @@ func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *route
 
 // A failed teardown can leave its original link up after clearing the live
 // record. Recheck that generation before resuming the journaled deletion.
-func (m *Manager) stopForReplacement(name string, s tunnelConfig, routes *routePlan) error {
+func (m *Manager) stopForReplacement(name string, s *tunnelConfig, routes *routePlan) error {
 	if m.active[name].index == 0 {
 		return m.stop(name, resumeRecordedTeardown)
 	}
@@ -238,7 +264,7 @@ func (m *Manager) stopForReplacement(name string, s tunnelConfig, routes *routeP
 		if link != nil && link.Up {
 			if err := m.checkRestart(r, s, routes); err != nil {
 				if !r.Filtering {
-					if accessErr := m.applyPeerAccess(name, s, nil, true); accessErr != nil {
+					if accessErr := m.applyPeerAccess(name, *s, nil, true); accessErr != nil {
 						return errors.Join(err, accessErr, m.suspendGeneration(name, r))
 					}
 				}
@@ -247,7 +273,7 @@ func (m *Manager) stopForReplacement(name string, s tunnelConfig, routes *routeP
 			if err := m.rememberLearned(r, routes.learned); err != nil {
 				return err
 			}
-			return m.teardown(name, resumeRecordedTeardown, name, true, &preparedRestart{running: s, next: s})
+			return m.teardown(name, resumeRecordedTeardown, name, true, &preparedRestart{running: *s, next: *s, learned: routes.learned})
 		}
 	}
 	return m.stop(name, resumeRecordedTeardown)
@@ -316,7 +342,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		if invalid || (!partial && !filtering) {
 			return applyErr
 		}
-		verified, verifyErr := vpn.VerifiedSources(m, r.Name, s.peers)
+		verified, verifyErr := vpn.VerifiedSources(ctx, m, r.Name, s.peers)
 		if verifyErr != nil {
 			return errors.Join(applyErr, verifyErr)
 		}

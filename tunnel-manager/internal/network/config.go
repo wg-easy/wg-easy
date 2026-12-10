@@ -20,6 +20,7 @@ type Startup struct {
 	ReplacementClients []ClientSettings               `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
 	Clients            []ClientSettings               `json:"clients"`
 	CheckedEndpoints   map[string]vpn.CheckedEndpoint `json:"checkedEndpoints,omitempty"`
+	ResolveEndpoints   bool                           `json:"resolveEndpoints,omitempty"` // Cold check before committing new addresses.
 	Network            *NetworkSettings               `json:"network"`
 	Device             *vpn.DeviceSettings            `json:"device"`
 	Firewall           *firewall.Config               `json:"firewall"`
@@ -32,14 +33,17 @@ type Startup struct {
 // tunnelConfig holds the parsed peers and files used by one start or update.
 type tunnelConfig struct {
 	Startup
+	driver        *restartDriver
+	replyFamilies []string // Families to recheck through teardown before this generation starts.
 	peerConfig    string
 	peers         []vpn.Peer
 	explicitSites map[netip.Prefix]bool
 	addresses     []netip.Prefix
 	config        string
-	hookConfig    string // Running configuration when the public export contains staged fields.
-	downHeader    string // Interface section with the recorded hook environment.
-	downConfig    string // Teardown configuration with the recorded hook's table and MTU.
+	hookTemplates hooks.Commands // Re-expand against the serving table and MTU during rollback.
+	hookConfig    string         // Running configuration when the public export contains staged fields.
+	downHooks     hooks.Commands // Hook templates expanded for the recorded table and MTU.
+	downConfig    string         // Teardown configuration with the recorded hook's table and MTU.
 }
 
 // NetworkSettings are the saved values for the next explicit start.
@@ -109,7 +113,13 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	}
 	s.addresses = []netip.Prefix{gatewayCIDR(v4)}
 	if !s.DisableIPv6 {
-		s.addresses = append(s.addresses, gatewayCIDR(v6))
+		gateway := gatewayCIDR(v6)
+		addr := gateway.Addr()
+		// Linux treats mapped addresses as IPv6 when installing the gateway.
+		if !addr.Is4In6() && (addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast()) {
+			return tunnelConfig{}, fmt.Errorf("cannot assign IPv6 gateway %s to %s", gateway, name)
+		}
+		s.addresses = append(s.addresses, gateway)
 	}
 	filter := *s.Firewall
 	filter.IPv4CIDR, filter.IPv6CIDR = active.IPv4CIDR, active.IPv6CIDR
@@ -125,6 +135,7 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 		Port:      s.Device.ListenPort,
 	}
 	templates := s.Hooks
+	s.hookTemplates = templates
 	exportHooks := values.Expand(templates)
 	s.Hooks = exportHooks
 	s.config = s.renderConfig()
@@ -143,6 +154,7 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 		s.hookConfig = s.renderConfig()
 	}
 	if downEnv != nil {
+		s.downHooks = s.Hooks
 		pending4 := s.RoutingTable != "off" && s.explicitSites[defaultIPv4] && !running.defaults.families.IPv4
 		pending6 := s.RoutingTable != "off" && s.explicitSites[defaultIPv6] && !running.defaults.families.IPv6
 		if !pending4 && !pending6 && downEnv.MTU == s.MTU && downEnv.Table == s.RoutingTable {
@@ -166,8 +178,8 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 		down.MTU, values.MTU = downEnv.MTU, downEnv.MTU
 		down.RoutingTable, values.Table = downEnv.Table, downEnv.Table
 		down.Hooks = values.Expand(templates)
-		s.downHeader = down.renderInterface()
-		s.downConfig = s.downHeader + down.peerConfig
+		s.downHooks = down.Hooks
+		s.downConfig = down.renderConfig()
 	}
 	return s, nil
 }

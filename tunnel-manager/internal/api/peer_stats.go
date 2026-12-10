@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/netip"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
@@ -14,8 +15,8 @@ type peerStat struct {
 	TransferTx        uint64          `json:"transferTx"`
 }
 
-func readPeerStats(manager *network.Manager, name string) ([]peerStat, error) {
-	peers, err := manager.PeerStats(name)
+func readPeerStats(ctx context.Context, manager *network.Manager, name string) ([]peerStat, error) {
+	peers, err := manager.PeerStats(ctx, name)
 	if err != nil {
 		return nil, err
 	}

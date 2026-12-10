@@ -309,7 +309,10 @@ export const FileSchema = z.object({
 
 export const HookSchema = z
   .string({ message: t('validation.hook') })
-  .pipe(safeStringRefine);
+  .pipe(safeStringRefine)
+  .refine((value) => !value.includes('\0'), {
+    message: t('validation.stringMalformed'),
+  });
 
 /**
  * exhaustive check

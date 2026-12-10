@@ -26,7 +26,7 @@ func (c Control) kernelStats(name string) (*DeviceStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := c.verifyKernelLink(); err != nil {
+	if err := c.verifyKernelLink(""); err != nil {
 		return nil, err
 	}
 	return publicStats(device), nil
@@ -57,17 +57,7 @@ func (c Control) completeKernelDump(name string, version uint8, config bool, rea
 			return nil, fmt.Errorf("dump WireGuard peers: %w", err)
 		}
 	}
-	dump := kernelDump{version: version, config: config, device: wgtypes.Device{Type: wgtypes.LinuxKernel, IsAmnezia: c.Kind == AmneziaWG}}
-	if dump.device.IsAmnezia {
-		switch version {
-		case 1:
-			dump.device.AmneziaVersion = wgtypes.AWG15
-		case 2:
-			dump.device.AmneziaVersion = wgtypes.AWG20
-		case 3:
-			dump.device.AmneziaVersion = wgtypes.AWG30
-		}
-	}
+	dump := kernelDump{version: version, config: config, device: newKernelDevice(c.Kind, uint32(version))}
 	for _, raw := range messages {
 		var msg genetlink.Message
 		if err := msg.UnmarshalBinary(raw); err != nil {
@@ -81,6 +71,33 @@ func (c Control) completeKernelDump(name string, version uint8, config bool, rea
 		return nil, errDeviceChanged
 	}
 	return &dump.device, nil
+}
+
+func newKernelDevice(kind string, version uint32) wgtypes.Device {
+	d := wgtypes.Device{Type: wgtypes.LinuxKernel, IsAmnezia: kind == AmneziaWG}
+	if d.IsAmnezia {
+		switch version {
+		case 1:
+			d.AmneziaVersion = wgtypes.AWG15
+		case 2:
+			d.AmneziaVersion = wgtypes.AWG20
+		case 3:
+			d.AmneziaVersion = wgtypes.AWG30
+		}
+	}
+	return d
+}
+
+// CheckNewKernelAmnezia validates a fresh device using the generic-netlink
+// family advertised by the replacement module. Version 3.1 extends version
+// 3's family with the RandomTrailers and DisableCookies attributes.
+func CheckNewKernelAmnezia(settings AmneziaSettings, version, maxAttr uint32) error {
+	fresh := newKernelDevice(AmneziaWG, version)
+	if fresh.AmneziaVersion == wgtypes.AWG30 && maxAttr >= awgDeviceRandomTrailers+1 {
+		fresh.AmneziaVersion = wgtypes.AWG31
+	}
+	d := Device{Device: &fresh}
+	return d.CheckSavedAmnezia(settings)
 }
 
 type kernelDump struct {

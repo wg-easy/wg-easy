@@ -6,6 +6,7 @@ import { createDebug } from 'obug';
 import packageJson from '@@/package.json';
 
 import { parseInterfaceName } from '#server/utils/interfaceName';
+import { runningTunnelKind } from '#server/utils/serverLock';
 import { parseTrustedProxies } from '#server/utils/trustedProxy';
 import type { OAuthProvider } from '#shared/contracts/identity';
 
@@ -20,7 +21,7 @@ export const OLD_ENV = {
   PASSWORD_HASH: process.env.PASSWORD_HASH,
 };
 
-function tunnelKind(): 'wireguard' | 'amneziawg' {
+function configuredTunnelKind(): 'wireguard' | 'amneziawg' | undefined {
   // TODO: Enable automatic detection by default in v16.
   if (process.env.EXPERIMENTAL_AWG !== 'true') {
     return 'wireguard';
@@ -31,12 +32,25 @@ function tunnelKind(): 'wireguard' | 'amneziawg' {
     case 'wg':
       return 'wireguard';
   }
+}
+
+function detectTunnelKind(): 'wireguard' | 'amneziawg' {
   const probe = spawnSync('tunnel-manager', ['--detect-kind'], {
     encoding: 'utf8',
   });
   return probe.status === 0 && probe.stdout.trim() === 'amneziawg'
     ? 'amneziawg'
     : 'wireguard';
+}
+
+const configuredKind = configuredTunnelKind();
+let detectedKind: ReturnType<typeof detectTunnelKind> | undefined;
+
+export function cliTunnelKind(interfaceName: string) {
+  // A standalone CLI can mount a serving volume without the server's environment.
+  const override =
+    process.env.EXPERIMENTAL_AWG === undefined ? undefined : configuredKind;
+  return override ?? runningTunnelKind(interfaceName) ?? WG_ENV.WG_KIND;
 }
 
 export type OAuthConfig = {
@@ -123,7 +137,9 @@ export const WG_ENV = {
   DISABLE_IPV6: process.env.DISABLE_IPV6 === 'true',
   /** Name of the WireGuard interface */
   WG_INTERFACE: parseInterfaceName(process.env.WG_INTERFACE),
-  WG_KIND: tunnelKind(),
+  get WG_KIND() {
+    return configuredKind ?? (detectedKind ??= detectTunnelKind());
+  },
   DISABLE_VERSION_CHECK: process.env.DISABLE_VERSION_CHECK === 'true',
   /** List of enabled and configured OAuth providers */
   OAUTH_PROVIDERS: oauthProviders,

@@ -2,8 +2,10 @@ package network_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,6 +19,138 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
+
+func TestReplacementGatewayAfterDownHooks(t *testing.T) {
+	for _, gateway := range []struct {
+		name, table, site, occupy, free string
+		conflict                        error
+	}{
+		{"numeric default", "600", "0.0.0.0/0", "ip route add default dev lo table 600", "ip route del default dev lo table 600", network.ErrRouteConflict},
+		{"automatic priority", "auto", "::/0", "ip -6 rule add pref 32765 lookup 600", "ip -6 rule del pref 32765 lookup 600", policy.ErrPriorities},
+		{"automatic tables", "auto", "::/0", `touch "$WG_TEST_BLOCK_MANGLE"`, `unlink "$WG_TEST_BLOCK_MANGLE"`, nil},
+		{"gateway match", "auto", "::/0", `unlink "$WG_TEST_GATEWAY_MATCH"`, `ln -s "$WG_TEST_MATCH_SOURCE" "$WG_TEST_GATEWAY_MATCH"`, nil},
+	} {
+		for _, phase := range []string{"PreDown", "PostDown"} {
+			for _, repair := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/PreUp=%t", gateway.name, phase, repair), func(t *testing.T) {
+					enterNetworkNamespace(t)
+					const name = "wg-stage-gw"
+					runCommand(t, "ip", "link", "set", "lo", "up")
+					dir := t.TempDir()
+					log := filepath.Join(dir, "hook-runs")
+					if gateway.name == "gateway match" {
+						path, source := privateXtablesModule(t, "libxt_addrtype.so")
+						t.Setenv("WG_TEST_GATEWAY_MATCH", path)
+						t.Setenv("WG_TEST_MATCH_SOURCE", source)
+					}
+					if gateway.name == "automatic tables" {
+						binary, err := exec.LookPath("ip6tables")
+						if err != nil {
+							t.Fatal(err)
+						}
+						script := "#!/bin/sh\nif [ -e \"$WG_TEST_BLOCK_MANGLE\" ] && [ \"$3 $4\" = '-t mangle' ]; then exit 3; fi\nexec \"$REAL_IP6TABLES\" \"$@\"\n"
+						if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0700); err != nil {
+							t.Fatal(err)
+						}
+						t.Setenv("REAL_IP6TABLES", binary)
+						t.Setenv("WG_TEST_BLOCK_MANGLE", filepath.Join(dir, "blocked"))
+						t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+					}
+					m := testManager(t, dir)
+					s := testStartup(t)
+					s.RoutingTable = gateway.table
+					moveTable := gateway.table == "600" && phase == "PostDown"
+					if moveTable {
+						s.RoutingTable = "off"
+					}
+					key := testKey(t)
+					s.Clients = testClients(key)
+					down := fmt.Sprintf("%s && echo ran >> %q", gateway.occupy, log)
+					if phase == "PreDown" {
+						s.Hooks.PreDown = down
+					} else {
+						s.Hooks.PostDown = down
+					}
+					original, err := m.StartTunnel(name, "wireguard", s)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if moveTable {
+						// A live table change leaves the original down hook's
+						// environment intact, but rollback must restore table 500.
+						s.RoutingTable = "500"
+						if err := m.ApplySettings(name, s); err != nil {
+							t.Fatal(err)
+						}
+						s.RoutingTable = gateway.table
+					}
+					s.Hooks = hooks.Commands{}
+					if repair {
+						s.Hooks.PreUp = gateway.free
+					}
+					pool := *s.Network
+					pool.IPv4CIDR = "10.19.0.0/24"
+					s.Network = &pool
+					s.Clients = testClients(key, gateway.site)
+					s.ReplacementClients = testClients(key, gateway.site)
+					s.ReplacementClients[0].IPv4Address = "10.19.0.2"
+					prepare := func() {
+						t.Helper()
+						if _, err := m.PrepareRestart(name, nil, s); err != nil {
+							t.Fatal(err)
+						}
+					}
+					prepare()
+					err = m.Recover(name, true)
+					if !repair {
+						if !errors.Is(err, network.ErrRestartRejected) ||
+							(gateway.conflict != nil && !errors.Is(err, gateway.conflict)) ||
+							(gateway.name == "automatic tables" && !strings.Contains(err.Error(), "-t mangle")) ||
+							(gateway.name == "gateway match" && !strings.Contains(err.Error(), "addrtype")) {
+							t.Fatalf("recovery after %s occupied the gateway: %v", phase, err)
+						}
+						live, statusErr := m.Status(name)
+						if statusErr != nil || live == nil || !live.Up || (phase == "PreDown" && live.Index != original.Index) || m.Ready(t.Context(), name) != (phase == "PostDown") {
+							t.Fatalf("previous serving generation: %+v (%v)", live, statusErr)
+						}
+						if runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey ||
+							!strings.Contains(runCommand(t, "ip", "-4", "addr", "show", "dev", name), "10.8.0.1/24") {
+							t.Fatal("previous peer or pool missing")
+						}
+						if moveTable {
+							if got := runCommand(t, "ip", "-4", "route", "show", "table", "500"); !strings.Contains(got, "10.8.0.2 dev "+name) {
+								t.Fatal("rollback lost the serving routing table:", got)
+							}
+						}
+						runCommand(t, "bash", "-ec", gateway.free)
+						prepare()
+						err = m.Recover(name, true)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					s.Clients = s.ReplacementClients
+					if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+						t.Fatal(err)
+					}
+					if got := runCommand(t, "ip", "-4", "addr", "show", "dev", name); !strings.Contains(got, "10.19.0.1/24") {
+						t.Fatal("missing replacement pool:", got)
+					}
+					if gateway.table == "auto" {
+						if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8:1::1"); !strings.Contains(got, "dev "+name) {
+							t.Fatal("missing automatic gateway:", got)
+						}
+					} else if got := runCommand(t, "ip", "-4", "route", "show", "table", gateway.table, "default"); !strings.Contains(got, "default dev "+name) {
+						t.Fatal("missing numeric gateway:", got)
+					}
+					if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+						t.Fatalf("completed %s log = %q (%v)", phase, data, err)
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 	enterNetworkNamespace(t)
@@ -54,6 +188,250 @@ func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8::1"); !strings.Contains(got, "dev "+name) {
 		t.Fatal("missing automatic default after retry:", got)
+	}
+}
+
+func TestAutomaticGatewayChecksTablesBeforeRestart(t *testing.T) {
+	t.Run("enable", func(t *testing.T) { testGatewayRestartTables(t, false) })
+	t.Run("withdraw", func(t *testing.T) { testGatewayRestartTables(t, true) })
+}
+
+func TestAutomaticGatewayChecksExtensions(t *testing.T) {
+	for _, module := range []string{"addrtype", "udp", "mark", "connmark", "comment", "CONNMARK"} {
+		t.Run(module, func(t *testing.T) { testGatewayExtension(t, module, "::/0") })
+	}
+}
+
+func testGatewayExtension(t *testing.T, module, site string) {
+	t.Helper()
+	enterNetworkNamespace(t)
+	if module == "MARK" {
+		setNamespaceSysctl(t, "sys/net/ipv4/conf/all/src_valid_mark", "1")
+	}
+	const name = "wg-gw-ext"
+	private, _ := privateXtablesModule(t, "libxt_"+module+".so")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Clients = testClients(testKey(t))
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].ServerAllowedIPs = []string{site}
+	err = m.ApplySettings(name, s)
+	live, statusErr := m.Status(name)
+	if err == nil || !strings.Contains(err.Error(), " -C ") || statusErr != nil || live == nil || !live.Up || live.Index != original.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("applying a gateway without %s: %v; original index %d, serving %+v (%v)", module, err, original.Index, live, statusErr)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+		t.Fatal("serving peer missing:", got)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), " -C ") {
+		t.Fatalf("cold gateway without %s: %v", module, err)
+	}
+	if module == "MARK" {
+		// Only the IPv4 gateway marks unsolicited listener traffic.
+		s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+		if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+			t.Fatal("IPv6 gateway without the IPv4 listener target:", err)
+		}
+		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWithdrawPreviouslyRemovedGatewayRule(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-gw-withdraw"
+	private, source := privateXtablesModule(t, "libxt_connmark.so")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Clients = testClients(testKey(t), "::/0")
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].ServerAllowedIPs = nil
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "connmark") {
+		t.Fatalf("withdrawing a live rule without its match: %v", err)
+	}
+	if live, err := m.Status(name); err != nil || live == nil || live.Index != original.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("failed withdrawal disrupted the serving gateway: %+v (%v)", live, err)
+	}
+	if err := os.Symlink(source, private); err != nil {
+		t.Fatal(err)
+	}
+	rules := runCommand(t, "ip6tables", "-t", "mangle", "-S", "PREROUTING")
+	position := 0
+	for line := range strings.SplitSeq(rules, "\n") {
+		if !strings.HasPrefix(line, "-A PREROUTING ") {
+			continue
+		}
+		position++
+		if strings.Contains(line, " -m connmark ") {
+			runCommand(t, "ip6tables", "-t", "mangle", "-D", "PREROUTING", strconv.Itoa(position))
+			break
+		}
+	}
+	if !strings.Contains(rules, " -m connmark ") {
+		t.Fatal("gateway restore rule missing:", rules)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal("withdrawing an already absent rule:", err)
+	}
+	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
+		t.Fatal("replacement without gateway is not serving")
+	}
+	if rules := runCommand(t, "ip6tables", "-t", "mangle", "-S"); strings.Contains(rules, "wg-easy-") {
+		t.Fatal("gateway rule survived withdrawal:", rules)
+	}
+}
+
+func TestGatewayPreDownRestoresCleanupExtension(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-gw-repair"
+	private, source := privateXtablesModule(t, "libxt_connmark.so")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Hooks.PreDown = fmt.Sprintf("ln -s %q %q", source, private)
+	s.Clients = testClients(testKey(t), "::/0")
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	s.Hooks = hooks.Commands{}
+	s.Clients[0].ServerAllowedIPs = nil
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal("PreDown can restore the old rule's match before cleanup:", err)
+	}
+	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
+		t.Fatal("replacement after PreDown repair is not serving")
+	}
+}
+
+func TestRestartChecksGatewaySourceMark(t *testing.T) {
+	t.Run("IPv4 listener target", func(t *testing.T) { testGatewayExtension(t, "MARK", "0.0.0.0/0") })
+	enterNetworkNamespace(t)
+	const knob = "sys/net/ipv4/conf/all/src_valid_mark"
+	setNamespaceSysctl(t, knob, "0")
+	if f, err := os.OpenFile(filepath.Join("/proc", knob), os.O_WRONLY, 0); err == nil {
+		closeTestResource(t, f)
+		t.Skip("requires a read-only /proc/sys")
+	}
+	const name = "wg-mark-check"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Clients = testClients(testKey(t), "0.0.0.0/0")
+	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
+		t.Fatalf("cold IPv4 gateway preflight with a read-only source mark: %v", err)
+	}
+	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatalf("cold IPv6 gateway needed the IPv4 source mark: %v", err)
+	}
+	s.Clients[0].ServerAllowedIPs = nil
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatalf("IPv6 gateway needed the IPv4 source mark: %v", err)
+	}
+	s.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
+		t.Fatalf("IPv4 gateway preflight with a read-only source mark: %v", err)
+	}
+	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("preflight disrupted the serving tunnel: %+v (%v)", serving, err)
+	}
+}
+
+func testGatewayRestartTables(t *testing.T, withdraw bool) {
+	enterNetworkNamespace(t)
+	const name = "wg-gw-check"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Clients = testClients(testKey(t))
+	if withdraw {
+		s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	}
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$3 $4\" = '-t mangle' ]; then exit 3; fi\nexec \"$REAL_IP6TABLES\" \"$@\"\n"
+	binary, err := exec.LookPath("ip6tables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_IP6TABLES", binary)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if withdraw {
+		s.Clients[0].ServerAllowedIPs = nil
+	} else {
+		s.Clients[0].ServerAllowedIPs = []string{"::/0"}
+	}
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+		t.Fatalf("preflight with missing IPv6 mangle table: %v", err)
+	}
+	if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+		t.Fatalf("apply with missing IPv6 mangle table: %v", err)
+	}
+	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !serving.Up {
+		t.Fatalf("gateway preflight disrupted the serving interface: %+v (%v)", serving, err)
+	}
+	if !withdraw {
+		if err := m.Stop(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+			t.Fatalf("cold gateway preflight with missing IPv6 mangle table: %v", err)
+		}
+	}
+}
+
+func TestColdGatewayPriorities(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t), "::/0")
+	s.RoutingTable = "auto"
+	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "100")
+	const name = "wg-cold-gw"
+	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "priorit") {
+		t.Fatalf("cold gateway accepted an occupied priority: %v", err)
+	}
+	s.Hooks.PreUp = "ip -6 rule del pref 32765"
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatal("PreUp can free the gateway priority:", err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
 	}
 }
 

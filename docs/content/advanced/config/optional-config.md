@@ -101,7 +101,9 @@ implications and the planned default enforcement in the next major release.
 
 ## WireGuard Interface
 
-wg-easy manages the VPN tunnel named by `WG_INTERFACE` and can remove and recreate it during startup. The default is `wg0`. Give each tunnel a distinct name when sharing a network namespace, including with `network_mode: host`.
+wg-easy assumes exclusive control of the VPN interface named by `WG_INTERFACE` (default `wg0`) and can recreate it during startup. This also applies with `network_mode: host`. Give each tunnel in a shared network namespace a distinct name. Stop wg-easy before another program reconfigures, deletes or replaces its interface. Independent changes to the interface while wg-easy runs are unsupported.
+
+wg-easy's lifecycle hooks can configure the interface while they run, for example to set its MTU. A background process that continues to reconfigure the interface after its hook returns counts as an independent program. Other services can manage their own routes through the interface and must reinstall those routes if a tunnel restart removes them.
 
 ```yaml
 environment:

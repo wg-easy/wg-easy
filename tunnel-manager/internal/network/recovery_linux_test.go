@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"net/netip"
@@ -15,6 +16,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,7 +69,7 @@ func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
 	const old = "wg-partial"
-	if err := m.createDown(old, "wireguard"); err != nil {
+	if err := m.createDown(old, "wireguard", nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.tunnels[old].daemon != nil {
@@ -92,6 +94,25 @@ func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 	if link, err := lookup(old); err != nil || link != nil {
 		t.Fatalf("interrupted creation left the old link: %+v (%v)", link, err)
 	}
+}
+
+// Start the real userspace driver even when the suite's host already has
+// the corresponding kernel module loaded.
+func StartUserspaceForTest(m *Manager, name, kind string, input Startup) (*Status, error) {
+	s, err := input.startConfig(name)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := s.routePlan()
+	if err != nil {
+		return nil, err
+	}
+	executable, err := checkUserspaceDriver(kind)
+	if err != nil {
+		return nil, err
+	}
+	s.driver = &restartDriver{kind: kind, executable: executable}
+	return m.startTunnel(name, kind, s, routes, false)
 }
 
 func TestHeldTunnelGone(t *testing.T) {
@@ -335,6 +356,106 @@ func TestRecoverLinkCreationIntent(t *testing.T) {
 	}
 }
 
+func TestRecoverMismatchedRecordedKind(t *testing.T) {
+	EnterNetworkNamespace(t)
+	link := &netlink.GenericLink{Name: "wg-recorded", Group: 19, LinkType: "wireguard"}
+	if err := netlink.LinkAdd(link); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("requires kernel WireGuard")
+		}
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(t.TempDir())
+	owner, err := m.owner.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	j, err := m.owner.OpenHookJournal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Release()
+	ns, err := networkNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hookLog := filepath.Join(m.owner.Dir, "down-ran")
+	t.Setenv("WG_TEST_DOWN_LOG", hookLog)
+	record := &state.HookRecord{Name: link.Name, Index: link.Index, LinkGroup: link.Group, Namespace: ns, PostDown: `touch "$WG_TEST_DOWN_LOG"`}
+	record.Env.Amnezia = true
+	for _, phase := range []state.HookPhase{state.HookReady, state.HookDeleting} {
+		if err := j.Save(record, phase); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.recoveredStats(context.Background(), record); !errors.Is(err, ErrForeignLink) {
+			t.Fatalf("%s read statistics from a different VPN kind: %v", phase, err)
+		}
+		for _, manual := range []bool{false, true} {
+			if err := m.Recover(link.Name, manual); !errors.Is(err, ErrForeignLink) {
+				t.Fatalf("%s recovery (manual %t) accepted a different VPN kind: %v", phase, manual, err)
+			}
+			if saved, err := j.Read(link.Name); err != nil || saved == nil || *saved != *record {
+				t.Fatalf("%s recovery changed the journal: %+v (%v)", phase, saved, err)
+			}
+		}
+	}
+	if err := m.stopLink(link.Name, owner, record); !errors.Is(err, ErrForeignLink) {
+		t.Fatalf("final deletion check accepted a different VPN kind: %v", err)
+	}
+	if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("down hook ran for a different VPN kind: %v", err)
+	}
+	current, err := lookup(link.Name)
+	if err != nil || current == nil || !current.Up || current.Kind != link.LinkType ||
+		current.Index != link.Index || current.group != link.Group || len(current.altNames) != 0 {
+		t.Fatalf("recovery changed the link: %+v (%v)", current, err)
+	}
+}
+
+func TestLiveControlChecksTrackedProtocol(t *testing.T) {
+	EnterNetworkNamespace(t)
+	m := NewManager(t.TempDir())
+	defer func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	const name = "wg-live-kind"
+	if err := m.createDown(name, vpn.WireGuard, nil); err != nil {
+		t.Fatal(err)
+	}
+	tracked, ok := m.peerDevices.Load(name)
+	if !ok {
+		t.Fatal("created link has no published generation")
+	}
+	d := tracked.(*peerDevice)
+	if d.daemon != nil {
+		t.Skip("requires a kernel link")
+	}
+	// Model an opposite-protocol record with otherwise identical identity.
+	d.link.Kind = vpn.AmneziaWG
+	defer func() { d.link.Kind = vpn.WireGuard }()
+	if status, err := m.Status(name); err != nil || status == nil || status.Owned {
+		t.Errorf("status accepted the opposite kernel protocol: %+v (%v)", status, err)
+	}
+	if _, err := m.WireGuardControl(name); err == nil {
+		t.Error("issued a device control for the opposite protocol")
+	}
+	// Teardown unpublishes the peer reader before it finishes retiring the link.
+	m.peerDevices.Delete(name)
+	if err := m.suspendGeneration(name, nil); !errors.Is(err, ErrForeignLink) {
+		t.Errorf("suspension accepted the opposite kernel protocol: %v", err)
+	}
+}
+
 func TestResumeTeardownBeforeStartupRecord(t *testing.T) {
 	EnterNetworkNamespace(t)
 	m := NewManager(t.TempDir())
@@ -344,13 +465,13 @@ func TestResumeTeardownBeforeStartupRecord(t *testing.T) {
 		}
 	})
 	const name = "wg-partial"
-	if err := m.createDown(name, "wireguard"); err != nil {
+	if err := m.createDown(name, "wireguard", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.stop(name, resumeRecordedTeardown); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.createDown(name, "wireguard"); err != nil {
+	if err := m.createDown(name, "wireguard", nil); err != nil {
 		t.Fatalf("tracked generation prevented retry: %v", err)
 	}
 }
@@ -427,6 +548,11 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 	}
 }
 
+func testLinkBatch(link netlink.Link) *linkBatch {
+	device := &peerDevice{link: *linkStatus(link)}
+	return &linkBatch{index: device.link.Index, inspect: device.currentLink}
+}
+
 func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	EnterNetworkNamespace(t)
 	link := &netlink.Dummy{Name: "routes"}
@@ -476,7 +602,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 			}
 		}
 		owned := map[netip.Prefix]bool{prefix: true}
-		if failures := table.removeStaleRoutes(link.Index, live, owned, nil); len(failures) != 0 {
+		if failures := table.removeStaleRoutes(testLinkBatch(link), live, owned, nil); len(failures) != 0 {
 			t.Fatal(failures)
 		}
 		if owned[prefix] || len(live[prefix]) != 1 || live[prefix][0].managed {
@@ -522,11 +648,11 @@ func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
 			t.Fatal(err)
 		}
 		owned := make(map[netip.Prefix]bool)
-		pending, fatal := table.addRoutes(link.Index, live, owned, map[netip.Prefix]bool{prefix: true}, &routePlan{}, routeEndpoints{})
+		pending, fatal := table.addRoutes(testLinkBatch(link), live, owned, map[netip.Prefix]bool{prefix: true}, &routePlan{}, routeEndpoints{})
 		if !owned[prefix] || errors.Is(pending, ErrRouteConflict) != (prefix.Bits() != 0) || errors.Is(fatal, ErrRouteConflict) != (prefix.Bits() == 0) {
 			t.Fatalf("%s: owned %v, pending %v, fatal %v", prefix, owned, pending, fatal)
 		}
-		if _, err := table.sync(link.Index, owned, nil, &routePlan{}, routeEndpoints{}); err != nil {
+		if _, err := table.sync(testLinkBatch(link), owned, nil, &routePlan{}, routeEndpoints{}); err != nil {
 			t.Fatal(err)
 		}
 		current, err := table.read(link.Index, false)
@@ -616,7 +742,7 @@ func TestLocalEndpointSiteRoute(t *testing.T) {
 		owned, wanted := make(map[netip.Prefix]bool), map[netip.Prefix]bool{site: true}
 		sync := func(wantConflict bool) {
 			t.Helper()
-			pending, err := table.sync(tunnel.Index, owned, wanted, &routePlan{}, paths)
+			pending, err := table.sync(testLinkBatch(tunnel), owned, wanted, &routePlan{}, paths)
 			if err != nil || errors.Is(pending, ErrRouteConflict) != wantConflict || owned[site] == wantConflict {
 				t.Fatalf("%s: owned %v, pending %v, error %v", site, owned, pending, err)
 			}
@@ -634,7 +760,7 @@ func TestLocalEndpointSiteRoute(t *testing.T) {
 				host := netip.PrefixFrom(alias.Addr(), 32)
 				paths.endpoints = append(paths.endpoints, alias)
 				wanted[host] = true
-				pending, err := table.sync(tunnel.Index, owned, wanted, &routePlan{}, paths)
+				pending, err := table.sync(testLinkBatch(tunnel), owned, wanted, &routePlan{}, paths)
 				if err != nil || !errors.Is(pending, ErrRouteConflict) || owned[host] || !owned[site] {
 					t.Fatalf("merged local and main: owned %v, pending %v, error %v", owned, pending, err)
 				}

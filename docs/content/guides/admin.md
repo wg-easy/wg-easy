@@ -40,7 +40,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 ## Interface Settings
 
-- **Port** is the UDP port on which the server listens. After saving a change, select **Restart Interface** to use the new port. Set the public port that clients connect to under **Config**.
+- **Port** is the UDP port on which the server listens. To change it on a running interface, free the new port before selecting **Restart Interface** and keep it available through the down hooks. On a cold start, or when reclaiming the previous port after `PostDown`, a `PreUp` hook can free the port before it exits. In those cases a staged subnet can renumber clients before the tunnel binds. Set the public port that clients connect to under **Config**.
 - **Device** is the network interface used by the default forwarding rules, such as `eth0`.
 - **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.

@@ -68,9 +68,36 @@ test('requires a legacy peer to use valid routes, firewall destinations and an e
   );
 });
 
+test.each(['wireguard', 'amneziawg'] as const)(
+  '%s preserves an existing empty Allowed IPs policy on endpoint repair',
+  async (kind) => {
+    const store = await settingsFixture(kind);
+    await store.clients.update(1, { allowedIps: [] });
+    const form = {
+      ...(await store.clients.getPublic(1)),
+      serverEndpoint: '192.0.2.10:51820',
+    };
+    await updateClient(post('client/1', form));
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      allowedIps: [],
+      serverEndpoint: form.serverEndpoint,
+    });
+
+    await store.clients.update(1, { allowedIps: null });
+    await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+      status: 400,
+    });
+    expect((await store.clients.getPublic(1))?.allowedIps).toBeNull();
+  }
+);
+
 test('a stale client form cannot undo a newer repair and the owner check runs first', async () => {
   const store = await settingsFixture('wireguard');
-  await store.clients.update(1, { jMin: 20, jMax: null });
+  await store.clients.update(1, {
+    expiresAt: 'Fri, 01 Jan 2038 00:00:00 GMT',
+    jMin: 20,
+    jMax: null,
+  });
   const form = { ...(await store.clients.getPublic(1)), name: 'Stale edit' };
   await updateClient(post('client/1', { ...form, name: 'Repaired', jMax: 30 }));
   getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
@@ -163,6 +190,8 @@ test.each(['wireguard', 'amneziawg'] as const)(
   '%s persists valid AmneziaWG preparation and rejects newly invalid edits',
   async (kind) => {
     const store = await settingsFixture(kind);
+    const expiresAt = 'Fri, 01 Jan 2038 00:00:00 GMT';
+    await store.clients.update(1, { expiresAt });
     const network = await store.interfaces.get();
     const client = await store.clients.getPublic(1);
     const defaults = await store.userConfigs.get();
@@ -194,6 +223,7 @@ test.each(['wireguard', 'amneziawg'] as const)(
     expect(await store.clients.getPublic(1)).toMatchObject({
       jMin: 20,
       jMax: 30,
+      expiresAt,
     });
     expect(await store.userConfigs.get()).toMatchObject({
       defaultJMin: 20,

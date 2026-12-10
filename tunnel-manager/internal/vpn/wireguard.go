@@ -29,7 +29,7 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if peers == nil {
 		return false, errors.New("peers must be an array")
 	}
-	d, err := OpenDevice(manager, name)
+	d, err := OpenDevice(ctx, manager, name)
 	if err != nil {
 		return false, err
 	}
@@ -257,24 +257,22 @@ func (owners SourceOwners) ForPeer(public string) func(netip.Prefix) bool {
 
 // VerifiedSources checks the live cryptokey routing table after a partial apply.
 // A mismatched more-specific prefix can authenticate traffic inside a wider site.
-func VerifiedSources(manager Controller, name string, peers []Peer) (SourceOwners, error) {
-	owners, _, err := VerifiedPeers(manager, name, peers)
-	return owners, err
-}
-
-// VerifiedPeers returns the peer snapshot used to establish source ownership.
-func VerifiedPeers(manager Controller, name string, peers []Peer) (SourceOwners, []wgtypes.Peer, error) {
-	d, err := OpenDevice(manager, name)
+func VerifiedSources(ctx context.Context, manager Controller, name string, peers []Peer) (SourceOwners, error) {
+	d, err := OpenDevice(ctx, manager, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	d.Release()
-	desired, err := desiredPeers(peers, fullPeerConfig)
+	return d.VerifiedSources(peers)
+}
+
+// VerifiedSources checks peer ownership in this device snapshot.
+func (d *Device) VerifiedSources(peers []Peer) (SourceOwners, error) {
+	desired, err := desiredPeers(peers, peerAccessOnly)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	owners, err := desired.verifiedSources(d.Peers)
-	return owners, d.Peers, err
+	return desired.verifiedSources(d.Peers)
 }
 
 func (desired *desiredPeerSet) verifiedSources(live []wgtypes.Peer) (SourceOwners, error) {

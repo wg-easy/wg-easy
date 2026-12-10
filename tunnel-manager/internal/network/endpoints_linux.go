@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -27,11 +29,76 @@ type socketRoute struct {
 func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
 	zone := addr.Zone()
 	// A numeric scope ID of zero leaves the egress interface unspecified.
-	// Linux UDP sendmsg also ignores the scope ID for a global destination.
+	// Linux UDP ignores a destination zone on a global address.
 	if zone != "" && (strings.TrimLeft(zone, "0") == "" || paths.userspace && !iputil.RequiresIPv6Scope(addr)) {
 		return addr.WithZone("")
 	}
 	return addr
+}
+
+// Stock userspace senders omit the destination zone. Replies may still use
+// the incoming interface via IPV6_PKTINFO, which the control dump omits.
+// Check both paths for a scoped link-local peer.
+func (paths routeEndpoints) socketEndpoints(endpoints []netip.AddrPort) []netip.AddrPort {
+	if !paths.userspace {
+		return endpoints
+	}
+	result := slices.Clip(endpoints)
+	for _, ep := range endpoints {
+		if addr := paths.socketAddress(ep.Addr()); addr.Zone() != "" {
+			result = append(result, netip.AddrPortFrom(addr.WithZone(""), ep.Port()))
+		}
+	}
+	return result
+}
+
+// A regular UDP lookup selects a single ECMP nexthop. Local and anycast
+// replies can name lo, so identify their owner from the matched FIB entry.
+func (paths routeEndpoints) endpointEgress(ep netip.AddrPort) (socketRoute, error) {
+	route, err := paths.lookupRoute(ep, 0)
+	if err == nil && route.localDelivery {
+		return paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+	}
+	return route, err
+}
+
+// Endpoint zones use primary interface names or numeric indices. Distinguish a
+// vanished uplink from failure to inspect the namespace during a restart.
+func endpointZoneLink(zone string) (netlink.Link, error) {
+	index, parseErr := strconv.ParseUint(zone, 10, 32)
+	var link netlink.Link
+	var err error
+	if parseErr == nil {
+		link, err = netlink.LinkByIndex(int(index))
+	} else {
+		link, err = netlink.LinkByName(zone)
+	}
+	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
+		return nil, fmt.Errorf("IPv6 zone %q is unavailable: %w", zone, ErrRouteConflict)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if parseErr != nil && link.Attrs().Name != zone {
+		return nil, fmt.Errorf("IPv6 zone %q is no longer an interface name: %w", zone, ErrRouteConflict)
+	}
+	return link, nil
+}
+
+// A global destination scoped to a VRF uses its dynamic table but clears
+// the output-interface constraint before Linux consults its policy rules.
+func endpointScope(addr netip.Addr) (index int, vrf uint32, err error) {
+	if addr.Zone() == "" {
+		return 0, 0, nil
+	}
+	link, err := endpointZoneLink(addr.Zone())
+	if err != nil {
+		return 0, 0, err
+	}
+	if master, ok := link.(*netlink.Vrf); ok && !iputil.RequiresIPv6Scope(addr) {
+		return 0, master.Table, nil
+	}
+	return link.Attrs().Index, 0, nil
 }
 
 // Include the WireGuard UDP socket selectors so policy routing resolves the
@@ -110,7 +177,9 @@ func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (
 			}
 		}
 	}
-	if route.index == 0 {
+	// A matched multipath entry can describe its devices only in the
+	// nexthops. Its table and prefix are still valid for rule suppression.
+	if route.index == 0 && (flags&unix.RTM_F_FIB_MATCH == 0 || !route.unicast) {
 		return socketRoute{}, errors.New("route has no outgoing interface")
 	}
 	return route, nil
@@ -130,7 +199,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 	if s.automaticPadding() > 0 {
 		control.ResolveEndpoints(ctx, s.peers)
 	}
-	device, err := m.deviceStats(name)
+	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -154,26 +223,30 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 	name := r.Name
 	ctx, cancel := m.operationContext(m.lifetime(name))
 	defer cancel()
-	control, err := m.WireGuardControl(name)
-	if err != nil {
-		return err
-	}
+	control := vpn.Control{Kind: s.driver.kind, Userspace: paths.userspace}
 	endpoints, err := control.ProposedEndpoints(ctx, s.peers, nil, nil)
 	if err != nil {
 		return err
 	}
 	paths.endpoints = endpoints
-	hasHooks := s.hasRestartHooks(r)
 	if err := s.checkReplacementPools(r, paths, m.active[name].hookRoutes); err != nil {
 		return err
 	}
-	padding := s.automaticPadding()
-	if padding == 0 {
+	return m.checkRestartMTU(r, s, paths)
+}
+
+func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
+	padding := s.transportPadding()
+	if s.MTU != 0 || padding == 0 && (!s.DisableIPv6 || r.HasDownHooks() || s.Hooks.PreUp != "") {
+		// An unpadded dual-stack device clamps to 1280. Down hooks and
+		// PreUp can still repair the IPv4 path before MTU selection.
 		return nil
 	}
+	name := r.Name
 	inputs := paths.mtuInputs(len(s.peers), padding)
 	inputs.departingIndex = r.Index
-	if hasHooks {
+	inputs.poolsMayDefer = len(paths.replacementRoutes.passive) != 0
+	if padding != 0 && s.hasRestartHooks(r) {
 		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.configured[name].preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
@@ -191,12 +264,11 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 			}
 		}
 		after.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
-		if _, err := after.detect(name, s.DisableIPv6); err != nil {
+		if err := s.checkInitialMTU(name, &after); err != nil {
 			return err
 		}
 	}
-	_, err = inputs.detect(name, s.DisableIPv6)
-	return err
+	return s.checkInitialMTU(name, inputs)
 }
 
 func (s tunnelConfig) checkReplacementPools(r *state.HookRecord, paths routeEndpoints, history hookRouteChanges) error {
@@ -205,10 +277,6 @@ func (s tunnelConfig) checkReplacementPools(r *state.HookRecord, paths routeEndp
 		history = hookRouteChanges{}
 	}
 	return checkPoolRoutes(r.Index, s.addresses, paths.beforeRestart(hooks), hooks, history)
-}
-
-func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
-	return r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
 }
 
 func (paths routeEndpoints) beforeRestart(hasHooks bool) routeEndpoints {

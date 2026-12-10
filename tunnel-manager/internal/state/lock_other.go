@@ -15,6 +15,8 @@ func (o *Owner) claim() (string, error) {
 	return "", errClaimUnsupported
 }
 
+func (o *Owner) CheckConfigTarget(name string) error { return errClaimUnsupported }
+
 func lockFile(*os.File) error {
 	return errClaimUnsupported
 }

@@ -29,6 +29,176 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
+	for _, tc := range []struct {
+		phase string
+		port  uint16
+	}{{"PreDown", 51941}, {"PostDown", 51941}, {"PostDown", 51820}} {
+		t.Run(fmt.Sprintf("%s/%d", tc.phase, tc.port), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-stage-port"
+			// A second service in the namespace acquires the proposed port
+			// after preflight. Its socket stays bound when the hook exits.
+			other := testManager(t, t.TempDir())
+			otherConfig := testStartup(t)
+			otherConfig.Device.ListenPort = 51940
+			otherConfig.Network.IPv4CIDR = "192.0.2.0/24"
+			otherConfig.Network.IPv6CIDR = "fd90::/64"
+			if _, err := other.StartTunnel("wg-port-owner", "wireguard", otherConfig); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			log := filepath.Join(dir, "hook-runs")
+			command := fmt.Sprintf("wg set wg-port-owner listen-port %d && echo ran >> %q", tc.port, log)
+			if tc.phase == "PreDown" {
+				s.Hooks.PreDown = command
+			} else {
+				s.Hooks.PostDown = command
+			}
+			original, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := s.Device.ListenPort
+			s.Device.ListenPort = tc.port
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			err = m.Recover(name, true)
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("port acquired during %s: %v", tc.phase, err)
+			}
+			if port == tc.port {
+				if errors.Is(err, network.ErrRestartRejected) {
+					t.Fatal("reported that the old tunnel still served its occupied port")
+				}
+				if err := network.CheckListenPort(name, tc.port); !errors.Is(err, syscall.EADDRINUSE) {
+					t.Fatalf("port before client renumbering: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, network.ErrRestartRejected) {
+				t.Fatalf("did not restore the previous settings: %v", err)
+			}
+			current, err := m.Status(name)
+			if err != nil || current == nil || !current.Up || !current.Owned || (tc.phase == "PreDown" && current.Index != original.Index) {
+				t.Fatalf("serving generation after rejected restart: %+v (%v)", current, err)
+			}
+			if got := runCommand(t, "wg", "show", name, "listen-port"); got != strconv.Itoa(int(port)) {
+				t.Fatalf("serving port = %s, want %d", got, port)
+			}
+			if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+				t.Fatal("serving peer was lost")
+			}
+			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+				t.Fatalf("completed hook = %q (%v)", data, err)
+			}
+			if tc.phase == "PreDown" {
+				runCommand(t, "wg", "set", "wg-port-owner", "listen-port", "0")
+				s.Hooks.PreDown = ""
+				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Recover(name, true); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
+				if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+					t.Fatalf("retry replayed PreDown: %q (%v)", data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestColdStartUsesExpandedUpHooks(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-cold-hooks"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	listener, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(s.Device.ListenPort)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, listener)
+	s.Hooks.PreUp = "{{mtu}}"
+	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("occupied port with empty expanded PreUp: %v", err)
+	}
+	s.Hooks.PreUp = "true"
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatalf("PreUp can free the port: %v", err)
+	}
+	s.Device.ListenPort++
+	// Keep the selected userspace driver available while Bash is absent.
+	if binary, err := exec.LookPath("wireguard-go"); err == nil {
+		t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
+	}
+	t.Setenv("PATH", t.TempDir())
+	for _, commands := range []hooks.Commands{{PreUp: "true"}, {PostUp: "true"}} {
+		s.Hooks = commands
+		if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "bash") {
+			t.Fatalf("startup hooks %+v with missing interpreter: %v", commands, err)
+		}
+	}
+	s.Hooks = hooks.Commands{PreUp: "{{mtu}}", PostUp: "{{mtu}}", PreDown: "true", PostDown: "true"}
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatalf("only down hooks require Bash: %v", err)
+	}
+}
+
+func TestRestartRequiresHookShell(t *testing.T) {
+	for _, currentHook := range []bool{false, true} {
+		t.Run(fmt.Sprintf("servingPostDown=%t", currentHook), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			if currentHook {
+				s.Hooks.PostDown = "true"
+			}
+			const name = "wg-shell-check"
+			link, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !currentHook {
+				s.Hooks.PreUp = "true"
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the daemon available on userspace-only hosts.
+			dir := t.TempDir()
+			if binary, err := exec.LookPath("wireguard-go"); err == nil {
+				if err := os.Symlink(binary, filepath.Join(dir, "wireguard-go")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", dir)
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !strings.Contains(err.Error(), "bash") {
+				t.Fatalf("recovery with missing hook interpreter: %v", err)
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "bash") {
+				t.Fatalf("preparing restart with missing hook interpreter: %v", err)
+			}
+			if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !m.Ready(t.Context(), name) {
+				t.Fatalf("serving link after refused restart: %+v (%v)", live, err)
+			}
+			if !currentHook {
+				s.Hooks.PreUp = ""
+				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+					t.Fatalf("restart with no hooks: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestHookSupervisorReportsMissingShell(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	dir := t.TempDir()
@@ -304,7 +474,7 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			m.SetSessionContext(ctx)
+			defer m.BeginSession(ctx)()
 			if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
 				t.Fatalf("expected pending %s: %v", phase, err)
 			}
@@ -504,18 +674,47 @@ func TestHookBackgroundJobFollowsShellOutcome(t *testing.T) {
 }
 
 func TestLostSupervisorBlocksTeardown(t *testing.T) {
+	for _, kind := range []string{"wireguard", "amneziawg"} {
+		t.Run(kind, func(t *testing.T) { testLostSupervisorBlocksTeardown(t, kind) })
+	}
+}
+
+func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	m := testManager(t, dir)
 	const name = "wg-orphan"
 	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
 	s.Hooks.PreDown = `echo $$ > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; exec sleep 60`
 	s.Hooks.PostDown = `echo cleaned >> "$CONFIG_FILE.log"`
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	if _, err := m.StartTunnel(name, kind, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Stop(name); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 		t.Fatalf("expected supervisor inspection hold: %v", err)
+	}
+	if link, err := m.Status(name); err != nil {
+		t.Fatal(err)
+	} else if control.Userspace {
+		if link != nil {
+			t.Fatal("held userspace generation remained present")
+		}
+	} else {
+		if link == nil || link.Up {
+			t.Fatalf("expected a suspended kernel generation: %+v", link)
+		}
+		tool := "wg"
+		if kind == "amneziawg" {
+			tool = "awg"
+		}
+		if peers := strings.TrimSpace(runCommand(t, tool, "show", name, "peers")); peers != "" {
+			t.Fatal("held kernel generation retained peer access")
+		}
 	}
 	if err := m.Close(); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 		t.Fatalf("close lost the hold: %v", err)
@@ -523,12 +722,14 @@ func TestLostSupervisorBlocksTeardown(t *testing.T) {
 	m = testManager(t, dir)
 	for _, manual := range []bool{false, true} {
 		// Model an old manager that died before it could suspend the link.
-		runCommand(t, "ip", "link", "set", name, "up")
+		if !control.Userspace {
+			runCommand(t, "ip", "link", "set", name, "up")
+		}
 		if err := m.Recover(name, manual); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 			t.Fatalf("expected supervisor inspection hold: %v", err)
 		}
-		if link, err := m.Status(name); err != nil || link == nil || link.Up {
-			t.Fatalf("recovery failed to suspend the held generation: %v %v", link, err)
+		if link, err := m.Status(name); err != nil || (link == nil) != control.Userspace || (link != nil && link.Up) {
+			t.Fatalf("unexpected held generation after recovery: %v %v", link, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, name+".conf.log")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("PostDown ran: %v", err)
@@ -698,6 +899,18 @@ func TestInvalidSavedHookRecovery(t *testing.T) {
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
+	s.Hooks = hooks.Commands{}
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Hooks.PreUp = invalid
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, hooks.ErrInvalidCommand) {
+		t.Fatalf("preparing invalid replacement hook: %v", err)
+	}
+	if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("invalid replacement hook disrupted the serving link: %+v (%v)", live, err)
+	}
 }
 
 func TestConfiguredHookOrder(t *testing.T) {
@@ -810,8 +1023,8 @@ func TestLegacyHookHold(t *testing.T) {
 	}
 }
 
-func TestSuccessfulDownHookCheckpointRetry(t *testing.T) {
-	for _, phase := range []string{"PreDown", "PostDown"} {
+func TestSuccessfulHookCheckpointRetry(t *testing.T) {
+	for _, phase := range []string{"PostUp", "PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			dir := t.TempDir()
@@ -823,15 +1036,25 @@ echo done >> "$CONFIG_FILE.log"
 record="${CONFIG_FILE%/*}/.wg-easy/go-hooks-$INTERFACE"
 mv "$record" "$record.previous"
 mkdir "$record"`
-			if phase == "PreDown" {
+			want := "done"
+			if phase == "PostUp" {
+				s.Hooks.PostUp = hook
+				s.Hooks.PreDown = `echo before >> "$CONFIG_FILE.log"`
+				s.Hooks.PostDown = `echo after >> "$CONFIG_FILE.log"`
+				want = "done\nbefore\nafter"
+			} else if phase == "PreDown" {
 				s.Hooks.PreDown = hook
 			} else {
 				s.Hooks.PostDown = hook
 			}
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-				t.Fatal(err)
+			_, err := m.StartTunnel(name, "wireguard", s)
+			if phase != "PostUp" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = m.Stop(name)
 			}
-			if err := m.Stop(name); !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.EISDIR) {
+			if !errors.Is(err, syscall.EEXIST) && !errors.Is(err, syscall.EISDIR) {
 				t.Fatalf("expected failed checkpoint: %v", err)
 			}
 			record := filepath.Join(dir, ".wg-easy", "go-hooks-"+name)
@@ -844,7 +1067,7 @@ mkdir "$record"`
 			if err := m.Recover(name, false); err != nil {
 				t.Fatalf("retrying hook checkpoint: %v", err)
 			}
-			if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
+			if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != want {
 				t.Fatalf("hook effects: %q", got)
 			}
 		})

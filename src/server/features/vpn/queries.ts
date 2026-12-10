@@ -23,6 +23,15 @@ async function readPeerStats(required = false) {
   }
 }
 
+function withExpiryInstant<T extends { expiresAt: string | null }>(client: T) {
+  // Interpret offset-free legacy values in the timezone that enforces expiry.
+  return {
+    ...client,
+    expiresAtInstant:
+      client.expiresAt === null ? null : new Date(client.expiresAt).toJSON(),
+  };
+}
+
 export async function list(actor: Actor, query: ClientQueryType) {
   authorize(actor, 'clients', 'custom');
   const filterByHandshake =
@@ -46,7 +55,9 @@ export async function list(actor: Actor, query: ClientQueryType) {
   );
   return {
     ...result,
-    clients: mergeClientStatuses(result.clients, peers, timestamp),
+    clients: mergeClientStatuses(result.clients, peers, timestamp).map(
+      withExpiryInstant
+    ),
   };
 }
 
@@ -59,7 +70,7 @@ export async function get(actor: Actor, id: number) {
   const peers = await readPeerStats();
   const peer = peers?.find((peer) => peer.publicKey === client.publicKey);
   return {
-    ...client,
+    ...withExpiryInstant(client),
     endpoint: peer?.endpoint,
     statsAvailable: clientStatsAvailable(client, peers, peer, Date.now()),
   };

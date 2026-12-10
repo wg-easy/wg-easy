@@ -427,8 +427,8 @@ describe('interface settings', () => {
       ipv4Cidr: '10.9.0.1/24',
     });
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
-    manager.check.mockImplementationOnce(async (_name, check) => {
-      expect(check.replyFamilies).toEqual(['IPv4']);
+    manager.checkStart.mockImplementationOnce(async (_settings, families) => {
+      expect(families).toEqual(['IPv4']);
       await store.clients.update(1, { enabled: false });
       return true;
     });

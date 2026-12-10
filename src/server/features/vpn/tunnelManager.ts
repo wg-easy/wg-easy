@@ -231,6 +231,13 @@ export function startTunnelManager(executable: string) {
         checkedEndpoints
       );
     },
+    checkStart(settings: Settings, replyFamilies: string[]) {
+      return call(
+        'tunnel.checkStart',
+        { ...settings, replyFamilies, resolveEndpoints: true },
+        z.literal(true)
+      );
+    },
     startTunnel(
       settings: Settings & {
         checkedEndpoints?: z.infer<typeof checkedEndpoints>;

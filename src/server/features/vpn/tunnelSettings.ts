@@ -41,8 +41,8 @@ export function tunnelSettings(
 ) {
   const { network, hooks } = saved;
   const clients = activeClients(saved.clients, now);
-  validateTunnelSettings(saved, clients);
   const { kind, enableIpv6, uiPort } = options;
+  validateTunnelSettings(saved, clients, enableIpv6);
   const savedMtu = network.mtu;
   const mtu =
     enableIpv6 && savedMtu !== null

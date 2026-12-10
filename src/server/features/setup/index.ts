@@ -8,7 +8,8 @@ import { getDatabase } from '#db';
 import type { SetupStepType } from '#shared/contracts/general';
 import { createPasswordUser } from '#server/features/identity/accounts';
 import { assertPasswordEnabled } from '#server/features/identity';
-import { InterfaceCidrUpdateSchema } from '#shared/contracts/interface';
+import { interfaceCidrSchema } from '#shared/contracts/interface';
+import { WG_ENV } from '#server/utils/config';
 import {
   DnsSchema,
   AllowedIpsSchema,
@@ -90,7 +91,7 @@ export function initialize(config: InitialSetup) {
     if (config.ipv4Cidr && config.ipv6Cidr) {
       await changeCidr(
         tx,
-        InterfaceCidrUpdateSchema.parse({
+        interfaceCidrSchema(!WG_ENV.DISABLE_IPV6).parse({
           ipv4Cidr: config.ipv4Cidr,
           ipv6Cidr: config.ipv6Cidr,
         })

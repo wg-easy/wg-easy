@@ -6,12 +6,15 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 )
 
 type table struct {
@@ -58,7 +61,16 @@ func command(ctx context.Context, binary, input string, args ...string) (string,
 		cmd.Stdin = strings.NewReader(input)
 	}
 	// A command waiting on the xtables lock must not outlive its generation.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error {
+		// Kill a waiting wrapper and its helper together. A surviving child
+		// can hold the output pipe or finish a stale firewall change.
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	// A helper can inherit the output pipe even after iptables exits.
 	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
@@ -135,7 +147,7 @@ func Guard(ctx context.Context, name string, ipv6 bool) error {
 		}
 		batch := newFilterBatch()
 		t.placeGuards(batch, listing)
-		if err := batch.commit(ctx, t); err != nil {
+		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}
 	}
@@ -189,6 +201,63 @@ func Check(ctx context.Context, name string, ipv6 bool, id uint64) error {
 			return err
 		}
 		if _, err := t.checkOwnership(listing, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckRemoval compares the kernel's chain reference counts with the jumps
+// Remove will detach. The nft backend can accept -X in a --test batch even
+// when committing the same deletion would fail with EBUSY.
+func CheckRemoval(ctx context.Context, name string, ipv6 bool, id uint64) error {
+	for _, t := range tables(name, ipv6) {
+		listing, err := t.list(ctx)
+		if err != nil {
+			return err
+		}
+		owned, err := t.checkOwnership(listing, id)
+		if err != nil {
+			return err
+		}
+		if !owned {
+			continue
+		}
+		jumps := 1 // The private ownership chain jumps to the public chain.
+		for _, parent := range parents {
+			jumps += countRule(listing.rules[parent], t.jump())
+		}
+		for chain, want := range map[string]int{t.chain(): jumps, anchor(id): 0} {
+			out, err := t.run(ctx, "-n", "-L", chain)
+			if err != nil {
+				return err
+			}
+			header := fmt.Sprintf("Chain %s (%d references)", chain, want)
+			if !slices.Contains(strings.Split(out, "\n"), header) {
+				return fmt.Errorf("%s cannot verify removal of all references to %s", t.binary(), chain)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckRules asks the configured restore backend to validate the same guards
+// and client rules as startup. A nil config checks only the guards used before PreUp.
+func CheckRules(ctx context.Context, name string, ipv6 bool, cfg *Config) error {
+	for _, t := range tables(name, ipv6) {
+		batch := newFilterBatch()
+		if cfg != nil {
+			rules, err := cfg.rules(name, t.ipv6)
+			if err != nil {
+				return err
+			}
+			// A chain declaration works for both a cold start and an existing
+			// serving chain. --test discards the entire restore transaction.
+			fmt.Fprintf(&batch.text, ":%s - [0:0]\n", t.chain())
+			t.placePolicy(batch, rules, filterListing{})
+		}
+		t.placeGuards(batch, filterListing{})
+		if err := batch.restore(ctx, t, "--test"); err != nil {
 			return err
 		}
 	}
@@ -297,21 +366,22 @@ func (b *filterBatch) removeJumps(t table, listing filterListing) {
 	}
 }
 
-func (b *filterBatch) commit(ctx context.Context, t table) error {
+func (b *filterBatch) restore(ctx context.Context, t table, options ...string) error {
 	b.text.WriteString("COMMIT\n")
-	_, err := command(ctx, t.binary()+"-restore", b.text.String(), "--noflush")
+	_, err := command(ctx, t.binary()+"-restore", b.text.String(), append([]string{"--noflush"}, options...)...)
 	return err
 }
 
 // BlockOwned closes an existing generation's filter without a link lookup.
 // Each transaction must find both its private reference and its attachment
 // to INPUT and FORWARD before changing which packets can pass.
-func BlockOwned(ctx context.Context, name string, ipv6 bool, id uint64) error {
+func BlockOwned(session, cleanupCtx context.Context, name string, ipv6 bool, id uint64) error {
 	if id == 0 {
 		return errors.New("cannot block an unidentified firewall generation")
 	}
 	var err error
-	for _, t := range tables(name, ipv6) {
+	families := tables(name, ipv6)
+	for _, t := range families {
 		batch := newFilterBatch()
 		chain, owner := t.chain(), anchor(id)
 		batch.rule("-D", owner, "-j", chain)
@@ -326,9 +396,11 @@ func BlockOwned(ctx context.Context, name string, ipv6 bool, id uint64) error {
 			batch.rule("-I", parent, t.outboundGuard()...)
 		}
 		// A stuck helper for one family must leave time to block the other.
-		familyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err = errors.Join(err, batch.commit(familyCtx, t))
+		graceCtx, release := shutdown.WithGrace(session, cleanupCtx, shutdown.CleanupGrace/time.Duration(len(families)))
+		familyCtx, cancel := context.WithTimeout(graceCtx, 5*time.Second)
+		err = errors.Join(err, batch.restore(familyCtx, t))
 		cancel()
+		release()
 	}
 	return err
 }
@@ -373,19 +445,23 @@ func ApplyGuarded(ctx context.Context, name string, ipv6 bool, id uint64, cfg *C
 			batch.rule("-N", owner)
 		}
 		batch.rule("-A", owner, "-j", chain)
-		for _, rule := range rules {
-			batch.rule("-A", chain, rule...)
-		}
-		batch.removeJumps(t, listing)
-		for _, parent := range parents {
-			batch.rule("-I", parent, t.jump()...)
-		}
+		t.placePolicy(batch, rules, listing)
 		t.placeGuards(batch, listing)
-		if err := batch.commit(ctx, t); err != nil {
+		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (t table) placePolicy(batch *filterBatch, rules [][]string, listing filterListing) {
+	for _, rule := range rules {
+		batch.rule("-A", t.chain(), rule...)
+	}
+	batch.removeJumps(t, listing)
+	for _, parent := range parents {
+		batch.rule("-I", parent, t.jump()...)
+	}
 }
 
 func removeGuards(ctx context.Context, families []table) error {
@@ -402,7 +478,7 @@ func removeGuards(ctx context.Context, families []table) error {
 				}
 			}
 		}
-		if err := batch.commit(ctx, t); err != nil {
+		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}
 	}
@@ -436,14 +512,14 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 		batch.rule("-X", owner)
 		batch.rule("-F", chain)
 		batch.rule("-X", chain)
-		if err := batch.commit(ctx, t); err != nil {
+		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}
 	}
 	return removeGuards(ctx, families)
 }
 
-func CheckReply(ctx context.Context, family string) error {
+func CheckReply(ctx, cleanupCtx context.Context, family string) error {
 	if family != "IPv4" && family != "IPv6" {
 		return fmt.Errorf("invalid routed reply family %q", family)
 	}
@@ -458,13 +534,21 @@ func CheckReply(ctx context.Context, family string) error {
 		}
 		return err
 	}
-	// Each cleanup command gets its own deadline after cancellation. Allow
-	// the full two-second xtables lock wait for both flush and deletion.
-	cleanup := func(action string) error {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	runCleanup := func(parent context.Context, action string) error {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
-		_, err := t.run(cleanupCtx, action, chain)
-		return withContextError(cleanupCtx, err)
+		_, err := t.run(ctx, action, chain)
+		return withContextError(ctx, err)
+	}
+	cleanup := func(action string) error {
+		if ctx.Err() == nil {
+			if err := runCleanup(ctx, action); err == nil || ctx.Err() == nil {
+				return err
+			}
+		}
+		// The command may have been interrupted before the chain was empty.
+		// Flush and delete share the session's remaining cleanup time.
+		return runCleanup(cleanupCtx, action)
 	}
 	if _, err := t.run(ctx, "-N", chain); err != nil {
 		// An interrupted command may already have created the empty chain. -X

@@ -5,12 +5,30 @@ import (
 	"fmt"
 	"iter"
 	"net"
+	"os"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/mdlayher/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"golang.org/x/sys/unix"
 )
+
+// Keep the verified directory entry pinned through connect, even across a rename.
+func pinSocket(path string, owner os.FileInfo) (*os.File, error) {
+	file, err := os.OpenFile(path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && (info.Mode()&os.ModeSocket == 0 || !os.SameFile(info, owner)) {
+		err = fmt.Errorf("%s: %w", path, errDeviceChanged)
+	}
+	if err != nil {
+		releaseControl(file, path)
+		return nil, err
+	}
+	return file, nil
+}
 
 // Keep wgctrl's per-message bounds so every nested peer array fits in a
 // netlink attribute. Device settings and replace flags belong to the initial

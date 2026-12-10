@@ -3,6 +3,7 @@ package network_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -62,6 +63,144 @@ func TestPartialUnfilteredPeerWriteSuspendsUnreachableDevice(t *testing.T) {
 	}
 }
 
+func TestFilteredRestartChecksRestoreTool(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-filter-check"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	s.Clients = testClients(testKey(t))
+	link, err := m.StartTunnel(name, vpn.WireGuard, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the serving IPv6 filter readable while its restore binary is missing.
+	dir := t.TempDir()
+	for _, tool := range []string{"iptables", "iptables-restore", "ip6tables"} {
+		path, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, firewall.ErrMissingTool) {
+		t.Fatalf("preparing restart without ip6tables-restore: %v", err)
+	}
+	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("restart preparation disrupted the serving interface: %+v (%v)", serving, err)
+	}
+	if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+		t.Fatalf("restart preparation disrupted the serving peer: %+v (%v)", peers, err)
+	}
+}
+
+func TestFilterReferencesAfterPreDown(t *testing.T) {
+	for _, action := range []string{"add", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			const name = "wg-filter-ref"
+			const chain = "WG_CLIENTS_" + name
+			runCommand(t, "iptables", "-N", "host_filter")
+			s := testStartup(t)
+			s.DisableIPv6 = true
+			s.Firewall.Enabled = new(true)
+			s.Clients = testClients(testKey(t))
+			if action == "add" {
+				s.Hooks.PreDown = "iptables -A host_filter -j " + chain
+			} else {
+				s.Hooks.PreDown = "iptables -D host_filter -j " + chain
+			}
+			original, err := m.StartTunnel(name, vpn.WireGuard, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "remove" {
+				runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+			}
+			s.Hooks.PreDown = ""
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			err = m.Recover(name, true)
+			if action == "add" {
+				if !errors.Is(err, network.ErrRestartRejected) {
+					t.Fatalf("recovery with referenced filter: %v", err)
+				}
+				if link, err := m.Status(name); err != nil || link == nil || link.Index != original.Index {
+					t.Fatalf("serving generation after rejection: %+v (%v)", link, err)
+				}
+				runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
+				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+					t.Fatal(err)
+				}
+				err = m.Recover(name, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel(name, vpn.WireGuard, s); err != nil {
+				t.Fatal(err)
+			}
+			if peers := runCommand(t, "wg", "show", name, "peers"); peers != s.Clients[0].PublicKey {
+				t.Fatalf("replacement peers: %s", peers)
+			}
+		})
+	}
+}
+
+func TestPreflightChecksFilterRulesBeforeTheirFirstUse(t *testing.T) {
+	for _, extension := range []string{"tcp", "comment"} {
+		t.Run(extension, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-filter-rules"
+			private, module := privateXtablesModule(t, "libxt_"+extension+".so")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Firewall.Enabled = new(true)
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].FirewallIPs = []string{"[fd08::1]:443/tcp"}
+			// A dry run must preserve the operator's rules on success and failure.
+			before := make(map[string]string)
+			for _, tool := range []string{"iptables", "ip6tables"} {
+				runCommand(t, tool, "-A", "FORWARD", "-i", "other0", "-j", "DROP")
+				before[tool] = runCommand(t, tool, "-S")
+			}
+			if err := m.CheckStart(name, vpn.WireGuard, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(private); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.CheckStart(name, vpn.WireGuard, nil, s); err == nil || !strings.Contains(err.Error(), "-restore") {
+				t.Fatalf("preflight without %s: %v", extension, err)
+			}
+			s.Hooks.PreUp = fmt.Sprintf("ln -s %q %q", module, private)
+			err := m.CheckStart(name, vpn.WireGuard, nil, s)
+			if (err != nil) != (extension == "comment") {
+				t.Fatalf("preflight with PreUp restoring %s: %v", extension, err)
+			}
+			for tool, rules := range before {
+				if got := runCommand(t, tool, "-S"); got != rules {
+					t.Fatalf("%s changed during preflight:\n%s", tool, got)
+				}
+			}
+			if extension == "comment" {
+				return
+			}
+			if _, err := m.StartTunnel(name, vpn.WireGuard, s); err != nil {
+				t.Fatal(err)
+			}
+			if rules := runCommand(t, "ip6tables", "-S", "WG_CLIENTS_"+name); !strings.Contains(rules, "--dport 443") {
+				t.Fatalf("PreUp did not restore the TCP filter: %s", rules)
+			}
+		})
+	}
+}
+
 func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-guard-retry"
@@ -112,7 +251,7 @@ func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index {
 		t.Fatalf("live reconciliation replaced the serving link: %+v (%v)", current, err)
 	}
-	device, err := control.Open(name)
+	device, err := control.Open(t.Context(), name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +386,27 @@ func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
 	}
 	const chain = "WG_CLIENTS_" + name
 	runCommand(t, "iptables", "-N", "host_filter")
-	runCommand(t, "iptables", "-A", "host_filter", "-j", chain)
+	// The conflicting jump appears after preflight and link deletion. The
+	// remaining cleanup must still be retryable with the original hook file.
+	iptables, err := exec.LookPath("iptables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := t.TempDir()
+	pending := filepath.Join(wrapper, "pending")
+	if err := os.WriteFile(pending, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+if test -f %q && ! ip link show dev %q >/dev/null 2>&1; then
+  %q -A host_filter -j %q && rm %q || exit 1
+fi
+exec %q "$@"
+`, pending, name, iptables, chain, pending, iptables)
+	if err := os.WriteFile(filepath.Join(wrapper, "iptables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", wrapper+":"+os.Getenv("PATH"))
 	s.RoutingTable = "200"
 	s.Clients = testClients(key, "0.0.0.0/0")
 	for range 2 {
@@ -388,7 +547,7 @@ func TestFilteredPeerUpdates(t *testing.T) {
 				}
 			}
 		}
-		if got := m.Ready(name); got == guarded {
+		if got := m.Ready(t.Context(), name); got == guarded {
 			t.Errorf("readiness with packet guards installed=%t: got %t", guarded, got)
 		}
 	}
@@ -448,7 +607,7 @@ func TestFilteredPeerUpdates(t *testing.T) {
 	if err := m.UpdatePeers(name, &firewall.Config{Enabled: new(false)}, apply); err != nil {
 		t.Fatal(err)
 	}
-	if !m.Ready(name) {
+	if !m.Ready(t.Context(), name) {
 		t.Error("disabling the firewall left the tunnel unready")
 	}
 	for _, tool := range tools {
@@ -674,6 +833,22 @@ func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
 	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !serving.Up {
 		t.Fatalf("preflight no longer serves the previous generation: %+v (%v)", serving, err)
 	}
+	// A cold filtered generation checks raw before PreUp. Auto MTU expands
+	// to an empty command, so the same raw guard is unnecessary in that case.
+	const cold = "wg-post-cold"
+	s.Hooks.PreUp = "true"
+	if err := m.CheckStart(cold, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "-t raw") {
+		t.Fatalf("cold preflight with missing IPv6 raw table: %v", err)
+	}
+	s.Hooks.PostUp = "{{mtu}}"
+	if err := m.CheckStart(cold, "wireguard", nil, s); err != nil {
+		t.Fatalf("cold preflight with empty expanded PostUp: %v", err)
+	}
+	s.Firewall.Enabled = new(false)
+	s.Hooks.PostUp = "true"
+	if err := m.CheckStart(cold, "wireguard", nil, s); err != nil {
+		t.Fatalf("unfiltered PostUp: %v", err)
+	}
 }
 
 func TestFilteringUpgradeFrom15_5(t *testing.T) {
@@ -689,6 +864,9 @@ func TestFilteringUpgradeFrom15_5(t *testing.T) {
 	}
 	for _, tool := range []string{"iptables", "ip6tables"} {
 		before := runCommand(t, tool, "-S")
+		if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), tool+" filter chain") {
+			t.Fatalf("cold preflight with 15.5 %s rules: %v", tool, err)
+		}
 		if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), tool+" filter chain") || !strings.Contains(err.Error(), "15.5 to 15.6 upgrade guide") {
 			t.Fatalf("start with 15.5 %s rules: %v", tool, err)
 		}

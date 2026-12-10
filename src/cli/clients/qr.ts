@@ -3,7 +3,13 @@ import { consola } from 'consola';
 import { eq } from 'drizzle-orm';
 
 import { db, schema } from '#cli/db';
-import { WG_ENV } from '#server/utils/config';
+import {
+  decodeHooks,
+  hookColumns,
+  omitRawHooks,
+} from '#db/repositories/hooks/columns';
+import { cliTunnelKind, WG_ENV } from '#server/utils/config';
+import { validateInterfaceName } from '#server/utils/interfaceName';
 import { generateClientConfig } from '#server/features/vpn/configuration';
 import { encodeQRCodeTerm, templateQrMessage } from '#server/utils/qr';
 
@@ -34,27 +40,35 @@ export default defineCommand({
 
     consola.info('Generating QR code for client...');
 
-    const wgInterface = await db.query.wgInterface.findFirst({
-      where: eq(schema.wgInterface.name, WG_ENV.WG_INTERFACE),
+    // Resolve the client's interface and defaults in the same SQLite snapshot.
+    const row = await db.query.client.findFirst({
+      columns: omitRawHooks,
+      extras: hookColumns(schema.client),
+      where: eq(schema.client.id, clientId),
+      with: { interface: { with: { userConfig: true } } },
     });
+    if (!row) {
+      consola.error(`Client with ID ${clientId} not found`);
+      return;
+    }
+
+    const client = decodeHooks(row);
+    const wgInterface = client.interface;
     if (!wgInterface) {
       consola.error('WireGuard interface not found');
       return;
     }
 
-    const userConfig = await db.query.userConfig.findFirst({
-      where: eq(schema.userConfig.id, wgInterface.name),
-    });
-    if (!userConfig) {
-      consola.error('User config not found');
-      return;
+    const interfaceName = validateInterfaceName(wgInterface.name);
+    if (process.env.WG_INTERFACE && interfaceName !== WG_ENV.WG_INTERFACE) {
+      throw new Error(
+        `Client ${clientId} does not belong to interface ${WG_ENV.WG_INTERFACE}`
+      );
     }
 
-    const client = await db.query.client.findFirst({
-      where: eq(schema.client.id, clientId),
-    });
-    if (!client) {
-      consola.error(`Client with ID ${clientId} not found`);
+    const userConfig = wgInterface.userConfig;
+    if (!userConfig) {
+      consola.error('User config not found');
       return;
     }
 
@@ -66,7 +80,7 @@ export default defineCommand({
 
     const clientConfig = generateClientConfig(wgInterface, userConfig, client, {
       enableIpv6,
-      amnezia: WG_ENV.WG_KIND === 'amneziawg',
+      amnezia: cliTunnelKind(interfaceName) === 'amneziawg',
     });
 
     consola.log(encodeQRCodeTerm(clientConfig));

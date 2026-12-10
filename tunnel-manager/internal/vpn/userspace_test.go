@@ -57,6 +57,7 @@ func TestReadUserspaceConfiguration(t *testing.T) {
 jc=4
 jmin=32
 s4=55
+h1=0
 h3=100-120
 i5=%s
 header_protection_key=%x
@@ -84,6 +85,12 @@ errno=0
 	if len(d.Peers) != 2 || d.Peers[0].PublicKey != key || d.Peers[0].PresharedKey != other || d.Peers[1].PublicKey != other ||
 		len(d.Peers[0].AllowedIPs) != 1 || len(d.Peers[1].AllowedIPs) != 1 {
 		t.Fatal("peer configuration fields did not survive the dump")
+	}
+	serving := (&Device{Device: d, userspaceHeaders: dump.headers}).Settings()
+	awg := serving.Amnezia
+	if awg.H1 == nil || *awg.H1 != "0" || awg.H2 != nil || awg.H3 == nil || *awg.H3 != "100-120" ||
+		awg.RandomTrailers == nil || *awg.RandomTrailers || awg.RekeyTimeout == nil || *awg.RekeyTimeout != "3-4" {
+		t.Fatal("down-hook settings lost explicit or omitted Amnezia values")
 	}
 	if bits, width := d.Peers[0].AllowedIPs[0].Mask.Size(); bits != 128 || width != 128 || !iputil.PrefixFromIPNet(d.Peers[0].AllowedIPs[0]).Addr().Is4In6() {
 		t.Fatal("userspace dump changed the mapped prefix family")
@@ -129,7 +136,7 @@ func TestProbeUserspace(t *testing.T) {
 				_, err := io.WriteString(c, tc.reply)
 				return err
 			})
-			header, err := ProbeUserspace(path)
+			header, err := ProbeUserspace(t.Context(), path, nil)
 			if header != tc.header || !errors.Is(err, tc.err) {
 				t.Errorf("probe = (%t, %v), want (%t, %v)", header, err, tc.header, tc.err)
 			}
@@ -147,8 +154,8 @@ func TestStalledUserspaceControl(t *testing.T) {
 				_, err := io.Copy(io.Discard, c) // Keep the incomplete reply open.
 				return err
 			})
-			socket := userspaceSocket{path, 100 * time.Millisecond}
-			if err := socket.request(request, nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+			socket := userspaceSocket{path: path, timeout: 100 * time.Millisecond}
+			if err := socket.request(t.Context(), request, nil); !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Errorf("expected deadline exceeded after partial reply, got %v", err)
 			}
 		})

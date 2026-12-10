@@ -16,6 +16,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func checkIPv6Default() error {
+	value, err := os.ReadFile("/proc/sys/net/ipv6/conf/default/disable_ipv6")
+	if err != nil {
+		return err
+	}
+	if disabled := strings.TrimSpace(string(value)); disabled != "0" {
+		return fmt.Errorf("cannot assign IPv6 to a new interface with net.ipv6.conf.default.disable_ipv6=%s", disabled)
+	}
+	return nil
+}
+
 func ensureAddress(index int, prefix netip.Prefix) error {
 	// Set the family explicitly: AddrAdd infers IPv4 for mapped IPv6 addresses.
 	family := unix.AF_INET6
@@ -136,17 +147,15 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingM
 // Assigning a gateway also installs its connected prefix in the main table,
 // independently of the routing table configured for peer AllowedIPs.
 func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool, hookRoutes hookRouteChanges) error {
+	paths.endpoints = paths.socketEndpoints(paths.endpoints)
 	for _, ep := range paths.endpoints {
-		if zone := paths.socketAddress(ep.Addr()).Zone(); zone != "" {
-			scope, err := iputil.ZoneIndex(zone)
+		if zone := paths.socketAddress(ep.Addr()).Zone(); zone != "" && zone != paths.futureInterface {
+			link, err := endpointZoneLink(zone)
 			if err != nil {
 				return err
 			}
-			if int(scope) == index {
+			if link.Attrs().Index == index {
 				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
-			}
-			if _, err := netlink.LinkByIndex(int(scope)); err != nil {
-				return fmt.Errorf("peer endpoint %s has an unavailable zone: %w", ep, err)
 			}
 		}
 	}
@@ -173,22 +182,45 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 // endpointConflicts succeeds without consulting an earlier policy table.
 func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hooks bool, hookRoutes hookRouteChanges) error {
 	table := routeTable{unix.RT_TABLE_MAIN, gateway.Addr().Is6()}
-	group := uint(unix.RTNLGRP_IPV4_ROUTE)
+	group, rules := uint(unix.RTNLGRP_IPV4_ROUTE), uint(unix.RTNLGRP_IPV4_RULE)
 	if table.ipv6 {
-		group = unix.RTNLGRP_IPV6_ROUTE
+		group, rules = unix.RTNLGRP_IPV6_ROUTE, unix.RTNLGRP_IPV6_RULE
 	}
-	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, group)
+	groups := []uint{group}
+	var numeric routeTable
+	var wanted map[netip.Prefix]bool
+	if plan := paths.replacementRoutes; paths.listenPort != 0 && plan != nil && !plan.table.automatic && plan.table.id != mainTable {
+		numeric = routeTable{plan.table.id, table.ipv6}
+		wanted = plan.entries[numeric]
+		if len(wanted) > 0 {
+			groups = append(groups, rules)
+		}
+	}
+	// Before teardown, hooks can change group members independently of
+	// the route notifications recorded for the serving generation.
+	inspectHops := index == 0 || !hooks
+	if inspectHops {
+		// In compact dumps, replacing a nexthop group changes its paths
+		// without sending a route notification.
+		groups = append(groups, unix.RTNLGRP_NEXTHOP)
+	}
+	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, groups...)
 	if err != nil {
 		return err
 	}
 	defer watch.Close()
 	for range 2 {
-		live, err := table.readAfterTeardown(index, hookRoutes)
+		live, err := table.readAfterTeardown(index, hookRoutes, inspectHops)
 		if err != nil {
 			return err
 		}
 		if err := checkPoolSnapshot(index, gateway, paths, hooks, live, table); err != nil {
 			return err
+		}
+		if len(wanted) > 0 {
+			if err := numeric.checkPoolEndpoints(index, paths, wanted); err != nil {
+				return err
+			}
 		}
 		if readRouteChanges(watch, func(event syscall.NetlinkMessage) bool {
 			if len(event.Data) < unix.SizeofRtMsg {
@@ -211,27 +243,30 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 	covered.endpoints = nil
 	for _, ep := range paths.endpoints {
 		addr := paths.socketAddress(ep.Addr())
-		if !addr.IsLinkLocalUnicast() || addr.Zone() == "" {
+		if addr.Zone() == "" {
 			covered.endpoints = append(covered.endpoints, ep)
 			continue
 		}
-		route, err := paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+		route, err := paths.endpointEgress(ep)
 		if err != nil {
 			return fmt.Errorf("%w: no scoped route to %s: %v", ErrRouteConflict, ep, err)
+		}
+		scope, vrf, err := endpointScope(addr)
+		if err != nil || (!route.unicast && !route.localDelivery) {
+			return fmt.Errorf("%w: no route to %s on its configured interface", ErrRouteConflict, ep)
+		}
+		if vrf != 0 {
+			// An earlier rule for local or main can still capture the peer.
+			covered.endpoints = append(covered.endpoints, ep)
+			continue
+		}
+		if route.index != scope {
+			return fmt.Errorf("%w: no route to %s on its configured interface", ErrRouteConflict, ep)
 		}
 		if forwardingMayChange {
 			// A bound socket can still use an equal-metric uplink route.
 			// Require a surviving route on that interface after the hooks.
-			survives := false
-			for prefix, entries := range live {
-				if prefix.Contains(addr.WithZone("")) && slices.ContainsFunc(entries, func(r liveRoute) bool {
-					return r.offTunnel && r.index == route.index
-				}) {
-					survives = true
-					break
-				}
-			}
-			if !survives {
+			if !live.hasScopedRoute(addr, route.index) {
 				return fmt.Errorf("%w: no surviving scoped route to %s", ErrRouteConflict, ep)
 			}
 		}
@@ -253,11 +288,7 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 		return nil
 	}
 
-	var metric uint32
-	if table.ipv6 {
-		metric = 256 // Linux IP6_RT_PRIO_ADDRCONF.
-	}
-	blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, metric)
+	blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, table.connectedMetric())
 	if endpoint, ok := blocked[pool]; ok {
 		return fmt.Errorf("address pool %s would install a %w to peer endpoint %s", pool, ErrRouteConflict, endpoint)
 	}
@@ -280,20 +311,14 @@ func (paths routeEndpoints) checkPoolEndpoint(index int, addresses []netip.Prefi
 		if !gateway.Contains(ep.Addr().WithZone("")) {
 			continue
 		}
-		route, err := paths.lookupRoute(ep, 0)
-		if err != nil {
-			return fmt.Errorf("check pool route to %s: %w", ep, err)
-		}
-		if route.localDelivery && route.index != index {
-			// A local or anycast lookup can report lo. FIB_MATCH
-			// identifies the interface that owns the selected route.
-			route, err = paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+		for _, path := range paths.socketEndpoints([]netip.AddrPort{ep}) {
+			route, err := paths.endpointEgress(path)
 			if err != nil {
-				return fmt.Errorf("identify local route to %s: %w", ep, err)
+				return fmt.Errorf("check pool route to %s: %w", ep, err)
 			}
-		}
-		if route.index == index {
-			return fmt.Errorf("address pool %s installed a %w to peer endpoint %s", gateway.Masked(), ErrRouteConflict, ep)
+			if route.index == index {
+				return fmt.Errorf("address pool %s installed a %w to peer endpoint %s", gateway.Masked(), ErrRouteConflict, ep)
+			}
 		}
 	}
 	return nil
