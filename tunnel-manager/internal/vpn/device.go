@@ -1,9 +1,11 @@
 package vpn
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
@@ -27,34 +29,36 @@ type Control struct {
 	Group        uint32
 	Kind         string
 	Userspace    bool
+	SocketInode  os.FileInfo
 	PacketSyntax UserspacePacketSyntax
 	HeaderRanges bool
 }
 
 type Device struct {
 	*wgtypes.Device
-	client    io.Closer
-	configure func(wgtypes.Config) error
-	control   Control
+	userspaceHeaders [4]bool
+	client           io.Closer
+	configure        func(wgtypes.Config) error
+	control          Control
 }
 
-func OpenDevice(manager Controller, name string) (*Device, error) {
+func OpenDevice(ctx context.Context, manager Controller, name string) (*Device, error) {
 	control, err := manager.WireGuardControl(name)
 	if err != nil {
 		return nil, err
 	}
-	return control.Open(name)
+	return control.Open(ctx, name)
 }
 
 // Open reads the device through its kernel interface or userspace socket.
-func (c Control) Open(name string) (*Device, error) {
+func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 	if c.Userspace {
-		live, err := c.socket().readDevice(c, true)
+		dump, err := c.socket().readDevice(ctx, c, true)
 		if err != nil {
 			return nil, err
 		}
-		return &Device{Device: live, control: c, configure: func(cfg wgtypes.Config) error {
-			return c.socket().request(userspaceConfig(cfg), nil)
+		return &Device{Device: &dump.device, userspaceHeaders: dump.headers, control: c, configure: func(cfg wgtypes.Config) error {
+			return c.socket().request(ctx, userspaceConfig(cfg), nil)
 		}}, nil
 	}
 	return c.openKernel(name)

@@ -540,6 +540,7 @@ describe('client creation and settings', () => {
 
   test('lets an admin repair malformed saved site lists across separate client saves', async () => {
     await stop();
+    manager.check.mockClear();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
     await db
@@ -574,6 +575,7 @@ describe('client creation and settings', () => {
 
   test('skips a client’s own redundant host routes', async () => {
     await stop();
+    manager.check.mockClear();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
     const sites = ['10.8.0.2/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:2/128'];
     await clients.update(1, { serverAllowedIps: sites });
@@ -647,18 +649,36 @@ describe('client creation and settings', () => {
   });
 
   test.each([
-    ['10.9.0.0/24', '10.9.0.2', '10.7.0.4'],
-    ['10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
+    ['broken', '10.9.0.0/24', '10.9.0.2', '10.7.0.4'],
+    ['broken', '10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
+    ['offline.invalid:51820', '10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
   ])(
-    'corrects an endpoint after renumbering into %s rolled back',
-    async (ipv4Cidr, expected, invalid) => {
+    'corrects endpoint %s after renumbering into %s failed',
+    async (serverEndpoint, ipv4Cidr, expected, invalid) => {
       await stop();
       vi.spyOn(console, 'error').mockImplementation(() => {});
       await db.update(schema.wgInterface).set({ ipv4Cidr });
-      await clients.update(1, { serverEndpoint: 'broken' });
+      await clients.update(1, { serverEndpoint });
+      manager.checkStart.mockImplementation(async (settings) => {
+        if (
+          settings.clients.some(
+            (peer) => peer.serverEndpoint === 'offline.invalid:51820'
+          )
+        ) {
+          throw new Error('Could not resolve endpoint');
+        }
+        return true;
+      });
+      manager.startTunnel.mockClear();
       await start();
       const form = { ...(await clients.get(1)), serverEndpoint: null };
+      expect(manager.startTunnel).not.toHaveBeenCalled();
       expect(form.ipv4Address).toBe('10.8.0.2');
+      getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+      await expect(updateClient(clientEvent(1, form))).rejects.toMatchObject({
+        status: 403,
+      });
+      getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
       await expect(
         updateClient(clientEvent(1, { ...form, ipv4Address: invalid }))
       ).rejects.toMatchObject({ status: 422 });
@@ -667,6 +687,13 @@ describe('client creation and settings', () => {
         serverEndpoint: null,
         ipv4Address: expected,
       });
+      expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+        expect.objectContaining({
+          id: 1,
+          serverEndpoint: null,
+          ipv4Address: expected,
+        })
+      );
     }
   );
   test.each([
@@ -816,6 +843,28 @@ describe('client creation and settings', () => {
     );
     expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
+
+  test.each([1, 2])(
+    'lets role %i echo an unchanged legacy expiry on an unrelated edit',
+    async (role) => {
+      const expiresAt = 'Fri, 01 Jan 2038 00:00:00 GMT';
+      await clients.update(1, { expiresAt });
+      getCurrentUser.mockResolvedValue({ id: role, role });
+      const form = await settings();
+      await updateClient(clientEvent(1, form));
+      expect(await clients.get(1)).toMatchObject({
+        name: 'Renamed',
+        expiresAt,
+      });
+
+      // The form is now stale after an administrator changed the policy.
+      await clients.update(1, { expiresAt: '2039-01-01' });
+      await expect(updateClient(clientEvent(1, form))).rejects.toMatchObject({
+        status: role === 1 ? 400 : 403,
+      });
+      expect((await clients.get(1))?.expiresAt).toBe('2039-01-01');
+    }
+  );
 
   test('allows an owner to change device routes when firewall destinations are explicitly set', async () => {
     const firewallIps = ['192.0.2.10:443/tcp'];

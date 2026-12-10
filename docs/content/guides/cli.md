@@ -58,7 +58,9 @@ Use this command when wg-easy manages the client's private key. Scan the QR code
 cli clients:qr <client_id>
 ```
 
-Replace `<client_id>` with the actual client ID you want to show the QR code for.
+Replace `<client_id>` with the actual client ID. The CLI reads the client's saved interface. If you set `WG_INTERFACE` for the CLI, it must match that interface.
+
+By default, the CLI uses the running server's protocol, including from a separate container that shares the configuration volume. With the server stopped, the CLI uses its own AmneziaWG settings and available modules. To force a protocol, set `EXPERIMENTAL_AWG=true` with `OVERRIDE_AUTO_AWG=wg` or `OVERRIDE_AUTO_AWG=awg`. Setting `EXPERIMENTAL_AWG=false` always selects WireGuard.
 
 /// warning | IPv6 Support
 

@@ -19,9 +19,10 @@ func (g *GatewayFilter) run(ctx context.Context, name string, r GatewayRule, act
 	return t.run(ctx, args...)
 }
 
-func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule) (bool, error) {
+func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, removing bool) (bool, error) {
 	out, err := g.run(ctx, name, r, "-C")
-	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || (exit.ExitCode() != 1 && !(removing && exit.ExitCode() == 2)) {
 		return err == nil, err
 	}
 	missing := (table{ipv6: r.IPv6}).binary() + ": Bad rule (does a matching rule exist in that chain?)."
@@ -29,6 +30,8 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule) 
 		return false, nil
 	}
 	// Legacy xtables can also report a missing target on the first check.
+	// For cleanup, a hook may have removed the rule and its match extension.
+	// A parse failure alone cannot establish whether the rule still exists.
 	// Tagged rules sharing a chain have distinct targets, except the DROP
 	// rules for individual protected addresses. iptables may add /32 or /128.
 	listing, listErr := g.run(ctx, name, r, "-S")
@@ -68,17 +71,23 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule) 
 	return false, nil
 }
 
-func (g *GatewayFilter) Install(ctx context.Context, name string, filters []GatewayRule, save func() error) error {
-	// The random tag identifies the whole batch. Verify all cleanup commands
-	// work before persisting the claim, then insert in precedence order.
+func (g *GatewayFilter) CheckInstall(ctx context.Context, name string, filters []GatewayRule) error {
 	for _, r := range filters {
-		exists, err := g.exists(ctx, name, r)
+		exists, err := g.exists(ctx, name, r, false)
 		if err != nil {
 			return err
 		}
 		if exists {
 			return errors.New("gateway firewall tag is already in use")
 		}
+	}
+	return nil
+}
+
+func (g *GatewayFilter) Install(ctx context.Context, name string, filters []GatewayRule, save func() error) error {
+	// Verify all cleanup commands before persisting the claim.
+	if err := g.CheckInstall(ctx, name, filters); err != nil {
+		return err
 	}
 	g.Filters = filters
 	if err := save(); err != nil {
@@ -92,14 +101,21 @@ func (g *GatewayFilter) Install(ctx context.Context, name string, filters []Gate
 	return nil
 }
 
-func (g *GatewayFilter) Remove(name string) error {
-	ctx := context.Background()
+func (g *GatewayFilter) CheckRemoval(ctx context.Context, name string) error {
+	return g.remove(ctx, name, false)
+}
+
+func (g *GatewayFilter) Remove(ctx context.Context, name string) error {
+	return g.remove(ctx, name, true)
+}
+
+func (g *GatewayFilter) remove(ctx context.Context, name string, apply bool) error {
 	for _, r := range slices.Backward(g.Filters) {
-		exists, err := g.exists(ctx, name, r)
+		exists, err := g.exists(ctx, name, r, true)
 		if err != nil {
 			return err
 		}
-		if exists {
+		if exists && apply {
 			if _, err := g.run(ctx, name, r, "-D"); err != nil {
 				return err
 			}
@@ -130,11 +146,26 @@ func CheckPostUpGuard(ctx context.Context, ipv6 bool) error {
 	return nil
 }
 
+// Check the chains the automatic gateway needs before retiring the serving link.
+func CheckGatewayTables(ctx context.Context, ipv4, ipv6 bool) error {
+	for _, t := range tables("", ipv6) {
+		if !t.ipv6 && !ipv4 {
+			continue
+		}
+		for _, chain := range [][2]string{{"raw", "PREROUTING"}, {"mangle", "PREROUTING"}, {"mangle", "POSTROUTING"}} {
+			if _, err := t.run(ctx, "-t", chain[0], "-S", chain[1]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func InstallPostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64, save func() error) error {
 	g := postUpGuard(id, ipv6)
 	return g.Install(ctx, name, g.Filters, save)
 }
 
-func RemovePostUpGuard(name string, ipv6 bool, id uint64) error {
-	return postUpGuard(id, ipv6).Remove(name)
+func RemovePostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64) error {
+	return postUpGuard(id, ipv6).Remove(ctx, name)
 }

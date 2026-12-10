@@ -375,6 +375,65 @@ for await (const line of createInterface({ input: process.stdin })) {
   await expect(retried).resolves.toHaveLength(1);
 });
 
+test.each(['', 'true'])(
+  'checks the proposed cold generation before committing a renumber with PreUp %j',
+  async (preUp) => {
+    const { store, manager } = await vpnFixture();
+    await store.clients.update(1, {
+      ipv4Address: '10.8.0.42',
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
+    await store.interfaces.update({
+      ipv4Cidr: '10.9.0.0/24',
+      firewallEnabled: true,
+    });
+    await store.hooks.update({ preUp });
+    manager.checkStart.mockRejectedValueOnce(new Error('missing driver'));
+    await expect(lifecycle.restart()).rejects.toThrow('missing driver');
+    expect(manager.checkStart.mock.lastCall).toMatchObject([
+      {
+        clients: [{ ipv4Address: '10.9.0.2' }],
+        hooks: { preUp },
+        firewall: { enabled: true },
+      },
+      ['IPv4'],
+    ]);
+    expect(manager.check).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
+    await lifecycle.restart();
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
+  }
+);
+
+test.each([false, true])(
+  'checks for peer edits made by a down hook before warm start (renumber=%j)',
+  async (renumber) => {
+    const { store, manager } = await vpnFixture();
+    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+    await lifecycle.start();
+    if (renumber) {
+      await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
+    }
+    manager.startTunnel.mockClear();
+    manager.recover.mockImplementationOnce(async () => {
+      await store.clients.update(1, { enabled: false });
+      return true;
+    });
+    await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(await store.clients.get(1)).toMatchObject({
+      enabled: false,
+      ipv4Address: '10.8.0.42',
+    });
+    await lifecycle.restart();
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+    expect((await store.clients.get(1))?.ipv4Address).toBe(
+      renumber ? '10.9.0.2' : '10.8.0.42'
+    );
+  }
+);
+
 test('recovers before applying the latest saved subnet and hooks after a manager crash', async () => {
   const { store } = await vpnFixture();
   const checkedEndpoints = {
@@ -444,10 +503,18 @@ for await (const line of createInterface({ input: process.stdin })) {
       const next = (await requests()).filter((r) => r.pid !== live.pid);
       expect(next.map((r) => r.method)).toEqual([
         'tunnel.recover',
+        'tunnel.checkStart',
         'tunnel.start',
       ]);
-      expect(next[1].params).toMatchObject({
+      expect(next[1].params).toEqual({
+        ...next[2].params,
+        replyFamilies: [],
+        resolveEndpoints: true,
+      });
+      expect(next[2].params).toMatchObject({
+        kind: 'wireguard',
         device: { listenPort: 51900 },
+        firewall: { enabled: true },
         hooks: { postDown: 'new {{ipv4Cidr}} {{port}}' },
         clients: [{ ipv4Address: '10.9.0.2' }],
       });

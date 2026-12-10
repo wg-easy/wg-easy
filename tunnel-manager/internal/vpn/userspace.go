@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"bufio"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ var errUserspaceRejected = errors.New("userspace daemon rejected the request")
 type userspaceSocket struct {
 	path    string
 	timeout time.Duration
+	inode   os.FileInfo
 }
 
 // UserspaceSocketPath is the private UAPI socket published by the supervisor.
@@ -34,21 +36,22 @@ func UserspaceSocketPath(kind, controlName string) string {
 }
 
 func (c Control) socket() userspaceSocket {
-	return userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), controlTimeout}
+	return userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), controlTimeout, c.SocketInode}
 }
 
 // UserspaceReady waits for the daemon to acknowledge an empty UAPI update.
 // It changes no settings and its cost is independent of the number of peers.
-func (c Control) UserspaceReady() bool {
-	socket := userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), time.Second}
-	return socket.request("set=1\n\n", nil) == nil
+func (c Control) UserspaceReady(ctx context.Context) bool {
+	socket := c.socket()
+	socket.timeout = time.Second
+	return socket.request(ctx, "set=1\n\n", nil) == nil
 }
 
 // UserspaceKind recognizes an existing TUN through its public WireGuard control socket.
-func UserspaceKind(name string) (string, error) {
+func UserspaceKind(ctx context.Context, name string) (string, error) {
 	for _, kind := range []string{WireGuard, AmneziaWG} {
 		path := filepath.Join("/var/run", kind, name+".sock")
-		if _, err := ProbeUserspace(path); err != nil {
+		if _, err := ProbeUserspace(ctx, path, nil); err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 				continue
 			}
@@ -61,10 +64,10 @@ func UserspaceKind(name string) (string, error) {
 
 // ProbeUserspace waits for a complete device reply and reports whether the
 // fresh daemon advertises AmneziaWG's default H1 value.
-func ProbeUserspace(path string) (bool, error) {
-	socket := userspaceSocket{path, controlTimeout}
+func ProbeUserspace(ctx context.Context, path string, inode os.FileInfo) (bool, error) {
+	socket := userspaceSocket{path, controlTimeout, inode}
 	var reportsDefaultHeader bool
-	err := socket.request("get=1\n\n", func(key, value string) error {
+	err := socket.request(ctx, "get=1\n\n", func(key, value string) error {
 		if key == "h1" && value == "1" {
 			reportsDefaultHeader = true
 		}
@@ -77,9 +80,19 @@ func ProbeUserspace(path string) (bool, error) {
 }
 
 // Bound the connect, write and complete reply on the private socket together.
-func (s userspaceSocket) request(request string, field func(key, value string) error) error {
+func (s userspaceSocket) request(ctx context.Context, request string, field func(key, value string) error) error {
 	deadline := time.Now().Add(s.timeout)
-	conn, err := net.DialTimeout("unix", s.path, s.timeout)
+	dialer := net.Dialer{Deadline: deadline}
+	path := s.path
+	if s.inode != nil {
+		file, err := pinSocket(path, s.inode)
+		if err != nil {
+			return err
+		}
+		defer releaseControl(file, path)
+		path = fmt.Sprintf("/proc/self/fd/%d", file.Fd())
+	}
+	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
 		return err
 	}
@@ -87,10 +100,16 @@ func (s userspaceSocket) request(request string, field func(key, value string) e
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(conn, request); err != nil {
-		return err
+	// DialContext only covers the connect. Wake a blocked read or write too.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	if _, err = io.WriteString(conn, request); err == nil {
+		err = readUserspaceReply(conn, field)
 	}
-	return readUserspaceReply(conn, field)
+	if errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func readUserspaceReply(input io.Reader, field func(key, value string) error) error {
@@ -143,6 +162,7 @@ type userspaceDump struct {
 	device       wgtypes.Device
 	config       bool // Statistics skip secrets, AllowedIPs and unused Amnezia settings.
 	amneziaField func(key, value string) error
+	headers      [4]bool // Older daemons omit a header when it uses its default.
 }
 
 func newUserspaceDump(control Control, config bool) *userspaceDump {
@@ -150,20 +170,20 @@ func newUserspaceDump(control Control, config bool) *userspaceDump {
 	if config && dump.device.IsAmnezia {
 		// UAPI cannot distinguish 1.5 and a fresh 2.0 or 3.0 device.
 		dump.device.AmneziaVersion = wgtypes.AWG20
-		dump.amneziaField = amneziaFields(&dump.device)
+		dump.amneziaField = amneziaFields(&dump.device, &dump.headers)
 	}
 	return dump
 }
 
-func (s userspaceSocket) readDevice(control Control, config bool) (*wgtypes.Device, error) {
+func (s userspaceSocket) readDevice(ctx context.Context, control Control, config bool) (*userspaceDump, error) {
 	dump := newUserspaceDump(control, config)
-	if err := s.request("get=1\n\n", dump.field); err != nil {
+	if err := s.request(ctx, "get=1\n\n", dump.field); err != nil {
 		return nil, err
 	}
 	if dump.device.PrivateKey != (wgtypes.Key{}) {
 		dump.device.PublicKey = dump.device.PrivateKey.PublicKey()
 	}
-	return &dump.device, nil
+	return dump, nil
 }
 
 func (dump *userspaceDump) field(key, value string) error {
@@ -246,7 +266,7 @@ func (dump *userspaceDump) peerField(p *wgtypes.Peer, key, value string) error {
 
 // Keep the UAPI field names next to their destinations. Only fields actually
 // advertised by the daemon raise the version used for compatibility checks.
-func amneziaFields(d *wgtypes.Device) func(string, string) error {
+func amneziaFields(d *wgtypes.Device, reported *[4]bool) func(string, string) error {
 	numbers := map[string]*int{
 		"jc": &d.Jc, "jmin": &d.Jmin, "jmax": &d.Jmax,
 		"s1": &d.S1, "s2": &d.S2, "s3": &d.S3,
@@ -265,6 +285,7 @@ func amneziaFields(d *wgtypes.Device) func(string, string) error {
 			*numbers[key], err = strconv.Atoi(value)
 		case headers[key] != nil:
 			*headers[key], err = wgtypes.ParseUintRange(value)
+			reported[key[1]-'1'] = true
 		case packets[key] != nil:
 			*packets[key] = value
 		case timing[key] != nil:

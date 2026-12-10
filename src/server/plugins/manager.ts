@@ -1,6 +1,3 @@
-import { execFileSync } from 'node:child_process';
-import { closeSync, constants, fstatSync, openSync } from 'node:fs';
-
 import { defineNitroPlugin } from 'nitropack/runtime';
 import { getGracefulShutdownConfig } from 'nitropack/runtime/internal/shutdown';
 
@@ -10,6 +7,7 @@ import * as vpn from '#server/features/vpn/lifecycle';
 import { initialize } from '#server/features/setup';
 import { startMaintenance } from '#server/jobs/maintenance';
 import { RELEASE, OLD_ENV, WG_ENV, WG_INITIAL_ENV } from '#server/utils/config';
+import { lockServerVolume } from '#server/utils/serverLock';
 
 export default defineNitroPlugin((nitroApp) => {
   console.log(`
@@ -29,28 +27,14 @@ export default defineNitroPlugin((nitroApp) => {
   }
   // Hold the volume through manager restarts and offline repairs. A second
   // server must not migrate SQLite or consume the serving tunnel's expiries.
-  // Linux NFS clients propagate exclusive flocks on writable regular files.
-  // Leave the file in place so every server locks the same inode.
-  const volume = openSync(
-    '/etc/wireguard/.wg-easy-server.lock',
-    constants.O_CREAT |
-      constants.O_RDWR |
-      constants.O_NOFOLLOW |
-      constants.O_NONBLOCK,
-    0o600
-  );
+  let releaseVolume: () => void;
   try {
-    if (!fstatSync(volume).isFile()) {
-      throw new Error('Expected a regular file for the wg-easy server lock.');
-    }
-    // Nuxt starts the next dev worker while the old worker runs its down hooks.
-    // Give that handover time to release the shared open file description.
-    execFileSync('flock', import.meta.dev ? ['3'] : ['-n', '3'], {
-      stdio: ['ignore', 'ignore', 'inherit', volume],
-      timeout: import.meta.dev ? 60_000 : undefined,
-    });
+    releaseVolume = lockServerVolume(
+      WG_ENV.WG_INTERFACE,
+      WG_ENV.WG_KIND,
+      import.meta.dev
+    );
   } catch (cause) {
-    closeSync(volume);
     throw new Error(
       'Could not lock /etc/wireguard. Only one wg-easy server can use a configuration volume at a time.',
       { cause }
@@ -99,7 +83,7 @@ export default defineNitroPlugin((nitroApp) => {
     }
   }
   function stopServer() {
-    return (shutdown ??= closeServer().finally(() => closeSync(volume)));
+    return (shutdown ??= closeServer().finally(releaseVolume));
   }
   // Nitro calls close after draining HTTP. An in-flight restart can only
   // finish once closing the manager's input has interrupted its active hook.

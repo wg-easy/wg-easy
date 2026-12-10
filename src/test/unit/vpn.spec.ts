@@ -213,6 +213,9 @@ describe('VPN operations', () => {
     vi.spyOn(WG_ENV, 'WG_KIND', 'get').mockReturnValue('amneziawg');
     await store.interfaces.update({
       h1: '0',
+      h2: '0',
+      h3: '0',
+      h4: '0',
       privateKey: '---default---',
       publicKey: '---default---',
     });
@@ -239,6 +242,21 @@ describe('VPN operations', () => {
     );
     await vpn.stop();
     expect(manager.close).toHaveBeenCalledOnce();
+  });
+
+  test('preserves an explicit zero AmneziaWG header across application starts', async () => {
+    const { manager, store } = await vpnFixture();
+    vi.spyOn(WG_ENV, 'WG_KIND', 'get').mockReturnValue('amneziawg');
+    const headers = { h1: '0', h2: '6', h3: '7', h4: '8' };
+    await store.interfaces.update(headers);
+    for (let i = 0; i < 2; i++) {
+      await vpn.start();
+      expect(await store.interfaces.get()).toMatchObject(headers);
+      expect(
+        manager.startTunnel.mock.lastCall?.[0].device.amnezia
+      ).toMatchObject({ H1: '0', H2: '6', H3: '7', H4: '8' });
+      await vpn.stop();
+    }
   });
 
   test('preserves status codes when a client is missing', async () => {

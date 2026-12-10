@@ -21,6 +21,12 @@ const rtaNextHopID = 30 // Linux RTA_NH_ID, absent from x/sys/unix.
 // The endpoint policy check also needs to see conditional routes that might
 // return a learned peer's traffic to the main table.
 func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, error) {
+	return t.readRoutes(index, forEndpointPolicy, nil)
+}
+
+type nexthopDump func() (map[uint32][]routeHop, error)
+
+func (t routeTable) readRoutes(index int, forEndpointPolicy bool, poolNexthops nexthopDump) (routeSnapshot, error) {
 	sock, err := nl.Subscribe(unix.NETLINK_ROUTE)
 	if err != nil {
 		return nil, err
@@ -43,7 +49,7 @@ func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, erro
 	live := make(routeSnapshot)
 	var parseErr error
 	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
-		parseErr = live.record(data, t, index, forEndpointPolicy)
+		parseErr = live.record(data, t, index, forEndpointPolicy, poolNexthops)
 		return parseErr == nil
 	})
 	if errors.Is(err, unix.ENOENT) {
@@ -57,7 +63,7 @@ func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, erro
 func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
 	return readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
 		updated := make(routeSnapshot)
-		if err := updated.record(msg.Data, t, index, true); err != nil {
+		if err := updated.record(msg.Data, t, index, true, nil); err != nil {
 			return false
 		}
 		for prefix := range updated {
@@ -88,7 +94,7 @@ func (m *Manager) watchHookRoutes(name string) func() {
 				return false
 			}
 			table := routeTable{unix.RT_TABLE_MAIN, msg.Data[0] == unix.AF_INET6}
-			return added.record(msg.Data, table, link.index, true) == nil
+			return added.record(msg.Data, table, link.index, true, nil) == nil
 		})
 		link.hookRoutes.unknown = link.hookRoutes.unknown || !complete
 		if len(added) != 0 && link.hookRoutes.changed == nil {
@@ -130,7 +136,7 @@ func readRouteChanges(watch *nl.NetlinkSocket, visit func(syscall.NetlinkMessage
 	return false
 }
 
-func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpointPolicy bool) error {
+func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpointPolicy bool, poolNexthops nexthopDump) error {
 	if len(data) < unix.SizeofRtMsg {
 		return io.ErrUnexpectedEOF
 	}
@@ -148,19 +154,32 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	var index int
 	var multipath []byte
 	route := liveRoute{
-		direct:    msg.Type == unix.RTN_UNICAST,
-		offTunnel: (msg.Type == unix.RTN_UNICAST || msg.Type == unix.RTN_LOCAL) && !conditional && msg.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) == 0,
-		managed:   msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
+		otherSocket:    msg.Tos != 0,
+		sourceSpecific: msg.Src_len != 0,
+		direct:         msg.Type == unix.RTN_UNICAST,
+		offTunnel:      (msg.Type == unix.RTN_UNICAST || msg.Type == unix.RTN_LOCAL) && !conditional && msg.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) == 0,
+		managed:        msg.Protocol == policy.RouteProtocol && msg.Flags == 0 && msg.Scope == t.scope(),
 	}
 	for _, attr := range attrs {
 		value := attr.Value
-		switch attr.Attr.Type {
+		kind := attr.Attr.Type
+		switch kind {
 		case unix.RTA_TABLE, unix.RTA_OIF, unix.RTA_PRIORITY, rtaNextHopID:
 			if len(value) != 4 {
 				return io.ErrUnexpectedEOF
 			}
 		}
-		switch attr.Attr.Type {
+		switch kind {
+		case unix.RTA_SRC:
+			addr, ok := netip.AddrFromSlice(value)
+			prefix := netip.PrefixFrom(addr, int(msg.Src_len))
+			if !ok || addr.BitLen() != dst.BitLen() || !prefix.IsValid() {
+				return errors.New("invalid route source")
+			}
+			// Fresh peers start with an unspecified local source. Linux
+			// can match a source-specific entry such as "from ::/1".
+			route.otherSocket = route.otherSocket || !prefix.Masked().Addr().IsUnspecified()
+			route.managed = false
 		case unix.RTA_DST:
 			addr, ok := netip.AddrFromSlice(value)
 			if !ok || addr.BitLen() != dst.BitLen() {
@@ -178,17 +197,21 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 		case unix.RTA_CACHEINFO:
 			// IPv6 can report cache counters even for a permanent route.
 			route.managed = route.managed && len(value) >= 12 && nl.NativeEndian().Uint32(value[8:12]) == 0
-		case unix.RTA_MULTIPATH, rtaNextHopID, unix.RTA_ENCAP:
-			switch attr.Attr.Type {
-			case unix.RTA_MULTIPATH:
+		case unix.RTA_MULTIPATH, rtaNextHopID:
+			if kind == unix.RTA_MULTIPATH {
 				multipath = value
-			case rtaNextHopID:
+			} else {
 				route.nextHopID = nl.NativeEndian().Uint32(value)
 			}
-			if forEndpointPolicy {
-				route.offTunnel = false // The policy proof requires an unambiguous path.
+			if forEndpointPolicy && poolNexthops == nil {
+				route.offTunnel = false
 			}
-			fallthrough
+			route.direct = false
+		case unix.RTA_ENCAP, unix.RTA_ENCAP | unix.NLA_F_NESTED, unix.RTA_ENCAP_TYPE, unix.RTA_NEWDST:
+			if forEndpointPolicy {
+				route.offTunnel = false
+			}
+			route.direct = false
 		case unix.RTA_GATEWAY, unix.RTA_VIA:
 			route.direct = false
 		default:
@@ -205,6 +228,24 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	route.index = index
 	route.removedWithLink = index == linkIndex && index != 0
 	route.direct = route.direct && route.removedWithLink
+	uplink := index != 0 && index != linkIndex
+	// Every member must lead to a usable uplink independent of this tunnel.
+	if poolNexthops != nil && route.offTunnel {
+		unusable := func(h routeHop) bool {
+			return h.index <= 0 || h.index == linkIndex || h.flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN|unix.RTNH_F_UNRESOLVED) != 0 || h.opaque
+		}
+		switch {
+		case route.nextHopID != 0:
+			objects, err := poolNexthops()
+			hops := objects[route.nextHopID]
+			uplink = err == nil && len(hops) != 0 && !slices.ContainsFunc(hops, unusable)
+		case multipath != nil:
+			uplink = len(multipath) > 0
+			if err := walkMultipath(multipath, func(hop routeHop) { uplink = uplink && !unusable(hop) }); err != nil {
+				return err
+			}
+		}
+	}
 	if prefix.Bits() == 0 && len(multipath) > 0 {
 		// IPv4 flushes an inline multipath route when any of its devices is
 		// unregistered. IPv6 routes and nexthop groups keep surviving paths.
@@ -217,7 +258,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	if index != 0 || len(multipath) > 0 {
 		route.nextHopID = 0 // The dump already contains the nexthop devices.
 	}
-	route.offTunnel = route.offTunnel && index != 0 && index != linkIndex
+	route.offTunnel = route.offTunnel && uplink
 	route.managed = route.managed && route.direct && route.metric == t.metric()
 	s[prefix] = append(s[prefix], route)
 	return nil
@@ -236,8 +277,9 @@ func multipathRemoved(data []byte, index int, anyHop bool) (bool, error) {
 }
 
 type routeHop struct {
-	index int
-	flags uint32
+	index  int
+	flags  uint32
+	opaque bool // Encapsulation, destination rewriting or a blackhole.
 }
 
 func walkMultipath(data []byte, visit func(routeHop)) error {
@@ -250,7 +292,18 @@ func walkMultipath(data []byte, visit func(routeHop)) error {
 		if hop.RtNexthop.Len < unix.SizeofRtNexthop || size > len(data) {
 			return io.ErrUnexpectedEOF
 		}
-		visit(routeHop{int(hop.Ifindex), uint32(hop.Flags)})
+		attrs, err := nl.ParseRouteAttr(data[unix.SizeofRtNexthop:hop.RtNexthop.Len])
+		if err != nil {
+			return err
+		}
+		opaque := slices.ContainsFunc(attrs, func(attr syscall.NetlinkRouteAttr) bool {
+			switch attr.Attr.Type &^ (unix.NLA_F_NESTED | unix.NLA_F_NET_BYTEORDER) {
+			case unix.RTA_ENCAP, unix.RTA_ENCAP_TYPE, unix.RTA_NEWDST:
+				return true
+			}
+			return false
+		})
+		visit(routeHop{int(hop.Ifindex), uint32(hop.Flags), opaque})
 		data = data[size:]
 	}
 	return nil
@@ -290,14 +343,16 @@ func readNexthops() (map[uint32][]routeHop, error) {
 		}
 		var id, device uint32
 		var members []uint32
+		var opaque bool
 		for _, attr := range attrs {
-			switch attr.Attr.Type {
+			kind := attr.Attr.Type &^ (unix.NLA_F_NESTED | unix.NLA_F_NET_BYTEORDER)
+			switch kind {
 			case unix.NHA_ID, unix.NHA_OIF:
 				if len(attr.Value) != 4 {
 					return nil, io.ErrUnexpectedEOF
 				}
 				value := nl.NativeEndian().Uint32(attr.Value)
-				if attr.Attr.Type == unix.NHA_ID {
+				if kind == unix.NHA_ID {
 					id = value
 				} else {
 					device = value
@@ -311,13 +366,15 @@ func readNexthops() (map[uint32][]routeHop, error) {
 					members = append(members, nl.NativeEndian().Uint32(data))
 					data = data[unix.SizeofNexthopGrp:]
 				}
+			case unix.NHA_BLACKHOLE, unix.NHA_ENCAP, unix.NHA_ENCAP_TYPE:
+				opaque = true
 			}
 		}
 		flags := nl.NativeEndian().Uint32(message[4:8])
 		if len(members) > 0 {
 			groups[id], groupFlags[id] = members, flags
 		} else {
-			objects[id] = []routeHop{{int(device), flags}}
+			objects[id] = []routeHop{{int(device), flags, opaque}}
 		}
 	}
 	for group, members := range groups {

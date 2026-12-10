@@ -110,6 +110,111 @@ func TestMaintenanceMTUAfterRoaming(t *testing.T) {
 	}
 }
 
+func TestColdMTUWithNumericSite(t *testing.T) {
+	const name, endpoint = "wg-numeric-mtu", "198.51.100.77"
+	for _, tc := range []struct {
+		name, rule    string
+		tableHost     bool
+		captured      bool
+		narrowDefault bool
+	}{
+		{"unselected table", "", false, false, false},
+		{"rule for another port", "pref 100 dport 9999", false, false, false},
+		{"lookup after main", "pref 40000", false, false, false},
+		{"earlier lookup gains site", "pref 100 dport 51821", false, true, false},
+		{"captured socket uses narrow default", "pref 100 dport 51821", false, true, true},
+		{"earlier lookup keeps host", "pref 100 dport 51821", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+			if tc.narrowDefault {
+				runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "100")
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+			} else {
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "mtu", "100")
+			}
+			if tc.rule != "" {
+				args := append([]string{"rule", "add", "table", "600", "ipproto", "udp"}, strings.Fields(tc.rule)...)
+				runCommand(t, "ip", args...)
+			}
+			if tc.tableHost {
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "mtu", "100", "table", "600")
+			}
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.DisableIPv6, s.RoutingTable = true, "600"
+			s.Clients = testClients(testKey(t), "198.51.100.0/24")
+			s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+			check := m.CheckStart(name, "wireguard", nil, s)
+			link, start := m.StartTunnel(name, "wireguard", s)
+			if tc.captured && !tc.narrowDefault {
+				if check != nil || start != nil || link.MTU != 1440 {
+					t.Fatalf("check = %v, start = %+v (%v), want IPv4 fallback MTU 1440", check, link, start)
+				}
+			} else if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
+				t.Fatalf("check = %v, start = %v, want automatic MTU error", check, start)
+			}
+		})
+	}
+}
+
+func TestColdMTUBeforePoolPostUp(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint = "wg-pool-mtu", "10.8.0.77"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "mtu", "100")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan"
+	check := m.CheckStart(name, "wireguard", nil, s)
+	_, start := m.StartTunnel(name, "wireguard", s)
+	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
+		t.Fatalf("host route survives pool assignment: check = %v, start = %v", check, start)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32")
+	runCommand(t, "ip", "route", "add", "10.8.0.0/16", "dev", "wan", "mtu", "100")
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatal(err)
+	}
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil || link.MTU != 1440 {
+		t.Fatalf("pool temporarily captures endpoint until PostUp: link = %+v (%v)", link, err)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32")
+	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "100")
+	check = m.CheckStart(name, "wireguard", nil, s)
+	_, start = m.StartTunnel(name, "wireguard", s)
+	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
+		t.Fatalf("pool captures the wide route before PostUp: check = %v, start = %v", check, start)
+	}
+	runCommand(t, "ip", "route", "add", "10.8.0.0/24", "dev", "wan", "metric", "1")
+	check = m.CheckStart(name, "wireguard", nil, s)
+	_, start = m.StartTunnel(name, "wireguard", s)
+	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
+		t.Errorf("connected pool displaces the exact route before PostUp: check = %v, start = %v", check, start)
+	}
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatal(err)
+	}
+	link, err = m.StartTunnel(name, "wireguard", s)
+	if err != nil || link.MTU != 1440 {
+		t.Fatalf("protected endpoint bypasses narrow default: link = %+v (%v)", link, err)
+	}
+}
+
 func TestAutomaticMTUMultipathDefault(t *testing.T) {
 	enterNetworkNamespace(t)
 	for _, link := range []struct{ name, mtu, address string }{
@@ -457,8 +562,14 @@ func TestRejectedLiveDeviceAppliesRetainedPeerAccess(t *testing.T) {
 		}
 	}
 	privateConfig := filepath.Join(dir, ".wg-easy", "down-configs", name+".conf")
-	if contents, err := os.ReadFile(privateConfig); err != nil || !bytes.Contains(contents, []byte("192.0.2.0/24")) || bytes.Contains(contents, []byte(next.PublicKey)) {
-		t.Fatalf("rejected device settings changed the down-hook snapshot: %v", err)
+	contents, err := os.ReadFile(privateConfig)
+	if err != nil || bytes.Contains(contents, []byte(next.PublicKey)) || bytes.Contains(contents, []byte("192.0.2.0/24")) {
+		t.Fatalf("down-hook snapshot included a missing peer or a withdrawn site: %v", err)
+	}
+	for _, line := range []string{"PrivateKey = " + private, "Endpoint = 198.51.100.1:51820", "PresharedKey = " + *s.Clients[0].PreSharedKey, "AllowedIPs = 10.8.0.2/32, 192.0.2.0/25"} {
+		if !bytes.Contains(contents, []byte("\n"+line+"\n")) {
+			t.Errorf("down-hook snapshot has the wrong %s", strings.SplitN(line, " ", 2)[0])
+		}
 	}
 	s.Device.PrivateKey = private
 	if err := m.ApplySettings(name, s); err != nil {
@@ -521,7 +632,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 						}
 					}
 				}
-				if !m.Ready(name) {
+				if !m.Ready(t.Context(), name) {
 					t.Fatal("partial peer update left the serving tunnel unready")
 				}
 				message := err.Error()
@@ -1116,6 +1227,169 @@ func TestNumericIPv6DefaultChecksReplacementMetric(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "-6", "route", "show", "table", "200", "exact", "default"); !strings.Contains(got, "dev "+name) || !strings.Contains(got, "metric 2048") {
 		t.Fatal("missing tunnel default or host backup:", got)
+	}
+}
+
+func TestReconcileAccessExportsServingPeersToDownHook(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-access-file"
+	const endpoint = "192.0.2.1:51820"
+	const servedSite, stagedSite = "198.51.100.0/24", "203.0.113.0/24"
+	s := testStartup(t)
+	s.RoutingTable, s.MTU, s.DisableIPv6 = "100", 1400, true
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	s.Hooks.PreUp = "true # original"
+	s.Clients = testClients(testKey(t), servedSite)
+	s.Clients[0].ServerEndpoint = new(endpoint)
+	oldPSK, newPSK := testKey(t).String(), testKey(t).String()
+	s.Clients[0].PreSharedKey = &oldPSK
+	revoked := testClients(testKey(t))[0]
+	revoked.ID, revoked.IPv4Address = 2, "10.8.0.3"
+	s.Clients = append(s.Clients, revoked)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+
+	oldPrivate := s.Device.PrivateKey
+	s.Device.PrivateKey, s.Device.ListenPort = testKey(t).String(), 51830
+	s.Hooks.PreUp = "true # staged"
+	s.RoutingTable, s.MTU = "200", 1300
+	s.Clients = s.Clients[:1]
+	s.Clients[0].PreSharedKey, s.Clients[0].ServerEndpoint = &newPSK, nil
+	s.Clients[0].ServerAllowedIPs = []string{servedSite, stagedSite}
+	rejected := map[int]network.PeerExport{1: {Endpoint: new("bad-endpoint"), InvalidSites: []string{"bad-site"}}}
+	if err := m.ReconcileAccess(name, s, rejected); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "wg", "show", name, "preshared-keys"); got != s.Clients[0].PublicKey+"\t"+newPSK {
+		t.Fatal("serving peer set or preshared key differs after access reconciliation")
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		path, key, port, mtu, table, preUp, endpoint, allowed string
+	}{
+		{captured, oldPrivate, "51820", "1400", "100", "true # original", endpoint, "10.8.0.2/32, " + servedSite},
+		{filepath.Join(dir, name+".conf"), s.Device.PrivateKey, "51830", "1300", "200", "true # staged", "bad-endpoint", "10.8.0.2/32, " + servedSite + ", " + stagedSite + ", bad-site"},
+	} {
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Count(data, []byte("\n[Peer]\n")) != 1 || bytes.Contains(data, []byte(revoked.PublicKey)) || bytes.Contains(data, []byte(oldPSK)) {
+			t.Errorf("%s retained a revoked peer or the previous preshared key", filepath.Base(file.path))
+		}
+		for field, want := range map[string]string{
+			"PrivateKey": file.key, "ListenPort": file.port, "MTU": file.mtu, "Table": file.table, "PreUp": file.preUp,
+			"PublicKey": s.Clients[0].PublicKey, "PresharedKey": newPSK, "Endpoint": file.endpoint, "AllowedIPs": file.allowed,
+		} {
+			if !bytes.Contains(data, []byte("\n"+field+" = "+want+"\n")) {
+				t.Errorf("%s has the wrong %s", filepath.Base(file.path), field)
+			}
+		}
+	}
+}
+
+func TestRejectedRecoveryExportsServingPeersToPostDown(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-reject-down"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	retained := s.Clients[0].PublicKey
+	expired := network.ClientSettings{ID: 2, PublicKey: testKey(t).PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3"}
+	s.Clients = append(s.Clients, expired)
+	t.Setenv("WG_TEST_DOWN_CONFIG", filepath.Join(dir, "postdown.conf"))
+	s.Hooks.PreDown = "wg set %i peer " + retained + ` endpoint 198.51.100.99:51821 && echo ran >> "$WG_TEST_DOWN_CONFIG.runs"`
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The application omits a client that expired since the last save.
+	s.Clients = s.Clients[:1]
+	s.Network = new(*s.Network)
+	s.Network.IPv4CIDR = "198.51.100.0/24"
+	s.ReplacementClients = slices.Clone(s.Clients)
+	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	s.Device.ListenPort = 51830
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("recovery after peer roamed into the staged pool: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || !link.Up || link.Index != original.Index {
+		t.Fatalf("serving link after rejection: %+v (%v)", link, err)
+	}
+	if peers := runCommand(t, "wg", "show", name, "peers"); peers != retained {
+		t.Fatalf("serving peers = %q, want only the retained key", peers)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if runs := runCommand(t, "cat", os.Getenv("WG_TEST_DOWN_CONFIG")+".runs"); runs != "ran" {
+		t.Fatalf("PreDown ran more than once: %q", runs)
+	}
+	for _, file := range []struct{ path, port string }{
+		{os.Getenv("WG_TEST_DOWN_CONFIG"), "51820"},
+		{filepath.Join(dir, name+".conf"), "51830"},
+	} {
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(data, []byte("\nPublicKey = "+retained+"\n")) || bytes.Contains(data, []byte(expired.PublicKey)) {
+			t.Errorf("%s does not match the serving peer set", filepath.Base(file.path))
+		}
+		if !bytes.Contains(data, []byte("\nListenPort = "+file.port+"\n")) {
+			t.Errorf("%s did not record port %s", filepath.Base(file.path), file.port)
+		}
+	}
+}
+
+func TestReconcileAccessKeepsRecreatedPeerPassive(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-passive"
+	s := testStartup(t)
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	clients := testClients(testKey(t))
+	clients[0].ServerEndpoint = new("192.0.2.1:51820")
+	s.Clients = clients
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.Clients = []network.ClientSettings{}
+	if err := m.ReconcileAccess(name, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.Clients = clients
+	if err := m.ReconcileAccess(name, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Access reconciliation recreated the peer without configuring an endpoint.
+	// Model an observed roaming address before the next retry.
+	runCommand(t, "wg", "set", name, "peer", clients[0].PublicKey, "endpoint", "192.0.2.2:51820")
+	if err := m.ReconcileAccess(name, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(captured)
+	if err != nil || !bytes.Contains(data, []byte("\nPublicKey = "+clients[0].PublicKey+"\n")) || bytes.Contains(data, []byte("\nEndpoint = ")) {
+		t.Fatalf("recreated peer lost its passive configuration in PostDown: %v", err)
 	}
 }
 

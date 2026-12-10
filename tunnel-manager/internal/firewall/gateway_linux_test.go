@@ -34,7 +34,7 @@ esac
 		t.Setenv("CHECK_RESULT", tc.diagnostic)
 		t.Setenv("LISTING", tc.listing)
 		t.Setenv("LIST_STATUS", tc.listStatus)
-		err := g.Remove("wg0")
+		err := g.Remove(t.Context(), "wg0")
 		if tc.missing && err != nil {
 			t.Errorf("already removed rule: %v", err)
 		}

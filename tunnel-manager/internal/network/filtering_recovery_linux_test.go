@@ -85,7 +85,7 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 	if err := firewall.Apply(ctx, name, true, owner, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := firewall.BlockOwned(ctx, name, true, owner+1); err == nil || !firewall.Matches(ctx, name, true, owner, &cfg) {
+	if err := firewall.BlockOwned(ctx, ctx, name, true, owner+1); err == nil || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("wrong owner changed the filter: %v", err)
 	}
 	// Model an unavailable link with its firewall still attached. Both
@@ -242,7 +242,7 @@ func TestAccessSuspensionVerifiesGeneration(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := m.createDown(name, "wireguard"); err != nil {
+	if err := m.createDown(name, "wireguard", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.raise(name); err != nil {

@@ -5,6 +5,7 @@ services:
       INSECURE: "true"
       EXPERIMENTAL_AWG: "true"
       OVERRIDE_AUTO_AWG: ${E2E_BACKEND:-wg}
+      WG_INTERFACE: ${E2E_INTERFACE:-wg0}
       DISABLE_IPV6: ${E2E_DISABLE_IPV6:-true}
       DISABLE_VERSION_CHECK: "true"
       DEBUG: ""
@@ -55,6 +56,11 @@ services:
       net.ipv4.conf.all.src_valid_mark: "1"
     healthcheck:
       disable: true
+
+networks:
+  default:
+    driver_opts:
+      com.docker.network.driver.mtu: "${E2E_NETWORK_MTU:-1500}"
 
 volumes:
   wireguard:

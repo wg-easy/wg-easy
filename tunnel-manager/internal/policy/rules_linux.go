@@ -5,8 +5,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/netip"
+	"os"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -27,8 +31,11 @@ type rule struct {
 	hasMark, invert, extra    bool
 	permanent                 bool
 	lookup, l3mdev            bool
+	departing                 bool
 	ipProtocol                uint8
 	sourcePort, destPort      portSelector
+	uidRange                  *netlink.RuleUIDRange
+	excludesInitialSocket     bool
 	unknownSelector           bool
 	unknownFlow               bool // Lookup depends on more than the observed UDP socket tuple.
 }
@@ -68,6 +75,19 @@ func occupiedPriority(ipv6 bool, priority uint32) error {
 // RuleList drops unknown selectors and the rule action. Preserve their
 // presence so a more specific host rule can never look like our plain lookup.
 func readRules(ipv6 bool) ([]rule, error) {
+	return readSocketRules(ipv6, false)
+}
+
+func readSocketRules(ipv6, initialSocket bool) ([]rule, error) {
+	// Linux sets the input interface of locally generated traffic to
+	// LOOPBACK_IFINDEX. Its name can change inside the network namespace.
+	loopback := sync.OnceValue(func() string {
+		link, err := net.InterfaceByIndex(1)
+		if err != nil {
+			return ""
+		}
+		return link.Name
+	})
 	req := nl.NewNetlinkRequest(unix.RTM_GETRULE, unix.NLM_F_DUMP)
 	req.AddData(nl.NewIfInfomsg(family(ipv6)))
 	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWRULE)
@@ -88,10 +108,15 @@ func readRules(ipv6 bool) ([]rule, error) {
 		r.lookup = msg.Type == nl.FR_ACT_TO_TBL
 		r.invert = msg.Flags&netlink.FibRuleInvert != 0
 		r.permanent = msg.Flags&unix.FIB_RULE_PERMANENT != 0
-		r.unknownFlow = msg.Type != nl.FR_ACT_TO_TBL || msg.Src_len != 0 || msg.Tos != 0 ||
-			msg.Flags&^uint32(netlink.FibRuleInvert|unix.FIB_RULE_PERMANENT) != 0
+		knownFlags := uint32(netlink.FibRuleInvert | unix.FIB_RULE_PERMANENT)
+		if initialSocket {
+			knownFlags |= unix.FIB_RULE_IIF_DETACHED
+		}
+		r.excludesInitialSocket = initialSocket && msg.Tos != 0
+		r.unknownFlow = !r.lookup && !r.terminal || msg.Src_len != 0 && (!initialSocket || ipv6) ||
+			msg.Tos != 0 && !initialSocket || msg.Flags&^knownFlags != 0
 		r.unknownSelector = r.unknownFlow
-		otherSelector := r.unknownFlow || msg.Dst_len != 0
+		otherSelector := !r.lookup || r.unknownFlow || msg.Dst_len != 0 || msg.Src_len != 0 || msg.Tos != 0
 		attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 		if err != nil {
 			return nil, err
@@ -121,20 +146,46 @@ func readRules(ipv6 bool) ([]rule, error) {
 					return nil, io.ErrUnexpectedEOF
 				}
 				r.ipProtocol = attr.Value[0]
+			case nl.FRA_UID_RANGE:
+				if len(attr.Value) != 8 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				r.uidRange = &netlink.RuleUIDRange{Start: nl.NativeEndian().Uint32(attr.Value), End: nl.NativeEndian().Uint32(attr.Value[4:])}
+				otherSelector = true
 			case nl.FRA_SUPPRESS_IFGROUP, nl.FRA_FLOW:
 				// Interface-group suppression and route realms apply to the
 				// lookup result, after Linux evaluates the inverted match.
 				r.extra, r.unknownFlow = true, true
 			case nl.FRA_L3MDEV:
 				r.l3mdev = len(attr.Value) == 1 && attr.Value[0] != 0
-				otherSelector, r.unknownFlow = true, true
+				otherSelector = true
 			case nl.FRA_PAD:
-			case nl.FRA_DST:
+			case nl.FRA_IIFNAME:
+				otherSelector = true
+				if initialSocket && loopback() != "" {
+					r.excludesInitialSocket = r.excludesInitialSocket || unix.ByteSliceToString(attr.Value) != loopback()
+				} else {
+					r.unknownSelector, r.unknownFlow = true, true
+				}
+			case nl.FRA_DST, nl.FRA_SRC:
+				bits := msg.Dst_len
+				if attr.Attr.Type == nl.FRA_SRC {
+					bits = msg.Src_len
+				}
 				addr, ok := netip.AddrFromSlice(attr.Value)
-				if !ok || int(msg.Dst_len) > addr.BitLen() {
+				if !ok || int(bits) > addr.BitLen() {
 					return nil, io.ErrUnexpectedEOF
 				}
-				r.destination = netip.PrefixFrom(addr, int(msg.Dst_len))
+				prefix := netip.PrefixFrom(addr, int(bits))
+				if attr.Attr.Type == nl.FRA_DST {
+					r.destination = prefix
+				} else if initialSocket && !ipv6 {
+					// The first IPv4 route lookup precedes source selection.
+					// Later replies can retain the received local address.
+					r.excludesInitialSocket = r.excludesInitialSocket || !prefix.Contains(netip.IPv4Unspecified())
+				} else {
+					r.unknownSelector, r.unknownFlow = true, true
+				}
 				otherSelector = true
 			case nl.FRA_SPORT_RANGE, nl.FRA_DPORT_RANGE, fraSportMask, fraDportMask:
 				port := &r.sourcePort
@@ -261,7 +312,7 @@ func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.AddrPort, 
 		if uint32(bits) < lookup.shortest {
 			continue
 		}
-		if (endpoint.IsValid() && lookup.rule.l3mdev && vrf != table) || !lookup.rule.canMatchUDP(p.mark, p.sourcePort, endpoint) {
+		if (endpoint.IsValid() && lookup.rule.l3mdev && vrf != table) || !lookup.rule.canMatchUDP(p.mark, p.sourcePort, endpoint, nil) {
 			continue
 		}
 		return true
@@ -271,16 +322,17 @@ func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.AddrPort, 
 
 // A live socket has a known mark even for a passive peer. A startup hook
 // can choose any mark on a replacement. Linux inverts the entire match.
-func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPort) bool {
-	matches := (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP) &&
+func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPort, uid *uint32) bool {
+	matches := !r.excludesInitialSocket && (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP) &&
 		r.sourcePort.matches(sourcePort) && r.destPort.matches(endpoint.Port()) &&
 		(!r.destination.IsValid() || !endpoint.IsValid() || r.destination.Contains(endpoint.Addr())) &&
+		(r.uidRange == nil || uid == nil || *uid >= r.uidRange.Start && *uid <= r.uidRange.End) &&
 		(!r.hasMark || mark == nil || (r.mark^*mark)&r.mask == 0)
 	if !r.invert {
 		return matches
 	}
 	// An unknown selector may make the combined match false.
-	return !matches || r.unknownSelector || r.l3mdev || (r.hasMark && mark == nil && r.mask != 0) ||
+	return !matches || r.unknownSelector || r.uidRange != nil && uid == nil || r.l3mdev || (r.hasMark && mark == nil && r.mask != 0) ||
 		(r.sourcePort != (portSelector{}) && sourcePort == 0) ||
 		(!endpoint.IsValid() && (r.destination.IsValid() || r.destPort != (portSelector{})))
 }
@@ -292,7 +344,7 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (
 	}
 	lookups := PrefixLookups{tables: make(map[uint32][]prefixLookup), mark: mark, sourcePort: sourcePort}
 	for _, rule := range rules {
-		if !rule.lookup || !rule.canMatchUDP(mark, sourcePort, netip.AddrPort{}) {
+		if !rule.lookup || !rule.canMatchUDP(mark, sourcePort, netip.AddrPort{}, nil) {
 			continue
 		}
 		shortest := uint32(0)
@@ -316,7 +368,7 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (
 // lookup must already have finished before a new route in target can match.
 // The kernel evaluates the actual UDP/mark/destination selectors. A later
 // lookup of the same table makes the winning rule ambiguous.
-func TablesBefore(ipv6 bool, target uint32) map[uint32]bool {
+func TablesBefore(ipv6 bool, target, vrf uint32) map[uint32]bool {
 	rules, err := readRules(ipv6)
 	if err != nil {
 		return nil
@@ -327,13 +379,17 @@ func TablesBefore(ipv6 bool, target uint32) map[uint32]bool {
 		if r.terminal {
 			continue
 		}
+		if r.l3mdev {
+			// A socket scoped to a VRF resolves the dynamic table ID.
+			r.table = vrf
+		}
 		if r.table == 0 {
 			// A dynamic table (l3mdev) or a control-flow action has no
 			// fixed table from which we can identify the winning rule.
 			return nil
 		}
 		latest[r.table] = max(latest[r.table], r.priority)
-		if r.table == target || r.unknownFlow || r.suppress != math.MaxUint32 {
+		if r.table == target || r.unknownFlow || r.uidRange != nil || r.suppress != math.MaxUint32 {
 			boundary = min(boundary, r.priority)
 		}
 	}
@@ -344,6 +400,130 @@ func TablesBefore(ipv6 bool, target uint32) map[uint32]bool {
 		}
 	}
 	return tables
+}
+
+// SocketRules retain the kernel's evaluation order for a specific family.
+type SocketRules struct {
+	ordered []rule
+	uid     *uint32
+}
+
+func (g *Gateway) SocketRules(ipv6 bool) (SocketRules, error) {
+	rules, err := readSocketRules(ipv6, true)
+	g.markOwnedRules(rules, ipv6)
+	result := SocketRules{ordered: rules}
+	if slices.ContainsFunc(rules, func(r rule) bool { return r.uidRange != nil }) && os.Getuid() == 0 && os.Geteuid() == 0 {
+		// In the packaged rootful deployment both the manager's route
+		// lookup and both drivers' outgoing sockets use host UID zero.
+		// A mapped root can differ from the kernel driver's flow UID.
+		mapping, err := os.ReadFile("/proc/thread-self/uid_map")
+		if err == nil && slices.Equal(strings.Fields(string(mapping)), []string{"0", "0", "4294967295"}) {
+			result.uid = new(uint32)
+		}
+	}
+	return result, err
+}
+
+// VisitLookups follows the replacement socket's policy after the owned rules
+// depart. A definite route ends the search only when its rule must be reached
+// and matched. A terminal action visits table zero. A goto or an unknown
+// selector keeps later tables possible.
+func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sourcePort uint16, vrf uint32, visit func(table, shortest uint32) bool) {
+	canStop := true
+	for _, r := range rules.ordered {
+		if r.departing || !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
+			continue
+		}
+		if !r.lookup && !r.terminal {
+			canStop = false
+			continue
+		}
+		table := r.table
+		if r.l3mdev {
+			if vrf == 0 {
+				continue
+			}
+			table = vrf
+		}
+		var shortest uint32
+		if r.suppress != math.MaxUint32 {
+			shortest = r.suppress + 1
+		}
+		if r.terminal {
+			table = 0
+		}
+		certain := canStop && !r.unknownFlow && (r.uidRange == nil || rules.uid != nil) &&
+			(sourcePort != 0 || r.sourcePort == (portSelector{})) && (!r.l3mdev || !r.invert)
+		if visit(table, shortest) && certain {
+			return
+		}
+	}
+}
+
+// SelectsBefore reports whether the proposed prefix must or might satisfy
+// a rule before the current route wins. Unknown selectors can leave both
+// paths possible. A missing current FIB entry leaves its position unknown.
+func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, prefix netip.Prefix, endpoint netip.AddrPort, mark uint32, sourcePort uint16, vrf uint32) (certain, possible bool) {
+	certainPath := current != 0
+	var sawGoto, passedWinner bool
+	for _, r := range rules.ordered {
+		if r.terminal {
+			// A successful lookup ruled out earlier terminal actions. A
+			// suppressed replacement can now reach a later action.
+			if passedWinner {
+				certainPath = false
+			}
+			continue
+		}
+		if !r.lookup {
+			certainPath, sawGoto = false, true
+			continue
+		}
+		if r.l3mdev {
+			if r.invert {
+				return false, true
+			}
+			if vrf == 0 {
+				continue
+			}
+			r.table = vrf
+		}
+		if !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
+			continue
+		}
+		known := !r.unknownFlow && (r.uidRange == nil || rules.uid != nil)
+		acceptsCurrent := r.suppress == math.MaxUint32 || currentBits >= 0 && uint32(currentBits) > r.suppress
+		if r.departing {
+			// A replacement can reuse the old automatic table. Its owned
+			// rules disappear, but one may explain the current winner.
+			passedWinner = passedWinner || r.table == current && acceptsCurrent
+			continue
+		}
+		if r.table == target {
+			acceptsProposed := r.suppress == math.MaxUint32 || uint32(prefix.Bits()) > r.suppress
+			if acceptsProposed {
+				possible = true
+				if certainPath && known {
+					return true, true
+				}
+			}
+			if target == current && acceptsCurrent && (!known || !acceptsProposed) {
+				passedWinner = true
+			}
+			continue
+		}
+		if r.table == current && acceptsCurrent {
+			if known && !sawGoto {
+				return false, possible
+			}
+			certainPath = false
+		}
+		if passedWinner {
+			// A different table may succeed after the old winner falls through.
+			certainPath = false
+		}
+	}
+	return false, possible
 }
 
 func (g *Gateway) matches(r rule, want RoutingRule) bool {
@@ -358,18 +538,22 @@ func (g *Gateway) matches(r rule, want RoutingRule) bool {
 
 // Keep every host rule, including a duplicate at a recorded priority.
 func (g *Gateway) hostRules(rules []rule, ipv6 bool) []rule {
+	g.markOwnedRules(rules, ipv6)
+	return slices.DeleteFunc(rules, func(r rule) bool { return r.departing })
+}
+
+func (g *Gateway) markOwnedRules(rules []rule, ipv6 bool) {
 	if g == nil {
-		return rules
+		return
 	}
 	for _, owned := range g.Rules {
 		if owned.IPv6 == ipv6 {
-			i := slices.IndexFunc(rules, func(r rule) bool { return g.matches(r, owned) })
+			i := slices.IndexFunc(rules, func(r rule) bool { return !r.departing && g.matches(r, owned) })
 			if i >= 0 {
-				rules = slices.Delete(rules, i, i+1)
+				rules[i].departing = true
 			}
 		}
 	}
-	return rules
 }
 
 // Only the two slots immediately before the unconditional main lookup leave

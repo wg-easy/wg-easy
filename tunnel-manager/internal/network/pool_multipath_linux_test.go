@@ -1,0 +1,140 @@
+package network_test
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+)
+
+func TestColdPoolWithMultipathUplinks(t *testing.T) {
+	for _, family := range []struct{ flag, endpoint, subnet1, subnet2, via1, via2 string }{
+		{"-4", "10.8.0.77", "192.0.2.1/24", "198.51.100.1/24", "192.0.2.2", "198.51.100.2"},
+		{"-6", "fd08::77", "fd11::1/64", "fd12::1/64", "fd11::2", "fd12::2"},
+	} {
+		for _, mode := range []string{"inline", "object", "compact"} {
+			t.Run(family.flag+"/"+mode, func(t *testing.T) {
+				enterNetworkNamespace(t)
+				for device, subnet := range map[string]string{"wan1": family.subnet1, "wan2": family.subnet2} {
+					runCommand(t, "ip", "link", "add", device, "type", "dummy")
+					runCommand(t, "ip", "link", "set", device, "up")
+					args := []string{family.flag, "addr", "add", subnet, "dev", device}
+					if family.flag == "-6" {
+						args = append(args, "nodad")
+					}
+					runCommand(t, "ip", args...)
+				}
+				addr := netip.MustParseAddr(family.endpoint)
+				host := netip.PrefixFrom(addr, addr.BitLen()).String()
+				if mode == "inline" {
+					runCommand(t, "ip", family.flag, "route", "add", host, "nexthop", "via", family.via1, "dev", "wan1",
+						"nexthop", "via", family.via2, "dev", "wan2")
+				} else {
+					compat := "1"
+					if mode == "compact" {
+						compat = "0"
+					}
+					setNamespaceSysctl(t, "sys/net/ipv4/nexthop_compat_mode", compat)
+					runCommand(t, "ip", "nexthop", "add", "id", "1", "via", family.via1, "dev", "wan1")
+					runCommand(t, "ip", "nexthop", "add", "id", "2", "via", family.via2, "dev", "wan2")
+					runCommand(t, "ip", "nexthop", "add", "id", "3", "group", "1/2")
+					runCommand(t, "ip", family.flag, "route", "add", host, "nhid", "3")
+				}
+
+				const name = "wg-pool-ecmp"
+				m := testManager(t, t.TempDir())
+				s := testStartup(t)
+				s.MTU = 1400
+				s.Clients = testClients(testKey(t))
+				s.Clients[0].ServerEndpoint = new(netip.AddrPortFrom(addr, 51821).String())
+				if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+					t.Errorf("cold check with external nexthops: %v", err)
+				}
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
+				if got := runCommand(t, "ip", family.flag, "route", "get", family.endpoint, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan") {
+					t.Fatalf("started socket route: %s", got)
+				}
+				if family.flag == "-4" && mode == "inline" {
+					// Linux removes the entire IPv4 route when either link departs.
+					runCommand(t, "ip", "route", "replace", host, "nexthop", "dev", name, "nexthop", "dev", "wan2")
+					if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
+						t.Fatalf("restart with an ECMP route using the departing link: %v", err)
+					}
+				}
+				runCommand(t, "ip", family.flag, "route", "del", host)
+				if err := m.Stop(name); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "inline" {
+					selector := []string{"tos", "0x10"}
+					if family.flag == "-6" {
+						selector = []string{"from", "fd11::a/128"}
+					}
+					args := append([]string{family.flag, "route", "add", host}, selector...)
+					runCommand(t, "ip", append(args, "nexthop", "via", family.via1, "dev", "wan1",
+						"nexthop", "via", family.via2, "dev", "wan2")...)
+				}
+				if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
+					t.Fatalf("cold check without an unconditional uplink route: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint = "wg-post-ecmp", "198.51.100.77"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Clients = testClients(testKey(t))
+	s.Hooks.PostDown = "ip route replace " + endpoint + "/32 nexthop via 192.0.2.2 dev wan nexthop via 192.0.2.3 dev wan"
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint+":51821")
+	pools := *s.Network
+	pools.IPv4CIDR = "198.51.100.0/24"
+	s.Network = &pools
+	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
+	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	s.Hooks.PostDown = ""
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatalf("recheck after PostDown installed external nexthops: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = testManager(t, dir)
+	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
+	if got := runCommand(t, "ip", "route", "show", "exact", endpoint+"/32"); !strings.Contains(got, "via 192.0.2.2") || !strings.Contains(got, "via 192.0.2.3") {
+		t.Fatalf("PostDown did not install the multipath route: %s", got)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32")
+	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
+		t.Fatalf("cold check lost the remembered endpoint: %v", err)
+	}
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "nexthop", "via", "192.0.2.2", "dev", "wan", "nexthop", "via", "192.0.2.3", "dev", "wan")
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("starting with the persisted passive endpoint and external nexthops: %v", err)
+	}
+	if got := runCommand(t, "ip", "route", "get", endpoint, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan") {
+		t.Fatalf("remembered endpoint route: %s", got)
+	}
+}

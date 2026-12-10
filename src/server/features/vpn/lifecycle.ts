@@ -19,7 +19,7 @@ import { getDatabase, getDatabaseIfReady } from '#db';
 import type { DatabaseStore, Repositories } from '#db/store';
 import type { InterfaceType } from '#db/repositories/interface/types';
 import {
-  InterfaceCidrUpdateSchema,
+  interfaceCidrSchema,
   type InterfaceCidrUpdateType,
   type InterfaceUpdateType,
 } from '#shared/contracts/interface';
@@ -76,14 +76,18 @@ export function runningSettings(saved: InterfaceType) {
 
 export function isRepairingSavedSettings() {
   const host = hosts.get(getDatabase());
-  return host?.retry === 'repair' && !host.activeNetwork;
+  // Both saved-data validation and Go's startup checks can leave client
+  // addresses awaiting the next cold start's renumbering.
+  return (
+    (host?.retry === 'repair' || host?.retry === 'start') && !host.activeNetwork
+  );
 }
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
   const database = getDatabase();
   return enqueue(() =>
     database.transaction(async (tx) => {
-      InterfaceCidrUpdateSchema.parse(cidrs);
+      interfaceCidrSchema(!WG_ENV.DISABLE_IPV6).parse(cidrs);
       assertSubnetCapacity(cidrs, await tx.clients.count());
       assertOpen(database);
       await tx.interfaces.update(cidrs);
@@ -407,13 +411,15 @@ async function startSavedTunnel(
   const families = preflighted
     ? new Set<string>()
     : savedReplyFamilies(next, now);
-  await checkReplies(manager, network.name, families);
-  if (changes.size || families.size) {
+  if (changes.size && !preflighted) {
+    await manager.checkStart(settings, [...families]);
+  } else {
+    await checkReplies(manager, network.name, families);
+  }
+  if (saved || changes.size || families.size) {
     await database.transaction(async (tx) => {
       assertOpen(database);
-      if (!saved) {
-        assertSameSnapshot(original, await readSettings(tx));
-      }
+      assertSameSnapshot(original, await readSettings(tx));
       await renumberClients(tx, original.clients, changes);
       assertOpen(database);
     });
@@ -539,7 +545,8 @@ function validationProblems(saved: Saved, now: number) {
     savedValidationProblems(
       saved,
       activeClients(saved.clients, now),
-      WG_ENV.WG_KIND === 'amneziawg'
+      WG_ENV.WG_KIND === 'amneziawg',
+      !WG_ENV.DISABLE_IPV6
     )
   );
 }
@@ -1012,7 +1019,11 @@ export function start() {
       await interfaces.update(await wg.generateKeyPair());
       network = await interfaces.get();
     }
-    if (network.h1 === '0') {
+    // The migration seeded all four headers with zero. A single zero is a
+    // valid header on modern AmneziaWG devices.
+    if (
+      [network.h1, network.h2, network.h3, network.h4].every((h) => h === '0')
+    ) {
       const headers = new Set<number>();
       while (headers.size < 4) {
         headers.add(Math.floor(Math.random() * 2147483642) + 5);

@@ -2,6 +2,7 @@ package network
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
@@ -60,13 +62,30 @@ func parseRoutingTable(setting string) (tableSetting, error) {
 	return tableSetting{id: cmp.Or(uint32(id), mainTable)}, nil
 }
 
+func (t tableSetting) spelling(saved, recorded string) string {
+	for _, value := range []string{saved, recorded} {
+		if parsed, err := parseRoutingTable(value); err == nil && parsed == t {
+			return value
+		}
+	}
+	switch {
+	case t.automatic:
+		return "auto"
+	case t.id == 0:
+		return "off"
+	default:
+		return strconv.FormatUint(uint64(t.id), 10)
+	}
+}
+
 type routePlan struct {
-	learned       map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
-	passive       map[wgtypes.Key]bool
-	entries       routeState
-	explicitSites map[netip.Prefix]bool
-	table         tableSetting
-	defaults      defaultRoutes
+	learned             map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
+	passive             map[wgtypes.Key]bool
+	configuredEndpoints map[wgtypes.Key]bool
+	entries             routeState
+	explicitSites       map[netip.Prefix]bool
+	table               tableSetting
+	defaults            defaultRoutes
 }
 
 // Compare the effective defaults across saves while preserving the original
@@ -86,12 +105,19 @@ func (d defaultRoutes) automatic() policy.Families {
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
-	desired := &routePlan{entries: make(routeState), table: table, explicitSites: s.explicitSites, passive: make(map[wgtypes.Key]bool)}
+	desired := &routePlan{
+		entries: make(routeState), table: table, explicitSites: s.explicitSites,
+		passive: make(map[wgtypes.Key]bool), configuredEndpoints: make(map[wgtypes.Key]bool),
+	}
 	for _, peer := range s.peers {
+		key, err := wgtypes.ParseKey(peer.PublicKey)
+		if err != nil {
+			continue
+		}
 		if peer.Endpoint == nil {
-			if key, err := wgtypes.ParseKey(peer.PublicKey); err == nil {
-				desired.passive[key] = true
-			}
+			desired.passive[key] = true
+		} else {
+			desired.configuredEndpoints[key] = true
 		}
 	}
 	if table.id == 0 {
@@ -145,32 +171,14 @@ func (p *routePlan) addPrefix(prefix netip.Prefix) {
 	p.entries[key][prefix] = true
 }
 
-// restartMark checks the proposed gateway while the old generation is serving.
-func (m *Manager) restartMark(r *state.HookRecord, s tunnelConfig, routes *routePlan) (uint32, error) {
-	var mark uint32
-	if base := m.configured[r.Name]; base.preUpMark != 0 && r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
-		r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile() {
-		mark = base.preUpMark
-	}
-	automatic := routes.defaults.automatic()
-	if automatic == (policy.Families{}) {
-		return mark, nil
-	}
-	gateway, _, err := automatic.Prepare(mark, s.DisableIPv6, r.Gateway, r.Index)
-	if err != nil {
-		return 0, err
-	}
-	return gateway.Mark, nil
-}
-
 // Install the default routes before activating their lookup rules. The socket
 // mark is read after PreUp and device configuration on the verified link.
-func (m *Manager) startRoutes(routes *routePlan, r *state.HookRecord, j *state.HookJournal, deferred []netip.Prefix) (pending, err error) {
+func (m *Manager) startRoutes(ctx context.Context, routes *routePlan, r *state.HookRecord, j *state.HookJournal, deferred []netip.Prefix) (pending, err error) {
 	automatic := routes.defaults.automatic()
 	if automatic == (policy.Families{}) {
 		return m.syncRoutePlan(r.Name, routes, nil)
 	}
-	device, err := vpn.OpenDevice(m, r.Name)
+	device, err := vpn.OpenDevice(m.sessionContext, m, r.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +195,7 @@ func (m *Manager) startRoutes(routes *routePlan, r *state.HookRecord, j *state.H
 		return pending, err
 	}
 	r.Gateway = gateway
-	return pending, gateway.Install(m.lifetime(r.Name), r.Name, r.Index, uint16(device.ListenPort), rules, deferred, func() error { return j.Save(r, r.Phase) })
+	return pending, gateway.Install(ctx, r.Name, r.Index, uint16(device.ListenPort), rules, deferred, func() error { return j.Save(r, r.Phase) })
 }
 
 // The gateway table belongs to the running link. Keep it out of the saved
@@ -216,6 +224,9 @@ func (p *routePlan) routesFor(gateway *policy.Gateway) (routeState, error) {
 
 // Route lookups in both families share the peer endpoints and UDP socket selectors.
 type routeEndpoints struct {
+	replacementRoutes        *routePlan // Routes the proposed generation will add after assigning its pools.
+	departingGateway         *policy.Gateway
+	futureInterface          string // A cold check can precede creation of a named endpoint zone.
 	noLowerBroadcast         bool
 	endpoints                []netip.AddrPort
 	listenPort, firewallMark int
@@ -231,22 +242,22 @@ func (m *Manager) deviceEndpoints(name string, device *vpn.DeviceStats) routeEnd
 
 // A replacement has no learned socket addresses until its peers contact it.
 // Keep their last addresses for route checks until the device learns new ones.
-func (m *Manager) routingStats(name string) (*vpn.DeviceStats, error) {
-	device, err := m.deviceStats(name)
+func (m *Manager) routingStats(ctx context.Context, name string) (*vpn.DeviceStats, error) {
+	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	m.active[name].inheritEndpoints(device)
+	inheritEndpoints(device, m.active[name].learned)
 	return device, nil
 }
 
-func (link managedLink) inheritEndpoints(device *vpn.DeviceStats) {
-	if len(link.learned) == 0 {
+func inheritEndpoints(device *vpn.DeviceStats, learned map[wgtypes.Key]netip.AddrPort) {
+	if len(learned) == 0 {
 		return
 	}
 	for i := range device.Peers {
 		peer := &device.Peers[i]
-		if addr, ok := link.learned[peer.PublicKey]; ok && peer.Endpoint == nil {
+		if addr, ok := learned[peer.PublicKey]; ok && peer.Endpoint == nil {
 			peer.Endpoint = &addr
 		}
 	}
@@ -264,6 +275,29 @@ func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.Add
 	return hints
 }
 
+// Access-only updates leave configured endpoints in place on retained peers.
+// Forget a removed peer's endpoint intent before its key can be reused.
+func (p *routePlan) observeConfiguredEndpoints(peers []wgtypes.Peer) map[wgtypes.Key]*string {
+	if p == nil || len(p.configuredEndpoints) == 0 {
+		return nil
+	}
+	endpoints := make(map[wgtypes.Key]*string, len(p.configuredEndpoints))
+	for _, peer := range peers {
+		if p.configuredEndpoints[peer.PublicKey] && peer.Endpoint != nil {
+			endpoints[peer.PublicKey] = new(peer.Endpoint.String())
+		}
+	}
+	for key := range p.configuredEndpoints {
+		if endpoints[key] == nil {
+			delete(p.configuredEndpoints, key)
+		}
+	}
+	return endpoints
+}
+
+// Leave the shutdown window available for down hooks and daemon exit.
+const shutdownHintTimeout = 250 * time.Millisecond
+
 // The next startup may use a pool that was staged only in the database. Keep
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
@@ -271,7 +305,9 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && len(link.savedLearned) == 0) {
 		return nil
 	}
-	device, err := m.routingStats(name)
+	ctx, cancel := context.WithTimeout(m.sessionContext, shutdownHintTimeout)
+	defer cancel()
+	device, err := m.routingStats(ctx, name)
 	if err != nil {
 		// If the device is already gone, teardown still uses the saved hints.
 		slog.Warn("could not refresh endpoint hints before shutdown", "interface", name, "error", err)
@@ -315,7 +351,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	if err != nil {
 		return nil, err
 	}
-	link, err := m.activeLink(name)
+	link, err := m.linkBatch(name)
 	if err != nil {
 		return nil, err
 	}
@@ -332,13 +368,13 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 				return nil, err
 			}
 		}
-		current.inheritEndpoints(device)
+		inheritEndpoints(device, current.learned)
 		durable = desired.durableHints(device.Peers)
 		if checkSites {
 			paths = m.deviceEndpoints(name, device)
 		}
 	}
-	pending, err = desired.syncRoutes(link.Index, current.routes, entries, paths)
+	pending, err = desired.syncRoutes(link, current.routes, entries, paths)
 	if err != nil {
 		return pending, err
 	}
@@ -355,7 +391,10 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	}
 	m.active[name] = current
 	if r != nil && !maps.Equal(durable, current.savedLearned) {
-		return pending, m.rememberLearned(r, durable)
+		if err := m.rememberLearned(r, durable); err != nil {
+			return pending, err
+		}
+		return pending, link.verify()
 	}
 	return pending, nil
 }

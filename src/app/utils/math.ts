@@ -16,7 +16,7 @@ export function bytes(
   const sizes = kib
     ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB', 'YiB', 'BiB']
     : ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB', 'BB'];
-  let i = Math.floor(Math.log(bytes) / Math.log(k));
+  let i = Math.max(0, Math.floor(Math.log(bytes) / Math.log(k)));
   if (maxunit !== undefined) {
     const index = sizes.indexOf(maxunit);
     if (index !== -1) {

@@ -83,6 +83,7 @@ List fields use one entry per row. Use **Add**, the remove button, and the up/do
 - **IPv4**: The IPv4 address of the client.
 - **IPv6**: The IPv6 address of the client.
 - **Endpoint**: The most recently observed address and port from which the client connected. This is read-only.
+- **Configured peer endpoint** lets an administrator set the address the server uses to reach this peer. If a saved endpoint prevents startup, correct its host and port here and save. Use brackets around IPv6 addresses. Clear the field for a roaming client that initiates its own connection.
 
 Client addresses must be within the interface's configured CIDRs and must not use reserved addresses or an address assigned to another client. IPv6 addresses are normalized when saved, so alternate spellings cannot bypass the duplicate-address check.
 

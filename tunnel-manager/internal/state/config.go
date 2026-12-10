@@ -27,7 +27,10 @@ func (o *Owner) WriteConfig(name, contents string) error {
 		return err
 	}
 	defer closeDirectory(dir)
-	err = writeAtomic(dir, o.id, name+".conf", io.NopCloser(strings.NewReader(contents)))
+	return o.configWriteError(name, writeAtomic(dir, o.id, name+".conf", io.NopCloser(strings.NewReader(contents))))
+}
+
+func (o *Owner) configWriteError(name string, err error) error {
 	if errors.Is(err, syscall.EBUSY) {
 		return fmt.Errorf("%w. Mount %s as a writable directory so wg-easy can replace %s.conf atomically: %w", ErrConfigBusy, o.Dir, name, err)
 	}

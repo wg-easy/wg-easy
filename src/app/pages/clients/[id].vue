@@ -31,10 +31,11 @@
             />
             <FormDateField
               id="expiresAt"
-              v-model="data.expiresAt"
+              v-model="data.expiresAtInstant"
               :disabled="!canEditAccess"
               :description="$t('clients.fields.expiresAt.description')"
               :label="$t('clients.fields.expiresAt.label')"
+              @update:model-value="data.expiresAt = $event ?? null"
             />
           </FormGroup>
           <FormGroup>

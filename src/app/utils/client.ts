@@ -7,6 +7,7 @@ type ApiClient = TypedInternalResponse<
   'get'
 >['clients'][number];
 type TrafficSeries = { name: string; data: number[] }[];
+type TrafficSampleOptions = { updateCharts: boolean; elapsedSeconds: number };
 
 export type LocalClient = ApiClient & {
   avatar?: string;
@@ -40,10 +41,12 @@ function sampleTraffic(
   total: number | null,
   previousTotal: number | undefined,
   previousSeries: TrafficSeries = [],
-  updateCharts: boolean
+  { updateCharts, elapsedSeconds }: TrafficSampleOptions
 ) {
   const current =
-    total === null || previousTotal === undefined ? 0 : total - previousTotal;
+    total === null || previousTotal === undefined || elapsedSeconds <= 0
+      ? 0
+      : (total - previousTotal) / elapsedSeconds;
   if (!updateCharts) {
     return { current, series: previousSeries };
   }
@@ -55,7 +58,7 @@ function sampleTraffic(
 export function toLocalClients(
   clients: ApiClient[],
   previousClients: LocalClient[] | null,
-  updateCharts: boolean
+  options: TrafficSampleOptions
 ): LocalClient[] {
   // Only the displayed page supplies baselines; returning to a page starts fresh.
   const previousById = new Map(
@@ -69,14 +72,14 @@ export function toLocalClients(
       client.transferRx,
       baseline?.transferRx,
       previous?.transferRxSeries,
-      updateCharts
+      options
     );
     const tx = sampleTraffic(
       'Tx',
       client.transferTx,
       baseline?.transferTx,
       previous?.transferTxSeries,
-      updateCharts
+      options
     );
     const avatar =
       client.name.includes('@') && client.name.includes('.')

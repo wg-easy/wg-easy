@@ -24,6 +24,617 @@ async function liveHookPid(
 
 test.use({ keepNamespace: true, ipv6: true });
 
+test('preserves a manual address when cold recovery blocks socket cleanup for the kernel driver', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const link = await app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
+  test.skip(link.includes('tun type tun'), 'Requires kernel WireGuard');
+  const client = await create('Peer with a saved manual address');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  const stage = '/var/run/amneziawg/.wg-easy';
+  await post('/api/admin/hooks', {
+    preUp: 'true',
+    postUp: '',
+    preDown: '',
+    postDown: `if test -f /tmp/block-recovery; then rm /tmp/block-recovery && mkdir -p ${stage} && rmdir ${stage} && touch ${stage}; fi`,
+  });
+  await post(iface + '/restart');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: (await json(iface)).ipv6Cidr,
+  });
+  await app.execServer(['touch', '/tmp/block-recovery']);
+  await app.stopProcess('KILL');
+  await app.startProcess();
+  await expect(async () => {
+    expect((await json(iface)).restartReason).toContain(stage);
+  }).toPass({ timeout: 10_000 });
+  await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await app.execServer(['rm', stage]);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+});
+
+test('preserves the manual address when PostDown assigns the interface name to another link', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Peer with a staged subnet');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  await post('/api/admin/hooks', {
+    preUp: 'true',
+    postUp: '',
+    preDown: '',
+    postDown:
+      'if test -f /tmp/take-name; then ip link add %i type dummy && cat /sys/class/net/%i/ifindex > /tmp/foreign-index; fi',
+  });
+  await post(iface + '/restart');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  await app.execServer(['touch', '/tmp/take-name']);
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(
+    await app.read('/tmp/foreign-index')
+  );
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await app.shell('rm /tmp/take-name && ip link del wg0');
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.peers()).toEqual([peer.publicKey]);
+});
+
+test.describe('AmneziaWG socket recovery', () => {
+  test.use({ backend: 'awg' });
+
+  for (const kind of ['amneziawg', 'wireguard'] as const) {
+    test(`retains the serving daemon when PreDown occupies a freed ${kind} staging name`, async ({
+      app,
+      api: { post, json, create },
+    }) => {
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
+      test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
+      const client = await create('Peer with a staged subnet');
+      const peer = await json(client);
+      await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+      // The inherited listener retains its original bound address after unlink.
+      const servingStage = await app.shell(
+        "awk '$NF ~ /amneziawg\\/\\.wg-easy\\/wgt/ { print $NF; exit }' /proc/net/unix"
+      );
+      expect(servingStage).toMatch(
+        /^\/var\/run\/amneziawg\/\.wg-easy\/wgt[0-9a-f]+$/
+      );
+      const staging = servingStage.replace('/amneziawg/', '/' + kind + '/');
+      await post('/api/admin/hooks', {
+        preUp: '',
+        postUp: '',
+        preDown: `if test -f /tmp/take-stage; then rm /tmp/take-stage && mkdir -p /var/run/${kind}/.wg-easy && printf 'operator' > ${staging}; fi`,
+        postDown: 'true',
+      });
+      await post(iface + '/restart');
+      const index = await app.read('/sys/class/net/wg0/ifindex');
+      await post(iface + '/cidr', {
+        ipv4Cidr: '10.91.0.0/24',
+        ipv6Cidr: (await json(iface)).ipv6Cidr,
+      });
+      await app.execServer(['touch', '/tmp/take-stage']);
+      await expect(post(iface + '/restart')).rejects.toThrow();
+      expect(await app.read(staging)).toBe('operator');
+      expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+      expect(await app.peers()).toEqual([peer.publicKey]);
+      expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+      await app.execServer(['rm', staging]);
+      await post(iface + '/restart');
+      expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+      expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+    });
+  }
+
+  for (const phase of ['preDown', 'postDown'] as const) {
+    test(`preserves a manual address when ${phase} moves socket staging across filesystems`, async ({
+      app,
+      api: { post, json, create },
+    }) => {
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
+      test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
+      const client = await create('Peer with cross-mount socket staging');
+      const peer = await json(client);
+      await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+      const stage = '/var/run/amneziawg/.wg-easy';
+      await post('/api/admin/hooks', {
+        preUp: 'true',
+        postUp: '',
+        preDown: '',
+        postDown: '',
+        [phase]: `if test -f /tmp/move-stage; then rm /tmp/move-stage && rmdir ${stage} && ln -s /dev/shm/wg-stage ${stage}; fi`,
+      });
+      await post(iface + '/restart');
+      const index = await app.read('/sys/class/net/wg0/ifindex');
+      await post(iface + '/cidr', {
+        ipv4Cidr: '10.91.0.0/24',
+        ipv6Cidr: (await json(iface)).ipv6Cidr,
+      });
+      await app.shell('mkdir /dev/shm/wg-stage && touch /tmp/move-stage');
+      await expect(post(iface + '/restart')).rejects.toThrow();
+      expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+      if (phase === 'preDown') {
+        expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+        expect(await app.peers()).toEqual([peer.publicKey]);
+      } else {
+        await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+      }
+      await app.execServer(['unlink', stage]);
+      await post(iface + '/restart');
+      expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+      expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+    });
+  }
+
+  test('preserves a manual address when PostDown occupies the public userspace socket', async ({
+    app,
+    api: { post, json, create },
+  }) => {
+    const link = await app.execServer([
+      'ip',
+      '-details',
+      'link',
+      'show',
+      'wg0',
+    ]);
+    test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
+    const client = await create('Peer with a staged subnet');
+    const peer = await json(client);
+    await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+    const socket = '/var/run/amneziawg/wg0.sock';
+    await post('/api/admin/hooks', {
+      preUp: 'true',
+      postUp: '',
+      preDown: '',
+      postDown: `if test -f /tmp/take-socket; then ln /var/run/amneziawg/operator ${socket}; fi`,
+    });
+    await post(iface + '/restart');
+    await post(iface + '/cidr', {
+      ipv4Cidr: '10.91.0.0/24',
+      ipv6Cidr: (await json(iface)).ipv6Cidr,
+    });
+    await app.shell('touch /var/run/amneziawg/operator /tmp/take-socket');
+    await expect(post(iface + '/restart')).rejects.toThrow();
+    await app.shell(`test /var/run/amneziawg/operator -ef ${socket}`);
+    await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+    expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+    await app.execServer(['rm', socket, '/tmp/take-socket']);
+    await post(iface + '/restart');
+    expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+  });
+});
+
+test('preserves the serving peer when PreDown removes the route to a cached passive endpoint', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Silent roaming peer');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  await post(iface, { ...saved, mtu: 1400 });
+  const endpoint = '10.91.0.99';
+  const route = endpoint + '/32 dev eth0';
+  const journal = '/etc/wireguard/.wg-easy/go-learned-wg0';
+  await app.shell('ip route add ' + route);
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: `if test -f /tmp/remove-route; then rm ${journal} /tmp/remove-route && ip route del ${route}; fi`,
+    postDown: '',
+  });
+  await app.execServer([
+    'wg',
+    'set',
+    'wg0',
+    'peer',
+    peer.publicKey,
+    'endpoint',
+    endpoint + ':51821',
+  ]);
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(async () => {
+    expect(await app.peers()).toEqual([peer.publicKey]);
+  }).toPass({ timeout: 10_000 });
+  expect(await app.show('endpoints')).toContain('(none)');
+  expect(await app.read(journal)).toContain(endpoint);
+  const index = await app.read('/sys/class/net/wg0/ifindex');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  await app.execServer(['touch', '/tmp/remove-route']);
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  await app.shell('ip route add ' + route);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+});
+
+test('preserves the serving peer and manual address while a host chain references its filter', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Peer with an operator filter');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  await post(iface, { ...saved, firewallEnabled: true });
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown: 'true',
+  });
+  await post(iface + '/restart');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  const index = await app.read('/sys/class/net/wg0/ifindex');
+  await app.shell(
+    'ip6tables -N host_filter && ip6tables -A host_filter -g WG_CLIENTS_wg0'
+  );
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  await app.execServer([
+    'ip6tables',
+    '-D',
+    'host_filter',
+    '-g',
+    'WG_CLIENTS_wg0',
+  ]);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+});
+
+for (const start of ['warm', 'cold'] as const) {
+  test(`preserves a manual address when ${start} startup cannot read the learned endpoints`, async ({
+    app,
+    api: { post, json, create },
+  }) => {
+    const saved = await json(iface);
+    const client = await create('Peer with a remembered endpoint');
+    const peer = await json(client);
+    await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+    await post('/api/admin/hooks', {
+      preUp: 'true',
+      postUp: '',
+      preDown: '',
+      postDown: '',
+    });
+    await post(iface + '/restart');
+    await post(iface + '/cidr', {
+      ipv4Cidr: '10.91.0.0/24',
+      ipv6Cidr: saved.ipv6Cidr,
+    });
+    const index = await app.read('/sys/class/net/wg0/ifindex');
+    if (start === 'cold') {
+      await app.stopProcess('TERM');
+    }
+    const snapshot =
+      '/etc/wireguard/.wg-easy/go-learned-' +
+      (start === 'cold' ? 'wg0' : 'old0');
+    await app.shell(`umask 077; printf '{' > ${snapshot}`);
+    if (start === 'cold') {
+      await app.startProcess();
+      await expect(async () => {
+        expect((await json(iface)).restartReason).toContain('unexpected EOF');
+      }).toPass({ timeout: 10_000 });
+    } else {
+      await expect(post(iface + '/restart')).rejects.toThrow();
+      expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+      expect(await app.peers()).toEqual([peer.publicKey]);
+    }
+    expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+    await app.execServer(['rm', snapshot]);
+    await post(iface + '/restart');
+    expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+  });
+}
+
+test('preserves a manual address while the server configuration export is blocked', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Client with a manual address');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  await post('/api/admin/hooks', {
+    preUp: 'true',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  await post(iface + '/restart');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  const originalIndex = await app.read('/sys/class/net/wg0/ifindex');
+  await app.shell(
+    'cd /etc/wireguard && mv wg0.conf saved.conf && mkdir wg0.conf'
+  );
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(originalIndex);
+  expect(await app.peers()).toEqual([peer.publicKey]);
+
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(async () => {
+    expect((await json(iface)).restartReason).toContain('wg0.conf');
+  }).toPass({ timeout: 10_000 });
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await app.execServer(['rmdir', '/etc/wireguard/wg0.conf']);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+});
+
+for (const [feature, match] of [
+  ['routed replies', 'conntrack'],
+  ['an automatic gateway', 'addrtype'],
+] as const) {
+  test(`preserves a manual address when PostDown removes the match for ${feature}`, async ({
+    app,
+    api: { post, json, create },
+  }) => {
+    const saved = await json(iface);
+    const client = await create('Peer with a routed address');
+    const peer = await json(client);
+    const oldAddress = '10.8.0.42';
+    const filtering = match === 'conntrack';
+    // The old host becomes a routed site on the replacement. The gateway
+    // needs its match on both generations, independently of client filtering.
+    const site = filtering ? oldAddress + '/32' : '0.0.0.0/0';
+    const extension = '/usr/lib/xtables/libxt_' + match + '.so';
+    await post(iface, { ...saved, firewallEnabled: filtering });
+    await post(client, {
+      ...peer,
+      ipv4Address: oldAddress,
+      serverAllowedIps: [site],
+    });
+    await post('/api/admin/hooks', {
+      preUp: '',
+      postUp: '',
+      preDown: '',
+      postDown: `if [ -f /tmp/remove-match ]; then mv ${extension} /tmp/match.so && rm /tmp/remove-match; fi`,
+    });
+    await post(iface + '/restart');
+    await post(iface + '/cidr', {
+      ipv4Cidr: '10.91.0.0/24',
+      ipv6Cidr: saved.ipv6Cidr,
+    });
+
+    await app.execServer(['touch', '/tmp/remove-match']);
+    await expect(post(iface + '/restart')).rejects.toThrow();
+    await app.execServer(['test', '-f', '/tmp/match.so']);
+    expect((await json(client)).ipv4Address).toBe(oldAddress);
+    if (filtering) {
+      expect(await app.peers()).toEqual([peer.publicKey]);
+    }
+
+    await app.execServer(['mv', '/tmp/match.so', extension]);
+    await post(iface + '/restart');
+    expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+    expect(await app.peers()).toEqual([peer.publicKey]);
+    const allowed = await app.show('allowed-ips');
+    expect(allowed).toContain(site);
+    expect(allowed).toContain('10.91.0.2/32');
+  });
+}
+
+test('requires a free staged port on warm restart and allows PreUp handoff on cold start', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const client = await create('Peer with a staged port and subnet');
+  const peer = await json(client);
+  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  await app.execServer(['wireguard-go', 'wg-port-owner']);
+  await app.execServer(['wg', 'set', 'wg-port-owner', 'listen-port', '51901']);
+  await post('/api/admin/hooks', {
+    preUp: 'wg set wg-port-owner listen-port 51902',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  const saved = await json(iface);
+  await post(iface, { ...saved, port: 51901 });
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  const index = await app.read('/sys/class/net/wg0/ifindex');
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(async () => {
+    expect(await app.show('listen-port')).toBe('51901');
+  }).toPass({ timeout: 10_000 });
+  expect(
+    await app.execServer(['wg', 'show', 'wg-port-owner', 'listen-port'])
+  ).toBe('51902');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+});
+
+test('keeps client addresses while the previous listen port is occupied after PostDown', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Staged client');
+  const original = (await json(client)).ipv4Address;
+  await app.shell(
+    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
+  );
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown: 'wg set wg-holder listen-port {{port}}',
+  });
+  await post(iface + '/restart');
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(post(iface + '/restart')).rejects.toThrow();
+    expect(
+      await app.execServer(['wg', 'show', 'wg-holder', 'listen-port'])
+    ).toBe(String(saved.port));
+    expect((await json(client)).ipv4Address).toBe(original);
+  }
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(async () => {
+    expect((await json(client)).ipv4Address).toBe(original);
+  }).toPass({ timeout: 10_000 });
+  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.show('listen-port')).toBe(String(saved.port));
+  // The replacement PreUp can deliberately reclaim the same port from PostDown.
+  await post('/api/admin/hooks', {
+    preUp: 'wg set wg-holder listen-port 0',
+    postUp: '',
+    preDown: '',
+    postDown: 'wg set wg-holder listen-port {{port}}',
+  });
+  await post(iface + '/restart');
+  expect(await app.show('listen-port')).toBe(String(saved.port));
+});
+
+test('keeps client addresses across a cold restart after PostDown removes a peer endpoint zone', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Scoped peer');
+  const original = await json(client);
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown:
+      'if ip link show scope-wan >/dev/null 2>&1; then ip link del scope-wan; fi',
+  });
+  await post(iface + '/restart');
+  const addZone = () =>
+    app.execServer(['ip', 'link', 'add', 'scope-wan', 'type', 'dummy']);
+  await addZone();
+  await post(client, {
+    ...original,
+    serverEndpoint: '[fe80::2%scope-wan]:51820',
+  });
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect((await json(client)).ipv4Address).toBe(original.ipv4Address);
+  await app.execServer(['test', '!', '-e', '/sys/class/net/scope-wan']);
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  await expect(async () => {
+    expect((await json(iface)).restartReason).toContain('scope-wan');
+  }).toPass({ timeout: 10_000 });
+  expect((await json(client)).ipv4Address).toBe(original.ipv4Address);
+  await expect(post(iface + '/restart')).rejects.toThrow();
+  expect((await json(client)).ipv4Address).toBe(original.ipv4Address);
+  await addZone();
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.peers()).toContain(original.publicKey);
+});
+
+test('preserves a manual address until a cold subnet change can resolve and route the peer endpoint', async ({
+  app,
+  api: { post, json, create },
+}) => {
+  const saved = await json(iface);
+  const client = await create('Peer with an uplink endpoint');
+  const peer = await json(client);
+  const publishPeer = () =>
+    app.shell("printf '\\n10.91.0.99 cold-peer.invalid\\n' >> /etc/hosts");
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
+  await publishPeer();
+  await post(client, {
+    ...peer,
+    ipv4Address: '10.8.0.42',
+    serverEndpoint: 'cold-peer.invalid:51821',
+  });
+  await post(iface + '/cidr', {
+    ipv4Cidr: '10.91.0.0/24',
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  await app.stopProcess('TERM');
+  await app.shell(
+    'grep -v cold-peer.invalid /etc/hosts > /tmp/hosts.fixture && cat /tmp/hosts.fixture > /etc/hosts'
+  );
+  await app.startProcess();
+  await expect(async () => {
+    expect((await json(iface)).restartReason).toMatch(/resolve.*cold-peer/i);
+  }).toPass({ timeout: 15_000 });
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await publishPeer();
+  await expect(async () => {
+    await expect(post(iface + '/restart')).rejects.toThrow();
+    expect((await json(iface)).restartReason).toContain('10.91.0.99');
+  }).toPass({ timeout: 15_000 });
+  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await app.execServer(['ip', 'route', 'add', '10.91.0.99/32', 'dev', 'eth0']);
+  await post(iface + '/restart');
+  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+  expect(await app.peers()).toEqual([peer.publicKey]);
+  expect(await app.show('endpoints')).toContain('10.91.0.99:51821');
+});
+
 test('SIGTERM cancels a blocked startup hook and cleans up its tunnel', async ({
   app,
   api: { post },
@@ -126,23 +737,31 @@ test('an administrator can repair a saved endpoint from the client editor after 
   app,
   page,
   request,
-  api: { create, json, headers },
+  api: { create, json, headers, post },
 }) => {
   const url = await create('Branch router');
   const client = await json(url);
   const endpoint = 'offline.invalid:51820';
+  const manualAddress = '10.8.0.25';
   const edit = await request.post(url, {
     headers,
-    data: { ...client, serverEndpoint: endpoint },
+    data: { ...client, ipv4Address: manualAddress, serverEndpoint: endpoint },
   });
   expect(edit.ok()).toBe(false);
   expect((await json(url)).serverEndpoint).toBe(endpoint);
+  await post(iface + '/cidr', {
+    ipv4Cidr: manualAddress + '/24',
+    ipv6Cidr: (await json(iface)).ipv6Cidr,
+  });
 
   await app.stopProcess('TERM');
   await app.startProcess();
   await expect(async () => {
-    expect((await request.get('/api/information')).ok()).toBe(true);
+    expect((await json(iface)).restartReason).toMatch(
+      /resolve.*offline\.invalid/i
+    );
   }).toPass({ timeout: 15_000 });
+  expect((await json(url)).ipv4Address).toBe(manualAddress);
   await login(page);
   const card = clientCard(page, 'Branch router');
   await expect(card).toContainText('Live status unavailable');
@@ -153,6 +772,7 @@ test('an administrator can repair a saved endpoint from the client editor after 
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page).toHaveURL(app.url + '/');
   await expect.poll(app.peers).toEqual([client.publicKey]);
+  expect((await json(url)).ipv4Address).toBe('10.8.0.1');
   await expect(card).toContainText('Offline', { ignoreCase: true });
 });
 

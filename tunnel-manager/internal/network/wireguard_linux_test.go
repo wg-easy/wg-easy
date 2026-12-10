@@ -2,7 +2,7 @@ package network_test
 
 import (
 	"bytes"
-	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,7 +24,9 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
@@ -34,6 +38,77 @@ import (
 func TestWireGuardPeerTraffic(t *testing.T) {
 	for _, kind := range []string{"wireguard", "amneziawg"} {
 		t.Run(kind, func(t *testing.T) { testPeerTraffic(t, kind) })
+	}
+}
+
+func TestUserspaceGlobalEndpointAfterZoneDisappears(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "set", "lo", "up")
+			runCommand(t, "ip", "-6", "addr", "add", "2001:db8::2/128", "dev", "lo", "nodad")
+			runCommand(t, "ip", "link", "add", "old-wan", "type", "dummy")
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			const name = "wg-old-zone"
+			const endpoint = "[2001:db8::2%old-wan]:51821"
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new(endpoint)
+			if _, err := network.StartUserspaceForTest(m, name, kind, s); err != nil {
+				t.Fatal(err)
+			}
+			runCommand(t, "ip", "link", "del", "old-wan")
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Errorf("applying saved endpoint after the zone disappeared: %v", err)
+			}
+			if err := m.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := network.StartUserspaceForTest(m, name, kind, s); err != nil {
+				t.Fatalf("starting with saved endpoint after the zone disappeared: %v", err)
+			}
+			if file, err := os.ReadFile(filepath.Join(dir, name+".conf")); err != nil || !bytes.Contains(file, []byte("Endpoint = "+endpoint+"\n")) {
+				t.Fatalf("saved zone missing from exported configuration: %v", err)
+			}
+			peers, err := m.PeerStats(t.Context(), name)
+			if err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey || peers[0].Endpoint == nil || peers[0].Endpoint.String() != endpoint {
+				t.Fatalf("daemon endpoint after cold start: %+v (%v)", peers, err)
+			}
+
+			outer, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("2001:db8::2"), Port: 51821})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTestResource(t, outer)
+			inner, err := net.Dial("udp4", "10.8.0.2:19000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTestResource(t, inner)
+			if _, err := inner.Write([]byte("start handshake")); err != nil {
+				t.Fatal(err)
+			}
+			if err := outer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var packet [2048]byte
+			n, src, err := outer.ReadFromUDPAddrPort(packet[:])
+			if err != nil || n == 0 || src.Port() != s.Device.ListenPort {
+				t.Fatalf("received %d bytes from %v on the host route: %v", n, src, err)
+			}
+
+			// A link-local endpoint still requires driver-specific scope handling.
+			s.Clients[0].ServerEndpoint = new("[fe80::2%lo]:51821")
+			err = m.ApplySettings(name, s)
+			if kind == vpn.AmneziaWG {
+				if err == nil || !strings.Contains(err.Error(), "interface zone") {
+					t.Fatalf("AmneziaWG link-local scope: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("WireGuard link-local scope: %v", err)
+			}
+		})
 	}
 }
 
@@ -158,7 +233,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 	use(serverNS)
 	second := vpn.Peer{PublicKey: testKey(t).PublicKey().String(), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}}
 	apply(server, serverSettings, []vpn.Peer{clientPeer, second})
-	stats, err := server.PeerStats(serverName)
+	stats, err := server.PeerStats(t.Context(), serverName)
 	if err != nil || len(stats) != 2 {
 		t.Fatalf("initial peer stats: %v, %v", stats, err)
 	}
@@ -260,7 +335,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 	if !mapped {
 		t.Fatal("mapped allowed IP lost its IPv6 family")
 	}
-	verified, err := vpn.VerifiedSources(server, serverName, []vpn.Peer{clientPeer})
+	verified, err := vpn.VerifiedSources(t.Context(), server, serverName, []vpn.Peer{clientPeer})
 	if err != nil || !verified.ForPeer(clientPeer.PublicKey)(site) {
 		t.Fatalf("could not verify ownership of %s: %v", site, err)
 	}
@@ -384,7 +459,7 @@ func TestDaemonReadiness(t *testing.T) {
 			if _, err := m.StartTunnel(name, kind, testStartup(t)); err != nil {
 				t.Fatal(err)
 			}
-			if !m.Ready(name) {
+			if !m.Ready(t.Context(), name) {
 				t.Fatal("started tunnel is not ready")
 			}
 			control, err := m.WireGuardControl(name)
@@ -405,7 +480,7 @@ func TestDaemonReadiness(t *testing.T) {
 			}
 			signalUserspaceDaemon(t, kind, name, unix.SIGSTOP)
 			start := time.Now()
-			ready := m.Ready(name)
+			ready := m.Ready(t.Context(), name)
 			elapsed := time.Since(start)
 			signalUserspaceDaemon(t, kind, name, unix.SIGCONT)
 			if ready {
@@ -414,10 +489,524 @@ func TestDaemonReadiness(t *testing.T) {
 			if elapsed >= 4*time.Second {
 				t.Fatalf("readiness took %v, exceeding the container health check deadline", elapsed)
 			}
-			if !m.Ready(name) {
+			if !m.Ready(t.Context(), name) {
 				t.Fatal("resumed daemon did not recover readiness")
 			}
+			// A previously opened device redials for subsequent updates.
+			device, err := control.Open(t.Context(), name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer device.Release()
+			private := vpn.UserspaceSocketPath(kind, control.Name)
+			if err := os.Rename(private, private+".owned"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := os.Rename(private+".owned", private); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := os.WriteFile(private, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if m.Ready(t.Context(), name) {
+				t.Fatal("ready with a replaced control socket")
+			}
+			_, statsErr := m.PeerStats(t.Context(), name)
+			for _, err := range []error{statsErr, device.SetMark(uint32(device.FirewallMark) ^ 1)} {
+				if err == nil || !strings.Contains(err.Error(), "device ownership changed") {
+					t.Errorf("replaced control socket: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestRestartRechecksUserspaceExecutable(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-driver-check"
+			path, err := exec.LookPath(supervisor.Executable(kind))
+			if err != nil {
+				if kind == vpn.WireGuard && os.Getenv("E2E_WG_DRIVER") == "userspace" {
+					t.Fatal(err)
+				}
+				t.Skipf("requires the userspace executable: %v", err)
+			}
+			original, err := filepath.Abs(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			binary := filepath.Join(t.TempDir(), "vpn-daemon")
+			if err := os.Symlink(original, binary); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			link, err := m.StartTunnel(name, kind, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, err := m.WireGuardControl(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !control.Userspace {
+				if kind == vpn.WireGuard && os.Getenv("E2E_WG_DRIVER") == "userspace" {
+					t.Fatal("expected the userspace WireGuard driver")
+				}
+				t.Skip("requires a serving userspace daemon")
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(binary); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !strings.Contains(err.Error(), binary) {
+				t.Fatalf("recovery after the prepared executable disappeared: %v", err)
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), binary) {
+				t.Fatalf("preparing a replacement with a missing executable: %v", err)
+			}
+			if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up || !m.Ready(t.Context(), name) {
+				t.Fatalf("serving tunnel after rejected restart: %+v (%v)", current, err)
+			}
+			if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+				t.Fatalf("serving peers after rejected restart: %+v (%v)", peers, err)
+			}
+			if err := os.Symlink(original, binary); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatalf("preparing a replacement with the restored executable: %v", err)
+			}
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/bin/false")
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+				t.Fatalf("recovery accepted a different executable that cannot serve UAPI: %v", err)
+			}
+			if !m.Ready(t.Context(), name) {
+				t.Fatal("serving daemon lost readiness after the replacement executable changed")
+			}
+		})
+	}
+}
+
+func TestRecoverInterruptedReplacementProbe(t *testing.T) {
+	const name = "wg-probe-test"
+	if dir := os.Getenv("WG_TEST_PROBE_DIR"); dir != "" {
+		m := network.NewManager(dir)
+		s := testStartup(t)
+		if _, err := m.StartTunnel(name, os.Getenv("WG_TEST_PROBE_KIND"), s); err != nil {
+			t.Fatal(err)
+		}
+		// The candidate inherits the probe TUN and the published listener.
+		// Kill the manager before it can read the candidate's capabilities.
+		candidate := filepath.Join(dir, "replacement")
+		if err := os.WriteFile(candidate, []byte("#!/bin/sh\necho \"$2\" > \"$WG_TEST_PROBE_DIR/probe-name\"\nkill -KILL \"$PPID\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", candidate)
+		_, err := m.PrepareRestart(name, nil, s)
+		t.Fatalf("replacement probe returned before manager death: %v", err)
+	}
+
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		for _, publicState := range []string{"owned", "replaced"} {
+			t.Run(kind+"/"+publicState, func(t *testing.T) {
+				enterNetworkNamespace(t)
+				if _, err := netlink.GenlFamilyGet(kind); err == nil {
+					t.Skip("replacement selects the available kernel driver")
+				}
+				if _, err := exec.LookPath(supervisor.Executable(kind)); err != nil {
+					t.Skipf("requires the %s userspace daemon: %v", kind, err)
+				}
+				checkRecoveredProbe(t, kind, publicState == "replaced")
+			})
+		}
+	}
+}
+
+func checkRecoveredProbe(t *testing.T, kind string, replacePublic bool) {
+	t.Helper()
+	dir := t.TempDir()
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRecoverInterruptedReplacementProbe$")
+	child.Env = append(os.Environ(), "WG_TEST_PROBE_DIR="+dir, "WG_TEST_PROBE_KIND="+kind)
+	out, err := child.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("expected manager SIGKILL during replacement probe: %s (%v)", out, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "probe-name"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := strings.TrimSpace(string(data))
+	private := vpn.UserspaceSocketPath(kind, ":"+probe[1:])
+	public := filepath.Join(filepath.Dir(private), probe+".sock")
+	publicInfo, err := os.Lstat(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(private); err != nil || info.Mode()&os.ModeSocket == 0 || !os.SameFile(info, publicInfo) {
+		t.Fatalf("probe did not publish both socket names: %v", err)
+	}
+	if replacePublic {
+		if err := os.Remove(public); err != nil {
+			t.Fatal(err)
+		}
+		listener, err := net.Listen("unix", public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestResource(t, listener)
+	}
+	m := testManager(t, dir)
+	if err := m.Recover("wg-renamed", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("private probe socket survived recovery: %v", err)
+	}
+	if replacePublic {
+		conn, err := net.Dial("unix", public)
+		if err != nil {
+			t.Fatalf("recovery removed the replacement listener: %v", err)
+		}
+		closeTestResource(t, conn)
+	} else if _, err := os.Lstat(public); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("public probe socket survived recovery: %v", err)
+	}
+}
+
+func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			if _, err := netlink.GenlFamilyGet(kind); err != nil {
+				t.Skipf("requires the %s kernel module: %v", kind, err)
+			}
+			if _, err := exec.LookPath(supervisor.Executable(kind)); err != nil {
+				t.Skipf("requires a %s userspace daemon: %v", kind, err)
+			}
+			const name = "wg-driver-swap"
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wan")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.MTU = 1400
+			s.Clients = testClients(testKey(t))
+			s.Hooks.PreDown, s.Hooks.PostDown = "true", "true"
+			old, err := network.StartUserspaceForTest(m, name, kind, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == vpn.AmneziaWG {
+				// This signature is accepted by the modern daemon alone. A running
+				// copy on that daemon cannot confirm kernel compatibility.
+				s.Device.Amnezia = &vpn.AmneziaSettings{I1: new("<dz 2>"), PacketFormats: map[string][]string{"I1": {"modern"}}}
+				control, err := m.WireGuardControl(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if control.PacketSyntax == vpn.PacketSyntaxModern {
+					if err := m.ApplySettings(name, s); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, vpn.ErrPacketDescription) {
+					t.Fatalf("kernel replacement accepted a userspace-only signature: %v", err)
+				}
+				s.Device.Amnezia = nil
+				s.Clients[0].ServerEndpoint = new("[fe80::2%wan]:51821")
+				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+					t.Fatalf("kernel replacement supports an AmneziaWG link-local scope: %v", err)
+				}
+			}
+			// A kernel socket honors a global zone. The userspace sender ignores
+			// it, including a zone that names the departing tunnel itself.
+			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%" + name + "]:51821")
+			if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("kernel replacement accepted a departing scope: %v", err)
+			}
+			if link, err := m.Status(name); err != nil || link == nil || link.Index != old.Index || !m.Ready(t.Context(), name) {
+				t.Fatalf("original daemon after rejected restart: %+v, %v", link, err)
+			}
+			if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+				t.Fatalf("serving peers after rejected restart: %+v, %v", peers, err)
+			}
+			// This endpoint is inside the proposed pool. Only the replacement's
+			// bound socket can rely on the uplink, including after both down hooks.
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", filepath.Join(t.TempDir(), "missing"))
+			s.Network.IPv6CIDR = "2001:db8:5::/64"
+			s.Clients[0].IPv6Address = "2001:db8:5::2"
+			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%wan]:51821")
+			s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+			if err != nil {
+				t.Fatalf("kernel replacement scoped to the uplink: %v", err)
+			}
+			if err := m.Recover(name, true); err != nil {
+				t.Fatalf("kernel scope across down hooks: %v", err)
+			}
+			if _, err := m.StartTunnel(name, kind, s); err != nil {
+				t.Fatal(err)
+			}
+			if control, err := m.WireGuardControl(name); err != nil || control.Userspace || !m.Ready(t.Context(), name) {
+				t.Fatalf("replacement driver: %+v, %v", control, err)
+			}
+		})
+	}
+}
+
+func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	name := "wgc" + rand.Text()[:10]
+	original := testManager(t, dir)
+	s := testStartup(t)
+	s.Hooks.PreDown = "true"
+	s.Clients = testClients(testKey(t))
+	if _, err := network.StartUserspaceForTest(original, name, vpn.WireGuard, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := original.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, disconnect := context.WithCancel(t.Context())
+	disconnect()
+	end := original.BeginSession(session)
+	err = original.Close()
+	end()
+	if !errors.Is(err, hooks.ErrNotStarted) {
+		t.Fatalf("interrupted shutdown = %v", err)
+	}
+	// The unfinished PreDown leaves the verified TUN and its daemon alive
+	// after Close released the volume lease. Retire it with its creator.
+	defer func() {
+		if err := original.Stop(name); err != nil {
+			t.Error(err)
+		}
+	}()
+	const endpoint = "198.51.100.27:51821"
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
+	fresh := network.NewManager(dir)
+	defer closeTestResource(t, fresh)
+	end = fresh.BeginSession(session)
+	err = fresh.Recover(name, false)
+	end()
+	if !errors.Is(err, hooks.ErrNotStarted) {
+		t.Fatalf("cold recovery before the pending PreDown: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); err != nil || !bytes.Contains(data, []byte(endpoint)) {
+		t.Fatalf("cold recovery did not save the serving daemon's new endpoint: %s (%v)", data, err)
+	}
+
+	// A second socket at the private pathname does not authenticate the
+	// same generation, even while the public daemon still responds.
+	private := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	if err := os.Rename(private, private+".original"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(private+".original", private); err != nil {
+			t.Error(err)
+		}
+	}()
+	replacement, err := net.Listen("unix", private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, replacement)
+	if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("recovery read a different private control: %v", err)
+	}
+}
+
+func TestUserspaceShutdownWithStalledReads(t *testing.T) {
+	testUserspaceShutdown(t, "")
+}
+
+func TestUserspaceShutdownWithStalledApply(t *testing.T) {
+	testUserspaceShutdown(t, "tunnel.apply")
+}
+
+func TestUserspaceShutdownWithStalledRestartCheck(t *testing.T) {
+	testUserspaceShutdown(t, "tunnel.prepareRestart")
+}
+
+func TestUserspaceShutdownWithStalledRecovery(t *testing.T) {
+	testUserspaceShutdown(t, "tunnel.recover")
+}
+
+func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	name := "wgs" + rand.Text()[:10]
+	s := testStartup(t)
+	hookLog := filepath.Join(dir, "post-down")
+	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
+	if _, err := network.StartUserspaceForTest(m, name, vpn.WireGuard, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
+
+	// Close inherits the parent's remaining budget. The stopped daemon cannot
+	// handle its interrupt, and PostDown must be retried after that deadline.
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	end := m.BeginSession(ctx)
+	start := time.Now()
+	err = m.Close()
+	end()
+	if !errors.Is(err, hooks.ErrNotStarted) {
+		t.Fatalf("Close with pending PostDown: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("stopping the daemon with 250ms remaining took %v", elapsed)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("tunnel after close = %+v, %v", link, err)
+	}
+	for _, alias := range []string{control.Name, name} {
+		path := vpn.UserspaceSocketPath(control.Kind, alias)
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("socket after close at %s: %v", path, err)
+		}
+	}
+	fresh := testManager(t, dir)
+	if err := fresh.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(hookLog); err != nil || string(got) != "PostDown\n" {
+		t.Errorf("recovered PostDown = %q, %v", got, err)
+	}
+}
+
+func testUserspaceShutdown(t *testing.T, settingsMethod string) {
+	t.Helper()
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	name := "wgs" + rand.Text()[:10]
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t)) // A passive peer makes Close refresh its endpoint hint.
+	hookLog := filepath.Join(dir, "down-hooks")
+	s.Hooks.PreDown = fmt.Sprintf("echo PreDown >> %q", hookLog)
+	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
+	if _, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !control.Userspace {
+		t.Skip("requires a userspace daemon")
+	}
+
+	const endpoint = "198.51.100.99:51821"
+	runCommand(t, "awg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
+	if err := m.MaintainRoutes(name); err != nil {
+		t.Fatal(err)
+	}
+	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
+	// Observe the stopped daemon's real accept queue in the test namespace.
+	socketTable := fmt.Sprintf("/proc/self/task/%d/net/unix", unix.Gettid())
+	staging := filepath.Join("/var/run", control.Kind, ".wg-easy", "w"+control.Name[1:])
+	input, sender := io.Pipe()
+	eof := make(chan time.Time, 1)
+	methods := []string{"tunnel.peerStats", "tunnel.ready"}
+	if settingsMethod != "" {
+		methods = []string{settingsMethod}
+		if settingsMethod != "tunnel.recover" {
+			s.Clients = []network.ClientSettings{} // Revoke the peer on the unfiltered link.
+		}
+	}
+	params, err := json.Marshal(struct {
+		Name string `json:"name"`
+		network.Startup
+	}{name, s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer func() {
+			eof <- time.Now()
+			closeTestResource(t, sender)
+		}()
+		for i, method := range methods {
+			if _, err := fmt.Fprintf(sender, "{\"id\":%d,\"method\":%q,\"params\":%s}\n", i+1, method, params); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		for until := time.Now().Add(5 * time.Second); time.Now().Before(until); {
+			rows, err := os.ReadFile(socketTable)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			queued := 0
+			for line := range strings.SplitSeq(string(rows), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) == 8 && fields[5] == "02" && fields[6] == "0" && fields[7] == staging {
+					queued++
+				}
+			}
+			if queued >= len(methods) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Error("requests did not reach the stopped daemon")
+	}()
+	var replies bytes.Buffer
+	if err := api.Serve(input, &replies, m); err != nil {
+		t.Error(err)
+	}
+	if elapsed := time.Since(<-eof); elapsed >= 800*time.Millisecond {
+		t.Errorf("stalled %v took %v to drain after EOF", methods, elapsed)
+	}
+	if settingsMethod != "" {
+		var reply struct {
+			ID           uint64
+			Error        string
+			SyncRequired bool
+		}
+		if err := json.Unmarshal(replies.Bytes(), &reply); err != nil || reply.ID != 1 || reply.SyncRequired != (settingsMethod != "tunnel.recover") || !strings.Contains(reply.Error, "context canceled") {
+			t.Errorf("stalled %s reply = %s, %v", settingsMethod, &replies, err)
+		}
+		if link, err := m.Status(name); err != nil || (link != nil && link.Up) {
+			t.Fatalf("unfiltered link after failed revocation = %+v, %v", link, err)
+		}
+	}
+	// A stalled final hint refresh must leave time for down hooks and daemon exit.
+	start := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 4*time.Second {
+		t.Errorf("shutdown with a stalled hint refresh took %v", elapsed)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("tunnel after close = %+v, %v", link, err)
+	}
+	if hooks, err := os.ReadFile(hookLog); err != nil || string(hooks) != "PreDown\nPostDown\n" {
+		t.Fatalf("shutdown hooks = %q, %v", hooks, err)
+	}
+	if hints, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); err != nil || !bytes.Contains(hints, []byte(endpoint)) {
+		t.Fatalf("shutdown lost the previous endpoint hint: %v", err)
 	}
 }
 
@@ -428,7 +1017,7 @@ func signalUserspaceDaemon(t *testing.T, kind, name string, signal unix.Signal) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	executable := cmp.Or(os.Getenv("WG_QUICK_USERSPACE_IMPLEMENTATION"), kind+"-go")
+	executable := supervisor.Executable(kind)
 	for child := range strings.FieldsSeq(string(children)) {
 		args, err := os.ReadFile(filepath.Join("/proc", child, "cmdline"))
 		if err != nil {

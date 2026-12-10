@@ -18,14 +18,21 @@ func (m *Manager) EnsureAddresses(name string, addresses []netip.Prefix) error {
 		}
 	}
 
-	link, err := m.activeLink(name)
+	link, err := m.linkBatch(name)
 	if err != nil {
 		return err
 	}
+	return link.ensureAddresses(name, addresses)
+}
+
+func (link *linkBatch) ensureAddresses(name string, addresses []netip.Prefix) error {
 	for _, prefix := range addresses {
-		if err := ensureAddress(link.Index, prefix); err != nil {
+		if err := link.verify(); err != nil {
+			return err
+		}
+		if err := ensureAddress(link.index, prefix); err != nil {
 			return fmt.Errorf("add address %s to %s: %w", prefix, name, err)
 		}
 	}
-	return nil
+	return link.verify()
 }

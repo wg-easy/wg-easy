@@ -59,6 +59,13 @@ func (t routeTable) metric() uint32 {
 	return 1
 }
 
+func (t routeTable) connectedMetric() uint32 {
+	if t.ipv6 {
+		return 256 // Linux IP6_RT_PRIO_ADDRCONF.
+	}
+	return 0
+}
+
 // Send the prefix in its original family, including IPv4-mapped IPv6.
 func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
 	flags := unix.NLM_F_ACK
@@ -91,34 +98,29 @@ func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
 	return err
 }
 
-func (p *routePlan) syncRoutes(index int, owned, desired routeState, paths routeEndpoints) (pending, err error) {
+func (p *routePlan) syncRoutes(link *linkBatch, owned, desired routeState, paths routeEndpoints) (pending, err error) {
 	// Remove routes from abandoned tables before installing in a new one.
+	abandoned := slices.DeleteFunc(owned.sortedTables(), func(t routeTable) bool {
+		_, keep := desired[t]
+		return keep
+	})
 	var conflicts, failures []error
-	for _, table := range owned.sortedTables() {
-		if _, keep := desired[table]; keep {
-			continue
-		}
-		installed := owned[table]
-		if _, err := table.sync(index, installed, nil, p, routeEndpoints{}); err != nil {
-			failures = append(failures, err)
-		}
-		if len(installed) == 0 {
-			delete(owned, table)
-		}
-	}
-	for _, table := range desired.sortedTables() {
+	for _, table := range append(abandoned, desired.sortedTables()...) {
 		if owned[table] == nil {
 			owned[table] = make(map[netip.Prefix]bool)
 		}
-		pending, err := table.sync(index, owned[table], desired[table], p, paths)
-		if pending != nil {
-			conflicts = append(conflicts, pending)
+		prefixes, keep := desired[table]
+		pending, err := table.sync(link, owned[table], prefixes, p, paths)
+		if !keep && len(owned[table]) == 0 {
+			delete(owned, table)
 		}
-		if err != nil {
-			failures = append(failures, err)
+		conflicts = append(conflicts, pending)
+		failures = append(failures, err)
+		if link.err != nil {
+			return errors.Join(conflicts...), errors.Join(failures...)
 		}
 	}
-	return errors.Join(conflicts...), errors.Join(failures...)
+	return errors.Join(conflicts...), errors.Join(append(failures, link.verify())...)
 }
 
 // The admin panel shows each saved route that maintenance will retry.
@@ -133,7 +135,7 @@ func (e routeInstallConflict) Error() string {
 
 func (routeInstallConflict) Unwrap() error { return ErrRouteConflict }
 
-func (p *routePlan) filterServingRoutes(r *state.HookRecord, verified vpn.SourceOwners) error {
+func (m *Manager) filterServingRoutes(p *routePlan, r *state.HookRecord, verified vpn.SourceOwners) error {
 	if p.table.id == 0 {
 		return nil // Table=off only configures WireGuard's cryptokey routing.
 	}
@@ -141,9 +143,13 @@ func (p *routePlan) filterServingRoutes(r *state.HookRecord, verified vpn.Source
 	if err != nil {
 		return err
 	}
+	link, err := m.linkBatch(r.Name)
+	if err != nil {
+		return err
+	}
 	serving := make(map[netip.Prefix]bool)
 	for table, prefixes := range entries {
-		live, err := table.read(r.Index, false)
+		live, err := table.readFor(link)
 		if err != nil {
 			return err
 		}
@@ -156,17 +162,25 @@ func (p *routePlan) filterServingRoutes(r *state.HookRecord, verified vpn.Source
 		}
 	}
 	maps.DeleteFunc(verified, func(prefix netip.Prefix, _ wgtypes.Key) bool { return !serving[prefix] })
-	return nil
+	return link.verify()
 }
 
-func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
-	live, err := t.read(index, false)
+func (t routeTable) readFor(link *linkBatch) (routeSnapshot, error) {
+	live, err := t.read(link.index, false)
+	if err != nil {
+		return nil, err
+	}
+	return live, link.verify()
+}
+
+func (t routeTable) sync(link *linkBatch, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
+	live, err := t.readFor(link)
 	if err != nil {
 		return nil, fmt.Errorf("read routing table %d: %w", t.id, err)
 	}
 	var conflicts []error
 	if t.id == unix.RT_TABLE_MAIN && len(wanted) != 0 && len(paths.endpoints) != 0 {
-		if blocked := live.siteEndpointConflicts(index, wanted, paths, t); len(blocked) != 0 {
+		if blocked := live.siteEndpointConflicts(link.index, wanted, paths, t); len(blocked) != 0 {
 			wanted = maps.Clone(wanted)
 			for _, prefix := range sortedPrefixes(blocked) {
 				delete(wanted, prefix)
@@ -174,12 +188,15 @@ func (t routeTable) sync(index int, owned, wanted map[netip.Prefix]bool, plan *r
 			}
 		}
 	}
-	failures := t.removeStaleRoutes(index, live, owned, wanted)
-	pending, err = t.addRoutes(index, live, owned, wanted, plan, paths)
+	failures := t.removeStaleRoutes(link, live, owned, wanted)
+	if link.err != nil {
+		return errors.Join(conflicts...), errors.Join(failures...)
+	}
+	pending, err = t.addRoutes(link, live, owned, wanted, plan, paths)
 	return errors.Join(append(conflicts, pending)...), errors.Join(append(failures, err)...)
 }
 
-func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
+func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
 	var added []netip.Prefix
 	blocked := make(map[netip.Prefix]bool)
 	var conflicts, failures []error
@@ -195,7 +212,10 @@ func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[n
 		if match == prefix && metric <= t.metric() {
 			err = unix.EEXIST
 		} else {
-			err = t.changeRoute(unix.RTM_NEWROUTE, index, prefix)
+			if err := link.verify(); err != nil {
+				return nil, errors.Join(append(failures, err)...)
+			}
+			err = t.changeRoute(unix.RTM_NEWROUTE, link.index, prefix)
 		}
 		switch {
 		case err == nil:
@@ -211,28 +231,28 @@ func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[n
 	if len(added) != 0 {
 		// Exclusive adds can coexist with a concurrent route at another metric.
 		// Check the winners in one dump and keep ownership of every successful add.
-		current, err := t.read(index, false)
+		current, err := t.readFor(link)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("verify added routes in table %d: %w", t.id, err))
-			if t.id == mainTable && len(paths.endpoints) > 0 {
+			if link.err == nil && t.id == mainTable && len(paths.endpoints) > 0 {
 				remaining := maps.Clone(wanted)
 				for _, prefix := range added {
 					if slices.ContainsFunc(paths.endpoints, func(ep netip.AddrPort) bool { return prefix.Contains(ep.Addr().WithZone("")) }) {
 						delete(remaining, prefix)
 					}
 				}
-				failures = append(failures, t.removeStaleRoutes(index, live, owned, remaining)...)
+				failures = append(failures, t.removeStaleRoutes(link, live, owned, remaining)...)
 			}
 		} else {
 			if t.id == unix.RT_TABLE_MAIN && len(paths.endpoints) > 0 {
-				captured := current.siteEndpointConflicts(index, wanted, paths, t)
+				captured := current.siteEndpointConflicts(link.index, wanted, paths, t)
 				if len(captured) > 0 {
 					remaining := maps.Clone(wanted)
 					for _, prefix := range sortedPrefixes(captured) {
 						delete(remaining, prefix)
 						conflicts = append(conflicts, routeInstallConflict{prefix, "to peer endpoint " + captured[prefix].String()})
 					}
-					failures = append(failures, t.removeStaleRoutes(index, current, owned, remaining)...)
+					failures = append(failures, t.removeStaleRoutes(link, current, owned, remaining)...)
 				}
 			}
 			for _, prefix := range added {
@@ -254,7 +274,7 @@ func (t routeTable) addRoutes(index int, live routeSnapshot, owned, wanted map[n
 	return errors.Join(conflicts...), errors.Join(failures...)
 }
 
-func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, wanted map[netip.Prefix]bool) []error {
+func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool) []error {
 	stale := make(map[netip.Prefix]bool)
 	for prefix := range owned {
 		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
@@ -286,13 +306,13 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 	var current routeSnapshot
 	changed := make(map[netip.Prefix]bool)
 	for _, prefix := range sortedPrefixes(stale) {
-		if watch != nil && !t.collectRouteChanges(watch, index, changed) {
+		if watch != nil && !t.collectRouteChanges(watch, link.index, changed) {
 			watch = nil // Lost notifications: use a fresh dump before each delete.
 		}
 		if current == nil || watch == nil || changed[prefix] {
 			clear(changed)
 			var err error
-			current, err = t.read(index, false)
+			current, err = t.readFor(link)
 			if err != nil {
 				return append(failures, err)
 			}
@@ -305,11 +325,17 @@ func (t routeTable) removeStaleRoutes(index int, live routeSnapshot, owned, want
 			delete(owned, prefix)
 			continue
 		}
-		err := t.changeRoute(unix.RTM_DELROUTE, index, prefix)
+		if err := link.verify(); err != nil {
+			return append(failures, err)
+		}
+		err := t.changeRoute(unix.RTM_DELROUTE, link.index, prefix)
 		if errors.Is(err, unix.ESRCH) {
-			current, readErr := t.read(index, false)
+			current, readErr := t.readFor(link)
 			if readErr != nil {
 				failures = append(failures, readErr)
+				if link.err != nil {
+					return failures
+				}
 				continue
 			}
 			live[prefix] = current[prefix]
@@ -346,7 +372,7 @@ func (p *routePlan) checkNumericDefaults(index int) error {
 			if entry.removedWithLink || entry.metric > metric {
 				continue
 			}
-			if entry.nextHopID != 0 {
+			if index != 0 && entry.nextHopID != 0 {
 				if removedNexthops == nil {
 					removedNexthops, err = nexthopsRemovedWithLink(index)
 					if err != nil {
@@ -363,11 +389,90 @@ func (p *routePlan) checkNumericDefaults(index int) error {
 	return nil
 }
 
+// An earlier rule may currently protect a pool peer through the very table
+// in which startup will install the peer routes. A previously empty table
+// can also start winning ahead of the current socket lookup.
+func (t routeTable) checkPoolEndpoints(index int, paths routeEndpoints, wanted map[netip.Prefix]bool) error {
+	return t.visitNumericEndpoints(index, paths, wanted, t.metric(), func(ep netip.AddrPort, prefix netip.Prefix, certain bool) error {
+		if certain {
+			return fmt.Errorf("%w: %s in table %d would route pool peer endpoint %s through the tunnel", ErrRouteConflict, prefix, t.id, ep)
+		}
+		return nil
+	})
+}
+
+func (t routeTable) visitNumericEndpoints(index int, paths routeEndpoints, wanted map[netip.Prefix]bool, metric uint32, visit func(netip.AddrPort, netip.Prefix, bool) error) error {
+	live, err := t.readAfterTeardown(index, hookRouteChanges{}, true)
+	if err != nil {
+		return err
+	}
+	rules := sync.OnceValues(func() (policy.SocketRules, error) { return paths.departingGateway.SocketRules(t.ipv6) })
+	for _, ep := range paths.endpoints {
+		addr := paths.socketAddress(ep.Addr())
+		if addr.Is6() != t.ipv6 {
+			continue
+		}
+		scope, vrf, scopeErr := endpointScope(addr)
+		if scope != 0 {
+			continue // A socket bound to an external uplink cannot use the tunnel.
+		}
+		prefix := live.numericTunnelPrefix(addr.WithZone(""), wanted, metric)
+		if !prefix.IsValid() {
+			continue
+		}
+		// A regular lookup can return a cloned host route. Suppression
+		// compares the prefix length of the actual FIB entry.
+		route := paths.lookup(ep, unix.RTM_F_FIB_MATCH)
+		lookups, err := rules()
+		if err != nil {
+			return err
+		}
+		socket := netip.AddrPortFrom(addr.WithZone(""), ep.Port())
+		selectsBefore := func(current uint32) (bool, bool) {
+			return lookups.SelectsBefore(t.id, current, route.prefixBits, prefix, socket, uint32(paths.firewallMark), uint16(paths.listenPort), vrf)
+		}
+		certain, possible := selectsBefore(route.table)
+		// With merged IPv4 tries either main or local may own this lookup.
+		if !t.ipv6 && route.table == mainTable && route.localDelivery {
+			localCertain, localPossible := selectsBefore(unix.RT_TABLE_LOCAL)
+			certain, possible = certain && localCertain, possible || localPossible
+		}
+		if possible {
+			if err := visit(ep, prefix, certain && scopeErr == nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Numeric tables use exact-prefix route installation. A surviving route at
+// an equal or lower metric defers that site, and a longer prefix wins before
+// Linux compares metrics.
+func (s routeSnapshot) numericTunnelPrefix(addr netip.Addr, wanted map[netip.Prefix]bool, metric uint32) netip.Prefix {
+	for bits := addr.BitLen(); bits >= 0; bits-- {
+		prefix := netip.PrefixFrom(addr, bits).Masked()
+		for _, route := range s[prefix] {
+			// A matching IPv6 source prefix wins over an otherwise
+			// identical destination-only route before metric comparison.
+			if !route.otherSocket && (!wanted[prefix] || route.sourceSpecific || route.metric <= metric) {
+				return netip.Prefix{}
+			}
+		}
+		if wanted[prefix] {
+			return prefix
+		}
+	}
+	return netip.Prefix{}
+}
+
 type liveRoute struct {
 	index           int    // Outgoing interface for a single-path route.
 	removedWithLink bool   // Linux removes this route when unregistering the old link.
 	nextHopID       uint32 // A compact nexthop-object route whose devices need a separate lookup.
 	metric          uint32
+	otherSocket     bool // Its TOS or source prefix excludes the initial UDP lookup.
+	sourceSpecific  bool
 	direct          bool // Unicast through this link without a gateway.
 	managed         bool // Matches every attribute of a route wg-easy installs.
 	offTunnel       bool // Unicast or local delivery on another interface.
@@ -377,8 +482,12 @@ type routeSnapshot map[netip.Prefix][]liveRoute
 
 // Only surviving main-table routes can protect an endpoint across restart.
 // Down hooks may withdraw uplink routes added by the departing up hooks.
-func (t routeTable) readAfterTeardown(index int, hookRoutes hookRouteChanges) (routeSnapshot, error) {
-	live, err := t.read(index, true)
+func (t routeTable) readAfterTeardown(index int, hookRoutes hookRouteChanges, inspectHops bool) (routeSnapshot, error) {
+	var poolNexthops nexthopDump
+	if inspectHops {
+		poolNexthops = sync.OnceValues(readNexthops)
+	}
+	live, err := t.readRoutes(index, true, poolNexthops)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +500,7 @@ func (t routeTable) readAfterTeardown(index int, hookRoutes hookRouteChanges) (r
 }
 
 func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable) map[netip.Prefix]netip.Addr {
+	paths.endpoints = paths.socketEndpoints(paths.endpoints)
 	blocked := s.endpointConflicts(index, wanted, paths, table, table.metric())
 	// A numeric default uses the operator's routing policy. Only ordinary
 	// sites can be deferred while the tunnel is brought up or refreshed.
@@ -403,27 +513,41 @@ func (s routeSnapshot) siteEndpointConflicts(index int, wanted map[netip.Prefix]
 // previously owned sites too, since the endpoint may have roamed.
 func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool, paths routeEndpoints, table routeTable, proposedMetric uint32) map[netip.Prefix]netip.Addr {
 	var watch *nl.NetlinkSocket
-	earlyTables := sync.OnceValue(func() map[uint32]bool {
+	watchPolicy := sync.OnceValue(func() bool {
 		ruleGroup, routeGroup := uint(unix.RTNLGRP_IPV4_RULE), uint(unix.RTNLGRP_IPV4_ROUTE)
 		if table.ipv6 {
 			ruleGroup, routeGroup = unix.RTNLGRP_IPV6_RULE, unix.RTNLGRP_IPV6_ROUTE
 		}
 		var err error
 		watch, err = nl.Subscribe(unix.NETLINK_ROUTE, ruleGroup, routeGroup)
-		if err != nil {
-			return nil
-		}
-		return policy.TablesBefore(table.ipv6, table.id)
+		return err == nil
 	})
 	tables := make(map[uint32]routeSnapshot)
-	protectedBits := func(endpoint netip.AddrPort) int {
-		if paths.listenPort == 0 || len(earlyTables()) == 0 {
+	earlyTables := make(map[uint32]map[uint32]bool)
+	protectedBits := func(endpoint netip.AddrPort, scope int, vrf uint32) int {
+		if paths.listenPort == 0 || scope < 0 || scope != 0 && scope == index || !watchPolicy() {
+			return -1
+		}
+		if scope != 0 && table.id == unix.RT_TABLE_MAIN && s.hasScopedRoute(endpoint.Addr(), scope) {
+			// A bound IPv6 lookup can fall back to a less-specific route
+			// on its own interface when a site uses another device.
+			route, err := paths.endpointEgress(endpoint)
+			if err == nil && route.table == table.id && route.index == scope && route.unicast {
+				return endpoint.Addr().BitLen()
+			}
+		}
+		before, ok := earlyTables[vrf]
+		if !ok {
+			before = policy.TablesBefore(table.ipv6, table.id, vrf)
+			earlyTables[vrf] = before
+		}
+		if len(before) == 0 {
 			return -1
 		}
 		// FIB_MATCH returns the prefix and owning interface. An ordinary
 		// local lookup can report lo even for the tunnel's own address.
 		route := paths.lookup(endpoint, unix.RTM_F_FIB_MATCH)
-		if (!route.unicast && !route.localDelivery) || route.index == 0 || route.index == index {
+		if (!route.unicast && !route.localDelivery) || route.index == 0 || route.index == index || scope != 0 && route.index != scope {
 			return -1
 		}
 		bits := endpoint.Addr().BitLen()
@@ -436,7 +560,7 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			}
 			route.table = unix.RT_TABLE_LOCAL
 		}
-		if !earlyTables()[route.table] {
+		if !before[route.table] {
 			return -1
 		}
 		// A learned local source is absent from the device dump. An
@@ -463,12 +587,18 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			continue
 		}
 		addr := endpoint.Addr().WithZone("")
-		protected := sync.OnceValue(func() int { return protectedBits(endpoint) })
+		scope, vrf, err := endpointScope(paths.socketAddress(endpoint.Addr()))
+		if err != nil {
+			scope = -1 // An unavailable scope cannot protect this endpoint.
+		}
+		protected := sync.OnceValue(func() int { return protectedBits(endpoint, scope, vrf) })
 		for bits := addr.BitLen(); bits >= 0; bits-- {
 			prefix := netip.PrefixFrom(addr, bits).Masked()
 			entries := s[prefix]
 			_, metric := preferred(entries)
-			offTunnel := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool { return r.metric == metric && !r.offTunnel })
+			offTunnel := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool {
+				return r.metric == metric && (!r.offTunnel || scope != 0 && r.index != scope)
+			})
 			if offTunnel && metric < proposedMetric {
 				break // The existing route wins even for this exact prefix.
 			}
@@ -498,6 +628,18 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 		}
 	}
 	return blocked
+}
+
+func (s routeSnapshot) hasScopedRoute(addr netip.Addr, index int) bool {
+	addr = addr.WithZone("")
+	for bits := addr.BitLen(); bits >= 0; bits-- {
+		for _, route := range s[netip.PrefixFrom(addr, bits).Masked()] {
+			if route.offTunnel && route.index == index {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Every matching prefix must stay off the tunnel, including less-specific
@@ -536,8 +678,10 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 				p.learned = make(map[wgtypes.Key]netip.AddrPort)
 			}
 			p.learned[peer.PublicKey] = *peer.Endpoint
-			paths.endpoints = append(paths.endpoints, *peer.Endpoint)
 		}
+	}
+	for _, endpoint := range p.learned {
+		paths.endpoints = append(paths.endpoints, endpoint)
 	}
 	if len(paths.endpoints) == 0 {
 		return nil
@@ -554,7 +698,7 @@ func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, path
 		if table.id != unix.RT_TABLE_MAIN {
 			continue
 		}
-		live, err := table.readAfterTeardown(r.Index, hookRoutes)
+		live, err := table.readAfterTeardown(r.Index, hookRoutes, false)
 		if err != nil {
 			return err
 		}

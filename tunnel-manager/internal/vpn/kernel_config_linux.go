@@ -3,13 +3,30 @@ package vpn
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
 	rtnetlink "github.com/vishvananda/netlink"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/linktag"
 	"golang.org/x/sys/unix"
 )
+
+// ClearTaggedKernelPeers replaces the peer set of a retiring generation. The
+// caller has attached and verified a temporary alternate name on that link.
+func ClearTaggedKernelPeers(kind, tag string) (err error) {
+	conn, err := genetlink.Dial(nil)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	family, err := conn.GetFamily(kind)
+	if err != nil {
+		return err
+	}
+	return setKernelBatch(conn, family, tag, wgtypes.Config{ReplacePeers: true})
+}
 
 func (c Control) openKernel(name string) (*Device, error) {
 	conn, err := genetlink.Dial(nil)
@@ -22,7 +39,7 @@ func (c Control) openKernel(name string) (*Device, error) {
 	}
 	live, err := c.readKernelDevice(name, family.ID, family.Version, true)
 	if err == nil {
-		err = c.verifyKernelLink()
+		err = c.verifyKernelLink("")
 	}
 	if err != nil {
 		return nil, errors.Join(err, conn.Close())
@@ -32,7 +49,7 @@ func (c Control) openKernel(name string) (*Device, error) {
 	}}, nil
 }
 
-func (c Control) verifyKernelLink() error {
+func (c Control) verifyKernelLink(tag string) error {
 	link, err := rtnetlink.LinkByIndex(c.Index)
 	if _, missing := errors.AsType[rtnetlink.LinkNotFoundError](err); missing {
 		return errors.Join(errDeviceChanged, err)
@@ -41,38 +58,50 @@ func (c Control) verifyKernelLink() error {
 		return err
 	}
 	attrs := link.Attrs()
-	if attrs.Index != c.Index || attrs.Group != c.Group || attrs.Name != c.Name || link.Type() != c.Kind {
+	if attrs.Index != c.Index || attrs.Group != c.Group || attrs.Name != c.Name || link.Type() != c.Kind ||
+		(tag != "" && !slices.Contains(attrs.AltNames, tag)) {
 		return errDeviceChanged
 	}
 	return nil
 }
 
-// WG_CMD_SET_DEVICE accepts a single selector. Address every fragment by the
-// captured ifindex, and check the manager's group just before sending in case
-// that index was explicitly recycled while peers or endpoints were prepared.
-func (c Control) configureKernel(conn *genetlink.Conn, family genetlink.Family, cfg wgtypes.Config) error {
+// WG_CMD_SET_DEVICE accepts a single selector. The operation's alternate name
+// stays with the verified link across a rename and disappears with the link.
+func (c Control) configureKernel(conn *genetlink.Conn, family genetlink.Family, cfg wgtypes.Config) (err error) {
+	tag, err := linktag.Attach(c.Index, c.Name)
+	if errors.Is(err, unix.ENODEV) {
+		return errors.Join(errDeviceChanged, err)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, linktag.Remove(tag)) }()
 	for batch := range kernelBatches(cfg) {
-		data, err := kernelConfigAttrs(c.Index, family.Version, batch)
-		if err != nil {
+		if err := c.verifyKernelLink(tag); err != nil {
 			return err
 		}
-		if err := c.verifyKernelLink(); err != nil {
-			return err
-		}
-		_, err = conn.Execute(genetlink.Message{
-			Header: genetlink.Header{Command: unix.WG_CMD_SET_DEVICE, Version: family.Version},
-			Data:   data,
-		}, family.ID, netlink.Request|netlink.Acknowledge)
-		if err != nil {
+		if err := setKernelBatch(conn, family, tag, batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func kernelConfigAttrs(index int, version uint8, cfg wgtypes.Config) ([]byte, error) {
+func setKernelBatch(conn *genetlink.Conn, family genetlink.Family, tag string, cfg wgtypes.Config) error {
+	data, err := kernelConfigAttrs(tag, family.Version, cfg)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Execute(genetlink.Message{
+		Header: genetlink.Header{Command: unix.WG_CMD_SET_DEVICE, Version: family.Version},
+		Data:   data,
+	}, family.ID, netlink.Request|netlink.Acknowledge)
+	return err
+}
+
+func kernelConfigAttrs(tag string, version uint8, cfg wgtypes.Config) ([]byte, error) {
 	attrs := netlink.NewAttributeEncoder()
-	attrs.Uint32(unix.WGDEVICE_A_IFINDEX, uint32(index))
+	attrs.String(unix.WGDEVICE_A_IFNAME, tag)
 	if cfg.PrivateKey != nil {
 		attrs.Bytes(unix.WGDEVICE_A_PRIVATE_KEY, cfg.PrivateKey[:])
 	}

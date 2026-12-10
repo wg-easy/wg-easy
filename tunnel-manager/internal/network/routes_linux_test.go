@@ -477,7 +477,7 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
 	}
-	if got, err := m.Status(name); err != nil || got == nil || !got.Up || m.Ready(name) || got.Index != original.Index {
+	if got, err := m.Status(name); err != nil || got == nil || !got.Up || m.Ready(t.Context(), name) || got.Index != original.Index {
 		t.Fatalf("rejected replacement lost the serving link: %+v (%v)", got, err)
 	}
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
@@ -532,6 +532,9 @@ func TestCleanShutdownChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
 	s.Network.IPv4CIDR = "198.51.100.0/24"
 	s.Clients[0].IPv4Address = "198.51.100.2"
 	reopen()
+	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("cold preflight missed the remembered endpoint: %v", err)
+	}
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("staged pool captured a passive endpoint after shutdown: %v", err)
 	}
@@ -895,6 +898,7 @@ func TestAutomaticSiteWithScopedEndpointPolicy(t *testing.T) {
 	const name, site, endpoint = "wg-scope", "fe80::100/120", "fe80::102"
 	for _, wan := range []string{"wan1", "wan2"} {
 		runCommand(t, "ip", "link", "add", wan, "type", "dummy")
+		runCommand(t, "ip", "link", "set", wan, "addrgenmode", "none")
 		runCommand(t, "ip", "link", "set", wan, "up")
 		runCommand(t, "ip", "-6", "address", "add", "fe80::1/128", "dev", wan, "nodad")
 	}
@@ -932,5 +936,29 @@ func TestAutomaticSiteWithScopedEndpointPolicy(t *testing.T) {
 	s.Clients[0].ServerEndpoint = new("[" + endpoint + "%wan2]:51821")
 	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("policy route on a different scope authorized the site: %v", err)
+	}
+	runCommand(t, "ip", "-6", "rule", "del", "pref", "100")
+	runCommand(t, "ip", "-6", "route", "add", endpoint+"/128", "dev", "wan1")
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("main-table host route on the wrong uplink authorized the site: %v", err)
+	}
+	runCommand(t, "ip", "-6", "route", "del", endpoint+"/128", "dev", "wan1")
+	runCommand(t, "ip", "-6", "route", "add", "fe80::/64", "dev", "wan2")
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.ApplySettings(name, s)
+	if control.Userspace {
+		if !errors.Is(err, network.ErrRouteConflict) || siteRoute() != "" {
+			t.Fatalf("userspace sender drops the zone and would be captured: %v", err)
+		}
+	} else {
+		if err != nil || !strings.Contains(siteRoute(), site) {
+			t.Fatalf("bound kernel socket has an independent main-table route: %v", err)
+		}
+		if got := runCommand(t, "ip", "-6", "route", "get", endpoint, "oif", "wan2", "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan2") {
+			t.Fatalf("scoped route after site installation: %s", got)
+		}
 	}
 }

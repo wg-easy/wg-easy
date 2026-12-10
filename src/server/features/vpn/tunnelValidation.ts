@@ -8,7 +8,7 @@ import type { InterfaceType } from '#db/repositories/interface/types';
 import { HooksUpdateSchema } from '#shared/contracts/hooks';
 import { ClientUpdateSchema } from '#shared/contracts/client';
 import {
-  InterfaceCidrUpdateSchema,
+  interfaceCidrSchema,
   InterfaceUpdateSchema,
   savedAmneziaInterface,
 } from '#shared/contracts/interface';
@@ -81,9 +81,15 @@ export function serverAmnezia(network: InterfaceType) {
 
 export function validateTunnelSettings(
   saved: Saved,
-  clients: Saved['clients']
+  clients: Saved['clients'],
+  enableIpv6: boolean
 ) {
-  for (const problem of savedValidationProblems(saved, clients, false)) {
+  for (const problem of savedValidationProblems(
+    saved,
+    clients,
+    false,
+    enableIpv6
+  )) {
     throw invalid(problem);
   }
 }
@@ -91,7 +97,8 @@ export function validateTunnelSettings(
 export function* savedValidationProblems(
   { network, hooks, defaultAllowedIps }: Saved,
   clients: Saved['clients'],
-  amnezia: boolean
+  amnezia: boolean,
+  enableIpv6: boolean
 ) {
   yield* savedIssues(
     prefixes.safeParse(defaultAllowedIps).error,
@@ -103,7 +110,7 @@ export function* savedValidationProblems(
     'interface settings'
   );
   yield* savedIssues(
-    InterfaceCidrUpdateSchema.safeParse(network).error,
+    interfaceCidrSchema(enableIpv6).safeParse(network).error,
     'address pools'
   );
   const key = nonzeroKey.safeParse(network.privateKey);

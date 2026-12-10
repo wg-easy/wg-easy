@@ -123,3 +123,63 @@ func TestMTUPreflightUsesVRFDefault(t *testing.T) {
 		ip("-6", "route", "del", prefix, "vrf", "blue", "dev", "blue-wan")
 	}
 }
+
+func TestMTUAfterRemovalUsesScopedIPv6Metrics(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %s (%v)", args, out, err)
+		}
+	}
+	for _, name := range []string{"wide", "narrow", "departing"} {
+		ip("link", "add", name, "type", "dummy")
+		ip("link", "set", name, "up")
+	}
+	ip("-6", "addr", "add", "fd08::1/64", "dev", "departing", "nodad")
+	ip("-6", "addr", "add", "2001:db8:1::1/64", "dev", "wide", "nodad")
+	ip("-6", "addr", "add", "2001:db8:2::1/64", "dev", "narrow", "nodad")
+	ip("link", "set", "narrow", "mtu", "1280")
+	ip("-6", "addr", "add", "fd09::1/64", "dev", "departing", "nodad")
+	ip("-6", "route", "add", "fd09::/48", "metric", "100", "nexthop", "via", "2001:db8:1::2", "dev", "wide", "nexthop", "via", "2001:db8:2::2", "dev", "narrow")
+	ip("-6", "route", "add", "fd08::/48", "dev", "narrow", "metric", "200", "mtu", "1280")
+	ip("-6", "route", "add", "fd08::/48", "dev", "wide", "metric", "100", "mtu", "1500")
+	link, err := netlink.LinkByName("departing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, departing := range []bool{true, false} {
+		if !departing {
+			ip("link", "del", "departing")
+		}
+		for _, tc := range []struct {
+			address string
+			narrow  bool
+		}{
+			{"fd08::77", false},
+			{"fd08::77%narrow", true},
+			{"fd09::77%wide", false},
+			{"fd09::77%narrow", true},
+			{"fd09::77", true},
+		} {
+			peer := netip.AddrPortFrom(netip.MustParseAddr(tc.address), 51821)
+			inputs := routeEndpoints{endpoints: []netip.AddrPort{peer}, listenPort: 51820}.mtuInputs(1, 16)
+			wantNarrow := tc.narrow
+			if departing {
+				inputs.departingIndex = link.Attrs().Index
+			} else if tc.address == "fd09::77" {
+				// Preflight allows for both equal-cost paths. After removal the
+				// kernel hashes this particular flow to one of them.
+				narrow, err := netlink.LinkByName("narrow")
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantNarrow = inputs.lookup(peer, 0).index == narrow.Attrs().Index
+			}
+			mtu, err := inputs.detect("departing", false)
+			if wantNarrow && !errors.Is(err, ErrAutomaticMTU) || !wantNarrow && (err != nil || mtu != 1404) {
+				t.Fatalf("departing=%t %s: got MTU %d (%v)", departing, peer, mtu, err)
+			}
+		}
+	}
+}

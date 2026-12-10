@@ -24,9 +24,11 @@ import (
 // endpoint is still unknown. Count missing endpoints before deduplicating.
 type mtuInputs struct {
 	routeEndpoints
+	projectedTunnel    map[netip.AddrPort]bool // True selects the replacement tunnel, false leaves the route uncertain.
 	hookOverride       bool
 	unknownEndpoint    bool
 	markMayChange      bool
+	poolsMayDefer      bool
 	routesMayDisappear bool
 	departingIndex     int
 	transportPadding   int
@@ -34,7 +36,7 @@ type mtuInputs struct {
 
 func (paths routeEndpoints) mtuInputs(peerCount, padding int) *mtuInputs {
 	unknown := len(paths.endpoints) < peerCount
-	paths.endpoints = slices.Clone(paths.endpoints)
+	paths.endpoints = paths.socketEndpoints(slices.Clone(paths.endpoints))
 	slices.SortFunc(paths.endpoints, netip.AddrPort.Compare)
 	paths.endpoints = slices.Compact(paths.endpoints)
 	return &mtuInputs{routeEndpoints: paths, unknownEndpoint: unknown, transportPadding: padding}
@@ -59,6 +61,144 @@ func (s tunnelConfig) checkPadding(name string, paths routeEndpoints, peerCount 
 	return err
 }
 
+func (s tunnelConfig) checkColdMTU(name string, paths routeEndpoints, routes *routePlan) error {
+	padding := s.transportPadding()
+	// With IPv6 enabled the detector clamps an unpadded path to 1280.
+	if s.MTU != 0 || !s.DisableIPv6 && padding == 0 {
+		return nil
+	}
+	// Only genuinely passive peers require the roaming default. DNS peers
+	// will have a specific address by the time startup configures the MTU.
+	peerCount := len(paths.endpoints) + len(routes.passive)
+	if peerCount == 0 && len(s.peers) != 0 {
+		return nil
+	}
+	return s.checkInitialMTU(name, paths.mtuInputs(peerCount, padding))
+}
+
+func (s tunnelConfig) checkInitialMTU(name string, inputs *mtuInputs) error {
+	if inputs.markMayChange {
+		unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
+		ipv4, ipv6 := unknown, unknown
+		for _, endpoint := range inputs.endpoints {
+			ipv4 = ipv4 || endpoint.Addr().Is4()
+			ipv6 = ipv6 || endpoint.Addr().Is6()
+		}
+		marks, err := policy.SocketMarks(ipv4, ipv6)
+		if err != nil {
+			return fmt.Errorf("read socket marks for MTU detection: %w", err)
+		}
+		if marks != nil {
+			// Each candidate goes through the same endpoint lookup and fallback
+			// as the replacement socket, including its UDP port and scope.
+			for _, mark := range marks {
+				candidate := *inputs
+				candidate.markMayChange = false
+				candidate.firewallMark = int(mark)
+				if err := s.checkInitialMTU(name, &candidate); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	if err := s.projectMTURoutes(inputs); err != nil {
+		return err
+	}
+	_, err := inputs.detect(name, s.DisableIPv6)
+	if !errors.Is(err, ErrAutomaticMTU) {
+		return err
+	}
+	// The connected routes have already been projected. A new local or
+	// broadcast address may still change this lookup.
+	if s.Hooks.PostUp != "" {
+		poolPaths := inputs.routeEndpoints
+		poolPaths.replacementRoutes = nil
+		for _, pool := range s.addresses {
+			local, err := poolLocalRoutes(pool, inputs.endpoints, false, false)
+			if err != nil {
+				return err
+			}
+			for _, ep := range inputs.endpoints {
+				addr := ep.Addr().WithZone("")
+				if inputs.projectedTunnel[ep] || !local[netip.PrefixFrom(addr, addr.BitLen())] {
+					continue
+				}
+				poolPaths.endpoints = []netip.AddrPort{ep}
+				if err := checkCoveredPool(inputs.departingIndex, pool, poolPaths, false, hookRouteChanges{}); err != nil {
+					if !errors.Is(err, ErrRouteConflict) {
+						return err
+					}
+					inputs.projectedTunnel[ep] = false
+				}
+			}
+		}
+	}
+	count := len(inputs.endpoints)
+	inputs.endpoints = slices.DeleteFunc(slices.Clone(inputs.endpoints), func(ep netip.AddrPort) bool {
+		captured, possible := inputs.projectedTunnel[ep]
+		return possible && !captured
+	})
+	if len(inputs.endpoints) == count {
+		return err
+	}
+	if len(inputs.endpoints) == 0 && !inputs.unknownEndpoint {
+		return nil
+	}
+	_, err = inputs.detect(name, s.DisableIPv6)
+	return err
+}
+
+func (s tunnelConfig) projectMTURoutes(inputs *mtuInputs) error {
+	routes := inputs.replacementRoutes
+	inputs.projectedTunnel = make(map[netip.AddrPort]bool)
+	if len(inputs.endpoints) == 0 {
+		return nil
+	}
+	for table, wanted := range routes.entries {
+		if table.id == mainTable {
+			// Startup already defers a main-table site that captures its peer.
+			if routes.table.automatic || !wanted[table.defaultPrefix()] {
+				continue
+			}
+			wanted = map[netip.Prefix]bool{table.defaultPrefix(): true}
+		}
+		if err := table.visitNumericEndpoints(inputs.departingIndex, inputs.routeEndpoints, wanted, table.metric(), func(ep netip.AddrPort, _ netip.Prefix, certain bool) error {
+			// Address assignment can also introduce a higher-priority local route.
+			inPool := slices.ContainsFunc(s.addresses, func(pool netip.Prefix) bool { return pool.Contains(ep.Addr().WithZone("")) })
+			inputs.projectedTunnel[ep] = certain && !inPool
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if s.Hooks.PostUp == "" {
+		return nil
+	}
+	for _, gateway := range s.addresses {
+		pool := gateway.Masked()
+		if pool.Addr().Is4() && (pool.IsSingleIP() || pool.Addr().IsUnspecified()) ||
+			!slices.ContainsFunc(inputs.endpoints, func(ep netip.AddrPort) bool { return pool.Contains(ep.Addr().WithZone("")) }) {
+			continue
+		}
+		local, err := poolLocalRoutes(gateway, inputs.endpoints, false, false)
+		if err != nil {
+			return err
+		}
+		table := routeTable{mainTable, pool.Addr().Is6()}
+		if err := table.visitNumericEndpoints(inputs.departingIndex, inputs.routeEndpoints, map[netip.Prefix]bool{pool: true}, table.connectedMetric(), func(ep netip.AddrPort, _ netip.Prefix, certain bool) error {
+			addr := ep.Addr().WithZone("")
+			if !local[netip.PrefixFrom(addr, addr.BitLen())] {
+				inputs.projectedTunnel[ep] = certain && !inputs.poolsMayDefer
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Manager) liveMTUInputs(name string) (*mtuInputs, error) {
 	device, err := m.deviceStats(name)
 	if err != nil {
@@ -81,7 +221,7 @@ func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous 
 // A failed MTU write can follow successful changes to both the device and
 // its peers. Check the serving MTU against the endpoints the device kept.
 func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.AmneziaSettings) error {
-	d, err := vpn.OpenDevice(m, name)
+	d, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err != nil {
 		return err
 	}
@@ -166,7 +306,7 @@ func (m *Manager) MaintainRoutes(name string) error {
 	if link.watchSites {
 		routeErr = errors.Join(m.syncRoutePlanWithStats(name, link.routePlan, r.Gateway, device))
 	} else if watchPeers {
-		link.inheritEndpoints(device)
+		inheritEndpoints(device, link.learned)
 		hints := link.routePlan.durableHints(device.Peers)
 		link.learned = hints
 		m.active[name] = link
@@ -187,39 +327,6 @@ func (m *Manager) MaintainRoutes(name string) error {
 // Reserve the outer IP, UDP and WireGuard headers on each path before choosing
 // the smallest usable inner MTU. An unknown endpoint may later use IPv6.
 func (inputs mtuInputs) detect(name string, disableIPv6 bool) (int, error) {
-	if inputs.markMayChange && !inputs.routesMayDisappear {
-		unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
-		ipv4, ipv6 := unknown, unknown
-		for _, endpoint := range inputs.endpoints {
-			ipv4 = ipv4 || endpoint.Addr().Is4()
-			ipv6 = ipv6 || endpoint.Addr().Is6()
-		}
-		marks, err := policy.SocketMarks(ipv4, ipv6)
-		if err != nil {
-			return 0, fmt.Errorf("read socket marks for MTU detection: %w", err)
-		}
-		if marks != nil {
-			// Each candidate goes through the same endpoint lookup and fallback
-			// as the replacement socket, including its UDP port and scope.
-			inputs.markMayChange = false
-			var smallest int
-			for _, mark := range marks {
-				inputs.firewallMark = int(mark)
-				mtu, err := inputs.detectPaths(name, disableIPv6)
-				if err != nil {
-					return 0, err
-				}
-				if smallest == 0 || mtu < smallest {
-					smallest = mtu
-				}
-			}
-			return smallest, nil
-		}
-	}
-	return inputs.detectPaths(name, disableIPv6)
-}
-
-func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) {
 	links, err := netlink.LinkList()
 	if err != nil {
 		return 0, err
@@ -252,7 +359,21 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if endpoint.Addr().Is4() {
 			family, headers = unix.AF_INET, ipv4Overhead
 		}
-		route := inputs.lookup(endpoint, 0)
+		var route socketRoute
+		if !inputs.projectedTunnel[endpoint] {
+			route = inputs.lookup(endpoint, 0)
+		}
+		if inputs.departingIndex != 0 && route.localDelivery {
+			// A UDP lookup can return lo even when the departing interface
+			// owns the local address. Keep the delivery MTU for other owners.
+			owner, err := inputs.lookupRoute(endpoint, unix.RTM_F_FIB_MATCH)
+			if err != nil {
+				return 0, fmt.Errorf("check local route owner for %s: %w", endpoint, err)
+			}
+			if owner.index == inputs.departingIndex {
+				route = owner
+			}
+		}
 		path := pathMTU(underlays[route.index], route.mtu)
 		if path != 0 {
 			consider(path, headers)
@@ -260,6 +381,7 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		if path == 0 || uncertainPaths {
 			ep := fallbackEndpoint(inputs.socketAddress(endpoint.Addr()), vrfs, underlays)
 			ep.port = endpoint.Port()
+			ep.fallbackOnly = inputs.projectedTunnel[endpoint]
 			if inputs.departingIndex != 0 && route.index == inputs.departingIndex {
 				masked[family] = append(masked[family], ep)
 			} else {
@@ -296,13 +418,25 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 		}
 		// Deleting the tunnel can expose a less-specific uplink route in
 		// any eligible table. Verify a surviving path for each masked peer.
+		var rules policy.SocketRules
+		if len(masked[family]) != 0 && !uncertainPaths {
+			rules, err = inputs.departingGateway.SocketRules(ipv6)
+			if err != nil {
+				return 0, fmt.Errorf("read replacement routing policy for MTU detection: %w", err)
+			}
+		}
 		for _, ep := range masked[family] {
-			var limit int
-			for _, defaults := range []bool{false, true} {
-				path := routes.smallest(tables, []mtuEndpoint{ep}, defaults)
-				if path > 0 && (limit == 0 || path < limit) {
-					limit = path
-				}
+			limit, fallback := routes.afterRemoval(tables, rules, ep, &inputs)
+			if limit > 0 {
+				consider(limit, headers)
+			}
+			if !fallback {
+				continue
+			}
+			limit = routes.smallest(tables, []mtuEndpoint{ep}, true)
+			if limit == 0 && inputs.transportPadding == 0 {
+				// No usable family default remains after deletion.
+				limit = 1500
 			}
 			if limit == 0 {
 				return 0, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, ep.addr)
@@ -360,10 +494,11 @@ func (inputs mtuInputs) detectPaths(name string, disableIPv6 bool) (int, error) 
 }
 
 type mtuEndpoint struct {
-	port  uint16
-	addr  netip.Addr
-	index int
-	vrf   uint32
+	fallbackOnly bool // A proposed route captures this socket before MTU selection.
+	port         uint16
+	addr         netip.Addr
+	index        int
+	vrf          uint32
 }
 
 func fallbackEndpoint(addr netip.Addr, vrfs map[int]uint32, links map[int]*netlink.LinkAttrs) mtuEndpoint {
@@ -403,16 +538,79 @@ func (paths mtuPaths) smallest(tables policy.PrefixLookups, endpoints []mtuEndpo
 	var smallest int
 	for _, path := range paths {
 		r := path.route
-		if (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
+		if path.mtu == 0 || (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
 			continue
 		}
 		if r.matchesEndpoint(endpoints, path.index, func(ep mtuEndpoint) bool {
-			return tables.Match(r.table, uint8(r.prefix.Bits()), netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
+			return (defaults || !ep.fallbackOnly) && tables.Match(r.table, uint8(r.prefix.Bits()), netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
 		}) {
 			smallest = path.mtu
 		}
 	}
 	return smallest
+}
+
+// A destination match prefers the longest prefix, then (for IPv6) the
+// longest source prefix, then the lowest metric. Equal-cost paths can all win.
+func (r mtuRoute) compare(other mtuRoute) int {
+	return cmp.Or(
+		cmp.Compare(other.prefix.Bits(), r.prefix.Bits()),
+		cmp.Compare(other.source.Bits(), r.source.Bits()),
+		cmp.Compare(r.metric, other.metric),
+	)
+}
+
+func (paths mtuPaths) afterRemoval(tables policy.PrefixLookups, rules policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool) {
+	socket := netip.AddrPortFrom(ep.addr, ep.port)
+	matching := make(map[uint32]mtuPaths)
+	preferred := make(map[uint32]mtuRoute)
+	mayChange := inputs.routesMayDisappear || inputs.markMayChange
+	for _, path := range paths {
+		r := path.route
+		if r.tos != 0 || !r.prefix.Contains(ep.addr) || path.index != 0 && ep.index != 0 && ep.index != path.index ||
+			!tables.Match(r.table, uint8(r.prefix.Bits()), socket, ep.vrf) {
+			continue
+		}
+		if mayChange {
+			// A down hook may withdraw the preferred route or change the rules.
+			if r.terminal {
+				fallback = true
+			} else if path.mtu > 0 && (limit == 0 || path.mtu < limit) {
+				limit = path.mtu
+			}
+			continue
+		}
+		matching[r.table] = append(matching[r.table], path)
+		if best, ok := preferred[r.table]; !r.source.IsValid() && (!ok || r.compare(best) < 0) {
+			preferred[r.table] = r
+		}
+	}
+	if mayChange {
+		return limit, fallback || limit == 0
+	}
+	rules.VisitLookups(socket, uint32(inputs.firewallMark), uint16(inputs.listenPort), ep.vrf, func(table, shortest uint32) bool {
+		if table == 0 {
+			fallback = true // The routing policy rejects this lookup.
+			return true
+		}
+		best, found := preferred[table]
+		certain := found && uint32(best.prefix.Bits()) >= shortest
+		for _, path := range matching[table] {
+			r := path.route
+			if uint32(r.prefix.Bits()) < shortest || found && r.compare(best) > 0 {
+				continue
+			}
+			if r.terminal {
+				fallback = true
+			} else if path.mtu == 0 {
+				certain = false // A throw route continues at the next rule.
+			} else if limit == 0 || path.mtu < limit {
+				limit = path.mtu
+			}
+		}
+		return certain
+	})
+	return limit, fallback || limit == 0
 }
 
 // Read each family's eligible uplink paths once for all masked and roaming peers.
@@ -431,7 +629,9 @@ func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.P
 			return nil, io.ErrUnexpectedEOF
 		}
 		msg := nl.DeserializeRtMsg(data)
-		if int(msg.Family) != family || msg.Type != unix.RTN_UNICAST || msg.Flags&unix.RTM_F_CLONED != 0 || msg.Dst_len != 0 && !includeSpecific {
+		terminal := msg.Type == unix.RTN_BLACKHOLE || msg.Type == unix.RTN_UNREACHABLE || msg.Type == unix.RTN_PROHIBIT
+		if int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 || msg.Dst_len != 0 && !includeSpecific ||
+			msg.Type != unix.RTN_UNICAST && !(includeSpecific && (msg.Type == unix.RTN_THROW || terminal)) {
 			continue
 		}
 		route, err := parseMTURoute(data, msg)
@@ -459,6 +659,11 @@ func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.P
 			}) {
 				continue
 			}
+		}
+		if msg.Type != unix.RTN_UNICAST {
+			route.terminal = terminal
+			paths = append(paths, mtuPath{route: route})
+			continue
 		}
 		if route.nhID != 0 && len(route.hops) == 0 {
 			if objects == nil {
@@ -492,14 +697,16 @@ func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.P
 }
 
 type mtuRoute struct {
-	table, nhID    uint32
-	mtu            int
-	prefix, source netip.Prefix
-	hops           []routeHop
+	terminal            bool
+	tos                 uint8
+	table, nhID, metric uint32
+	mtu                 int
+	prefix, source      netip.Prefix
+	hops                []routeHop
 }
 
 func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
-	route := mtuRoute{table: uint32(msg.Table)}
+	route := mtuRoute{table: uint32(msg.Table), tos: msg.Tos}
 	if msg.Dst_len == 0 {
 		route.prefix = (routeTable{ipv6: msg.Family == unix.AF_INET6}).defaultPrefix()
 	}
@@ -510,7 +717,7 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 	for _, attr := range attrs {
 		v := attr.Value
 		switch attr.Attr.Type {
-		case unix.RTA_TABLE, unix.RTA_OIF, rtaNextHopID:
+		case unix.RTA_TABLE, unix.RTA_OIF, unix.RTA_PRIORITY, rtaNextHopID:
 			if len(v) != 4 {
 				return route, io.ErrUnexpectedEOF
 			}
@@ -518,6 +725,8 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 			switch attr.Attr.Type {
 			case unix.RTA_TABLE:
 				route.table = n
+			case unix.RTA_PRIORITY:
+				route.metric = n
 			case rtaNextHopID:
 				route.nhID = n
 			case unix.RTA_OIF:

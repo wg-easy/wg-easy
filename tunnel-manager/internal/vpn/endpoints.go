@@ -95,6 +95,40 @@ type hostAnswer struct {
 	err  error
 }
 
+// CheckStartEndpoints checks the configured transports before the link exists.
+// The address-commit preflight also resolves hostnames so startup can reuse the
+// exact peer addresses that passed its routing and MTU checks.
+func (c Control) CheckStartEndpoints(ctx context.Context, peers []Peer, newInterface string, resolveNames bool) (map[string]CheckedEndpoint, error) {
+	var hosts endpointHosts
+	if resolveNames {
+		hosts = lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+	}
+	checked := make(map[string]CheckedEndpoint)
+	for _, peer := range peers {
+		if peer.Endpoint == nil {
+			continue
+		}
+		if !resolveNames {
+			if _, err := netip.ParseAddrPort(*peer.Endpoint); err != nil {
+				continue
+			}
+		}
+		addr, err := peer.endpointAddress(hosts)
+		if err == nil {
+			err = c.CheckEndpointZone(addr.Addr(), newInterface)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("peer %s: %w", peer.PublicKey, err)
+		}
+		key, err := wgtypes.ParseKey(peer.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		checked[key.String()] = CheckedEndpoint{Endpoint: *peer.Endpoint, Address: addr}
+	}
+	return checked, nil
+}
+
 type endpointHosts map[string]*hostAnswer
 
 type lookupIP func(context.Context, string, string) ([]netip.Addr, error)
@@ -166,22 +200,38 @@ func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
 			addr, err := p.endpointAddress(hosts)
 			p.resolved = &endpointResolution{addr, err}
 		}
-		if p.resolved.err == nil && iputil.RequiresIPv6Scope(p.resolved.addr.Addr()) {
-			zone := p.resolved.addr.Addr().Zone()
-			if index, err := strconv.ParseUint(zone, 10, 32); err == nil && index != 0 {
-				if _, err := net.InterfaceByIndex(int(index)); err != nil {
-					p.resolved.err = fmt.Errorf("IPv6 zone %q: %w", zone, err)
-				}
-			}
-		}
-		if c.Userspace && c.Kind == AmneziaWG && p.resolved.err == nil {
-			// The stock daemon drops the interface zone on outgoing UDP packets.
-			addr := p.resolved.addr.Addr()
-			if iputil.RequiresIPv6Scope(addr) && strings.TrimLeft(addr.Zone(), "0") != "" {
-				p.resolved.err = errors.New("userspace AmneziaWG cannot send to this IPv6 interface zone. Use a routable peer endpoint")
-			}
+		if p.resolved.err == nil {
+			p.resolved.err = c.CheckEndpointZone(p.resolved.addr.Addr(), "")
 		}
 	}
+}
+
+// CheckEndpointZone checks the scope the driver will use. A cold preflight
+// may supply the name of the interface that startup creates before resolving peers.
+func (c Control) CheckEndpointZone(addr netip.Addr, newInterface string) error {
+	zone := addr.Zone()
+	// Userspace sends global IPv6 traffic using the host route, even when
+	// the saved endpoint names an interface that has since disappeared.
+	if zone == "" || c.Userspace && !iputil.RequiresIPv6Scope(addr) {
+		return nil
+	}
+	index, parseErr := strconv.ParseUint(zone, 10, 32)
+	var err error
+	switch {
+	case parseErr == nil && index == 0:
+		return nil
+	case parseErr == nil:
+		_, err = net.InterfaceByIndex(int(index))
+	case zone != newInterface:
+		_, err = net.InterfaceByName(zone)
+	}
+	if err != nil {
+		return fmt.Errorf("resolve endpoint: IPv6 zone %q: %w", zone, err)
+	}
+	if c.Userspace && c.Kind == AmneziaWG {
+		return errors.New("userspace AmneziaWG cannot send to this IPv6 interface zone. Use a routable peer endpoint")
+	}
+	return nil
 }
 
 // ProposedEndpoints predicts the endpoints of the saved peers and retains each
@@ -241,11 +291,7 @@ func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, erro
 		addr = answer.addr
 	}
 	// WireGuard transports mapped endpoints over IPv4, which has no scope ID.
-	addr = addr.Unmap()
-	if _, err := iputil.ZoneIndex(addr.Zone()); err != nil {
-		return netip.AddrPort{}, fmt.Errorf("IPv6 zone %q: %w", addr.Zone(), err)
-	}
-	return netip.AddrPortFrom(addr, port), nil
+	return netip.AddrPortFrom(addr.Unmap(), port), nil
 }
 
 func sameEndpoint(live *net.UDPAddr, want netip.AddrPort) bool {

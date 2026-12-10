@@ -1,9 +1,9 @@
 <template>
   <div class="text-[11px] text-subtle">
     <NuxtTime
-      v-if="client.expiresAt"
+      v-if="client.expiresAtInstant !== null"
       class="inline-block"
-      :datetime="client.expiresAt"
+      :datetime="client.expiresAtInstant"
       :locale="locale"
       year="numeric"
       month="long"
@@ -12,7 +12,13 @@
       minute="2-digit"
     />
     <span v-else class="inline-block">
-      {{ $t('clients.status.permanent') }}
+      {{
+        $t(
+          client.expiresAt === null
+            ? 'clients.status.permanent'
+            : 'validation.client.expiresAtInvalid'
+        )
+      }}
     </span>
   </div>
 </template>

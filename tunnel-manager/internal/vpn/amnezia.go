@@ -44,6 +44,20 @@ func (d *Device) CheckSavedAmnezia(s AmneziaSettings) error {
 	return err
 }
 
+// ProbeAmnezia applies the proposed transport to a disposable, unconfigured
+// userspace device. A custom build can accept a grammar its metadata omits.
+func (d *Device) ProbeAmnezia(s AmneziaSettings) error {
+	var cfg wgtypes.Config
+	restart, err := d.savedAmneziaChanges(s, &cfg)
+	if err != nil {
+		return err
+	}
+	if restart {
+		return fmt.Errorf("%w: replacement daemon cannot apply settings to a fresh interface", ErrAmneziaSettings)
+	}
+	return d.configure(cfg)
+}
+
 func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bool, error) {
 	// A range in the live dump also confirms support on a custom daemon.
 	if d.Type == wgtypes.Userspace && !d.control.HeaderRanges && d.AmneziaVersion < wgtypes.AWG30 &&
@@ -99,6 +113,41 @@ func (d *Device) PaddingSettings() AmneziaSettings {
 		s.HeaderProtectionKey = new(wgtypes.Key(*d.HeaderProtectionKey).String())
 	}
 	return s
+}
+
+// Settings captures the serving interface for a down hook after a partial write.
+func (d *Device) Settings() DeviceSettings {
+	settings := DeviceSettings{PrivateKey: d.PrivateKey.String(), ListenPort: uint16(d.ListenPort)}
+	if !d.IsAmnezia {
+		return settings
+	}
+	s := d.PaddingSettings()
+	s.Jc, s.Jmin, s.Jmax = &d.Jc, &d.Jmin, &d.Jmax
+	s.I1, s.I2, s.I3, s.I4, s.I5 = &d.I1, &d.I2, &d.I3, &d.I4, &d.I5
+	headers := [...]**string{&s.H1, &s.H2, &s.H3, &s.H4}
+	for i, r := range [...]wgtypes.UintRange{d.H1, d.H2, d.H3, d.H4} {
+		// Modern daemons report their defaults and omit an explicit zero.
+		// Older daemons omit a header that still uses its default.
+		if d.Type == wgtypes.Userspace && d.control.PacketSyntax != PacketSyntaxModern && !d.userspaceHeaders[i] {
+			continue
+		}
+		*headers[i] = new(r.String())
+	}
+	rangeText := func(r *wgtypes.UintRange) *string {
+		if r == nil {
+			return nil
+		}
+		return new(r.String())
+	}
+	s.ContentPaddingAddition = rangeText(d.ContentPaddingAddition)
+	s.RekeyAfterTime, s.RekeyTimeout = rangeText(d.RekeyAfterTime), rangeText(d.RekeyTimeout)
+	s.RejectAfterTime, s.KeepaliveTimeout = rangeText(d.RejectAfterTime), rangeText(d.KeepaliveTimeout)
+	s.MaxHandshakeAttempts = rangeText(d.MaxHandshakeAttempts)
+	if d.AmneziaVersion >= wgtypes.AWG31 {
+		s.RandomTrailers, s.DisableCookies = &d.RandomTrailers, &d.DisableCookies
+	}
+	settings.Amnezia = &s
+	return settings
 }
 
 // RestorePadding leaves peer changes in place, including revocations.
