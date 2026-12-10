@@ -101,14 +101,22 @@ export const useClientsStore = defineStore('Clients', () => {
   }
 
   let refreshId = 0;
+  let lastSampleAt: number | undefined;
   let appliedQuery: ClientListQuery | undefined;
 
-  async function refresh({ updateCharts = false } = {}) {
+  async function refresh({
+    updateCharts = false,
+    resetTrafficBaseline = false,
+  } = {}) {
+    if (resetTrafficBaseline) {
+      lastSampleAt = undefined;
+    }
     if (isApplyingBulk.value) {
       return;
     }
     const id = ++refreshId;
     const requestedQuery = query.value;
+    let sampledAt: number | undefined;
     isUpdatingList.value = requestedQuery !== appliedQuery;
     try {
       await fetchClients();
@@ -123,11 +131,12 @@ export const useClientsStore = defineStore('Clients', () => {
       }
 
       const result = data.value;
-      clients.value = toLocalClients(
-        result.clients,
-        clients.value,
-        updateCharts
-      );
+      const now = Date.now();
+      clients.value = toLocalClients(result.clients, clients.value, {
+        updateCharts,
+        elapsedSeconds: (now - (lastSampleAt ?? now)) / 1000,
+      });
+      sampledAt = now;
       const remainingIds = selectedIds.value.filter((id) =>
         result.clients.some((client) => client.id === id)
       );
@@ -146,6 +155,7 @@ export const useClientsStore = defineStore('Clients', () => {
     } finally {
       if (id === refreshId) {
         isUpdatingList.value = false;
+        lastSampleAt = sampledAt;
       }
     }
   }

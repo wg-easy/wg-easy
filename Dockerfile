@@ -1,3 +1,13 @@
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build-manager
+WORKDIR /src
+COPY tunnel-manager/go.mod tunnel-manager/go.sum ./
+RUN go mod download
+COPY tunnel-manager/ ./
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} go build -trimpath -o /out/tunnel-manager ./cmd/manager
+
 FROM docker.io/library/node:lithium-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS build
 WORKDIR /app
 
@@ -37,8 +47,10 @@ RUN npm install --no-save --omit=dev libsql
 # This saves a lot of disk space.
 FROM docker.io/library/node:lithium-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb
 WORKDIR /app
+COPY --from=build-manager /out/tunnel-manager /usr/local/bin/tunnel-manager
 
-HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD /usr/bin/wg show "${WG_INTERFACE:-wg0}" public-key >/dev/null 2>&1 || /usr/bin/awg show "${WG_INTERFACE:-wg0}" public-key >/dev/null
+COPY docker/healthcheck.mjs /usr/local/lib/healthcheck.mjs
+HEALTHCHECK --interval=1m --timeout=5s --retries=3 CMD ["node", "/usr/local/lib/healthcheck.mjs"]
 
 # Copy build
 COPY --from=build /app/.output /app
@@ -83,7 +95,7 @@ COPY docker/iptables-backend.sh /usr/local/bin/iptables-backend
 RUN chmod +x /usr/local/bin/iptables-backend
 
 # Set Environment
-ENV DEBUG=Server,WireGuard,Database,CMD,Firewall
+ENV DEBUG=Server,WireGuard,Database,Firewall
 ENV PORT=51821
 ENV HOST=0.0.0.0
 ENV INSECURE=false

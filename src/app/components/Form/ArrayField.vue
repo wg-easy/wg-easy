@@ -18,7 +18,7 @@
         :aria-label="$t('common.actions.reorder')"
         :title="$t('common.actions.reorder')"
         aria-keyshortcuts="ArrowUp ArrowDown"
-        :disabled="(data?.length ?? 0) < 2"
+        :disabled="disabled || (data?.length ?? 0) < 2"
         @keydown.up.prevent="move(i, i - 1)"
         @keydown.down.prevent="move(i, i + 1)"
       >
@@ -27,6 +27,7 @@
       <input
         :value="item"
         :name="name"
+        :disabled="disabled"
         type="text"
         :aria-label="`${name} ${i + 1}`"
         class="ui-input"
@@ -35,13 +36,14 @@
       <BaseSecondaryButton
         type="button"
         :aria-label="$t('common.actions.delete')"
+        :disabled="disabled"
         @click="del(i)"
       >
         <MinusIcon class="size-4" aria-hidden="true" />
       </BaseSecondaryButton>
     </div>
     <div class="mt-2">
-      <BasePrimaryButton type="button" @click="add">
+      <BasePrimaryButton type="button" :disabled="disabled" @click="add">
         {{ $t('common.actions.add') }}
       </BasePrimaryButton>
     </div>
@@ -56,7 +58,7 @@ import {
 } from '@vueuse/integrations/useSortable';
 
 const data = defineModel<string[]>();
-defineProps<{ emptyText?: string[]; name: string }>();
+defineProps<{ emptyText?: string[]; name: string; disabled?: boolean }>();
 
 const list = useTemplateRef('list');
 const items = computed({

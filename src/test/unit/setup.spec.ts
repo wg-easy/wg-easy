@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from 'vitest';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
 import { databaseFixture } from '../helpers/database';
 import { resetCryptoMocks } from '../helpers/crypto';
@@ -19,7 +19,7 @@ vi.mock('#server/utils/ip', async (original) => ({
 async function fixture() {
   const database = await databaseFixture();
   resetCryptoMocks();
-  const { writeConfiguration, commands } = mockVpnHost();
+  const { manager } = mockVpnHost();
   const ipInformation = vi
     .mocked(getIpInformation)
     .mockReset()
@@ -27,15 +27,13 @@ async function fixture() {
   return {
     ...database,
     ipInformation,
-    writeConfiguration,
-    sync: commands.sync,
-    up: commands.up,
+    up: manager.startTunnel,
   };
 }
 
 describe('setup', () => {
   test('creates the first administrator and completes endpoint setup in order', async () => {
-    const { store, writeConfiguration, sync } = await fixture();
+    const { store, up } = await fixture();
     await expect(
       setup.configureEndpoint('vpn.example.com', 51820)
     ).rejects.toMatchObject({ status: 400 });
@@ -55,21 +53,15 @@ describe('setup', () => {
       port: 51900,
     });
     expect((await store.interfaces.get()).port).toBe(51900);
-    expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-      'ListenPort = 51900'
-    );
-    expect(sync).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ name: 'wg0' }),
-      expect.any(Array),
-      true
-    );
+    expect(up.mock.lastCall?.[0].device.listenPort).toBe(51900);
+    expect(up.mock.lastCall?.[0].name).toBe('wg0');
     await expect(
       setup.configureEndpoint('changed', 51901)
     ).rejects.toMatchObject({ status: 400 });
   });
 
   test('retains a completed setup and retries the selected listener after a host failure', async () => {
-    const { up, sync } = await fixture();
+    const { up } = await fixture();
     await setup.createAdministrator('admin', 'a-long-password');
     up.mockRejectedValueOnce(new Error('Tunnel unavailable'));
     await expect(
@@ -77,11 +69,11 @@ describe('setup', () => {
     ).rejects.toThrow('Tunnel unavailable');
     expect(await setup.status()).toEqual({ done: true, step: 0 });
     await maintain();
-    expect(sync).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ port: 51830 }),
-      [],
-      true
-    );
+    expect(up).toHaveBeenCalledTimes(2);
+    expect(up.mock.calls[1]?.[0]).toMatchObject({
+      device: { listenPort: 51830 },
+      clients: [],
+    });
   });
 
   test('rolls back account creation when the setup transition cannot be saved', async () => {
@@ -130,6 +122,7 @@ describe('setup', () => {
       ipv4Cidr: '10.9.0.15/24',
       ipv6Cidr: 'fd00::f/64',
       dns: ['1.1.1.1'],
+      allowedIps: [''],
     };
     await setup.initialize(config);
     expect(await setup.status()).toEqual({ step: 0, done: true });
@@ -141,6 +134,7 @@ describe('setup', () => {
     expect(await store.userConfigs.get()).toMatchObject({
       host: config.host,
       defaultDns: config.dns,
+      defaultAllowedIps: [],
     });
     await setup.initialize({
       ...config,
@@ -149,6 +143,71 @@ describe('setup', () => {
     });
     expect(await store.users.count()).toBe(1);
     expect((await store.interfaces.get()).port).toBe(51900);
+  });
+
+  test.each([{ ipv4Cidr: '10.9.0.0/24' }, { ipv6Cidr: 'fd99::/64' }])(
+    'completes unattended setup and keeps both pools for a partial CIDR group %o',
+    async (cidr) => {
+      const { store } = await fixture();
+      const { ipv4Cidr, ipv6Cidr } = await store.interfaces.get();
+      await setup.initialize({
+        ...cidr,
+        username: 'admin',
+        password: 'a-long-password',
+        host: 'vpn.example.com',
+        port: 51900,
+      });
+      expect(await store.interfaces.get()).toMatchObject({
+        ipv4Cidr,
+        ipv6Cidr,
+      });
+      expect(await store.users.count()).toBe(1);
+      expect(await setup.status()).toEqual({ step: 0, done: true });
+    }
+  );
+
+  async function initializeWithDns(value: string | undefined) {
+    vi.stubEnv('PORT', '51821');
+    vi.stubEnv('INIT_DNS', value);
+    onTestFinished(() => vi.unstubAllEnvs());
+    vi.resetModules();
+    const { WG_INITIAL_ENV } = await vi.importActual<
+      typeof import('#server/utils/config')
+    >('#server/utils/config');
+    await setup.initialize({
+      username: 'admin',
+      password: 'a-long-password',
+      host: 'vpn.example.com',
+      port: 51900,
+      dns: WG_INITIAL_ENV.DNS,
+    });
+  }
+
+  test.each([
+    { value: undefined, expected: undefined },
+    { value: '', expected: [] },
+    { value: '9.9.9.9, fd00::53', expected: ['9.9.9.9', 'fd00::53'] },
+  ])(
+    'completes unattended setup with INIT_DNS=$value',
+    async ({ value, expected }) => {
+      const { store } = await fixture();
+      const { defaultDns } = await store.userConfigs.get();
+      await initializeWithDns(value);
+      expect((await store.userConfigs.get()).defaultDns).toEqual(
+        expected ?? defaultDns
+      );
+      expect(await setup.status()).toEqual({ step: 0, done: true });
+    }
+  );
+
+  test('rejects an empty entry in a nonempty INIT_DNS list', async () => {
+    const { store } = await fixture();
+    const { defaultDns } = await store.userConfigs.get();
+    await expect(initializeWithDns('9.9.9.9,')).rejects.toMatchObject({
+      issues: [expect.objectContaining({ path: [1] })],
+    });
+    expect((await store.userConfigs.get()).defaultDns).toEqual(defaultDns);
+    expect(await setup.status()).toEqual({ step: 1, done: false });
   });
 
   test('restores initial defaults if account creation fails', async () => {
@@ -226,7 +285,7 @@ describe('setup', () => {
   ] as const)(
     'rejects %s on a disabled peer and rolls back the import',
     async (_, fields, field) => {
-      const { store, writeConfiguration } = await fixture();
+      const { store, up } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const second = {
         ...peer,
@@ -246,7 +305,7 @@ describe('setup', () => {
       });
       expect(await store.clients.getAll()).toEqual([]);
       expect((await setup.status()).step).toBe(3);
-      expect(writeConfiguration).not.toHaveBeenCalled();
+      expect(up).not.toHaveBeenCalled();
     }
   );
 
@@ -277,7 +336,7 @@ describe('setup', () => {
   test.each([false, true])(
     'preserves imported keys, client addresses, and the gateway (retry=%s)',
     async (failRestart) => {
-      const { store, writeConfiguration, up, sync } = await fixture();
+      const { store, up } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const file = JSON.stringify(legacyBackup);
       if (failRestart) {
@@ -285,26 +344,17 @@ describe('setup', () => {
         await expect(setup.importConfiguration(file)).rejects.toThrow(
           'Restart failed'
         );
-        expect(sync).not.toHaveBeenCalled();
         await maintain();
       } else {
         await setup.importConfiguration(file);
       }
       expect(up).toHaveBeenCalledTimes(failRestart ? 2 : 1);
-      expect(sync).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ name: 'wg0' }),
-        expect.any(Array),
-        true
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        `PrivateKey = ${server.privateKey}`
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        'Address = 10.9.0.15/24'
-      );
-      expect(writeConfiguration.mock.lastCall?.[1]).toContain(
-        `PublicKey = ${peer.publicKey}`
-      );
+      expect(up.mock.lastCall?.[0].name).toBe('wg0');
+      expect(up.mock.lastCall?.[0]).toMatchObject({
+        device: { privateKey: server.privateKey },
+        network: { ipv4Cidr: '10.9.0.15/24' },
+        clients: [{ publicKey: peer.publicKey }],
+      });
       expect((await store.interfaces.get()).ipv4Cidr).toBe('10.9.0.15/24');
       expect(await store.clients.getAll()).toMatchObject([
         { ipv4Address: '10.9.0.1', preSharedKey: peer.preSharedKey },

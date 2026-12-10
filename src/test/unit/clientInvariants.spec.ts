@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, onTestFinished, test } from 'vitest';
 
+import { testKeyPair } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as vpn from '#server/features/vpn/lifecycle';
@@ -8,12 +9,13 @@ import * as settings from '#server/features/vpn/interface';
 import { roles } from '#shared/utils/permissions';
 import { ClientUpdateSchema } from '#shared/contracts/client';
 import { InterfaceCidrUpdateSchema } from '#shared/contracts/interface';
+import { WG_ENV } from '#server/utils/config';
 
 const admin = { id: 1, role: roles.ADMIN };
 
 describe('client access and addresses', () => {
   test('rejects expired edits and creation without saving or applying them', async () => {
-    const { store, writeConfiguration } = await vpnFixture();
+    const { store, manager } = await vpnFixture();
     await store.clients.update(1, { enabled: false, expiresAt: '2000-01-01' });
     const before = await store.clients.get(1);
     await expect(
@@ -28,7 +30,8 @@ describe('client access and addresses', () => {
     ).rejects.toMatchObject({ status: 422 });
     expect(await store.clients.get(1)).toEqual(before);
     expect(await store.clients.getAll()).toHaveLength(1);
-    expect(writeConfiguration).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
   });
 
   test.each([null, '2099-01-01'])(
@@ -79,7 +82,7 @@ describe('client access and addresses', () => {
     ['ipv4Address', '10.8.0.255'],
     ['ipv6Address', 'fdcc:ad94:bacf:61a4:0:0:cafe:1'],
   ])('rejects reserved address %s=%s', async (field, address) => {
-    const { store, writeConfiguration } = await vpnFixture();
+    const { store, manager } = await vpnFixture();
     const before = await store.clients.get(1);
     await expect(
       clients.update(
@@ -89,11 +92,12 @@ describe('client access and addresses', () => {
       )
     ).rejects.toMatchObject({ status: 422 });
     expect(await store.clients.get(1)).toEqual(before);
-    expect(writeConfiguration).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
   });
 
   test('normalizes edits and checks duplicates against legacy IPv6 spelling', async () => {
-    const { store, writeConfiguration } = await vpnFixture();
+    const { store, manager } = await vpnFixture();
     await store.clients.update(1, {
       ipv6Address: 'FDCC:AD94:BACF:61A4:0:0:CAFE:2',
     });
@@ -101,7 +105,7 @@ describe('client access and addresses', () => {
     expect((await store.clients.get(id))?.ipv6Address).toBe(
       'fdcc:ad94:bacf:61a4::cafe:3'
     );
-    writeConfiguration.mockClear();
+    manager.applyTunnel.mockClear();
     await expect(
       clients.update(
         admin,
@@ -112,7 +116,7 @@ describe('client access and addresses', () => {
         })
       )
     ).rejects.toMatchObject({ status: 409 });
-    expect(writeConfiguration).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
     await clients.update(
       admin,
       1,
@@ -148,15 +152,77 @@ describe('client access and addresses', () => {
 });
 
 describe('CIDR changes', () => {
+  test.each([
+    '::2/120',
+    'fe80::/64',
+    '::ffff:127.0.0.1/128',
+    '::ffff:e000:1/128',
+  ])('accepts assignable IPv6 gateway %s', (ipv6Cidr) => {
+    expect(
+      InterfaceCidrUpdateSchema.safeParse({ ipv4Cidr: '10.8.0.0/24', ipv6Cidr })
+        .success
+    ).toBe(true);
+  });
+
+  test.each(['::/120', '0:0:0:0:0:0:0:1/120', 'FF02::10/120'])(
+    'preserves client addresses across a rejected IPv6 gateway %s and allows a repair',
+    async (ipv6Cidr) => {
+      const { store, manager } = await vpnFixture();
+      await vpn.start();
+      const peers = await store.clients.getAll();
+      const original = await store.interfaces.get();
+      const cidrs = { ipv4Cidr: '10.91.0.0/24', ipv6Cidr };
+      await expect(settings.updateCidr(admin, cidrs)).rejects.toThrow();
+      expect(await store.interfaces.get()).toEqual(original);
+
+      // Old versions accepted these pools. Restart must reject them before
+      // recovery removes the working interface or commits the new addresses.
+      await store.interfaces.update(cidrs);
+      manager.recover.mockClear();
+      manager.startTunnel.mockClear();
+      await expect(vpn.restart()).rejects.toMatchObject({
+        status: 422,
+        message: 'Invalid saved address pools: ipv6Cidr',
+      });
+      expect(manager.recover).not.toHaveBeenCalled();
+      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(await store.clients.getAll()).toEqual(peers);
+
+      await settings.updateCidr(admin, { ...cidrs, ipv6Cidr: 'fd91::/64' });
+      await vpn.restart();
+      expect(await store.clients.get(1)).toMatchObject({
+        ipv4Address: '10.91.0.2',
+        ipv6Address: 'fd91::2',
+      });
+      expect(manager.startTunnel).toHaveBeenCalledOnce();
+    }
+  );
+
+  test('starts and edits IPv4-only settings with an unused multicast IPv6 pool', async () => {
+    const { store, manager } = await vpnFixture();
+    const disabled = WG_ENV.DISABLE_IPV6;
+    WG_ENV.DISABLE_IPV6 = true;
+    onTestFinished(() => {
+      WG_ENV.DISABLE_IPV6 = disabled;
+    });
+    const ipv6Cidr = 'ff02::10/120';
+    await store.interfaces.update({ ipv6Cidr });
+    await vpn.start();
+    expect(manager.startTunnel).toHaveBeenCalledWith(
+      expect.objectContaining({ disableIpv6: true })
+    );
+    await settings.updateCidr(admin, { ipv4Cidr: '10.91.0.0/24', ipv6Cidr });
+    await vpn.restart();
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.91.0.2');
+  });
+
   test('rejects a pending IPv6 subnet too small for the existing peers', async () => {
-    const { store, commands, writeConfiguration, firewall } =
-      await vpnFixture();
+    const { store, manager } = await vpnFixture();
     await clients.create(admin, { name: 'Second', expiresAt: null });
     const network = await store.interfaces.get();
     const peers = await store.clients.getAll();
-    writeConfiguration.mockClear();
-    commands.sync.mockClear();
-    firewall.rebuildRules.mockClear();
+    manager.applyTunnel.mockClear();
+    manager.startTunnel.mockClear();
 
     await expect(
       settings.updateCidr(admin, {
@@ -167,18 +233,17 @@ describe('CIDR changes', () => {
 
     expect(await store.interfaces.get()).toEqual(network);
     expect(await store.clients.getAll()).toEqual(peers);
-    expect(writeConfiguration).not.toHaveBeenCalled();
-    expect(commands.sync).not.toHaveBeenCalled();
-    expect(firewall.rebuildRules).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
   });
 
   test('uses the running pool for edits and keeps enough space for every peer after a cold start', async () => {
-    const { store, commands } = await vpnFixture();
+    const { store, manager } = await vpnFixture();
     await vpn.start();
     const ipv6Cidr = (await store.interfaces.get()).ipv6Cidr;
-    commands.sync.mockClear();
+    manager.applyTunnel.mockClear();
     await settings.updateCidr(admin, { ipv4Cidr: '192.0.2.0/30', ipv6Cidr });
-    expect(commands.sync).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
     await clients.update(
       admin,
       1,
@@ -202,7 +267,7 @@ describe('CIDR changes', () => {
   });
 
   test('allows the former gateway as a client address but rejects the current gateway', async () => {
-    const { store, writeConfiguration } = await vpnFixture();
+    const { store, manager } = await vpnFixture();
     const before = await store.clients.get(1);
     await settings.updateCidr(
       admin,
@@ -229,7 +294,7 @@ describe('CIDR changes', () => {
     );
     const edited = await store.clients.get(id);
     expect(edited?.name).toBe('Edited');
-    writeConfiguration.mockClear();
+    manager.applyTunnel.mockClear();
 
     for (const addresses of [
       { ipv4Address: '10.8.0.15' },
@@ -247,7 +312,7 @@ describe('CIDR changes', () => {
       ).rejects.toMatchObject({ status: 422 });
     }
     expect(await store.clients.get(id)).toEqual(edited);
-    expect(writeConfiguration).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
   });
 
   test('moves a client off a new gateway even when the pool is full', async () => {
@@ -290,13 +355,10 @@ describe('CIDR changes', () => {
   });
 
   test('reassigns out-of-range peers while preserving addresses that still fit', async () => {
-    const { store, commands } = await vpnFixture();
+    const { store, keys } = await vpnFixture();
     await store.clients.update(1, { ipv4Address: '10.8.0.200' });
     const id = await clients.create(admin, { name: 'Second', expiresAt: null });
-    commands.generateKeyPair.mockResolvedValueOnce({
-      privateKey: 'third-private',
-      publicKey: 'third-public',
-    });
+    keys.generateKeyPair.mockResolvedValueOnce(testKeyPair(95));
     const third = await clients.create(admin, {
       name: 'Third',
       expiresAt: null,

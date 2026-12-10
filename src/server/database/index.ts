@@ -7,6 +7,10 @@ export function setDatabase(store: DatabaseStore) {
   database = store;
 }
 
+export function getDatabaseIfReady() {
+  return database;
+}
+
 export function getDatabase(): DatabaseStore {
   if (!database) {
     throw new Error('Database not yet initialized');

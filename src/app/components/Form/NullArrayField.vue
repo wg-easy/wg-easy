@@ -1,5 +1,5 @@
 <template>
-  <FormArrayField v-model="items" :name="name">
+  <FormArrayField v-model="items" :name="name" :disabled="disabled">
     <template #empty>
       <div v-if="data === null">
         {{ emptyText || $t('common.form.nullNoItems') }}
@@ -10,7 +10,7 @@
 
 <script lang="ts" setup>
 const data = defineModel<string[] | null>();
-defineProps<{ emptyText?: string[]; name: string }>();
+defineProps<{ emptyText?: string[]; name: string; disabled?: boolean }>();
 
 const items = computed({
   get: () => (data.value === null ? [] : data.value),

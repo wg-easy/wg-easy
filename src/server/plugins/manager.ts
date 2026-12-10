@@ -1,4 +1,5 @@
 import { defineNitroPlugin } from 'nitropack/runtime';
+import { getGracefulShutdownConfig } from 'nitropack/runtime/internal/shutdown';
 
 import { connect } from '#db/sqlite';
 import { setDatabase } from '#db';
@@ -6,8 +7,9 @@ import * as vpn from '#server/features/vpn/lifecycle';
 import { initialize } from '#server/features/setup';
 import { startMaintenance } from '#server/jobs/maintenance';
 import { RELEASE, OLD_ENV, WG_ENV, WG_INITIAL_ENV } from '#server/utils/config';
+import { lockServerVolume } from '#server/utils/serverLock';
 
-export default defineNitroPlugin(async (nitroApp) => {
+export default defineNitroPlugin((nitroApp) => {
   console.log(`
 ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 ┃   wg-easy - https://github.com/wg-easy/wg-easy   ┃
@@ -23,12 +25,33 @@ export default defineNitroPlugin(async (nitroApp) => {
       'You are using an invalid Configuration for wg-easy. Please follow https://wg-easy.github.io/wg-easy/latest/advanced/migrate/from-14-to-15/ to migrate.'
     );
   }
-  const database = await connect({
+  // Hold the volume through manager restarts and offline repairs. A second
+  // server must not migrate SQLite or consume the serving tunnel's expiries.
+  let releaseVolume: () => void;
+  try {
+    releaseVolume = lockServerVolume(
+      WG_ENV.WG_INTERFACE,
+      WG_ENV.WG_KIND,
+      import.meta.dev
+    );
+  } catch (cause) {
+    throw new Error(
+      'Could not lock /etc/wireguard. Only one wg-easy server can use a configuration volume at a time.',
+      { cause }
+    );
+  }
+  const connection = connect({
     interfaceName: WG_ENV.WG_INTERFACE,
     disableIpv6: WG_ENV.DISABLE_IPV6,
   });
-  setDatabase(database.store);
-  try {
+  const httpDrained = Promise.withResolvers<undefined>();
+  let shutdown: Promise<void> | undefined;
+  let stopMaintenance: ReturnType<typeof startMaintenance> | undefined;
+  const startup = connection.then(async (database) => {
+    setDatabase(database.store);
+    if (shutdown) {
+      return;
+    }
     if (WG_INITIAL_ENV.ENABLED) {
       await initialize({
         username: WG_INITIAL_ENV.USERNAME,
@@ -41,20 +64,48 @@ export default defineNitroPlugin(async (nitroApp) => {
         allowedIps: WG_INITIAL_ENV.ALLOWED_IPS,
       });
     }
-    await vpn.start();
-  } catch (error) {
-    await vpn.stop().catch(() => {});
-    database.close();
-    throw error;
-  }
-  const stopMaintenance = startMaintenance(vpn.maintain);
-  nitroApp.hooks.hook('close', async () => {
+    if (!shutdown) {
+      await vpn.start();
+    }
+    if (!shutdown) {
+      stopMaintenance = startMaintenance(vpn.maintain);
+    }
+  });
+  async function closeServer() {
+    const database = await connection;
     console.log('Shutting down');
-    await stopMaintenance();
+    const draining = Promise.allSettled([startup, stopMaintenance?.()]);
     try {
-      await vpn.stop();
+      await vpn.stop(httpDrained.promise);
     } finally {
+      await draining;
       database.close();
     }
+  }
+  function stopServer() {
+    return (shutdown ??= closeServer().finally(releaseVolume));
+  }
+  // Nitro calls close after draining HTTP. An in-flight restart can only
+  // finish once closing the manager's input has interrupted its active hook.
+  const config = getGracefulShutdownConfig();
+  const signals =
+    !import.meta.dev && !config.disabled ? config.signals.filter(Boolean) : [];
+  function onSignal() {
+    void stopServer().catch(() => {}); // The close hook observes this result.
+  }
+  for (const signal of signals) {
+    process.on(signal, onSignal);
+  }
+  function finishShutdown() {
+    for (const signal of signals) {
+      process.off(signal, onSignal);
+    }
+    httpDrained.resolve(undefined);
+    return stopServer();
+  }
+  nitroApp.hooks.hook('close', finishShutdown);
+  return startup.catch(async (error) => {
+    await (shutdown ?? finishShutdown()).catch(() => {});
+    throw error;
   });
 });

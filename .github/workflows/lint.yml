@@ -24,7 +24,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: "lts/krypton"
+          node-version-file: .node-version
           check-latest: true
           cache: "pnpm"
 
@@ -57,7 +57,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: "lts/krypton"
+          node-version-file: .node-version
           check-latest: true
           cache: "pnpm"
 

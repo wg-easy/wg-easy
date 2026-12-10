@@ -31,9 +31,11 @@
             />
             <FormDateField
               id="expiresAt"
-              v-model="data.expiresAt"
+              v-model="data.expiresAtInstant"
+              :disabled="!canEditAccess"
               :description="$t('clients.fields.expiresAt.description')"
               :label="$t('clients.fields.expiresAt.label')"
+              @update:model-value="data.expiresAt = $event ?? null"
             />
           </FormGroup>
           <FormGroup>
@@ -62,18 +64,31 @@
             <FormTextField
               id="ipv4Address"
               v-model="data.ipv4Address"
+              :disabled="!canEditAccess"
               label="IPv4"
             />
             <FormTextField
               id="ipv6Address"
               v-model="data.ipv6Address"
+              :disabled="!canEditAccess"
               label="IPv6"
             />
             <FormInfoField
               id="endpoint"
-              :data="data.endpoint ?? $t('clients.status.notConnected')"
+              :data="
+                data.statsAvailable
+                  ? (data.endpoint ?? $t('clients.status.notConnected'))
+                  : $t('clients.status.unavailable')
+              "
               :label="$t('clients.fields.endpoint.label')"
               :description="$t('clients.fields.endpoint.description')"
+            />
+            <FormNullTextField
+              v-if="canEditAccess"
+              id="serverEndpoint"
+              v-model="data.serverEndpoint"
+              :label="$t('clients.fields.serverEndpoint.label')"
+              :description="$t('clients.fields.serverEndpoint.description')"
             />
           </FormGroup>
           <FormGroup>
@@ -82,7 +97,11 @@
             >
               {{ $t('wireguard.fields.allowedIps') }}
             </FormHeading>
-            <FormNullArrayField v-model="data.allowedIps" name="allowedIps" />
+            <FormNullArrayField
+              v-model="data.allowedIps"
+              name="allowedIps"
+              :disabled="!canEditAccess && !data.firewallIps?.length"
+            />
           </FormGroup>
           <FormGroup>
             <FormHeading
@@ -92,16 +111,26 @@
             </FormHeading>
             <FormArrayField
               v-model="data.serverAllowedIps"
+              :disabled="!canEditAccess"
               name="serverAllowedIps"
             />
           </FormGroup>
-          <FormGroup v-if="globalStore.information?.firewallEnabled">
+          <FormGroup
+            v-if="
+              globalStore.information?.firewallEnabled ||
+              savedClient?.firewallIps?.length
+            "
+          >
             <FormHeading
               :description="$t('clients.fields.firewallIps.description')"
             >
               {{ $t('clients.fields.firewallIps.label') }}
             </FormHeading>
-            <FormNullArrayField v-model="data.firewallIps" name="firewallIps" />
+            <FormNullArrayField
+              v-model="data.firewallIps"
+              name="firewallIps"
+              :disabled="!canEditAccess"
+            />
           </FormGroup>
           <FormGroup>
             <FormHeading :description="$t('clients.fields.dns.description')">
@@ -303,22 +332,30 @@ import { CircleArrowLeftIcon } from '@lucide/vue';
 import { $fetch } from '#imports';
 
 const globalStore = useGlobalStore();
+const authStore = useAuthStore();
+const canEditAccess = computed(
+  () => authStore.userData && hasPermissions(authStore.userData, 'admin', 'any')
+);
 
 const route = useRoute();
 const id = Number(route.params.id);
 
-const { data: _data, refresh } = await useFetch(`/api/client/${id}`, {
+const { data: savedClient, refresh } = await useFetch(`/api/client/${id}`, {
   method: 'get',
 });
-const data = toRef(_data.value);
+function savedForm() {
+  return savedClient.value && { ...savedClient.value };
+}
+const data = ref(savedForm());
 
 async function refreshKeys() {
   await refresh();
-  if (data.value && _data.value) {
-    data.value.publicKey = _data.value.publicKey;
-    data.value.hasPrivateKey = _data.value.hasPrivateKey;
-    data.value.hasPreSharedKey = _data.value.hasPreSharedKey;
-    data.value.endpoint = _data.value.endpoint;
+  if (data.value && savedClient.value) {
+    data.value.publicKey = savedClient.value.publicKey;
+    data.value.hasPrivateKey = savedClient.value.hasPrivateKey;
+    data.value.hasPreSharedKey = savedClient.value.hasPreSharedKey;
+    data.value.endpoint = savedClient.value.endpoint;
+    data.value.statsAvailable = savedClient.value.statsAvailable;
   }
 }
 
@@ -345,7 +382,7 @@ function submit() {
 
 async function revert() {
   await refresh();
-  data.value = toRef(_data.value).value;
+  data.value = savedForm();
 }
 
 const _deleteClient = useSubmit(

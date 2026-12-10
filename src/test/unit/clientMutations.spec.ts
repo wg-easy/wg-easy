@@ -1,13 +1,22 @@
-import fs from 'node:fs/promises';
+import { inspect } from 'node:util';
 
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { mockTunnelManager } from '../helpers/tunnelManager';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
+import {
+  keyPair,
+  testKey,
+  testKeyPair,
+  mockWireGuardKeys,
+  expectNoKeyGeneration,
+} from '../helpers/wireguardKeys';
 
-import * as recovery from '#server/features/vpn/tunnelRecord';
-import { LinuxTunnel } from '#server/utils/linuxTunnel';
+import { restart, start, stop } from '#server/features/vpn/lifecycle';
+import * as vpnInterface from '#server/features/vpn/interface';
+import { roles } from '#shared/utils/permissions';
 import * as schema from '#db/schema';
 import { ClientRepository } from '#db/repositories/client/repository';
 import bulkAction from '#server/api/client/bulk.post';
@@ -16,22 +25,23 @@ import updateClient from '#server/api/client/[clientId]/index.post';
 import enableClient from '#server/api/client/[clientId]/enable.post';
 import disableClient from '#server/api/client/[clientId]/disable.post';
 import deleteClient from '#server/api/client/[clientId]/index.delete';
+import rotateKeyPair from '#server/api/client/[clientId]/rotateKeyPair.post';
+import setKeyMode from '#server/api/client/[clientId]/keyMode.put';
 
-const { getCurrentUser, exec } = vi.hoisted(() => ({
+const { getCurrentUser } = vi.hoisted(() => ({
   getCurrentUser: vi.fn(),
-  exec: vi.fn(),
 }));
 
 vi.mock('#server/features/identity/session', () => ({ getCurrentUser }));
 vi.mock('#server/utils/config', () => ({
   OLD_ENV: {},
-  WG_ENV: { WG_EXECUTABLE: 'wg', WG_INTERFACE: 'wg0', PORT: '51821' },
+  WG_ENV: { WG_KIND: 'wireguard', WG_INTERFACE: 'wg0', PORT: '51821' },
 }));
-vi.mock('#server/utils/cmd', () => ({ exec }));
 vi.mock('#server/http/translation', () => ({
   useRequestTranslation: () => (key: string) => key,
 }));
-const writeFile = vi.spyOn(fs, 'writeFile');
+let manager: ReturnType<typeof mockTunnelManager>;
+let keys: ReturnType<typeof mockWireGuardKeys>;
 
 let clients: ClientRepository;
 let db: Awaited<ReturnType<typeof databaseFixture>>['db'];
@@ -58,23 +68,8 @@ function clientEvent(clientId = 1, body?: unknown) {
 
 beforeEach(async () => {
   vi.resetAllMocks();
-  vi.spyOn(recovery, 'readPostUpMarker').mockResolvedValue(undefined);
-  vi.spyOn(LinuxTunnel.prototype, 'checkOwnership').mockResolvedValue(
-    undefined
-  );
-  writeFile.mockResolvedValue();
-  exec.mockImplementation(async (command: string) => {
-    if (command === 'wg genkey') {
-      return 'new-private-key';
-    }
-    if (command === 'echo new-private-key | wg pubkey') {
-      return 'new-public-key';
-    }
-    if (command === 'wg genpsk') {
-      return 'new-preshared-key';
-    }
-    return '';
-  });
+  manager = mockTunnelManager();
+  keys = mockWireGuardKeys();
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
   ({ db } = await databaseFixture());
   await db.insert(schema.user).values(
@@ -96,13 +91,15 @@ beforeEach(async () => {
       ipv4Address: `10.8.0.${id + 1}`,
       ipv6Address: `fd00::${id}`,
       privateKey: `private-${id}`,
-      publicKey: `public-${id}`,
+      publicKey: testKey(30 + id),
       serverAllowedIps: [],
       persistentKeepalive: 0,
       enabled: true,
     }))
   );
   clients = new ClientRepository(db);
+  await start();
+  keys.generateKeyPair.mockClear();
 });
 
 describe.each([
@@ -124,13 +121,12 @@ describe.each([
       expect(changed?.enabled).toBe(action === 'enable');
     }
     expect((await clients.get(2))?.enabled).toBe(true);
-    expect(writeFile).toHaveBeenCalledOnce();
-    const config = String(writeFile.mock.calls[0]?.[1]);
-    expect(config.includes('PublicKey = public-1')).toBe(action === 'enable');
-    expect(exec).toHaveBeenCalledWith(
-      expect.stringContaining('wg syncconf wg0 '),
-      expect.objectContaining({ input: expect.any(String) })
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    const peers = manager.applyTunnel.mock.lastCall?.[0].clients;
+    expect(peers?.some((p) => p.publicKey === testKey(31))).toBe(
+      action === 'enable'
     );
+    expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
   });
 
   test('rejects another owner before changing or synchronizing anything', async () => {
@@ -140,16 +136,16 @@ describe.each([
       status: 403,
     });
     expect(await clients.get(3)).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test('reports a missing client to an administrator without synchronizing', async () => {
     await expect(mutate(clientEvent(999))).rejects.toMatchObject({
       status: 404,
     });
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test('does not disclose a missing client to a non-owner', async () => {
@@ -157,12 +153,108 @@ describe.each([
     await expect(mutate(clientEvent(999))).rejects.toMatchObject({
       status: 403,
     });
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 });
 
 describe('client mutation sequencing', () => {
+  test.each(['edit', 'rotate', 'enable'] as const)(
+    'reports a saved owner %s without returning tunnel diagnostics',
+    async (operation) => {
+      getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+      const diagnostic = 'Site 192.0.2.0/24 conflicts with endpoint 192.0.2.44';
+      manager.applyTunnel.mockRejectedValueOnce(
+        Object.assign(new Error(diagnostic), {
+          status: 409,
+          data: { endpoint: '192.0.2.44' },
+        })
+      );
+      const result =
+        operation === 'edit'
+          ? updateClient(
+              clientEvent(1, { ...(await clients.get(1)), name: 'Edited' })
+            )
+          : operation === 'rotate'
+            ? rotateKeyPair(clientEvent())
+            : request('enable', [1, 2]);
+      const failure = await result.catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        status: 409,
+        message:
+          'Change saved. The tunnel could not apply the client settings.',
+        data: { committed: true },
+      });
+      expect(inspect(failure, { depth: null })).not.toContain('192.0.2.');
+      expect(
+        await vpnInterface.get({ id: 1, role: roles.ADMIN })
+      ).toMatchObject({
+        syncReason: diagnostic,
+      });
+    }
+  );
+
+  test('keeps global validation diagnostics private when an owner change rolls back', async () => {
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await clients.update(3, { serverEndpoint: 'invalid' });
+    const before = await clients.get(1);
+    const failure = await updateClient(
+      clientEvent(1, { ...before, name: 'Edited' })
+    ).catch((error: unknown) => error);
+    expect(failure).toMatchObject({
+      status: 422,
+      message: 'The tunnel could not validate the client settings.',
+      data: undefined,
+    });
+    expect(inspect(failure, { depth: null })).not.toContain('client 3');
+    expect(await clients.get(1)).toEqual(before);
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+  });
+
+  test('reports pending owner revocations with the committed count', async () => {
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    manager.applyTunnel.mockRejectedValueOnce(
+      new Error('Other peer endpoint 192.0.2.44')
+    );
+    manager.peerStats.mockRejectedValueOnce(new Error('Peer dump unavailable'));
+    const failure = await request('disable', [1, 2]).catch(
+      (error: unknown) => error
+    );
+    expect(failure).toMatchObject({
+      status: 503,
+      message: 'Change saved. Live access removal is pending.',
+      data: { committed: true, result: 2 },
+    });
+    expect(inspect(failure, { depth: null })).not.toContain('192.0.2.44');
+    expect(manager.peerStats).toHaveBeenCalledWith('wg0', 'fresh');
+    expect((await clients.get(1))?.enabled).toBe(false);
+    expect((await clients.get(2))?.enabled).toBe(false);
+  });
+
+  test.each([false, true])(
+    'reports a deletion during hook repair according to confirmed link absence (%s)',
+    async (tunnelGone) => {
+      const hold = Object.assign(new Error('PostDown failed'), { status: 503 });
+      manager.recover.mockRejectedValueOnce(hold);
+      await expect(restart()).rejects.toThrow('PostDown failed');
+      manager.recover.mockRejectedValueOnce(
+        Object.assign(hold, { tunnelGone })
+      );
+      const deletion = deleteClient(clientEvent());
+      if (tunnelGone) {
+        await expect(deletion).resolves.toEqual({ success: true });
+      } else {
+        await expect(deletion).rejects.toMatchObject({
+          status: 503,
+          data: { committed: true },
+        });
+      }
+      expect(await clients.get(1)).toBeUndefined();
+      expect(manager.recover.mock.lastCall).toEqual(['wg0', false]);
+      expect(manager.startTunnel).toHaveBeenCalledOnce();
+    }
+  );
+
   test.each(['single', 'bulk'] as const)(
     'rejects expired %s enables before any effects',
     async (mode) => {
@@ -174,8 +266,8 @@ describe('client mutation sequencing', () => {
         mode === 'single' ? enableClient(clientEvent()) : request('enable', [1])
       ).rejects.toMatchObject({ status: 422 });
       expect((await clients.get(1))?.enabled).toBe(false);
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
     }
   );
 
@@ -184,11 +276,9 @@ describe('client mutation sequencing', () => {
     const syncing = new Promise<void>((resolve) => {
       finishSync = resolve;
     });
-    exec.mockImplementation(async (command: string) => {
-      if (command.includes(' syncconf ')) {
-        await syncing;
-      }
-      return '';
+    manager.applyTunnel.mockImplementationOnce(async () => {
+      await syncing;
+      return true;
     });
     let completed = false;
     const result = disableClient(clientEvent()).then((response) => {
@@ -197,57 +287,415 @@ describe('client mutation sequencing', () => {
     });
     try {
       await vi.waitFor(() =>
-        expect(exec).toHaveBeenCalledWith(
-          expect.stringContaining('wg syncconf wg0 '),
-          expect.objectContaining({ input: expect.any(String) })
-        )
+        expect(manager.applyTunnel).toHaveBeenCalledOnce()
       );
       expect((await clients.get(1))?.enabled).toBe(false);
-      expect(writeFile).toHaveBeenCalledOnce();
       expect(completed).toBe(false);
-      expect(
-        exec.mock.calls.some(([command]) => command.startsWith('iptables '))
-      ).toBe(false);
     } finally {
       finishSync();
       await result;
     }
     expect(await result).toEqual({ success: true });
-    expect(
-      exec.mock.calls.some(([command]) => command.startsWith('iptables '))
-    ).toBe(true);
   });
 
-  test('keeps the committed change when writing the configuration fails', async () => {
-    writeFile.mockRejectedValueOnce(new Error('Disk full'));
-    await expect(disableClient(clientEvent())).rejects.toThrow('Disk full');
-    expect((await clients.get(1))?.enabled).toBe(false);
-    expect(exec).not.toHaveBeenCalledWith(
-      expect.stringContaining('wg syncconf wg0 '),
-      expect.objectContaining({ input: expect.any(String) })
-    );
-  });
-
-  test('reports firewall failures after saving and syncing the configuration', async () => {
-    exec.mockImplementation(async (command: string) => {
-      if (command.startsWith('iptables ')) {
-        throw new Error('Firewall failed');
-      }
-      return '';
+  test('keeps a committed revocation when Go cannot finish applying it', async () => {
+    manager.applyTunnel.mockRejectedValueOnce(new Error('Conflicting route'));
+    manager.peerStats.mockRejectedValueOnce(new Error('Peer dump unavailable'));
+    await expect(disableClient(clientEvent())).rejects.toMatchObject({
+      status: 503,
+      message: expect.stringContaining(
+        'Live access removal is pending. Conflicting route'
+      ),
+      data: { committed: true },
     });
-    await expect(disableClient(clientEvent())).rejects.toThrow(
-      'Firewall failed'
-    );
     expect((await clients.get(1))?.enabled).toBe(false);
-    expect(writeFile).toHaveBeenCalledOnce();
-    expect(exec).toHaveBeenCalledWith(
-      expect.stringContaining('wg syncconf wg0 '),
-      expect.objectContaining({ input: expect.any(String) })
-    );
   });
+
+  test.each([{ enabled: false }, { expiresAt: '2000-01-01' }])(
+    'keeps a failed rotation pending when an inactive row reuses the live key (%j)',
+    async (inactive) => {
+      manager.applyTunnel.mockRejectedValue(new Error('Peer update failed'));
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        'Peer update failed'
+      );
+      expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
+      await clients.update(2, { publicKey: testKey(31), ...inactive });
+      manager.peerStats.mockResolvedValueOnce([
+        {
+          publicKey: testKey(31),
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        },
+      ]);
+      await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+        status: 503,
+        data: { committed: true },
+      });
+      expect(await clients.get(1)).toBeUndefined();
+    }
+  );
+
+  test.each([false, true])(
+    'confirms a reused key after two failed rotations only when its new assignment synced (%s)',
+    async (reassigned) => {
+      const failure = new Error('Peer update failed');
+      manager.applyTunnel
+        .mockRejectedValueOnce(failure)
+        .mockRejectedValueOnce(failure);
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        failure.message
+      );
+      const intermediate = keyPair.publicKey;
+      keys.generateKeyPair.mockResolvedValueOnce(testKeyPair(51));
+      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+        failure.message
+      );
+      if (!reassigned) {
+        manager.applyTunnel.mockRejectedValueOnce(failure);
+      }
+      const transfer = setKeyMode(
+        clientEvent(2, {
+          mode: 'device',
+          currentPublicKey: testKey(32),
+          publicKey: intermediate,
+        })
+      );
+      if (reassigned) {
+        await transfer;
+      } else {
+        await expect(transfer).rejects.toThrow(failure.message);
+      }
+      manager.applyTunnel.mockRejectedValueOnce(failure);
+      manager.peerStats.mockResolvedValueOnce([
+        {
+          publicKey: intermediate,
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        },
+      ]);
+      const result = deleteClient(clientEvent());
+      if (reassigned) {
+        await expect(result).resolves.toMatchObject({ success: true });
+      } else {
+        await expect(result).rejects.toMatchObject({
+          status: 503,
+          data: { committed: true },
+        });
+      }
+      expect(await clients.get(1)).toBeUndefined();
+    }
+  );
+
+  test('confirms a revocation when an unrelated live peer has a legacy key spelling', async () => {
+    const key = testKey(33);
+    await clients.update(3, { publicKey: key.replace(/E=$/, 'F=') });
+    manager.reconcileAccess.mockRejectedValueOnce(
+      new Error('Peer sync pending')
+    );
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: key,
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    await expect(request('delete', [1, 2])).resolves.toMatchObject({
+      success: true,
+      count: 2,
+    });
+    expect(manager.reconcileAccess).toHaveBeenCalledOnce();
+    expect(manager.peerStats).toHaveBeenCalledWith('wg0', 'fresh');
+  });
+
+  test('treats a deleted legacy spelling as the same key reported by the device', async () => {
+    const key = testKey(33);
+    // A legacy row collides with client 3. Its live key cannot confirm removal.
+    await clients.update(1, { publicKey: key.replace(/E=$/, 'F=') });
+    manager.applyTunnel.mockRejectedValueOnce(new Error('Peer sync pending'));
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: key,
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
+    await expect(request('delete', [1, 2])).rejects.toMatchObject({
+      status: 503,
+      data: { committed: true, result: 2 },
+    });
+  });
+
+  test.each([
+    { expiredBefore: false, targetLive: false },
+    { expiredBefore: false, targetLive: true },
+    { expiredBefore: true, targetLive: false },
+    { expiredBefore: true, targetLive: true },
+  ])(
+    'confirms a bulk delete against its own keys when another peer expires (%j)',
+    async ({ expiredBefore, targetLive }) => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        await clients.update(3, {
+          expiresAt: new Date(expiredBefore ? now : now + 1000).toISOString(),
+        });
+        // Go ignores nonzero padding bits but rejects non-base64 characters.
+        await clients.update(1, { publicKey: testKey(33) + '!' });
+        await clients.update(2, {
+          publicKey: testKey(32).replace(/A=$/, 'B='),
+        });
+        manager.applyTunnel.mockImplementationOnce(async () => {
+          clock.mockReturnValue(now + 1000);
+          throw new Error('Automatic MTU unavailable');
+        });
+        const peer = (id: number) => ({
+          publicKey: testKey(30 + id),
+          endpoint: null,
+          latestHandshakeAt: null,
+          transferRx: 0,
+          transferTx: 0,
+        });
+        manager.peerStats.mockResolvedValue(
+          targetLive ? [peer(2), peer(3)] : [peer(3)]
+        );
+        const result = request('delete', [1, 2]);
+        if (targetLive) {
+          await expect(result).rejects.toMatchObject({
+            status: 503,
+            data: { committed: true, result: 2 },
+          });
+        } else {
+          await expect(result).resolves.toMatchObject({
+            success: true,
+            count: 2,
+          });
+        }
+        expect(
+          manager.applyTunnel.mock.lastCall?.[0].clients.map(
+            (client) => client.id
+          )
+        ).toEqual(expiredBefore ? [] : [3]);
+        expect(await clients.get(2)).toBeUndefined();
+      } finally {
+        clock.mockRestore();
+      }
+    }
+  );
 });
 
 describe('client creation and settings', () => {
+  test('checks a site on save even when a permanent peer owns its address', async () => {
+    await stop();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    await start();
+    const sites = ['10.8.0.3/32', 'fdcc:ad94:bacf:61a4::cafe:3/128'];
+    const edit = () =>
+      clients
+        .get(1)
+        .then((client) =>
+          updateClient(clientEvent(1, { ...client, serverAllowedIps: sites }))
+        );
+    manager.check.mockRejectedValueOnce(
+      new Error('Routed replies unavailable')
+    );
+    await expect(edit()).rejects.toThrow('Routed replies unavailable');
+    expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
+    await edit();
+    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
+      replyFamilies: ['IPv4', 'IPv6'],
+    });
+    manager.check.mockClear();
+    await request('disable', [2]);
+    expect(manager.check).not.toHaveBeenCalled();
+  });
+
+  test('keeps routed-reply checks consistent with live peer expiry on an unrelated edit', async () => {
+    await stop();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    await clients.update(1, {
+      expiresAt: '2099-01-01T00:00:00+15:00',
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
+    await start();
+    expect(manager.check).toHaveBeenCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+    manager.check.mockClear();
+    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
+
+    await updateClient(
+      clientEvent(2, { ...(await clients.get(2)), name: 'Renamed' })
+    );
+    expect((await clients.get(2))?.name).toBe('Renamed');
+    expect(manager.check).not.toHaveBeenCalled();
+  });
+
+  test('lets an admin repair malformed saved site lists across separate client saves', async () => {
+    await stop();
+    manager.check.mockClear();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    await db
+      .update(schema.client)
+      .set({ serverAllowedIps: sql`'{}'` })
+      .where(eq(schema.client.id, 1));
+    await db
+      .update(schema.client)
+      .set({ serverAllowedIps: sql`'null'` })
+      .where(eq(schema.client.id, 2));
+    manager.startTunnel.mockClear();
+    await start();
+
+    const saveSites = async (id: number, serverAllowedIps: string[]) =>
+      updateClient(
+        clientEvent(id, { ...(await clients.get(id)), serverAllowedIps })
+      );
+    await saveSites(1, []);
+    expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
+    expect((await clients.get(2))?.serverAllowedIps).toBeNull();
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.check).not.toHaveBeenCalled();
+
+    await saveSites(2, ['192.0.2.0/24']);
+    expect(manager.check).toHaveBeenCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 2, serverAllowedIps: ['192.0.2.0/24'] })
+    );
+  });
+
+  test('skips a client’s own redundant host routes', async () => {
+    await stop();
+    manager.check.mockClear();
+    await db.update(schema.wgInterface).set({ firewallEnabled: true });
+    const sites = ['10.8.0.2/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:2/128'];
+    await clients.update(1, { serverAllowedIps: sites });
+    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
+    manager.startTunnel.mockClear();
+
+    await start();
+    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    await restart();
+    expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual([]);
+
+    const form = await clients.get(1);
+    const saveSites = (serverAllowedIps: string[]) =>
+      updateClient(clientEvent(1, { ...form, serverAllowedIps }));
+    await saveSites([]);
+    await saveSites(sites);
+    expect(manager.check).not.toHaveBeenCalled();
+    await expect(saveSites([...sites, '10.8.0.3/31'])).rejects.toThrow(
+      'Routed replies unavailable'
+    );
+    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
+      replyFamilies: ['IPv4'],
+    });
+  });
+
+  test('starts after the last endpoint repair when startup can replace another peer address', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await clients.update(2, { serverEndpoint: 'missing-port' });
+    await clients.update(3, { ipv4Address: 'broken address' });
+    manager.startTunnel.mockClear();
+    await start();
+
+    const fixEndpoint = async (id: number) =>
+      updateClient(
+        clientEvent(id, { ...(await clients.get(id)), serverEndpoint: null })
+      );
+    await fixEndpoint(1);
+    expect((await clients.get(1))?.serverEndpoint).toBeNull();
+    expect((await clients.get(3))?.ipv4Address).toBe('broken address');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+
+    await fixEndpoint(2);
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 3, ipv4Address: '10.8.0.4' })
+    );
+    expect((await clients.get(3))?.ipv4Address).toBe('10.8.0.4');
+  });
+
+  test('saves an admin-selected replacement address while another peer still needs repair', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await clients.update(3, { ipv4Address: 'broken address' });
+    manager.startTunnel.mockClear();
+    await start();
+
+    await updateClient(
+      clientEvent(3, { ...(await clients.get(3)), ipv4Address: '10.8.0.20' })
+    );
+    expect((await clients.get(3))?.ipv4Address).toBe('10.8.0.20');
+    expect(manager.startTunnel).not.toHaveBeenCalled();
+
+    await updateClient(
+      clientEvent(1, { ...(await clients.get(1)), serverEndpoint: null })
+    );
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 3, ipv4Address: '10.8.0.20' })
+    );
+  });
+
+  test.each([
+    ['broken', '10.9.0.0/24', '10.9.0.2', '10.7.0.4'],
+    ['broken', '10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
+    ['offline.invalid:51820', '10.8.0.2/24', '10.8.0.1', '10.8.0.255'],
+  ])(
+    'corrects endpoint %s after renumbering into %s failed',
+    async (serverEndpoint, ipv4Cidr, expected, invalid) => {
+      await stop();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await db.update(schema.wgInterface).set({ ipv4Cidr });
+      await clients.update(1, { serverEndpoint });
+      manager.checkStart.mockImplementation(async (settings) => {
+        if (
+          settings.clients.some(
+            (peer) => peer.serverEndpoint === 'offline.invalid:51820'
+          )
+        ) {
+          throw new Error('Could not resolve endpoint');
+        }
+        return true;
+      });
+      manager.startTunnel.mockClear();
+      await start();
+      const form = { ...(await clients.get(1)), serverEndpoint: null };
+      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(form.ipv4Address).toBe('10.8.0.2');
+      getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+      await expect(updateClient(clientEvent(1, form))).rejects.toMatchObject({
+        status: 403,
+      });
+      getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+      await expect(
+        updateClient(clientEvent(1, { ...form, ipv4Address: invalid }))
+      ).rejects.toMatchObject({ status: 422 });
+      await updateClient(clientEvent(1, form));
+      expect(await clients.get(1)).toMatchObject({
+        serverEndpoint: null,
+        ipv4Address: expected,
+      });
+      expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+        expect.objectContaining({
+          id: 1,
+          serverEndpoint: null,
+          ipv4Address: expected,
+        })
+      );
+    }
+  );
   test.each([
     'not-a-date',
     '2026-13-01',
@@ -268,8 +716,8 @@ describe('client creation and settings', () => {
         updateClient(clientEvent(1, { ...(await settings()), expiresAt }))
       ).rejects.toMatchObject({ status: 400 });
       expect(await clients.getAll()).toEqual(before);
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
     }
   );
 
@@ -302,11 +750,11 @@ describe('client creation and settings', () => {
       clientEvent(1, { name: 'New client', expiresAt: null })
     );
     expect(response).toEqual({ success: true, clientId: 4 });
-    expect((await clients.get(4))?.publicKey).toBe('new-public-key');
-    expect(String(writeFile.mock.calls[0]?.[1])).toContain(
-      'PublicKey = new-public-key'
+    expect((await clients.get(4))?.publicKey).toBe(keyPair.publicKey);
+    expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ publicKey: keyPair.publicKey })
     );
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
 
   test('rejects client creation by a non-administrator before generating keys', async () => {
@@ -315,8 +763,8 @@ describe('client creation and settings', () => {
       createClientRoute(clientEvent(1, { name: 'New client', expiresAt: null }))
     ).rejects.toMatchObject({ status: 403 });
     expect(await clients.get(4)).toBeUndefined();
-    expect(exec).not.toHaveBeenCalled();
-    expect(writeFile).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
   });
 
   async function settings() {
@@ -327,20 +775,136 @@ describe('client creation and settings', () => {
     };
   }
 
+  test('lets an administrator replace a malformed saved address with an unused host address', async () => {
+    await clients.update(1, { ipv4Address: 'broken address' });
+    await clients.update(2, { enabled: false, ipv4Address: 'also broken' });
+    const form = await settings();
+    const save = (ipv4Address: string) =>
+      updateClient(clientEvent(1, { ...form, ipv4Address }));
+
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await expect(save('10.8.0.20')).rejects.toMatchObject({ status: 403 });
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    await expect(save('10.8.0.1')).rejects.toMatchObject({ status: 422 });
+    await expect(save('10.8.0.4')).rejects.toMatchObject({ status: 409 });
+    expect((await clients.get(1))?.ipv4Address).toBe('broken address');
+
+    await save('10.8.0.20');
+    expect((await clients.get(1))?.ipv4Address).toBe('10.8.0.20');
+    const { clientId } = await createClientRoute(
+      clientEvent(1, { name: 'New client', expiresAt: null })
+    );
+    expect((await clients.get(clientId))?.ipv4Address).toBe('10.8.0.2');
+  });
+
+  test('cold start replaces malformed addresses and reserves usable addresses of disabled peers', async () => {
+    await stop();
+    await clients.update(1, {
+      ipv4Address: 'broken address',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:5%eth0',
+    });
+    await clients.update(2, {
+      enabled: false,
+      ipv4Address: '10.8.0.2',
+      ipv6Address: 'FDCC:AD94:BACF:61A4:0:0:CAFE:2',
+    });
+    manager.startTunnel.mockClear();
+
+    await start();
+    const replacement = {
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    };
+    expect(await clients.get(1)).toMatchObject(replacement);
+    expect(manager.startTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 1, ...replacement })
+    );
+  });
+
   test('lets the owner edit settings without changing keys', async () => {
     getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
-    expect(await updateClient(clientEvent(1, await settings()))).toEqual({
+    expect(
+      await updateClient(
+        clientEvent(1, {
+          ...(await settings()),
+          ipv6Address: 'fdcc:ad94:bacf:61a4:0:0:cafe:2',
+        })
+      )
+    ).toEqual({
       success: true,
     });
     expect(await clients.get(1)).toMatchObject({
       name: 'Renamed',
-      publicKey: 'public-1',
+      publicKey: testKey(31),
       privateKey: 'private-1',
     });
-    expect(String(writeFile.mock.calls[0]?.[1])).toContain(
-      '# Client: Renamed (1)'
+    expect(manager.applyTunnel.mock.lastCall?.[0].clients).toContainEqual(
+      expect.objectContaining({ id: 1, name: 'Renamed' })
     );
-    expect(writeFile).toHaveBeenCalledOnce();
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+  });
+
+  test.each([1, 2])(
+    'lets role %i echo an unchanged legacy expiry on an unrelated edit',
+    async (role) => {
+      const expiresAt = 'Fri, 01 Jan 2038 00:00:00 GMT';
+      await clients.update(1, { expiresAt });
+      getCurrentUser.mockResolvedValue({ id: role, role });
+      const form = await settings();
+      await updateClient(clientEvent(1, form));
+      expect(await clients.get(1)).toMatchObject({
+        name: 'Renamed',
+        expiresAt,
+      });
+
+      // The form is now stale after an administrator changed the policy.
+      await clients.update(1, { expiresAt: '2039-01-01' });
+      await expect(updateClient(clientEvent(1, form))).rejects.toMatchObject({
+        status: role === 1 ? 400 : 403,
+      });
+      expect((await clients.get(1))?.expiresAt).toBe('2039-01-01');
+    }
+  );
+
+  test('allows an owner to change device routes when firewall destinations are explicitly set', async () => {
+    const firewallIps = ['192.0.2.10:443/tcp'];
+    await clients.update(1, { firewallIps });
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await updateClient(
+      clientEvent(1, { ...(await settings()), allowedIps: ['192.0.2.0/24'] })
+    );
+    expect(await clients.get(1)).toMatchObject({
+      firewallIps,
+      allowedIps: ['192.0.2.0/24'],
+    });
+  });
+
+  test.each([
+    ['firewallIps', ['192.0.2.20']],
+    ['allowedIps', ['192.0.2.0/24']],
+    ['serverAllowedIps', ['192.0.2.0/24']],
+    ['serverEndpoint', '192.0.2.20:51820'],
+    ['ipv4Address', '10.8.0.200'],
+    ['ipv6Address', 'fdcc:ad94:bacf:61a4::cafe:200'],
+    ['expiresAt', null],
+  ] as const)('only an administrator can change %s', async (field, value) => {
+    await clients.update(1, { expiresAt: '2099-01-01' });
+    const before = await clients.get(1);
+    const update = { ...before, name: 'Renamed', [field]: value };
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await expect(updateClient(clientEvent(1, update))).rejects.toMatchObject({
+      status: 403,
+    });
+    expect(await clients.get(1)).toEqual(before);
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+
+    getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+    await updateClient(clientEvent(1, update));
+    expect(await clients.get(1)).toMatchObject({
+      name: 'Renamed',
+      [field]: value,
+    });
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
 
   test('rejects unauthorized settings changes', async () => {
@@ -350,16 +914,16 @@ describe('client creation and settings', () => {
       updateClient(clientEvent(1, await settings()))
     ).rejects.toMatchObject({ status: 403 });
     expect(await clients.get(1)).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test('rejects settings for a missing client before synchronization', async () => {
     await expect(
       updateClient(clientEvent(999, await settings()))
     ).rejects.toMatchObject({ status: 404 });
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test('does not synchronize a rejected database change', async () => {
@@ -370,8 +934,8 @@ describe('client creation and settings', () => {
       )
     ).rejects.toThrow('IPv4 address is not within the CIDR range');
     expect(await clients.get(1)).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test.each([
@@ -385,8 +949,8 @@ describe('client creation and settings', () => {
         updateClient(clientEvent(1, { ...(await settings()), ...invalid }))
       ).rejects.toMatchObject({ status: 400 });
       expect(await clients.get(1)).toEqual(before);
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
     }
   );
 
@@ -444,26 +1008,20 @@ describe('bulk client API', () => {
           count: selected.size,
         });
         expect(await clients.getAll()).toEqual(expected);
-        expect(writeFile).toHaveBeenCalledOnce();
-        const configuration = String(writeFile.mock.lastCall?.[1]);
-        const peerKeys = [
-          ...configuration.matchAll(/^PublicKey = (.+)$/gm),
-        ].map((match) => match[1]);
-        expect(peerKeys.sort()).toEqual(
+        expect(manager.applyTunnel).toHaveBeenCalledOnce();
+        const peers = manager.applyTunnel.mock.lastCall![0].clients;
+        expect(peers.map((p) => p.publicKey).sort()).toEqual(
           expected
             .filter(({ enabled }) => enabled)
             .map(({ publicKey }) => publicKey)
             .sort()
         );
-        expect(exec).toHaveBeenCalledWith(
-          expect.stringContaining('wg syncconf wg0 '),
-          expect.objectContaining({ input: expect.any(String) })
-        );
+        expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
 
         if (action !== 'delete') {
           await request(action, ids);
           expect(await clients.getAll()).toEqual(expected);
-          expect(writeFile.mock.lastCall?.[1]).toBe(configuration);
+          expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual(peers);
         }
       }
     );
@@ -483,7 +1041,7 @@ describe('bulk client API', () => {
     expect(await clients.get(2)).toBeUndefined();
     expect(await clients.get(3)).toBeDefined();
     expect(await db.select().from(schema.oneTimeLink)).toEqual([]);
-    expect(writeFile).toHaveBeenCalledTimes(1);
+    expect(manager.applyTunnel).toHaveBeenCalledTimes(1);
   });
 
   test.each(['enable', 'disable', 'delete'])(
@@ -501,8 +1059,8 @@ describe('bulk client API', () => {
         });
         expect(await clients.getAll()).toEqual(before);
       }
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
     }
   );
 
@@ -519,8 +1077,8 @@ describe('bulk client API', () => {
         });
         expect(await clients.getAll()).toEqual(before);
       }
-      expect(writeFile).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
+      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expectNoKeyGeneration();
     }
   );
 
@@ -540,8 +1098,8 @@ describe('bulk client API', () => {
       });
       expect(await clients.getAll()).toEqual(before);
     }
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
     expect(await request('disable', [1, 2])).toEqual({
       success: true,
       count: 2,
@@ -561,23 +1119,24 @@ describe('bulk client API', () => {
       request(action as string, ids as unknown[])
     ).rejects.toMatchObject({ status: 400 });
     expect(await clients.getAll()).toEqual(before);
-    expect(writeFile).not.toHaveBeenCalled();
-    expect(exec).not.toHaveBeenCalled();
+    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expectNoKeyGeneration();
   });
 
   test('reports synchronization failures instead of claiming success', async () => {
-    exec.mockImplementation(async (command: string) => {
-      if (command.includes(' syncconf ')) {
-        throw new Error('Sync failed');
-      }
-      return '';
-    });
+    manager.applyTunnel.mockRejectedValueOnce(new Error('Sync failed'));
+    manager.peerStats.mockResolvedValueOnce([
+      {
+        publicKey: testKey(31),
+        endpoint: null,
+        latestHandshakeAt: null,
+        transferRx: 0,
+        transferTx: 0,
+      },
+    ]);
     await expect(request('disable', [1, 2])).rejects.toThrow('Sync failed');
     expect((await clients.get(1))?.enabled).toBe(false);
     expect((await clients.get(2))?.enabled).toBe(false);
-    expect(writeFile).toHaveBeenCalledOnce();
-    expect(
-      exec.mock.calls.some(([command]) => command.startsWith('iptables '))
-    ).toBe(false);
+    expect(manager.applyTunnel).toHaveBeenCalledOnce();
   });
 });

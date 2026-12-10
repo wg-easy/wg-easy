@@ -3,9 +3,14 @@ import { createError } from 'nuxt/server';
 
 import { authorize } from '#server/features/authorization';
 import type { Actor } from '#shared/contracts/identity';
-import { isClientAddress, normalizeAddress } from '#server/utils/ip';
+import {
+  isClientAddress,
+  normalizeAddress,
+  normalizeStoredAddress,
+} from '#server/utils/ip';
+import { isExpired } from '#shared/utils/time';
 
-export { authorize, type Actor };
+export { authorize, isExpired, type Actor };
 
 export function authorizeClient<T extends { id: number; userId: number }>(
   actor: Actor,
@@ -18,10 +23,6 @@ export function authorizeClient<T extends { id: number; userId: number }>(
     throw createError({ status: 404, statusText: 'Client not found' });
   }
   return client;
-}
-
-export function isExpired(expiresAt: string | null, now: number) {
-  return expiresAt !== null && now >= Date.parse(expiresAt);
 }
 
 export function assertClientEnabled(
@@ -38,26 +39,31 @@ export function assertClientEnabled(
 
 export function assertClientAddresses(
   settings: { ipv4Address: string; ipv6Address: string },
+  current: { ipv4Address: string; ipv6Address: string },
   network: { ipv4Cidr: string; ipv6Cidr: string },
-  otherClients: { ipv4Address: string; ipv6Address: string }[]
+  otherClients: { ipv4Address: string; ipv6Address: string }[],
+  repairing: boolean
 ) {
-  if (!containsCidr(network.ipv4Cidr, settings.ipv4Address)) {
-    throw new Error('IPv4 address is not within the CIDR range');
-  }
-  if (!containsCidr(network.ipv6Cidr, settings.ipv6Address)) {
-    throw new Error('IPv6 address is not within the CIDR range');
-  }
   const addresses = {
     ipv4Address: normalizeAddress(settings.ipv4Address),
     ipv6Address: normalizeAddress(settings.ipv6Address),
   };
   for (const version of [4, 6] as const) {
     const field = `ipv${version}Address` as const;
-    if (
-      !isClientAddress(
-        addresses[field],
-        parseCidr(network[`ipv${version}Cidr`])
-      )
+    const cidr = network[`ipv${version}Cidr`];
+    // A failed cold start can leave the old peer address in a staged pool.
+    // The next successful start renumbers it before installing any peers.
+    const changed = addresses[field] !== normalizeStoredAddress(current[field]);
+    if (!containsCidr(cidr, addresses[field])) {
+      if (changed) {
+        throw createError({
+          status: 422,
+          statusText: `IPv${version} address is not within the CIDR range`,
+        });
+      }
+    } else if (
+      (changed || !repairing) &&
+      !isClientAddress(addresses[field], parseCidr(cidr))
     ) {
       throw createError({
         status: 422,
@@ -66,7 +72,7 @@ export function assertClientAddresses(
     }
     if (
       otherClients.some(
-        (client) => normalizeAddress(client[field]) === addresses[field]
+        (client) => normalizeStoredAddress(client[field]) === addresses[field]
       )
     ) {
       throw createError({

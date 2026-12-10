@@ -24,10 +24,10 @@ type App = {
   connectClient: (configuration: string, index?: number) => Promise<void>;
   execClient: (args: string[], index?: number) => Promise<string>;
   execServer: (args: string[]) => Promise<string>;
+  volumeCli: (args: string[]) => Promise<string>;
   shell: (script: string) => Promise<string>;
   read: (path: string) => Promise<string>;
   show: (field: string) => Promise<string>;
-  overrideIp: (script: string) => Promise<string>;
   pingFromClient: (address: string, index?: number) => Promise<boolean>;
 };
 
@@ -59,26 +59,29 @@ export const test = base.extend<{
   app: App;
   initialized: boolean;
   keepNamespace: boolean;
-  userspace: boolean;
+  networkMtu: number;
   strictReversePath: boolean;
   ipv6: boolean;
   backend: 'wg' | 'awg';
+  interfaceName: string;
 }>({
   strictReversePath: [false, { option: true }],
-  userspace: [false, { option: true }],
   keepNamespace: [false, { option: true }],
+  networkMtu: [1500, { option: true }],
   initialized: [true, { option: true }],
   ipv6: [false, { option: true }],
   backend: ['wg', { option: true }],
+  interfaceName: ['wg0', { option: true }],
   app: [
     async (
       {
         initialized,
         ipv6,
         backend,
+        interfaceName,
         keepNamespace,
+        networkMtu,
         strictReversePath,
-        userspace,
       },
       use,
       testInfo
@@ -89,7 +92,7 @@ export const test = base.extend<{
       }
 
       const project = `wg-easy-e2e-${randomUUID()}`;
-      const profile = keepNamespace ? 'recovery' : userspace ? 'userspace' : '';
+      const profile = keepNamespace ? 'recovery' : '';
       const server = profile ? 'wg-easy-' + profile : 'wg-easy';
       // Fixture teardown can be skipped when startup is interrupted.
       const marker = `${runDir}/${project}`;
@@ -112,6 +115,8 @@ export const test = base.extend<{
               ...process.env,
               COMPOSE_PROFILES: profile,
               E2E_BACKEND: backend,
+              E2E_INTERFACE: interfaceName,
+              E2E_NETWORK_MTU: String(networkMtu),
               E2E_RP_FILTER: strictReversePath ? '1' : '0',
               E2E_INITIALIZED: String(initialized),
               E2E_DISABLE_IPV6: String(!ipv6),
@@ -137,7 +142,7 @@ export const test = base.extend<{
         compose(['exec', '-T', server, ...args], input);
       const shell = (script: string, input?: string) =>
         execServer(['sh', '-ec', script], input);
-      const show = (field: string) => wg(['show', 'wg0', field]);
+      const show = (field: string) => wg(['show', interfaceName, field]);
       const waitForServer = () =>
         compose(['up', '-d', '--wait', '--wait-timeout', '90', server]);
       const startProcess = (disableIpv6 = !ipv6) =>
@@ -165,14 +170,24 @@ export const test = base.extend<{
           serverPublicKey: () => show('public-key'),
           execClient,
           execServer,
+          volumeCli: async (args) => {
+            const id = await compose(['ps', '-q', server]);
+            const { stdout } = await exec('docker', [
+              'run',
+              '--rm',
+              '--network',
+              'none',
+              '--volumes-from',
+              id,
+              process.env.E2E_IMAGE ?? 'wg-easy-e2e:local',
+              'cli',
+              ...args,
+            ]);
+            return stdout.trim();
+          },
           shell,
           read: (path) => execServer(['cat', path]),
           show,
-          overrideIp: (script) =>
-            shell(
-              'cat > /usr/local/bin/ip && chmod +x /usr/local/bin/ip',
-              `#!/bin/sh\n${script}\n`
-            ),
           startProcess,
           stopProcess: async (signal) => {
             await execServer([

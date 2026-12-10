@@ -1,7 +1,19 @@
 <template>
   <div v-if="data">
-    <p v-if="data.restartRequired" role="status" class="callout mb-4">
-      {{ $t('admin.interface.restartRequired') }}
+    <p v-if="status?.restartRequired" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.restartRequired') }}</span>
+      <span v-if="status.restartReason" class="block">
+        {{ status.restartReason }}
+      </span>
+      <span v-if="pendingSettings" class="block">
+        {{
+          $t('admin.interface.applyOnRestart', { settings: pendingSettings })
+        }}
+      </span>
+    </p>
+    <p v-if="status?.syncReason" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.retryingChanges') }}</span>
+      <span class="block">{{ status.syncReason }}</span>
     </p>
     <FormElement @submit.prevent="submit">
       <FormGroup>
@@ -240,13 +252,36 @@ import { $fetch } from '#imports';
 
 const globalStore = useGlobalStore();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const { data: _data, refresh } = await useFetch(`/api/admin/interface`, {
   method: 'get',
 });
 
 const data = toRef(_data.value);
+// Refresh the notice while maintenance retries, preserving the editable form.
+const status = computed(() => _data.value ?? data.value);
+const pendingSettings = computed(() => {
+  const labels = {
+    port: 'wireguard.fields.port',
+    device: 'admin.interface.device.label',
+    ipv4Cidr: 'admin.interface.ipv4Pool',
+    ipv6Cidr: 'admin.interface.ipv6Pool',
+  } as const;
+  return new Intl.ListFormat(locale.value).format(
+    status.value?.pendingFields.map((field) => t(labels[field])) ?? []
+  );
+});
+const { pause, resume } = useTimeoutPoll(() => refresh(), 5000, {
+  immediate: false,
+});
+onMounted(() => {
+  watch(
+    () => status.value?.restartReason ?? status.value?.syncReason,
+    (reason) => (reason ? resume() : pause()),
+    { immediate: true }
+  );
+});
 
 const _submit = useSubmit(
   (data) =>

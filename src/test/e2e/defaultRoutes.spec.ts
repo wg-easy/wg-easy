@@ -1,6 +1,7 @@
 import type { APIRequestContext } from '@playwright/test';
 
 import { admin, expect, test } from './fixtures';
+import { goto, reload } from './helpers';
 
 test.use({ ipv6: true });
 
@@ -29,6 +30,141 @@ async function routingAdmin(request: APIRequestContext, origin: string) {
 for (const backend of ['wg', 'awg'] as const) {
   test.describe(backend, () => {
     test.use({ backend });
+    test('moves a hook-managed policy rule when a numeric default route change is retried', async ({
+      request,
+      app,
+    }) => {
+      const api = await routingAdmin(request, app.url);
+      const peer = await api.peer('Default gateway');
+      const other = await api.peer('Peer awaiting endpoint correction');
+      await app.connectClient(await peer.config());
+      const target = '192.0.2.123';
+      await app.execClient(['ip', 'addr', 'add', target + '/32', 'dev', 'lo']);
+      const port = await app.execClient([
+        backend,
+        'show',
+        'wg0',
+        'listen-port',
+      ]);
+      const routes = (serverAllowedIps: string[]) =>
+        api.post(peer.url, {
+          ...peer.settings,
+          serverEndpoint: `vpn-client:${port}`,
+          serverAllowedIps,
+        });
+      const v4 = '0.0.0.0/0';
+      const v6 = '::/0';
+      await api.table('100');
+      await routes([v4]);
+
+      const fileTable = `$(sed -n 's/^Table = //p' "$CONFIG_FILE")`;
+      const log = (phase: string) =>
+        `[[ $TABLE == {{table}} ]] && echo "${phase} $TABLE ${fileTable}" >> /tmp/hooks`;
+      const rule = (action: string) =>
+        `if grep -Eq '^AllowedIPs = .*0[.]0[.]0[.]0/0(,|$)' "$CONFIG_FILE"; then ip -4 rule ${action} pref 12000 to ${target} table "${fileTable}"; fi`;
+      await api.post('/api/admin/hooks', {
+        preUp: log('PreUp'),
+        postUp: [log('PostUp'), rule('add')].join('; '),
+        preDown: [log('PreDown'), rule('del')].join('; '),
+        postDown: log('PostDown'),
+      });
+      await api.post('/api/admin/interface/restart');
+      const traffic = async (table: string) => {
+        const rules = await app.execServer([
+          'ip',
+          '-4',
+          'rule',
+          'show',
+          'pref',
+          '12000',
+        ]);
+        expect(rules.split(/\s+/)).toEqual([
+          '12000:',
+          'from',
+          'all',
+          'to',
+          target,
+          'lookup',
+          table,
+        ]);
+        expect(
+          await app.execServer([
+            'ip',
+            '-4',
+            'route',
+            'show',
+            'table',
+            table,
+            'exact',
+            'default',
+          ])
+        ).toContain('default dev wg0');
+        expect(await app.execServer(['ip', 'route', 'get', target])).toContain(
+          `dev wg0 table ${table}`
+        );
+        await app.execServer(['ping', '-c', '1', '-W', '5', target]);
+      };
+      await traffic('100');
+      const headers = { Origin: app.url };
+      const endpoint = 'unresolvable.invalid:51820';
+      const broken = await request.post(other.url, {
+        headers,
+        data: { ...other.settings, serverEndpoint: endpoint },
+      });
+      expect(broken.status()).toBe(500);
+      const iface = '/api/admin/interface';
+      const settings = await (await request.get(iface)).json();
+      for (const routingTable of ['150', '200']) {
+        const deferred = await request.post(iface, {
+          headers,
+          data: { ...settings, routingTable },
+        });
+        expect(deferred.status()).toBe(500);
+        expect((await deferred.json()).message).toContain('resolve endpoint');
+        expect(await (await request.get(iface)).json()).toMatchObject({
+          routingTable,
+          restartRequired: true,
+        });
+        expect(
+          await app.shell("sed -n 's/^Table = //p' /etc/wireguard/wg0.conf")
+        ).toBe(routingTable);
+        await traffic('100');
+      }
+      await api.post(other.url, other.settings);
+      const move = [
+        'PreUp 100 100',
+        'PostUp 100 100',
+        'PreDown 100 100',
+        'PostDown 100 100',
+        'PreUp 200 200',
+        'PostUp 200 200',
+      ].join('\n');
+      expect(await app.read('/tmp/hooks')).toBe(move);
+      await traffic('200');
+
+      const index = await app.read('/sys/class/net/wg0/ifindex');
+      const handshakes = async () =>
+        (await app.show('latest-handshakes')).split('\n').sort();
+      const before = await handshakes();
+      await routes([v4, '198.51.100.0/24']);
+      await traffic('200');
+      expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
+      expect(await handshakes()).toEqual(before);
+      expect(await app.read('/tmp/hooks')).toBe(move);
+
+      const restart =
+        '\nPreDown 200 200\nPostDown 200 200\nPreUp 200 200\nPostUp 200 200';
+      await routes([v4, v6]);
+      expect(await app.read('/tmp/hooks')).toBe(move + restart);
+      await routes([v6]);
+      expect(await app.read('/tmp/hooks')).toBe(move + restart.repeat(2));
+      expect(
+        await app.execServer(['ip', '-4', 'rule', 'show', 'pref', '12000'])
+      ).toBe('');
+      await routes([]);
+      expect(await app.read('/tmp/hooks')).toBe(move + restart.repeat(3));
+    });
+
     test('restarts to install and withdraw dual-stack default routes and reconnects peers', async ({
       request,
       app,
@@ -94,8 +230,8 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(await lookup('2001:db8::1')).toContain('dev wg0');
       const socketMark = await mark();
       expect(socketMark).not.toBe('off');
-      const { policy } = JSON.parse(
-        await app.read('/etc/wireguard/.wg-easy/wg0.json')
+      const { gateway: policy } = JSON.parse(
+        await app.read('/etc/wireguard/.wg-easy/go-hooks-wg0')
       );
       for (const [flag, command] of [
         ['-4', 'iptables'],
@@ -110,7 +246,7 @@ for (const backend of ['wg', 'awg'] as const) {
         );
         await check(
           'mangle',
-          `PREROUTING -p udp ${comment} -j CONNMARK --restore-mark`
+          `PREROUTING ! -i wg0 -p udp --dport ${policy.port} -m addrtype --dst-type LOCAL -m connmark --mark ${socketMark} -m mark --mark 0 ${comment} -j CONNMARK --restore-mark`
         );
         const [link] = JSON.parse(
           await app.execServer([
@@ -192,10 +328,16 @@ for (const backend of ['wg', 'awg'] as const) {
 }
 
 test('keeps host routing precedence when automatic policy has no free priorities before main', async ({
-  request,
+  page,
   app,
 }) => {
+  test.slow(); // Wait for maintenance to apply the saved policy.
+  const request = page.request;
   const api = await routingAdmin(request, app.url);
+  // Load the admin page before Docker changes the browser host's network.
+  await goto(page, '/admin/interface');
+  const notice = page.getByText('Restart required', { exact: true });
+  await expect(notice).toBeHidden();
   const peer = await api.peer('Default gateway');
   await peer.routes(['0.0.0.0/0']);
   const witness = await api.peer('Connected peer');
@@ -229,7 +371,12 @@ test('keeps host routing precedence when automatic policy has no free priorities
     });
   const failed = await requestDefault();
   expect(failed.status()).toBe(409);
-  expect((await failed.json()).message).toContain('routing rule priorities');
+  const reason = (await failed.json()).message;
+  expect(reason).toContain('IPv6 host rule priority 32765 is occupied');
+  expect(reason).toContain('The tunnel is still running.');
+  await reload(page);
+  await expect(notice).toBeVisible();
+  await expect(page.getByText(reason, { exact: true })).toBeVisible();
   expect(await ip('rule', 'show')).toBe(before);
   expect(await v4Rules()).toBe(beforeV4);
   expect(await v4Firewall()).toEqual(originalFirewall);
@@ -237,10 +384,21 @@ test('keeps host routing precedence when automatic policy has no free priorities
   expect(await ip('route', 'get', destination)).toContain('table 600');
   await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
 
-  // Leave precisely two priorities free, then retry the failed start.
+  await peer.routes(['0.0.0.0/0']);
+  await reload(page);
+  await expect(notice).toBeHidden();
+  expect(await index()).toBe(original);
+  expect((await requestDefault()).status()).toBe(409);
+  await reload(page);
+  await expect(notice).toBeVisible();
+  const port = page.getByLabel('Port', { exact: true });
+  await port.fill('51830');
+
+  // Leave precisely two priorities free for the maintenance retry.
   await ip('rule', 'add', 'pref', '32763', ...selector);
   await ip('rule', 'del', 'pref', '32765', ...selector);
-  await peer.routes(['0.0.0.0/0', '::/0']);
+  await expect(notice).toBeHidden({ timeout: 75_000 });
+  await expect(port).toHaveValue('51830');
   await peer.routes(['0.0.0.0/0', '::/0', '192.0.2.0/24']);
   expect(await ip('route', 'get', '2001:db8::18')).toContain('dev wg0');
 });
@@ -303,6 +461,7 @@ test('allocates a socket mark outside host rule masks in both families', async (
   await ip('-6', 'rule', 'del', ...inverted);
 
   // Every nonzero mark now matches at least one host rule.
+  const originalIndex = await app.read('/sys/class/net/wg0/ifindex');
   await ip('-4', 'rule', 'add', 'pref', '82', 'fwmark', '0/1', 'table', '602');
   await ip('-6', 'rule', 'add', 'pref', '83', 'fwmark', '1/1', 'table', '603');
   const blocked = await request.post(peer.url, {
@@ -311,7 +470,8 @@ test('allocates a socket mark outside host rule masks in both families', async (
   });
   expect(blocked.status()).toBe(409);
   expect((await blocked.json()).message).toContain('No firewall mark');
-  expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(originalIndex);
+  expect(await mark()).toBe('off');
   expect(await route('51820')).toContain('table 600');
 });
 
@@ -456,7 +616,7 @@ test.describe('strict reverse-path filtering', () => {
 
 test.describe('IPv4-only automatic routing', () => {
   test.use({ ipv6: false });
-  test('skips an unsupported IPv6 rule dump and avoids occupied and reserved tables', async ({
+  test('avoids occupied and reserved tables for an IPv4 gateway', async ({
     app,
     request,
   }) => {
@@ -484,19 +644,6 @@ test.describe('IPv4-only automatic routing', () => {
       'table',
       '51821'
     );
-    await app.overrideIp(`case "$*" in
-  '-6 -N -j -d rule show') echo "RTNETLINK answers: $(cat /tmp/ipv6-error)" >&2; exit 2 ;;
-  *'route show table all') echo 'unexpected all-table dump' >&2; exit 2 ;;
-esac
-exec /sbin/ip "$@"
-`);
-    await app.shell("echo 'Permission denied' > /tmp/ipv6-error");
-    await expect(peer.routes(['0.0.0.0/0'])).rejects.toThrow();
-    await app.execServer([
-      'sh',
-      '-c',
-      'echo "Address family not supported by protocol" > /tmp/ipv6-error',
-    ]);
     await peer.routes(['0.0.0.0/0']);
     expect(
       await ip('-4', 'route', 'show', 'table', '51822', 'exact', 'default')

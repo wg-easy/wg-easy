@@ -34,90 +34,95 @@ These defaults only affect newly created clients:
 
 - **Generate Preshared Keys**: Enabled by default. Disable it to create clients without a preshared key. Existing keys remain unchanged; individual clients still support adding, rotating, or removing a preshared key.
 - **MTU**: The maximum transmission unit written to the client configuration. Leave empty for automatic detection.
-- **Persistent Keepalive**: The keepalive interval in seconds. Set to `0` to disable keepalives.
+- **Persistent Keepalive** accepts a whole number of seconds from 0 to 65535. Set it to `0` to disable keepalives.
 
 When AmneziaWG is active, **Config** also provides default obfuscation parameters for new clients. See [AmneziaWG](../advanced/config/amnezia.md) for details.
 
 ## Interface Settings
 
-**Interface** controls the server's VPN interface:
+- **Port** is the UDP port on which the server listens. To change it on a running interface, free the new port before selecting **Restart Interface** and keep it available through the down hooks. On a cold start, or when reclaiming the previous port after `PostDown`, a `PreUp` hook can free the port before it exits. In those cases a staged subnet can renumber clients before the tunnel binds. Set the public port that clients connect to under **Config**.
+- **Device** is the network interface used by the default forwarding rules, such as `eth0`.
+- **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
+- **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
+- **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
-- **MTU** accepts a whole number up to 9000 bytes. The minimum is 1280 with IPv6 enabled and 1024 for IPv4-only interfaces. Leave it empty for automatic detection. A dual-stack tunnel uses at least 1280 bytes, including when an older configuration has a smaller saved value.
-- **Port**: The UDP port on which WireGuard listens. Changing this does not change the public port under **Config**.
-- **Device**: The network device used by the default forwarding/NAT hooks, such as `eth0`.
-- **Routing Table** accepts `auto`, `off`, or a numeric ID from 0 to 4294967295. Linux interprets IDs with a leading zero as octal.
-- **AmneziaWG Obfuscation Parameters**: Server-side AmneziaWG settings, shown when AmneziaWG is active.
+If PostUp changes the interface MTU, wg-easy preserves that value during live saves. A hook that writes the value already on the interface is indistinguishable from one that only changes routes. Set the interface MTU explicitly in the admin panel if it must stay fixed.
 
-**Change CIDR** saves the IPv4 and IPv6 ranges for the next interface start. Until then, clients and configuration downloads use the current ranges. Adding a client requires space in both the current and saved ranges. **Restart Interface** disconnects clients and applies the saved ranges, listen port, device and hooks. Clients keep any address still usable in the new range. After restart, download and distribute a new configuration for each client whose address changed. MTU changes apply when you save.
+With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
-If the replacement interface fails to start after wg-easy assigns the new addresses, those assignments stay saved. **Restart required** remains visible. Maintenance retries routing and interface setup failures. A failed **PostUp** requires an explicit restart after you check the hook and its effects.
+### Change the VPN address range
 
-wg-easy automatically restarts the interface when it adds or removes a managed default route for IPv4 or IPv6, or moves a default route to another routing table. All peers briefly disconnect. The new interface runs the saved hooks with the active listen port, device and address ranges. Staged changes stay pending until you select **Restart Interface** or restart the service. Ordinary site routes update live. With **Routing Table** set to `off`, wg-easy leaves route installation to the host.
+Use **Change CIDR** to save a new address range. For example, `10.8.0.0/24` gives the server the address `10.8.0.1`. To use a different server address in that range, enter it directly, such as `10.8.0.15/24`. The same rule applies to IPv6. An IPv4 `/32` or IPv6 `/128` pool assigns its only address to the server. Choose a larger pool to add clients.
 
-With **Routing Table** set to `auto`, a peer advertising a default route needs the two rule priorities immediately before the main table lookup. Higher-priority host rules can still route matching traffic outside the tunnel. If host rules occupy either priority when a running interface needs to restart, wg-easy reports a conflict and keeps the current interface and its routing policy active. Peer and firewall updates continue. Maintenance retries the restart after the priorities become available. If a conflict arises during startup itself, wg-easy removes the incomplete interface and retries.
+Select **Restart Interface** to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.
 
-If `PreUp` sets a socket mark, wg-easy uses it. When wg-easy assigns a new mark, it checks the host's IPv4 and IPv6 routing rules, including masked marks. Peer updates keep that mark. If a later host rule conflicts with it, select **Restart Interface** to have wg-easy choose the mark again.
+If a new pool includes a peer's public endpoint, keep a more-specific uplink route in place across the restart. When the running tunnel has shutdown hooks, wg-easy excludes main-table routes that Linux reported as added or changed during its startup hooks. It identifies each route by prefix and metric. If a startup command finds an identical route already in place, Linux may leave it untouched. Make sure your shutdown hooks preserve any existing uplink route the replacement needs.
 
-If the userspace WireGuard or AmneziaWG daemon exits, the next maintenance check restarts the tunnel with its active port and address ranges. Connected peers must establish a new handshake.
+### Routing through a client
 
-The address in the CIDR selects the server's gateway address. A network address keeps the first host as the gateway, preserving existing setups: `10.8.0.0/24` uses `10.8.0.1`. To choose another gateway, enter it directly, for example `10.8.0.15/24`. Clients then use available addresses from `10.8.0.1` through `10.8.0.254`, excluding `10.8.0.15`. The same rule applies to IPv6 and unattended setup CIDRs. The network and last address remain reserved for both address families.
+Add a network to the client's **Server Allowed IPs** to reach it through that client. With **Routing Table** set to `off`, peer changes take effect live and you manage the host routes yourself. [Server Allowed IPs](./clients.md#server-allowed-ips)
+
+With `auto` or a numeric table, adding the first or removing the last gateway for IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`) restarts the tunnel and briefly disconnects clients. Changing the routing table for an existing default also restarts the tunnel. Switching peers while the same default remains in the same table takes effect live, as do changes to ordinary network routes.
+
+If you use `auto` with a default route and custom Linux routing rules, check the two priorities immediately before the unconditional main table lookup for that address family. For example, if `from all lookup main` has priority `32766`, wg-easy needs `32764` and `32765` free to start the tunnel. Higher-priority rules can send matching traffic outside the VPN. **Admin Panel → Interface** shows the affected rule if there is a conflict.
+
+Inside the wg-easy container, run `ip -4 rule show` or `ip -6 rule show`. In the tunnel's `not ... fwmark ... lookup ...` rule, the value after `lookup` identifies the VPN routing table. For example, if a `PreUp` hook sets the firewall mark to 600 and table 600 already contains routes, wg-easy keeps the mark and chooses a free table. To check the actual path, run `ip route get 203.0.113.1` with the destination you want to test.
+
+### When a change needs attention
+
+- **Restart required** means a saved setting needs a restart or the last restart failed. Check the reason shown before selecting **Restart Interface**. For a failed hook, follow the [hook recovery steps](#if-a-hook-fails).
+- **Retrying saved changes** means wg-easy will try the update again automatically. If the message names a conflicting route or an unreachable peer, check the rule or address it identifies.
 
 ### Per-Client Firewall
 
-Enable server-side firewall filtering to enforce network access restrictions per client.
+To limit which destinations a client can reach, turn on **Enable Per-Client Firewall** under **Interface → Traffic Filtering** and save. Edit the client's **Firewall Allowed IPs** to allow specific addresses, networks or ports. These rules also cover services on the VPN server itself. [Firewall examples and defaults](./clients.md#firewall-allowed-ips)
 
-When enabled, each client can have custom "Firewall Allowed IPs" configured that restrict which destinations they can access through the VPN. These restrictions are enforced by the server using iptables/ip6tables and cannot be bypassed by the client.
+/// warning | Experimental feature
 
-/// warning | Experimental Feature
-
-This feature is currently experimental. While functional, it should be thoroughly tested in your environment before relying on it for production security requirements. Always verify that firewall rules are working as expected using test traffic or by manually inspecting the rules.
+Test access from a client after changing its rules. If wg-easy cannot safely apply the rules, it blocks traffic while it retries.
 
 ///
 
-**Requirements:**
-
-- The host kernel must provide the firewall support required by `iptables`, either built in or through loaded kernel modules
-- IPv6 firewall support is also required when IPv6 is enabled (default)
-
-**Enable this feature if you want to:**
-
-- Restrict certain clients to only access specific servers or networks
-- Prevent clients from accessing the internet while allowing LAN access
-- Enforce port-based restrictions (e.g., only allow HTTP/HTTPS)
-- Separate routing configuration from security enforcement
-
-**How it works:**
-
-1. Turn on **Enable Per-Client Firewall** in **Admin Panel → Interface → Traffic Filtering** and select **Save**
-2. Edit any client to see the new "Firewall Allowed IPs" field
-3. Specify allowed destinations (IPs, subnets, ports) for that client
-4. Server enforces these rules automatically
-
-See [Clients → Firewall Allowed IPs](./clients.md#firewall-allowed-ips) for detailed configuration syntax and examples.
-
-Filtering covers forwarded traffic and traffic addressed to the VPN server itself. Traffic may pause briefly while rules are rebuilt. If a rebuild fails, blocking rules remain in place until a successful retry or until filtering is explicitly disabled.
+The host must support `iptables` and, when IPv6 is enabled, `ip6tables`. Custom images also need the matching `iptables-restore` and `ip6tables-restore` tools for the address families in use.
 
 ## Hooks
 
-**Hooks** configures commands run on the server when the VPN interface starts or stops:
+Server hooks run commands when the VPN starts or stops. The default hooks allow clients to reach networks beyond the server. Hooks configured on a client's page run on that device.
 
-- **PreUp**: Before the interface starts.
-- **PostUp** runs after wg-easy installs the default routes and attempts the site routes. After the hook, wg-easy checks site routes again. Maintenance retries any remaining site-route conflicts.
-- **PreDown**: Before the interface stops.
-- **PostDown**: After the interface stops.
+- **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. With per-client filtering enabled, wg-easy blocks incoming tunnel traffic until PostUp finishes and wg-easy verifies the peers and their firewall rules. A route to a client's network may still be waiting for a conflict to clear.
+- **PreDown** runs before shutdown. **PostDown** runs afterward.
 
-When upgrading from a version that used wg-quick on the server, check multiline hooks. The server now preserves line breaks. Keep a command and its arguments on one line or end each continued line with a backslash (`\`). A shell comment ends at the next line break.
+Each hook runs in a fresh Bash shell and preserves line breaks between commands. In the exported `.conf` file, each hook occupies one line and line breaks become spaces. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
 
-If your deployment keeps its network namespace during an upgrade or rollback, stop the running version and verify its interface is gone before starting the other version. This lets the original manager run its down hooks and remove its routes and firewall rules. The native tunnel manager uses Linux interface alternate names to identify the link it owns.
+Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, `echo office#lan` prints `office#lan`. Running the exported configuration with the bundled `awg-quick` truncates a hook at the first `#`, even inside a word or quotes. To start a comment in both, put a space before an unquoted `#`.
 
-If startup reports `Cannot verify ownership of unfinished tunnel`, inspect the temporary link named in the error in the same network namespace. A crash can leave a new link without its generation tag. If you can verify that it belongs to the interrupted startup, remove it and restart wg-easy. If another service owns the link, coordinate with its operator to free the temporary name.
+| Server hook placeholder        | Value                                                                               |
+| ------------------------------ | ----------------------------------------------------------------------------------- |
+| `{{interface}}`                | VPN interface name                                                                  |
+| `{{table}}`                    | Routing table from **Interface** (`auto`, `off`, or a numeric ID)                   |
+| `{{mtu}}`                      | Configured server MTU in bytes, or an empty string for automatic detection          |
+| `{{device}}`                   | Uplink device used for forwarding                                                   |
+| `{{ipv4Cidr}}`, `{{ipv6Cidr}}` | VPN subnets in CIDR notation. For example, `10.8.0.15/24` expands to `10.8.0.0/24`. |
+| `{{port}}`, `{{uiPort}}`       | VPN listen port and web UI port, respectively                                       |
 
-If **PostUp** fails or the process stops before wg-easy can record its success, wg-easy takes the tunnel down and keeps the admin panel available. Replacing the container with the same `/etc/wireguard` volume preserves this state. Inspect the hook's external effects and undo any partial changes, correct the hook under **Admin Panel → Hooks**, then select **Restart Interface** under **Interface**. Once success and the down hooks are saved together, crash recovery runs the recorded teardown.
+wg-easy saves shutdown hooks when the tunnel starts. If you edit one while the tunnel is running, the next shutdown uses the original command and routing table.
 
-If **PreDown** or **PostDown** fails or is interrupted during teardown, wg-easy keeps the panel available for repair. Inspect the hook's effects before selecting **Restart Interface**. Recovery runs each saved down hook at most once. If both hooks failed or may have been interrupted, the recovery marker names both.
+Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$CONFIG_FILE`, `cmd`, `get_fwmark` and Bash extended globs. For new hooks, use the placeholders above. To read the active firewall mark, run `wg show {{interface}} fwmark` or `awg show {{interface}} fwmark` for AmneziaWG.
 
-If recovery cannot write the marker before a down hook starts, wg-easy takes the owned link offline and leaves the hook pending. The admin panel stays available. Restore write access to the recovery volume. Maintenance or **Restart Interface** then resumes teardown and runs the pending hook.
+### If a hook fails
 
-If the journal is unreadable at boot, the admin panel remains available while VPN operations wait. Repair the volume and its private recovery files. wg-easy validates the saved generation before resuming.
+If startup fails after `PreUp` succeeds and before `PostUp` runs, wg-easy removes the incomplete tunnel and pauses automatic retries. Check for changes `PreUp` made outside the tunnel, such as a host firewall rule. Undo those changes, correct the startup error, and select **Restart Interface** to run `PreUp` again.
 
-The default hooks set up forwarding and NAT. Templates can use `{{ipv4Cidr}}`, `{{ipv6Cidr}}`, `{{device}}`, `{{interface}}`, `{{port}}`, and `{{uiPort}}`, which are replaced with the current server settings. CIDR placeholders use the network address, so `10.8.0.15/24` becomes `10.8.0.0/24` in hooks. Saved hooks run at the corresponding interface lifecycle event. Hooks on an individual client's page instead run on that client device.
+If `PreDown` exits with an error, wg-easy records the failure, removes the interface and runs any configured `PostDown`. Write `PostDown` so it can also run after a partially completed `PreDown`. When the manager exits, shutdown hooks share an eight-second deadline. If it expires during a hook, inspect and undo any partial changes. A `PostDown` that never started stays pending for the next recovery. Recovery runs the command saved when that tunnel started. Before selecting **Restart Interface**, inspect that command and its effects. Edits under **Hooks** apply to the next tunnel. After recovery, check **Interface** for a remaining hook failure and acknowledge it with another restart once you have checked its effects.
+
+The app waits up to five minutes for each tunnel-manager request, including time spent running hooks. If a request times out, the app ends the manager process and starts recovery from the saved settings. A hook interrupted by the timeout may require manual recovery.
+
+The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
+
+If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
+
+If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to start in the current namespace. wg-easy saves the original teardown record under `/etc/wireguard/.wg-easy/retired-wg-easy-*` for inspection. When the generation still has down-hook configuration, the matching `.conf` file preserves it. A generation already held for inspection can have just the retired record.
+
+The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. A rollback to the previous Node manager will report unfinished work. Once you finish cleaning up the old generation, delete its retired record and matching `.conf`, select **Restart Interface**, and stop the container cleanly before rolling back.
+
+If recovery reports that the interface is not the expected VPN tunnel, inspect the link with `ip -d link show dev <interface>`. wg-easy assigns a new interface group ID to each tunnel it starts. An older recovery record can identify a surviving link by its wg-easy alternate name. If an older link has neither marker, first verify its ownership and retire it manually. If another service owns the name, move that service to its intended interface before retrying **Restart Interface**.

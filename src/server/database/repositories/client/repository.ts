@@ -6,26 +6,40 @@ import {
   like,
   and,
   inArray,
-  notInArray,
   isNull,
+  isNotNull,
+  asc,
+  desc,
+  getTableColumns,
   gt,
   lte,
+  type SQL,
 } from 'drizzle-orm';
+
+import { decodeHooks, hookColumns, omitRawHooks } from '../hooks/columns';
+import type { HookFields } from '../hooks/columns';
+import { oneTimeLink } from '../oneTimeLink/schema';
 
 import { client } from './schema';
 
 import type { ClientQueryType } from '#shared/contracts/client';
 import type { DBExecutor } from '#db/types';
 
-const publicColumns = { privateKey: false, preSharedKey: false } as const;
-const hasPrivateKey = sql<number>`${client.privateKey} IS NOT NULL`.as(
+const publicColumns = {
+  ...omitRawHooks,
+  privateKey: false,
+  preSharedKey: false,
+} as const;
+const clientHooks = hookColumns(client);
+const { privateKey, preSharedKey, ...listColumns } = getTableColumns(client);
+const hasPrivateKey = sql<number>`${privateKey} IS NOT NULL`.as(
   'has_private_key'
 );
 
-function withTimestamps<T extends { createdAt: string; updatedAt: string }>(
-  row: T
-) {
-  const { createdAt, updatedAt, ...fields } = row;
+function withTimestamps<
+  T extends HookFields & { createdAt: string; updatedAt: string },
+>(row: T) {
+  const { createdAt, updatedAt, ...fields } = decodeHooks(row);
   return {
     ...fields,
     createdAt: new Date(createdAt),
@@ -34,39 +48,112 @@ function withTimestamps<T extends { createdAt: string; updatedAt: string }>(
 }
 
 function publicListRow<
-  T extends { createdAt: string; updatedAt: string; hasPrivateKey: number },
+  T extends HookFields & {
+    createdAt: string;
+    updatedAt: string;
+    hasPrivateKey: number;
+  },
 >({ hasPrivateKey, ...row }: T) {
   return { ...withTimestamps(row), hasPrivateKey: Boolean(hasPrivateKey) };
 }
 
+// Bind the entire list once to stay within SQLite's parameter limit.
+function hasPeerKey(keys: string[]) {
+  return sql`${client.publicKey} IN (SELECT value FROM json_each(${JSON.stringify(keys)}))`;
+}
+
+// SQLite rounds submillisecond fractions and limits timezone offsets to 14 hours.
+// Saved ISO expiries retain their spelling, so truncate the local timestamp and
+// apply its signed offset separately to match Date.parse.
+function expiryMilliseconds() {
+  const date = client.expiresAt;
+  const hasOffset = sql`${date} GLOB '*[+-]??:??'`;
+  const local = sql`case when ${hasOffset}
+    then substr(${date}, 1, length(${date}) - 6) else ${date} end`;
+  const offset = sql`case when ${hasOffset} then
+    (case substr(${date}, -6, 1) when '+' then 1 else -1 end)
+    * (substr(${date}, -5, 2) * 60 + substr(${date}, -2))
+    else 0 end`;
+  return sql`(round(unixepoch(substr(${local}, 1, 23), 'subsec') * 1000)
+    - (${offset}) * 60000)`;
+}
+
+// v15.5 also accepted free-form dates. Parse spellings outside the two common
+// database formats directly. Concurrent API writes use ISO formats handled above.
+async function legacyExpiryInstants(db: DBExecutor, owner?: SQL) {
+  const date = client.expiresAt;
+  const rows = await db
+    .selectDistinct({ spelling: sql<string>`json_quote(${date})` })
+    .from(client)
+    .where(
+      and(
+        owner,
+        isNotNull(date),
+        // Skip date-only and UTC timestamps emitted by the UI. Round-trip the
+        // calendar fields so malformed lookalikes still reach Date.parse.
+        sql`not (${date} glob '[0-9]*' and (
+          ${date} is date(${date}, '+0 seconds')
+          or ${date} is strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+0 seconds')
+        ))`
+      )
+    );
+  const instants = new Map<string, number | null>();
+  for (const { spelling } of rows) {
+    const raw = JSON.parse(spelling) as string;
+    const instant = Date.parse(raw);
+    instants.set(raw, Number.isNaN(instant) ? null : instant);
+  }
+  return instants.size
+    ? JSON.stringify(Object.fromEntries(instants))
+    : undefined;
+}
+
+function clientOrder(query: ClientQueryType, expiry: SQL) {
+  const order = query.sort === 'desc' ? desc : asc;
+  switch (query.sortBy) {
+    case 'createdAt':
+      return [order(sql`julianday(${client.createdAt})`), order(client.id)];
+    case 'expiresAt':
+      return [asc(isNull(client.expiresAt)), order(expiry), order(client.id)];
+    case 'ipv4Address': {
+      // Quote stored text before splitting it. Older imports accepted malformed
+      // addresses, which must remain visible for repair when this sort is used.
+      const parts = sql`'[' || replace(json_quote(${client.ipv4Address}), '.', '","') || ']'`;
+      const octets = [0, 1, 2, 3].map((index) =>
+        order(sql`cast(json_extract(${parts}, ${`$[${index}]`}) as integer)`)
+      );
+      return [...octets, order(client.id)];
+    }
+    default:
+      return [order(client.name), order(client.id)];
+  }
+}
+
 function clientFilter(
   query: ClientQueryType,
-  onlinePublicKeys: string[],
-  now: number
+  matchingPeerKeys: string[],
+  now: number,
+  expiry: SQL
 ) {
   const filter = query.filter?.trim();
   const pattern = filter ? `%${filter.toLowerCase()}%` : undefined;
-  const expiry = sql`julianday(${client.expiresAt})`;
-  const today = sql`julianday(${new Date(now).toISOString()})`;
-  const nextWeek = sql`julianday(${new Date(now + 7 * 86400000).toISOString()})`;
+  const matchingPeers = and(
+    eq(client.enabled, true),
+    hasPeerKey(matchingPeerKeys),
+    sql`coalesce(${expiry} > ${now}, 1)`
+  );
   const statusFilters = {
     all: undefined,
     enabled: eq(client.enabled, true),
     disabled: eq(client.enabled, false),
-    online: and(
-      eq(client.enabled, true),
-      inArray(client.publicKey, onlinePublicKeys)
-    ),
-    offline: and(
-      eq(client.enabled, true),
-      notInArray(client.publicKey, onlinePublicKeys)
-    ),
+    online: matchingPeers,
+    offline: matchingPeers,
   };
   const expiryFilters = {
     all: undefined,
     permanent: isNull(client.expiresAt),
-    expired: lte(expiry, today),
-    expiring: and(gt(expiry, today), lte(expiry, nextWeek)),
+    expired: lte(expiry, now),
+    expiring: and(gt(expiry, now), lte(expiry, now + 7 * 86400000)),
   };
 
   return and(
@@ -90,22 +177,47 @@ export class ClientRepository {
    */
   async getAll() {
     const result = await this.db.query.client.findMany({
+      columns: omitRawHooks,
+      extras: clientHooks,
       with: { oneTimeLink: true },
     });
     return result.map(withTimestamps);
+  }
+
+  getTunnelPeers() {
+    return this.db.query.client.findMany({
+      // The last client claiming a site owns that route.
+      orderBy: (t, { asc }) => asc(t.id),
+      columns: {
+        id: true,
+        name: true,
+        enabled: true,
+        expiresAt: true,
+        publicKey: true,
+        preSharedKey: true,
+        serverEndpoint: true,
+        ipv4Address: true,
+        ipv6Address: true,
+        serverAllowedIps: true,
+        allowedIps: true,
+        firewallIps: true,
+      },
+    });
   }
 
   count() {
     return this.db.$count(client);
   }
 
-  getEnabledSiteGateways() {
+  getEnabledRoutes() {
     return this.db.query.client.findMany({
-      columns: { ipv4Address: true, ipv6Address: true, serverAllowedIps: true },
-      where: and(
-        eq(client.enabled, true),
-        sql`json_array_length(${client.serverAllowedIps}) > 0`
-      ),
+      columns: {
+        ipv4Address: true,
+        ipv6Address: true,
+        serverAllowedIps: true,
+        expiresAt: true,
+      },
+      where: eq(client.enabled, true),
     });
   }
 
@@ -116,7 +228,7 @@ export class ClientRepository {
     const result = await this.db.query.client.findMany({
       with: { oneTimeLink: true },
       columns: publicColumns,
-      extras: { hasPrivateKey },
+      extras: { ...clientHooks, hasPrivateKey },
       orderBy: (t, { asc }) => asc(t.name),
     });
 
@@ -129,66 +241,82 @@ export class ClientRepository {
   async getPage(
     query: ClientQueryType,
     userId?: number,
-    onlinePublicKeys: string[] = [],
+    matchingPeerKeys: string[] = [],
     now = Date.now()
   ) {
+    const owner = userId === undefined ? undefined : eq(client.userId, userId);
+    const comparesExpiry =
+      query.status === 'online' ||
+      query.status === 'offline' ||
+      query.expiry === 'expiring' ||
+      query.expiry === 'expired' ||
+      query.sortBy === 'expiresAt';
+    const legacy = comparesExpiry
+      ? await legacyExpiryInstants(this.db, owner)
+      : undefined;
+    const expiry = legacy
+      ? sql`case when legacy_expiries.key is null then ${expiryMilliseconds()} else legacy_expiries.value end`
+      : expiryMilliseconds();
     const where = and(
-      userId === undefined ? undefined : eq(client.userId, userId),
-      clientFilter(query, onlinePublicKeys, now)
+      owner,
+      clientFilter(query, matchingPeerKeys, now, expiry)
     );
-    return this.db.transaction(async (tx) => {
-      const total = await tx.$count(client, where);
-      const page = Math.min(
-        query.page,
-        Math.max(1, Math.ceil(total / query.pageSize))
+    const { pageSize } = query;
+    const candidates = this.db
+      .select({
+        id: client.id,
+        position:
+          sql<number>`row_number() over (order by ${sql.join(clientOrder(query, expiry), sql`, `)})`.as(
+            'position'
+          ),
+        total: sql<number>`count(*) over ()`.as('total'),
+      })
+      .from(client);
+    if (legacy) {
+      // Materialize the distinct keys so SQLite can index the join.
+      candidates.leftJoin(
+        sql`(select key, value from json_each(${legacy}) group by key) as legacy_expiries`,
+        sql`legacy_expiries.key = ${client.expiresAt}`
       );
-      const result = await tx.query.client.findMany({
-        where,
-        with: { oneTimeLink: true },
-        columns: publicColumns,
-        extras: { hasPrivateKey },
-        orderBy: (t, { asc, desc }) => {
-          const order = query.sort === 'desc' ? desc : asc;
-          if (query.sortBy === 'createdAt') {
-            return [order(sql`julianday(${t.createdAt})`), order(t.id)];
-          }
-          if (query.sortBy === 'expiresAt') {
-            // Keep permanent clients last in either direction.
-            return [
-              asc(isNull(t.expiresAt)),
-              order(sql`julianday(${t.expiresAt})`),
-              order(t.id),
-            ];
-          }
-          if (query.sortBy === 'ipv4Address') {
-            // Compare numeric octets, so .2 sorts before .10.
-            const octets = [0, 1, 2, 3].map((index) =>
-              order(
-                sql`json_extract('[' || replace(${t.ipv4Address}, '.', ',') || ']', ${`$[${index}]`})`
-              )
-            );
-            return [...octets, order(t.id)];
-          }
-          return [order(t.name), order(t.id)];
-        },
-        limit: query.pageSize,
-        offset: (page - 1) * query.pageSize,
-      });
-
-      return {
-        clients: result.map(publicListRow),
-        total,
-        page,
-        pageSize: query.pageSize,
-      };
-    });
+    }
+    const ranked = this.db.$with('ranked_clients').as(candidates.where(where));
+    // Rank only IDs, then fetch the public fields and links for the clamped page.
+    const rows = await this.db
+      .with(ranked)
+      .select({
+        ...listColumns,
+        ...clientHooks,
+        hasPrivateKey,
+        oneTimeLink,
+        total: ranked.total,
+      })
+      .from(ranked)
+      .innerJoin(client, eq(client.id, ranked.id))
+      .leftJoin(oneTimeLink, eq(oneTimeLink.id, client.id))
+      .where(
+        sql`cast((${ranked.position} - 1) / ${pageSize} as integer)
+        = min(${query.page - 1}, cast((${ranked.total} - 1) / ${pageSize} as integer))`
+      )
+      .orderBy(asc(ranked.position));
+    const total = rows[0]?.total ?? 0;
+    return {
+      clients: rows.map(({ total: _total, ...row }) => publicListRow(row)),
+      total,
+      page: Math.min(query.page, Math.max(1, Math.ceil(total / pageSize))),
+      pageSize,
+    };
   }
 
   /**
    * Includes WireGuard secrets. JSON API responses should use {@link getPublic}.
    */
   async get(id: number) {
-    return this.db.query.client.findFirst({ where: eq(client.id, id) });
+    const row = await this.db.query.client.findFirst({
+      where: eq(client.id, id),
+      columns: omitRawHooks,
+      extras: clientHooks,
+    });
+    return row && decodeHooks(row);
   }
 
   /**
@@ -199,8 +327,9 @@ export class ClientRepository {
       where: eq(client.id, id),
       columns: publicColumns,
       extras: {
+        ...clientHooks,
         hasPrivateKey,
-        hasPreSharedKey: sql<number>`${client.preSharedKey} IS NOT NULL`.as(
+        hasPreSharedKey: sql<number>`${preSharedKey} IS NOT NULL`.as(
           'has_pre_shared_key'
         ),
       },
@@ -210,7 +339,7 @@ export class ClientRepository {
     }
 
     return {
-      ...result,
+      ...decodeHooks(result),
       hasPrivateKey: Boolean(result.hasPrivateKey),
       hasPreSharedKey: Boolean(result.hasPreSharedKey),
     };
@@ -242,7 +371,7 @@ export class ClientRepository {
   async findByIds(ids: number[]) {
     return this.db.query.client.findMany({
       where: inArray(client.id, ids),
-      columns: { id: true, userId: true, expiresAt: true },
+      columns: { id: true, userId: true, publicKey: true, expiresAt: true },
     });
   }
 

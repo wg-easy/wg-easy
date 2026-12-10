@@ -4,38 +4,21 @@ title: AmneziaWG
 
 ## Introduction
 
-**AmneziaWG** is a modified version of the WireGuard protocol with enhanced traffic obfuscation capabilities. AmneziaWG's primary goal is to counter deep packet inspection (DPI) systems and bypass VPN blocking.
-
-AmneziaWG adds multi-level transport-layer obfuscation by:
-
-- Modifying packet headers
-- Randomizing handshake message sizes
-- Disguising traffic to resemble popular UDP protocols
-
-These measures make it harder for third parties to analyze or identify your traffic, enhancing both privacy and security.
+AmneziaWG changes how WireGuard traffic looks on the network to make it harder to identify. Devices connecting to an AmneziaWG server need a compatible client.
 
 ## Activating AmneziaWG
 
-You must install the [AmneziaWG kernel module](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module) on the host system.
+Set `EXPERIMENTAL_AWG=true` to enable automatic detection. wg-easy selects AmneziaWG when it finds the host's AmneziaWG kernel module. Otherwise it uses WireGuard. [AmneziaWG kernel module](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module)
 
-Experimental support for AmneziaWG can be enabled by setting the `EXPERIMENTAL_AWG` environment variable to `true`. Starting from wg-easy version 16, this setting will be enabled by default. This feature is still under development and may change in future releases.
-
-When enabled, wg-easy will automatically detect whether the AmneziaWG kernel module is available. If it is not, the system will fall back to the standard WireGuard module.
-
-To override this automatic detection, set the `OVERRIDE_AUTO_AWG` environment variable. By default, this variable is unset.
-
-Possible values:
-
-- `awg` — Force use of AmneziaWG
-- `wg` — Force use of standard WireGuard
+With the feature enabled, set `OVERRIDE_AUTO_AWG=awg` to force AmneziaWG or `OVERRIDE_AUTO_AWG=wg` to force WireGuard. To run AmneziaWG without the kernel module, force `awg` and give the container access to `/dev/net/tun` for the bundled userspace driver.
 
 ## AmneziaWG Parameters
 
-Parameter descriptions can be found in the [AmneziaWG documentation](https://docs.amnezia.org/documentation/amnezia-wg) and on the [kernel module page](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module).
+Set server parameters under **Admin Panel → Interface**. The table below shows which values must match on every device and which ones clients can choose independently. [AmneziaWG parameter reference](https://docs.amnezia.org/documentation/amnezia-wg)
 
-All parameters except I1-I5 will be set at first startup. For information on how to set I1-I5 parameters, refer to the [AmneziaWG documentation](https://docs.amnezia.org/documentation/instructions/new-amneziawg-selfhosted/#how-to-extract-a-protocol-signature-for-amneziawg-15-manually).
-
-If a parameter is not set, it will not be added to the configuration. If all AmneziaWG-specific parameters are absent, AmneziaWG will be fully compatible with standard WireGuard.
+- Use whole numbers for `Jc`, `Jmin`, `Jmax` and `S1`–`S4`. When clearing `Jmax`, also clear `Jmin` or set it to zero.
+- The `I1`–`I5` signatures are optional. When entering bytes, use two hexadecimal digits per byte, such as `<b 0x01ff>`. [AmneziaWG signature guide](https://docs.amnezia.org/documentation/instructions/new-amneziawg-selfhosted/#how-to-extract-a-protocol-signature-for-amneziawg-15-manually)
+- Clear a server parameter to restore its default. Some resets restart the tunnel and briefly disconnect clients, including clearing the header protection key on a kernel interface. After changing or clearing a shared parameter such as `S1` or `S2`, update each device’s profile to match the server so it can reconnect.
 
 ### Parameter Compatibility Table
 
@@ -59,13 +42,11 @@ If a parameter is not set, it will not be added to the configuration. If all Amn
 
 ### AmneziaWG 3.0 and 3.1 Parameters
 
-These parameters require AmneziaWG 3.0 or newer on both ends of the tunnel. Older clients reject configurations that contain them, so leave them unset if you still support AmneziaWG 2.x clients.
+Leave these settings empty for AmneziaWG 2.x clients. Older clients can reject profiles that include them.
 
-`HeaderProtectionKey` is a 32 byte key in base64, in the same format as a WireGuard key. It encrypts the packet headers, so it has to be identical on both sides and is copied into every client configuration. Header protection uses the first 12 bytes of each junk prefix as its nonce, which means **S1, S2, S3 and S4 all have to be set to at least 12** while a key is configured.
-
-`ContentPaddingAddition`, `RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout` and `MaxHandshakeAttempts` accept either a single number or an inclusive range written as `lower-upper` (for example `30-90`, both bounds between 0 and 65535). When a range is given, AmneziaWG picks a random value from it, which removes the fixed timings a DPI system could otherwise fingerprint.
-
-`RandomTrailers` appends a random amount of bytes to handshake packets and has to be enabled on both sides. `DisableCookies` stops this side from answering handshakes with cookie messages when it is under load and only affects the peer it is set on.
+- **HeaderProtectionKey** requires the same nonzero, 32-byte base64 key on the server and clients. wg-easy copies it into client profiles. Set `S1` through `S4` to at least 12 while using a key. Clear the key to disable header protection.
+- **ContentPaddingAddition**, **RekeyAfterTime**, **RekeyTimeout**, **RejectAfterTime**, **KeepaliveTimeout** and **MaxHandshakeAttempts** accept a whole number from 0 to 65535 or a range such as `30-90`. With a range, AmneziaWG picks a value at random.
+- **RandomTrailers** and **DisableCookies** require AmneziaWG 3.1 or newer. Enable **RandomTrailers** on both ends to add random bytes to handshake packets. **DisableCookies** affects only the device where you set it and stops it from sending cookie replies under load.
 
 ## Client Applications
 
