@@ -268,7 +268,7 @@ func TestExportKeepsMalformedValuesOnOneLine(t *testing.T) {
 	writePeer(&peer, ClientSettings{
 		PublicKey: value, PreSharedKey: new(value), ServerEndpoint: new(value),
 	}, []string{value})
-	config := tunnelConfig{Startup: s, peerConfig: peer.String()}
+	config := tunnelConfig{desiredConfig: s.desired(), peerConfig: peer.String()}
 	file := config.renderConfig()
 	for _, field := range []string{"PrivateKey", "Table", "I1", "PublicKey", "PresharedKey", "AllowedIPs", "Endpoint"} {
 		if !strings.Contains(file, "\n"+field+" = first second\n") {
@@ -368,7 +368,7 @@ RandomTrailers = on
 DisableCookies = off
 
 PreUp =`
-	config := tunnelConfig{Startup: s}
+	config := tunnelConfig{desiredConfig: s.desired()}
 	if got := config.renderConfig(); !strings.Contains(got, lines) {
 		t.Fatalf("AWG fields differ:\n%s", got)
 	}
@@ -393,5 +393,53 @@ func TestMappedIPv6ServerConfig(t *testing.T) {
 		if !strings.Contains(s.config, "Address = 10.8.0.1/24, ::ffff:c000:201/120\n") || s.Hooks.PostUp != tc.hook {
 			t.Fatalf("pool %s produced config:\n%s", tc.pool, s.config)
 		}
+	}
+}
+
+func TestRollbackKeepsPendingGatewayOutOfServingConfig(t *testing.T) {
+	base := configuredTunnel{network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, port: 51820}
+	saved := Startup{
+		Network: base.network, Device: &vpn.DeviceSettings{ListenPort: 51901},
+		AddressPlan: "proposed", RoutingTable: "100", Firewall: &firewall.Config{Enabled: new(true)},
+		Hooks:   hooks.Commands{PostUp: "echo {{table}} {{port}}"},
+		Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerAllowedIPs: []string{"0.0.0.0/0", "192.0.2.0/24"}}},
+	}
+	s, err := saved.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, plan, err := s.forServingStart("wg0", base, hooks.Environment{Table: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.table != base.table || servingPlan(restored, plan).addressPlan != "" || restored.Hooks.PostUp != "echo off 51820" {
+		t.Fatal("rollback used staged settings")
+	}
+	if slices.Contains(restored.peers[0].AllowedIPs, defaultIPv4) || slices.Contains(restored.Firewall.Clients[0].SitePrefixes, defaultIPv4) || strings.Contains(restored.hookConfig, "0.0.0.0/0") {
+		t.Fatal("rollback activated the proposed default")
+	}
+	if !strings.Contains(restored.hookConfig, "192.0.2.0/24") || !strings.Contains(restored.config, "0.0.0.0/0") || !slices.Contains(s.peers[0].AllowedIPs, defaultIPv4) {
+		t.Fatal("lost the live site or overwrote the saved gateway")
+	}
+}
+
+func TestAccessPolicyExcludesEndpointAndPendingDefaults(t *testing.T) {
+	endpoint := "vpn.example.org:51820"
+	saved := Startup{
+		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"},
+		Device:       &vpn.DeviceSettings{ListenPort: 51820},
+		RoutingTable: "auto", Firewall: &firewall.Config{Enabled: new(true)},
+		Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerEndpoint: &endpoint, ServerAllowedIPs: []string{"0.0.0.0/0", "192.0.2.0/24"}}},
+	}
+	parsed, err := saved.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := parsed.servingGrants(configuredTunnel{}).accessPolicy()
+	if access.peers[0].Endpoint != nil || slices.Contains(access.peers[0].AllowedIPs, defaultIPv4) || slices.Contains(access.filter.Clients[0].SitePrefixes, defaultIPv4) {
+		t.Fatal("access policy carried a staged change")
+	}
+	if !slices.Contains(access.peers[0].AllowedIPs, netip.MustParsePrefix("192.0.2.0/24")) || parsed.peers[0].Endpoint == nil || !slices.Contains(parsed.peers[0].AllowedIPs, defaultIPv4) {
+		t.Fatal("access projection lost a live site or changed the saved proposal")
 	}
 }

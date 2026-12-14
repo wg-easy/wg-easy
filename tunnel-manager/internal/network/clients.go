@@ -85,7 +85,7 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 		writePeer(&export, c, values)
 	}
 	s.Firewall = &cfg
-	return tunnelConfig{Startup: s, peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
+	return tunnelConfig{desiredConfig: s.desired(), peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
 }
 
 func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {

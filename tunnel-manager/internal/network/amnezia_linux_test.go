@@ -162,8 +162,16 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 		}
 	}
 	s.Device.Amnezia = &vpn.AmneziaSettings{}
-	s.Device.ListenPort++ // An automatic reset must preserve the staged-port contract.
-	if err := manager.ApplySettings(name, s); err != nil {
+	s.Device.ListenPort++
+	if err := manager.ApplySettings(name, s); errors.Is(err, network.ErrPendingTransport) {
+		if serving := read(); serving.ListenPort != fresh.ListenPort || serving.H1 != custom.H1 {
+			t.Fatal("staged reset changed the serving transport")
+		}
+		s.Device.ListenPort--
+		if err := replace(manager, name, "amneziawg", s); err != nil {
+			t.Fatal(err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	got := read()
@@ -574,7 +582,7 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	runCommand(t, "ip", "rule", "add", "pref", "101", "fwmark", "0/1", "table", "601")
 	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wide", "table", "601")
 	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "narrow")
-	assertRejected(m.ApplySettings(name, s), 100, 1340)
+	assertRejected(replace(m, name, "amneziawg", s), 100, 1340)
 
 	// No new peer can be verified, so the firewall keeps its guards. The
 	// device already accepted S4 and still needs the matching manual MTU.
@@ -700,8 +708,12 @@ func TestBlockedRestartExportsServingAmneziaSettings(t *testing.T) {
 		} else {
 			_, err = m.PrepareRestart(name, nil, s)
 		}
-		if !errors.Is(err, policy.ErrPriorities) {
-			t.Fatalf("%s: expected priority conflict: %v", operation, err)
+		var want error = policy.ErrPriorities
+		if operation == "apply" {
+			want = network.ErrPendingDefaultRoutes
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("%s: expected %v, got %v", operation, want, err)
 		}
 		live, err := vpn.OpenDevice(t.Context(), m, name)
 		if err != nil {

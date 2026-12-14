@@ -28,6 +28,7 @@ for (const backend of ['wg', 'awg'] as const) {
         ...(await json(gateway)),
         serverAllowedIps: ['0.0.0.0/0'],
       });
+      await post('/api/admin/interface/restart');
       await app.connectClient(await download(client));
       await expect.poll(() => app.pingFromClient('10.8.0.1')).toBe(true);
       const index = () => app.read('/sys/class/net/wg0/ifindex');

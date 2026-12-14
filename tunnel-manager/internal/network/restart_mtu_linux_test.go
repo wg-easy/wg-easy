@@ -46,7 +46,7 @@ func TestRestartMTUWithReplacementPort(t *testing.T) {
 			if phase == "PreUp" {
 				s.Hooks.PreUp = "ip route replace " + endpoint + "/32 dev wan table 600 mtu 1500"
 			}
-			s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+			proposal, err := m.PrepareRestart(name, nil, s)
 			if phase != "prepare" {
 				if err != nil {
 					t.Fatalf("prepare: %v", err)
@@ -56,7 +56,7 @@ func TestRestartMTUWithReplacementPort(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					link, err := m.StartTunnel(name, "wireguard", s)
+					link, err := m.Activate(name, "wireguard", proposal.Ticket)
 					if err != nil || link.MTU != 1440 {
 						t.Fatalf("PreUp repaired the replacement path: got %+v (%v)", link, err)
 					}
@@ -124,7 +124,7 @@ func TestRestartMTUWithNumericSite(t *testing.T) {
 				}
 				s.MTU, s.RoutingTable = 0, "600"
 				s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/24"}
-				s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+				proposal, err := m.PrepareRestart(name, nil, s)
 				if narrowDefault {
 					if !errors.Is(err, network.ErrAutomaticMTU) {
 						t.Errorf("prepare accepted a captured socket with an unusable fallback: %v", err)
@@ -146,7 +146,7 @@ func TestRestartMTUWithNumericSite(t *testing.T) {
 				if err := m.Recover(name, true); err != nil {
 					t.Fatal(err)
 				}
-				link, err := m.StartTunnel(name, kind, s)
+				link, err := m.Activate(name, kind, proposal.Ticket)
 				if err != nil || link.MTU != wantMTU {
 					t.Fatalf("replacement with usable fallback: %+v (%v), want MTU %d", link, err, wantMTU)
 				}
@@ -249,7 +249,7 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 			s.ReplacementClients = testClients(testKey(t))
 			s.ReplacementClients[0].IPv4Address = "10.9.0.2"
 			s.ReplacementClients[0].ServerEndpoint = new(peerAddress + ":51821")
-			s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+			proposal, err := m.PrepareRestart(name, nil, s)
 			if tc.narrow {
 				if !errors.Is(err, network.ErrAutomaticMTU) {
 					t.Fatalf("prepare with a narrow surviving path: %v", err)
@@ -273,7 +273,7 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Clients = s.ReplacementClients
-			link, err := m.StartTunnel(name, "wireguard", s)
+			link, err := m.Activate(name, "wireguard", proposal.Ticket)
 			if err != nil || link.MTU != 1440 {
 				t.Fatalf("replacement after pool removal: got %+v (%v), want MTU 1440", link, err)
 			}

@@ -9,10 +9,6 @@ import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
 type Settings = ReturnType<typeof tunnelSettings>;
 export type Manager = ReturnType<typeof startTunnelManager>;
 
-const checkedEndpoints = z
-  .record(z.string(), z.object({ endpoint: z.string(), address: z.string() }))
-  .nullable();
-
 // Bound each read method independently so polling cannot exhaust health probes.
 const maxPendingReads = 8;
 // Lifecycle calls can include administrator hooks. Allow time for them to finish.
@@ -27,7 +23,7 @@ const reply = z.union([
     status: z.int().optional(),
     routingRestart: z.boolean().optional(),
     syncRequired: z.boolean().optional(),
-    restartRejected: z.boolean().optional(),
+    restartOutcome: z.enum(['retained', 'restored', 'recovery']).optional(),
     tunnelGone: z.boolean().optional(),
   }),
 ]);
@@ -39,6 +35,7 @@ const interfaceStatus = z.object({
   up: z.boolean(),
   owned: z.boolean(),
   pendingRoutes: z.string().optional(),
+  addressPlan: z.string().optional(),
 });
 
 const peerStats = z.array(
@@ -115,7 +112,7 @@ export function startTunnelManager(executable: string) {
             {
               routingRestart: message.routingRestart,
               syncRequired: message.syncRequired,
-              restartRejected: message.restartRejected,
+              restartOutcome: message.restartOutcome,
               tunnelGone: message.tunnelGone,
             }
           )
@@ -173,7 +170,7 @@ export function startTunnelManager(executable: string) {
     return call(method, params, schema).finally(() => {
       // Failed operations can also change the peer set. Recovery may remove
       // a previous generation under a different interface name.
-      if (method === 'tunnel.recover') {
+      if (method === 'tunnel.recover' || method === 'tunnel.prepare') {
         observations.clear();
       } else {
         observations.delete(params.name);
@@ -220,33 +217,57 @@ export function startTunnelManager(executable: string) {
       observations.set(name, read);
       return read;
     },
-    prepareRestart(
-      settings: Settings,
+    prepareReplacement(
+      settings: Settings & { addressPlan?: string },
       replyFamilies: string[],
-      replacementClients?: Settings['clients']
+      replacementClients: Settings['clients'] | undefined,
+      manualRestart: boolean
     ) {
       return changePeers(
-        'tunnel.prepareRestart',
-        { ...settings, replyFamilies, replacementClients },
-        checkedEndpoints
+        'tunnel.prepare',
+        {
+          ...settings,
+          warm: true,
+          replyFamilies,
+          replacementClients,
+          manualRestart,
+        },
+        z.string()
       );
     },
-    checkStart(settings: Settings, replyFamilies: string[]) {
+    startedPlan(name: string) {
       return call(
-        'tunnel.checkStart',
+        'tunnel.startedPlan',
+        { name },
+        z.object({ addressPlan: z.string(), managed: z.boolean() }).nullable()
+      );
+    },
+    checkStart(
+      settings: Settings & { addressPlan?: string },
+      replyFamilies: string[]
+    ) {
+      return call(
+        'tunnel.prepare',
         { ...settings, replyFamilies, resolveEndpoints: true },
-        z.literal(true)
+        z.string().min(1)
       );
     },
     startTunnel(
-      settings: Settings & {
-        checkedEndpoints?: z.infer<typeof checkedEndpoints>;
-      }
+      settings: Settings & { addressPlan?: string; ticket?: string }
     ) {
-      return changePeers('tunnel.start', settings, interfaceStatus);
+      const { name, kind, ticket } = settings;
+      return changePeers(
+        'tunnel.start',
+        ticket ? { name, kind, ticket } : settings,
+        interfaceStatus
+      );
     },
     applyTunnel(settings: Settings) {
-      return changePeers('tunnel.apply', settings, z.literal(true));
+      return changePeers(
+        'tunnel.apply',
+        settings,
+        z.union([z.literal(true), z.object({ restartReason: z.string() })])
+      );
     },
     maintainRoutes(name: string) {
       return call('tunnel.maintainRoutes', { name }, z.literal(true));

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -64,6 +66,64 @@ func TestMTUInputsPreservePeerEndpoints(t *testing.T) {
 	}
 }
 
+func TestStartedPlanAfterManagerCrash(t *testing.T) {
+	EnterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name = "wg-plan"
+	first := NewManager(dir)
+	t.Cleanup(func() {
+		if err := first.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	input := Startup{
+		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
+		Device:       &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
+		Firewall:     &firewall.Config{Enabled: new(false)},
+		RoutingTable: "off", Clients: []ClientSettings{},
+		AddressPlan: strings.Repeat("a", 64),
+	}
+	link, err := first.StartTunnel(name, "wireguard", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := first.StartedPlan(name)
+	if err != nil || plan == nil || !plan.Managed || plan.AddressPlan != input.AddressPlan {
+		t.Fatalf("started plan = %+v (%v)", plan, err)
+	}
+	if first.generation(name).runtime.daemon != nil {
+		t.Skip("only a kernel link survives the manager")
+	}
+	// Lose the manager after the final checkpoint and before its reply.
+	if err := first.owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next := NewManager(dir)
+	t.Cleanup(func() {
+		if err := next.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	plan, err = next.StartedPlan(name)
+	if err != nil || plan == nil || plan.Managed || plan.AddressPlan != input.AddressPlan {
+		t.Fatalf("inherited plan = %+v (%v)", plan, err)
+	}
+	// An unrelated link with the same name must never confirm the plan.
+	device, err := netlink.LinkByIndex(link.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(device); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Dummy{Name: name, Flags: net.FlagUp}); err != nil {
+		t.Fatal(err)
+	}
+	if plan, err := next.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("foreign link confirmed plan = %+v (%v)", plan, err)
+	}
+}
+
 func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 	EnterNetworkNamespace(t)
 	dir := t.TempDir()
@@ -72,7 +132,7 @@ func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 	if err := m.createDown(old, "wireguard", nil); err != nil {
 		t.Fatal(err)
 	}
-	if m.tunnels[old].daemon != nil {
+	if m.generation(old).runtime.daemon != nil {
 		if err := m.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -112,7 +172,7 @@ func StartUserspaceForTest(m *Manager, name, kind string, input Startup) (*Statu
 		return nil, err
 	}
 	s.driver = &restartDriver{kind: kind, executable: executable}
-	return m.startTunnel(name, kind, s, routes, false)
+	return m.executeStart(name, kind, startPlan{next: s, routes: routes, addressPlan: input.AddressPlan})
 }
 
 func TestHeldTunnelGone(t *testing.T) {

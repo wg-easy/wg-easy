@@ -318,11 +318,12 @@ func TestColdEndpointZonesMatchStartup(t *testing.T) {
 			if control.Userspace {
 				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "")
 				s.Clients[0].ServerEndpoint = nil
-				if err := m.CheckStart(name, kind, nil, s); err != nil {
+				ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
+				if err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/bin/false")
-				if _, err := m.StartTunnel(name, kind, s); err == nil || !strings.Contains(err.Error(), "changed after restart preflight") {
+				if _, err := m.Activate(name, kind, ticket); err == nil || !strings.Contains(err.Error(), "changed after restart preflight") {
 					t.Fatalf("cold startup used an executable it had not checked: %v", err)
 				}
 				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "")
@@ -737,7 +738,7 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 		t.Fatalf("preflight disturbed the serving link: %+v (%v)", got, err)
 	}
 	runCommand(t, "ip", "route", "add", "198.51.100.99/32", "dev", "wan", "metric", "20")
-	checked, err := m.PrepareRestart(name, nil, s)
+	proposal, err := m.PrepareRestart(name, nil, s)
 	if err != nil {
 		t.Fatalf("independent backup host route: %v", err)
 	}
@@ -755,8 +756,7 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
-	s.CheckedEndpoints = checked
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "ip", "route", "get", "198.51.100.99"); !strings.Contains(got, "dev wan") {

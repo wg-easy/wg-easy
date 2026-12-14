@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -17,22 +18,42 @@ import (
 
 // Startup contains the settings supplied by the application.
 type Startup struct {
-	ReplacementClients []ClientSettings               `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
-	Clients            []ClientSettings               `json:"clients"`
-	CheckedEndpoints   map[string]vpn.CheckedEndpoint `json:"checkedEndpoints,omitempty"`
-	ResolveEndpoints   bool                           `json:"resolveEndpoints,omitempty"` // Cold check before committing new addresses.
-	Network            *NetworkSettings               `json:"network"`
-	Device             *vpn.DeviceSettings            `json:"device"`
-	Firewall           *firewall.Config               `json:"firewall"`
-	MTU                int                            `json:"mtu"`
-	RoutingTable       string                         `json:"routingTable"`
-	Hooks              hooks.Commands                 `json:"hooks"`
-	DisableIPv6        bool                           `json:"disableIpv6"`
+	AddressPlan        string              `json:"addressPlan,omitempty"`
+	ReplacementClients []ClientSettings    `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
+	Clients            []ClientSettings    `json:"clients"`
+	ResolveEndpoints   bool                `json:"resolveEndpoints,omitempty"` // Cold check before committing new addresses.
+	Network            *NetworkSettings    `json:"network"`
+	Device             *vpn.DeviceSettings `json:"device"`
+	Firewall           *firewall.Config    `json:"firewall"`
+	MTU                int                 `json:"mtu"`
+	RoutingTable       string              `json:"routingTable"`
+	Hooks              hooks.Commands      `json:"hooks"`
+	DisableIPv6        bool                `json:"disableIpv6"`
+}
+
+// Only a requested start can authorize a client renumber. Drop the ticket
+// inputs when projecting settings for a live update or a restoration.
+type desiredConfig struct {
+	Clients      []ClientSettings
+	Network      *NetworkSettings
+	Device       *vpn.DeviceSettings
+	Firewall     *firewall.Config
+	MTU          int
+	RoutingTable string
+	Hooks        hooks.Commands
+	DisableIPv6  bool
+}
+
+func (s Startup) desired() desiredConfig {
+	return desiredConfig{
+		Clients: s.Clients, Network: s.Network, Device: s.Device, Firewall: s.Firewall,
+		MTU: s.MTU, RoutingTable: s.RoutingTable, Hooks: s.Hooks, DisableIPv6: s.DisableIPv6,
+	}
 }
 
 // tunnelConfig holds the parsed peers and files used by one start or update.
 type tunnelConfig struct {
-	Startup
+	desiredConfig
 	driver        *restartDriver
 	replyFamilies []string // Families to recheck through teardown before this generation starts.
 	peerConfig    string
@@ -70,10 +91,10 @@ func (s tunnelConfig) preUpFile() hookConfigFile {
 
 func (m *Manager) prepareUpdate(name string, saved tunnelConfig) (tunnelConfig, error) {
 	var downEnv *hooks.Environment
-	if r := m.tunnels[name].record; r.HasDownHooks() {
+	if r := m.generation(name).runtime.record; r.HasDownHooks() {
 		downEnv = &r.Env
 	}
-	return saved.forGeneration(name, m.configured[name], downEnv)
+	return saved.forGeneration(name, m.generation(name).base, downEnv)
 }
 
 func (s Startup) startConfig(name string) (tunnelConfig, error) {
@@ -98,6 +119,41 @@ func (m *Manager) writeStartupConfig(journal *state.HookJournal, name string, s 
 		}
 	}
 	return dir, m.owner.WriteConfig(name, s.config)
+}
+
+// A pending default must not widen a peer's AllowedIPs or its firewall
+// sources before that family is enabled. Removing an existing grant is
+// immediate. Keep the saved peer list intact for the export and restart.
+func (s tunnelConfig) servingGrants(base configuredTunnel) tunnelConfig {
+	if s.RoutingTable == "off" {
+		return s
+	}
+	v4 := s.explicitSites[defaultIPv4] && !base.defaults.families.IPv4
+	v6 := s.explicitSites[defaultIPv6] && !base.defaults.families.IPv6
+	if !v4 && !v6 {
+		return s
+	}
+	pending := func(prefix netip.Prefix) bool { return v4 && prefix == defaultIPv4 || v6 && prefix == defaultIPv6 }
+	s.peers = slices.Clone(s.peers)
+	filter := *s.Firewall
+	filter.Clients = slices.Clone(filter.Clients)
+	s.Firewall = &filter
+	var peers strings.Builder
+	for i := range s.peers {
+		p := &s.peers[i]
+		p.AllowedIPs = slices.DeleteFunc(slices.Clone(p.AllowedIPs), pending)
+		allowed := make([]string, len(p.AllowedIPs))
+		for j, prefix := range p.AllowedIPs {
+			allowed[j] = prefix.String()
+		}
+		writePeer(&peers, s.Clients[i], allowed)
+		if *filter.Enabled {
+			c := &filter.Clients[i]
+			c.SitePrefixes = slices.DeleteFunc(slices.Clone(c.SitePrefixes), pending)
+		}
+	}
+	s.peerConfig = peers.String()
+	return s
 }
 
 func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downEnv *hooks.Environment) (tunnelConfig, error) {
@@ -140,7 +196,7 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	s.Hooks = exportHooks
 	s.config = s.renderConfig()
 
-	// The file advertises the saved port and uplink. A route-induced restart
+	// The file advertises the saved port and uplink. A recovery
 	// still runs the new templates against this generation's port and uplink.
 	if values.Uplink != active.Uplink || values.Port != port {
 		values.Uplink, values.Port = active.Uplink, port
@@ -149,31 +205,15 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	device := *s.Device
 	staged := device.ListenPort != port || exportHooks != s.Hooks
 	device.ListenPort = port
-	s.Device, s.Network = &device, active
+	s.Device, s.Network = &device, new(*active)
 	if staged {
 		s.hookConfig = s.renderConfig()
 	}
 	if downEnv != nil {
 		s.downHooks = s.Hooks
-		pending4 := s.RoutingTable != "off" && s.explicitSites[defaultIPv4] && !running.defaults.families.IPv4
-		pending6 := s.RoutingTable != "off" && s.explicitSites[defaultIPv6] && !running.defaults.families.IPv6
-		if !pending4 && !pending6 && downEnv.MTU == s.MTU && downEnv.Table == s.RoutingTable {
+		down := s.servingGrants(running)
+		if down.peerConfig == s.peerConfig && downEnv.MTU == s.MTU && downEnv.Table == s.RoutingTable {
 			return s, nil
-		}
-		down := s
-		if pending4 || pending6 {
-			var peers strings.Builder
-			for i, peer := range s.peers {
-				var allowed []string
-				for _, prefix := range peer.AllowedIPs {
-					if (pending4 && prefix == defaultIPv4) || (pending6 && prefix == defaultIPv6) {
-						continue
-					}
-					allowed = append(allowed, prefix.String())
-				}
-				writePeer(&peers, s.Clients[i], allowed)
-			}
-			down.peerConfig = peers.String()
 		}
 		down.MTU, values.MTU = downEnv.MTU, downEnv.MTU
 		down.RoutingTable, values.Table = downEnv.Table, downEnv.Table
@@ -182,6 +222,32 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 		s.downConfig = down.renderConfig()
 	}
 	return s, nil
+}
+
+// Recovery can recreate the serving network with updated peer permissions.
+// Keep the saved export, but expand hooks for the actual table and transport.
+// A rollback can never authorize publication of the proposed client addresses.
+func (s tunnelConfig) forServingStart(name string, base configuredTunnel, recorded hooks.Environment) (tunnelConfig, *routePlan, error) {
+	export := s.config
+	// Project grants before restoring the old table. It may have been
+	// "off" while the proposed table includes a new managed default.
+	s = s.servingGrants(base)
+	s.RoutingTable = base.table.spelling(s.RoutingTable, recorded.Table)
+	s.MTU, s.Hooks = base.mtu, s.hookTemplates
+	device := *s.Device
+	device.Amnezia = base.amnezia
+	s.Device = &device
+	s.hookConfig, s.downConfig = "", ""
+	s, err := s.forGeneration(name, base, nil)
+	if err != nil {
+		return s, nil, err
+	}
+	if s.config != export {
+		s.hookConfig = s.config
+	}
+	s.config = export
+	routes, err := s.desiredRoutes(base.table, &base.defaults, nil)
+	return s, routes, err
 }
 
 func gatewayCIDR(pool netip.Prefix) netip.Prefix {

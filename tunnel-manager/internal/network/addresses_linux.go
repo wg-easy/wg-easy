@@ -63,7 +63,7 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 // An upper broadcast left on an arbitrary uplink says nothing about a deleted
 // lower broadcast. An incomplete observation keeps the conservative default.
 func (m *Manager) observePoolBroadcast(name string, addresses []netip.Prefix) func() {
-	index := m.active[name].index
+	index := m.generation(name).link.index
 	for _, prefix := range addresses {
 		base := prefix.Masked().Addr()
 		if !base.Is4() || prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
@@ -102,9 +102,7 @@ func (m *Manager) observePoolBroadcast(name string, addresses []netip.Prefix) fu
 				lower = lower || route.prefix.Addr() == base
 				return true
 			})
-			link := m.active[name]
-			link.noLowerBroadcast = complete && upper && !lower
-			m.active[name] = link
+			m.generation(name).link.noLowerBroadcast = complete && upper && !lower
 		}
 	}
 	return func() {}

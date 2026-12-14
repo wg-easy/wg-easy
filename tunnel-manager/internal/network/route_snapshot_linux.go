@@ -78,10 +78,9 @@ func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, chan
 func (m *Manager) watchHookRoutes(name string) func() {
 	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, unix.RTNLGRP_IPV4_ROUTE, unix.RTNLGRP_IPV6_ROUTE)
 	return func() {
-		link := m.active[name]
+		link := &m.generation(name).link
 		if err != nil {
 			link.hookRoutes.unknown = true
-			m.active[name] = link
 			return
 		}
 		defer watch.Close()
@@ -105,7 +104,6 @@ func (m *Manager) watchHookRoutes(name string) func() {
 				link.hookRoutes.changed[routePriority{prefix, entry.metric}] = true
 			}
 		}
-		m.active[name] = link
 	}
 }
 

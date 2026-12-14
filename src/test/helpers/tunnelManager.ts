@@ -14,18 +14,24 @@ export function mockTunnelManager() {
       .mockResolvedValue(true),
     saveHeldConfig: vi.fn<Manager['saveHeldConfig']>().mockResolvedValue(true),
     recover: vi.fn<Manager['recover']>().mockResolvedValue(true),
-    startTunnel: vi.fn<Manager['startTunnel']>().mockResolvedValue({
-      name: 'wg0',
-      kind: 'wireguard',
-      owned: true,
-      up: true,
-      mtu: 1420,
-      index: 1,
-    }),
+    startedPlan: vi.fn<Manager['startedPlan']>().mockResolvedValue(null),
+    startTunnel: vi
+      .fn<Manager['startTunnel']>()
+      .mockImplementation(async (settings) => ({
+        addressPlan: settings.addressPlan,
+        name: 'wg0',
+        kind: settings.kind,
+        owned: true,
+        up: true,
+        mtu: 1420,
+        index: 1,
+      })),
     applyTunnel: vi.fn<Manager['applyTunnel']>().mockResolvedValue(true),
     maintainRoutes: vi.fn<Manager['maintainRoutes']>().mockResolvedValue(true),
-    prepareRestart: vi.fn<Manager['prepareRestart']>().mockResolvedValue({}),
-    checkStart: vi.fn<Manager['checkStart']>().mockResolvedValue(true),
+    prepareReplacement: vi
+      .fn<Manager['prepareReplacement']>()
+      .mockResolvedValue('warm'),
+    checkStart: vi.fn<Manager['checkStart']>().mockResolvedValue('cold'),
     check: vi.fn<Manager['check']>().mockResolvedValue(true),
     close: vi.fn<Manager['close']>().mockResolvedValue(undefined),
   };

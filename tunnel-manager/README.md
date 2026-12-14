@@ -20,6 +20,42 @@ The TypeScript backend validates proposed settings before committing them and ch
 
 To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/tunnelManager.ts) → [Go request handler](internal/api/server.go) → [Live tunnel update](internal/network/apply.go)
 
+### Lifecycle and recovery
+
+The [TypeScript lifecycle](../src/server/features/vpn/lifecycle.ts) owns the SQLite transaction and serializes changes. Go keeps the running link, its settings and its cleanup checkpoints together in a [generation](internal/network/manager.go). A new interface with the same name can be a different generation. The journal stores its namespace, index and link group so recovery can verify ownership.
+
+| Operation | What happens to the serving interface |
+| --- | --- |
+| Save peers, firewall rules or ordinary site routes | Apply compatible changes live. Revocations still apply when another setting is pending. |
+| Change managed default families or their table, or request a driver reset that needs a fresh interface | Save the proposal and report that a restart is required. Maintenance does not restart a healthy tunnel to apply it. |
+| Restart | Check the proposal, run the old generation's shutdown hooks and return a single-use startup ticket. |
+| Recover after interruption | Verify any completed address plan before cleaning up the previous generation. Resume from its recorded hook phase. |
+
+A warm restart and a cold start that renumbers clients use the same [startup plan](internal/network/replacement.go). During `tunnel.prepare`, Go checks the proposal and keeps the selected driver, endpoints and routes with it. A warm proposal becomes eligible for activation only after teardown finishes. TypeScript rereads SQLite after the down hooks. If the snapshot still matches, `tunnel.start` consumes the single-use ticket. An ordinary cold start without renumbering can run the startup steps directly.
+
+The ticket expires with the manager. A separate address plan identifies the proposed SQLite changes across a lost reply. Go records the plan only after startup succeeds and it verifies the serving link. TypeScript publishes the new addresses in one transaction against the matching snapshot. A [live update](internal/network/apply.go), [access change](internal/network/filtering.go) or restoration cannot confirm a proposed renumbering.
+
+### After a failed restart
+
+Go reports what survived. The [application state](../src/server/features/vpn/tunnelState.ts) determines what maintenance should do next.
+
+| Result | What maintenance can do |
+| --- | --- |
+| `retained` | Keep the original generation. A completed PreDown can leave it unready until restart. |
+| `restored` | Keep the previous settings on a new generation. Leave staged changes for an explicit restart. |
+| `syncRequired` | Retry the live update using the serving port and address pools. A later rejection cannot clear outstanding work. |
+| `recovery` without a pending sync | Retry startup. Keep the last known settings for revocations and ask Go whether a link is ready. |
+| Hook requires inspection | Wait for an administrator to acknowledge the failure with an explicit restart. |
+
+The [hook journal](internal/network/hook_transition.go) records a command in flight before launch and checkpoints the outcome. Recovery can retry a command that never launched. An unknown outcome requires inspection. A check cannot reserve a host resource, and a hook can change it. After deletion, Go attempts restoration for proposal-specific failures when the previous settings are still usable. A shared resource failure can prevent restoration.
+
+### Adding a startup prerequisite
+
+1. Locate its first consumer in [`startSteps`](internal/network/transition.go). Pair the probe with the [operation](internal/network/startup.go) that uses it. Keep the real operation fallible.
+2. Identify which hooks can change the prerequisite. Check it before teardown when possible, then recheck it after PreDown and PostDown as appropriate. For example, a changed port must be available at all three boundaries. The old listener can still own an unchanged port until deletion.
+3. Extend the [phase tests](internal/network/transition_test.go). The [Linux failure tests](internal/network/startup_fault_linux_test.go) inject errors around each startup step. The [hook tests](internal/network/hook_transition_test.go) exercise both journal writes.
+4. Exercise each relevant down hook changing the prerequisite in the [packaged recovery tests](../src/test/e2e/recovery.spec.ts). After rejection, check the SQLite addresses, live peers, generation identity, readiness and hook count. Reject again, correct the prerequisite and verify the retry.
+
 ## Custom deployments
 
 Mount the whole `/etc/wireguard` folder with write access. It holds the server configuration and the records wg-easy uses to recover after a crash. [How to recover after a failed or interrupted hook](../docs/content/guides/admin.md#if-a-hook-fails)

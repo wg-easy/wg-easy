@@ -96,7 +96,7 @@ func recoverSockets(name, control string) error {
 }
 
 func (m *Manager) checkSocketCleanup(name, owner string) error {
-	serving := m.tunnels[name].daemon
+	serving := m.generation(name).runtime.daemon
 	return visitSocketNames(name, socketID(owner, name), func(name, kind, control string) error {
 		return supervisor.CheckRecovery(name, kind, control, serving)
 	})
@@ -127,7 +127,7 @@ func (m *Manager) checkSocketPublication(r *state.HookRecord, d *restartDriver, 
 		return nil
 	}
 	if serving {
-		if err := supervisor.CheckPublicHandoff(r.Name, d.kind, control, m.tunnels[r.Name].daemon); err != nil {
+		if err := supervisor.CheckPublicHandoff(r.Name, d.kind, control, m.generation(r.Name).runtime.daemon); err != nil {
 			return err
 		}
 		probe := replacementProbeName(control)
@@ -253,7 +253,7 @@ func (d *restartDriver) checkAfterDown(settings *vpn.AmneziaSettings) error {
 
 func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecord, settings *vpn.AmneziaSettings) (*restartDriver, error) {
 	kind := recordedKind(r)
-	daemon := m.tunnels[r.Name].daemon
+	daemon := m.generation(r.Name).runtime.daemon
 	if daemon == nil {
 		// The serving kernel link keeps its module loaded.
 		return &restartDriver{kind: kind}, m.checkAmnezia(ctx, r.Name, settings)
@@ -354,7 +354,7 @@ func (m *Manager) bringUp(link *Status) error {
 func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.IfInfomsg)) error {
 	inspect := func() (*Status, error) { return m.activeLink(link.Name) }
 	err := changeTaggedLink(link, inspect, unix.RTM_SETLINK, update, false)
-	if errors.Is(err, unix.EOPNOTSUPP) && m.tunnels[link.Name].daemon != nil {
+	if errors.Is(err, unix.EOPNOTSUPP) && m.generation(link.Name).runtime.daemon != nil {
 		// Old kernels have no alternate names. The supervised daemon owns
 		// the nonpersistent TUN descriptor for the lifetime of this link.
 		if _, err := inspect(); err != nil {
@@ -466,8 +466,8 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 	if !m.owner.Held() {
 		return fmt.Errorf("interface %s is not running under this manager", name)
 	}
-	expected := m.configured[name].kind
-	tracked := m.active[name]
+	expected := m.generation(name).base.kind
+	tracked := m.generation(name).link
 	if record == nil {
 		if tracked.index == 0 || tracked.group == 0 {
 			return fmt.Errorf("no tracked generation for %s", name)
@@ -486,7 +486,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		}
 		expected = recordedKind(record)
 	}
-	daemon := m.tunnels[name].daemon
+	daemon := m.generation(name).runtime.daemon
 	inspect := func() (*Status, error) {
 		current, err := lookupIndex(record.Index)
 		if err != nil || current == nil {

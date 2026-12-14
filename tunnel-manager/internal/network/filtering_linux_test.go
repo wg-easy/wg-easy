@@ -409,8 +409,11 @@ exec %q "$@"
 	t.Setenv("PATH", wrapper+":"+os.Getenv("PATH"))
 	s.RoutingTable = "200"
 	s.Clients = testClients(key, "0.0.0.0/0")
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
+		t.Fatal(err)
+	}
 	for range 2 {
-		if err := m.ApplySettings(name, s); err == nil {
+		if err := replace(m, name, "wireguard", s); err == nil {
 			t.Fatal("foreign firewall reference did not block teardown")
 		}
 		if link, err := m.Status(name); err != nil || link != nil {
@@ -421,7 +424,7 @@ exec %q "$@"
 		}
 	}
 	runCommand(t, "iptables", "-D", "host_filter", "-j", chain)
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "cat", log); got != "Table = 100" {

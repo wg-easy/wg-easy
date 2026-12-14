@@ -167,7 +167,7 @@ func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 	s.Hooks.PreUp = "ip route add 192.0.2.0/24 dev lo"
 	s.Hooks.PostUp = "ip -6 route replace default dev lo table 51820 metric 1024"
 
-	err := m.ApplySettings(name, s)
+	err := replace(m, name, "wireguard", s)
 	if !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "::/0") {
 		t.Fatalf("expected a fatal automatic default conflict after PostUp, got %v", err)
 	}
@@ -183,7 +183,7 @@ func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 
 	s.Hooks = hooks.Commands{}
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal("retry with corrected settings:", err)
 	}
 	if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8::1"); !strings.Contains(got, "dev "+name) {
@@ -222,7 +222,7 @@ func testGatewayExtension(t *testing.T, module, site string) {
 		t.Fatal(err)
 	}
 	s.Clients[0].ServerAllowedIPs = []string{site}
-	err = m.ApplySettings(name, s)
+	err = replace(m, name, "wireguard", s)
 	live, statusErr := m.Status(name)
 	if err == nil || !strings.Contains(err.Error(), " -C ") || statusErr != nil || live == nil || !live.Up || live.Index != original.Index || !m.Ready(t.Context(), name) {
 		t.Fatalf("applying a gateway without %s: %v; original index %d, serving %+v (%v)", module, err, original.Index, live, statusErr)
@@ -291,7 +291,7 @@ func TestWithdrawPreviouslyRemovedGatewayRule(t *testing.T) {
 	if err := os.Remove(private); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal("withdrawing an already absent rule:", err)
 	}
 	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
@@ -319,7 +319,7 @@ func TestGatewayPreDownRestoresCleanupExtension(t *testing.T) {
 	}
 	s.Hooks = hooks.Commands{}
 	s.Clients[0].ServerAllowedIPs = nil
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal("PreDown can restore the old rule's match before cleanup:", err)
 	}
 	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
@@ -399,7 +399,7 @@ func testGatewayRestartTables(t *testing.T, withdraw bool) {
 	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
 		t.Fatalf("preflight with missing IPv6 mangle table: %v", err)
 	}
-	if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+	if err := replace(m, name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
 		t.Fatalf("apply with missing IPv6 mangle table: %v", err)
 	}
 	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !serving.Up {
@@ -554,7 +554,7 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 				if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("restart check = %v, want mark conflict", err)
 				}
-				if err := m.ApplySettings(name, s); !errors.Is(err, policy.ErrMark) {
+				if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("apply = %v, want mark conflict", err)
 				}
 				if live, err := m.Status(name); err != nil || live == nil || !live.Up || live.Index != link.Index {
@@ -583,7 +583,7 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 			if err := m.Check(name, false, nil, s); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.ApplySettings(name, s); err != nil {
+			if err := replace(m, name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			mark := runCommand(t, "wg", "show", name, "fwmark")

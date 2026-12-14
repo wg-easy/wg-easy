@@ -197,7 +197,7 @@ func TestRestartPoolEndpointWithNumericRoutingTable(t *testing.T) {
 				}
 				runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "table", "100", "metric", "100")
 			}
-			s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+			proposal, err := m.PrepareRestart(name, nil, s)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -205,7 +205,7 @@ func TestRestartPoolEndpointWithNumericRoutingTable(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Clients = s.ReplacementClients
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
 				t.Fatal(err)
 			}
 			if got := route(); !strings.Contains(got, "dev wan") {

@@ -236,7 +236,7 @@ type routeEndpoints struct {
 func (m *Manager) deviceEndpoints(name string, device *vpn.DeviceStats) routeEndpoints {
 	return routeEndpoints{
 		endpoints: device.Endpoints(), listenPort: device.ListenPort, firewallMark: device.FirewallMark,
-		userspace: m.tunnels[name].daemon != nil,
+		userspace: m.generation(name).runtime.daemon != nil,
 	}
 }
 
@@ -247,7 +247,7 @@ func (m *Manager) routingStats(ctx context.Context, name string) (*vpn.DeviceSta
 	if err != nil {
 		return nil, err
 	}
-	inheritEndpoints(device, m.active[name].learned)
+	inheritEndpoints(device, m.generation(name).link.learned)
 	return device, nil
 }
 
@@ -301,7 +301,7 @@ const shutdownHintTimeout = 250 * time.Millisecond
 // The next startup may use a pool that was staged only in the database. Keep
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
-	r := m.tunnels[name].record
+	r := m.generation(name).runtime.record
 	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && len(link.savedLearned) == 0) {
 		return nil
 	}
@@ -356,7 +356,8 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		return nil, err
 	}
 	var paths routeEndpoints
-	current := m.active[name]
+	g := m.generation(name)
+	current := &g.link
 	var durable map[wgtypes.Key]netip.AddrPort
 	// A site in the main table or a connected pool can capture a
 	// peer's transport. A save can also remove the last inherited hint.
@@ -381,15 +382,13 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	// The kernel is already serving these routes, even if persisting their hints fails.
 	current.learned, current.routePlan = durable, desired
 	current.watchSites = desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
-	if base, ok := m.configured[name]; ok {
-		base.table = desired.table
-		m.configured[name] = base
+	if g.base.kind != "" {
+		g.base.table = desired.table
 	}
-	r := m.tunnels[name].record
+	r := g.runtime.record
 	if r == nil {
 		current.savedLearned = durable // Startup publishes these with its open journal.
 	}
-	m.active[name] = current
 	if r != nil && !maps.Equal(durable, current.savedLearned) {
 		if err := m.rememberLearned(r, durable); err != nil {
 			return pending, err

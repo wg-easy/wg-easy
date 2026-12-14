@@ -8,8 +8,8 @@ vi.mock('#server/utils/config', () => ({
   WG_ENV: { WG_KIND: 'wireguard', PORT: '51821', DISABLE_IPV6: false },
 }));
 
-export async function vpnFixture() {
-  return { ...(await vpnDatabaseFixture()), ...mockVpnHost() };
+export async function vpnFixture(url?: string) {
+  return { ...(await vpnDatabaseFixture(url)), ...mockVpnHost() };
 }
 
 export function mockVpnHost() {

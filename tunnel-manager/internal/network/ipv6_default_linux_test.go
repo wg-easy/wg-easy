@@ -1,11 +1,10 @@
 package network_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,19 +35,30 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := fmt.Sprintf(`{"id":1,"method":"tunnel.checkStart","params":%s}`, params)
-			var output bytes.Buffer
-			if err := api.Serve(io.NopCloser(strings.NewReader(request)), &output, m); err != nil {
-				t.Fatal(err)
-			}
+			request := fmt.Sprintf(`{"id":1,"method":"tunnel.prepare","params":%s}`, params)
 			var reply struct {
 				Error  string
-				Result bool
+				Result string
 			}
-			if err := json.Unmarshal(output.Bytes(), &reply); err != nil {
+			// EOF cancels the userspace driver probe. Keep the session open
+			// until the manager has replied, as the real caller does.
+			server, client := net.Pipe()
+			result := make(chan error, 1)
+			go func() {
+				defer client.Close()
+				if _, err := fmt.Fprintln(client, request); err != nil {
+					result <- err
+					return
+				}
+				result <- json.NewDecoder(client).Decode(&reply)
+			}()
+			if err := api.Serve(server, server, m); err != nil {
 				t.Fatal(err)
 			}
-			if reply.Result != tc.allowed || (!tc.allowed && !strings.Contains(reply.Error, "disable_ipv6")) {
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			if (reply.Result != "") != tc.allowed || (!tc.allowed && !strings.Contains(reply.Error, "disable_ipv6")) {
 				t.Fatalf("cold check %+v: %+v", tc, reply)
 			}
 		}
@@ -163,15 +173,14 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			case "PreUp enables IPv6":
 				s.Hooks.PreUp = fmt.Sprintf("echo 0 > %q", filepath.Join(proc, "%i/disable_ipv6"))
 			}
-			checked, err := m.PrepareRestart(name, nil, s)
+			proposal, err := m.PrepareRestart(name, nil, s)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if err := m.Recover(name, true); err != nil {
 				t.Fatal(err)
 			}
-			s.CheckedEndpoints = checked
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
 				t.Fatal(err)
 			}
 			if addrs := runCommand(t, "ip", "-6", "addr", "show", "dev", name); strings.Contains(addrs, "fd08::1/64") == s.DisableIPv6 {

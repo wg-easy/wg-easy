@@ -285,9 +285,9 @@ func (m *Manager) refreshPostUpMTU(name string, disableIPv6 bool, before int) (*
 // MaintainRoutes follows roaming endpoints for both main-table sites and
 // automatic MTU. Reconcile sites before looking up the new transport paths.
 func (m *Manager) MaintainRoutes(name string) error {
-	link := m.active[name]
-	r := m.tunnels[name].record
-	previous := m.configured[name].autoMTU
+	link := m.generation(name).link
+	r := m.generation(name).runtime.record
+	previous := m.generation(name).base.autoMTU
 	watchMTU := previous != nil && !previous.hookOverride && (previous.unknownEndpoint || len(previous.endpoints) > 0)
 	watchPeers := link.routePlan != nil && len(link.routePlan.passive) > 0
 	if r == nil || (!link.watchSites && !watchMTU && !watchPeers) {
@@ -308,17 +308,16 @@ func (m *Manager) MaintainRoutes(name string) error {
 	} else if watchPeers {
 		inheritEndpoints(device, link.learned)
 		hints := link.routePlan.durableHints(device.Peers)
-		link.learned = hints
-		m.active[name] = link
+		m.generation(name).link.learned = hints
 		if !maps.Equal(hints, link.savedLearned) {
 			routeErr = m.rememberLearned(r, hints)
 		}
 	}
 	if inputs != nil {
-		base := m.configured[name]
-		base.autoMTU, err = m.applyAutomaticMTU(name, r.Env.DisableIPv6, inputs, previous)
+		var updated *mtuInputs
+		updated, err = m.applyAutomaticMTU(name, r.Env.DisableIPv6, inputs, previous)
 		if err == nil {
-			m.configured[name] = base
+			m.generation(name).base.autoMTU = updated
 		}
 	}
 	return errors.Join(routeErr, err)

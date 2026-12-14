@@ -32,6 +32,8 @@ type request struct {
 		ExportFields  map[int]network.PeerExport `json:"exportFields"`
 		FilterTables  bool                       `json:"filterTables"`
 		ReplyFamilies []string                   `json:"replyFamilies"`
+		Ticket        string                     `json:"ticket"`
+		Warm          bool                       `json:"warm"`
 		ManualRestart bool                       `json:"manualRestart"`
 	} `json:"params"`
 }
@@ -43,6 +45,7 @@ type response struct {
 	Error           string `json:"error,omitempty"`
 	RoutingRestart  bool   `json:"routingRestart,omitempty"`
 	RestartRejected bool   `json:"restartRejected,omitempty"`
+	RestartOutcome  string `json:"restartOutcome,omitempty"`
 	SyncRequired    bool   `json:"syncRequired,omitempty"`
 	TunnelGone      bool   `json:"tunnelGone,omitempty"`
 }
@@ -70,8 +73,18 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		return readPeerStats(ctx, manager, p.Name)
 	case readyMethod:
 		return manager.Ready(ctx, p.Name), nil
+	case "tunnel.startedPlan":
+		return manager.StartedPlan(p.Name)
+	case "tunnel.prepare":
+		return manager.PrepareStart(p.Name, p.Kind, p.Warm, p.ManualRestart, p.ReplyFamilies, p.Startup)
 	case "tunnel.start":
-		link, err := manager.StartTunnel(p.Name, p.Kind, p.Startup)
+		var link *network.Status
+		var err error
+		if p.Ticket != "" {
+			link, err = manager.Activate(p.Name, p.Kind, p.Ticket)
+		} else {
+			link, err = manager.StartTunnel(p.Name, p.Kind, p.Startup)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -84,17 +97,19 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		}
 		return reply, nil
 	case "tunnel.apply":
-		return true, manager.ApplySettings(p.Name, p.Startup)
+		err := manager.ApplySettings(p.Name, p.Startup)
+		if err == network.ErrPendingDefaultRoutes || err == network.ErrPendingTransport {
+			return struct {
+				RestartReason string `json:"restartReason"`
+			}{err.Error()}, nil
+		}
+		return true, err
 	case "tunnel.maintainRoutes":
 		return true, manager.MaintainRoutes(p.Name)
 	case "tunnel.reconcileAccess":
 		return true, manager.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
 	case "tunnel.check":
 		return true, manager.Check(p.Name, p.FilterTables, p.ReplyFamilies, p.Startup)
-	case "tunnel.checkStart":
-		return true, manager.CheckStart(p.Name, p.Kind, p.ReplyFamilies, p.Startup)
-	case "tunnel.prepareRestart":
-		return manager.PrepareRestart(p.Name, p.ReplyFamilies, p.Startup)
 	case "tunnel.saveHeldConfig":
 		return true, manager.SaveHeldConfig(p.Name, p.Startup)
 	case "tunnel.recover":
@@ -112,6 +127,9 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 		RoutingRestart:  policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
 		RestartRejected: errors.Is(err, network.ErrRestartRejected),
 		SyncRequired:    errors.Is(err, network.ErrRebuildRequired) || errors.Is(err, network.ErrAccessPending),
+	}
+	if failure, ok := errors.AsType[*network.ReplacementError](err); ok {
+		reply.RestartOutcome = failure.Outcome
 	}
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)

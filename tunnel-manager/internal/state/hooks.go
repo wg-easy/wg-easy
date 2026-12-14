@@ -34,7 +34,10 @@ const (
 )
 
 type HookRecord struct {
-	Name        string            `json:"name"`
+	Name string `json:"name"`
+	// Written only after the replacement has finished startup. HookReady
+	// alone means PostUp completed and the down hooks are armed.
+	AddressPlan string            `json:"addressPlan,omitempty"`
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
 	LinkGroup   uint32            `json:"linkGroup,omitempty"`
