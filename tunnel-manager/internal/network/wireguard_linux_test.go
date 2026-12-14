@@ -149,6 +149,11 @@ func testPeerTraffic(t *testing.T, kind string) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The test assigns its own link-local source. A second, generated
+		// address can win source selection once duplicate detection finishes.
+		if kind == vpn.WireGuard {
+			setNamespaceSysctl(t, "sys/net/ipv6/conf/"+lan+"/addr_gen_mode", "1")
+		}
 		if err := netlink.LinkSetUp(link); err != nil {
 			t.Fatal(err)
 		}
@@ -391,7 +396,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 	}
 	use(serverNS)
 	if endpoint := read().Peers[0].Endpoint; endpoint == nil || !endpoint.IP.Equal(net.ParseIP(clientIPv6)) {
-		t.Fatal("did not receive the ping over the configured IPv6 endpoint")
+		t.Fatalf("unexpected source for the IPv6 endpoint: got %v, want %s", endpoint, clientIPv6)
 	}
 	broken := vpn.Peer{PublicKey: testKey(t).PublicKey().String(), Endpoint: new("missing.invalid.:51820"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}}
 	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{broken}, nil, nil); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
@@ -746,14 +751,14 @@ func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
 			s.Network.IPv6CIDR = "2001:db8:5::/64"
 			s.Clients[0].IPv6Address = "2001:db8:5::2"
 			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%wan]:51821")
-			s.CheckedEndpoints, err = m.PrepareRestart(name, nil, s)
+			proposal, err := m.PrepareRestart(name, nil, s)
 			if err != nil {
 				t.Fatalf("kernel replacement scoped to the uplink: %v", err)
 			}
 			if err := m.Recover(name, true); err != nil {
 				t.Fatalf("kernel scope across down hooks: %v", err)
 			}
-			if _, err := m.StartTunnel(name, kind, s); err != nil {
+			if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
 				t.Fatal(err)
 			}
 			if control, err := m.WireGuardControl(name); err != nil || control.Userspace || !m.Ready(t.Context(), name) {
@@ -837,7 +842,7 @@ func TestUserspaceShutdownWithStalledApply(t *testing.T) {
 }
 
 func TestUserspaceShutdownWithStalledRestartCheck(t *testing.T) {
-	testUserspaceShutdown(t, "tunnel.prepareRestart")
+	testUserspaceShutdown(t, "tunnel.prepare")
 }
 
 func TestUserspaceShutdownWithStalledRecovery(t *testing.T) {
@@ -935,8 +940,10 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	}
 	params, err := json.Marshal(struct {
 		Name string `json:"name"`
+		Kind string `json:"kind"`
+		Warm bool   `json:"warm"`
 		network.Startup
-	}{name, s})
+	}{name, control.Kind, true, s})
 	if err != nil {
 		t.Fatal(err)
 	}

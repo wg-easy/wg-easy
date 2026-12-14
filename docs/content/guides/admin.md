@@ -40,11 +40,11 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 ## Interface Settings
 
-- **Port** is the UDP port on which the server listens. To change it on a running interface, free the new port before selecting **Restart Interface** and keep it available through the down hooks. On a cold start, or when reclaiming the previous port after `PostDown`, a `PreUp` hook can free the port before it exits. In those cases a staged subnet can renumber clients before the tunnel binds. Set the public port that clients connect to under **Config**.
+- **Port** is the UDP port on which the server listens. To change it on a running interface, free the new port before selecting **Restart Interface** and keep it available through the down hooks. On a cold start, or when reclaiming the previous port after `PostDown`, a `PreUp` hook can free the port before it exits. Set the public port that clients connect to under **Config**.
 - **Device** is the network interface used by the default forwarding rules, such as `eth0`.
 - **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
-- **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
+- **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. If the driver needs a fresh interface to reset a parameter, the panel shows **Restart required**. The associated MTU change waits for the restart too. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
 If PostUp changes the interface MTU, wg-easy preserves that value during live saves. A hook that writes the value already on the interface is indistinguishable from one that only changes routes. Set the interface MTU explicitly in the admin panel if it must stay fixed.
 
@@ -54,7 +54,7 @@ With AmneziaWG transport padding, restart checks account for the firewall marks 
 
 Use **Change CIDR** to save a new address range. For example, `10.8.0.0/24` gives the server the address `10.8.0.1`. To use a different server address in that range, enter it directly, such as `10.8.0.15/24`. The same rule applies to IPv6. An IPv4 `/32` or IPv6 `/128` pool assigns its only address to the server. Choose a larger pool to add clients.
 
-Select **Restart Interface** to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.
+Select **Restart Interface** to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. Startup hooks see the proposed addresses in `$CONFIG_FILE`. wg-easy saves the new client addresses after the replacement finishes startup. If startup fails, the previous addresses stay in the database for the next attempt. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.
 
 If a new pool includes a peer's public endpoint, keep a more-specific uplink route in place across the restart. When the running tunnel has shutdown hooks, wg-easy excludes main-table routes that Linux reported as added or changed during its startup hooks. It identifies each route by prefix and metric. If a startup command finds an identical route already in place, Linux may leave it untouched. Make sure your shutdown hooks preserve any existing uplink route the replacement needs.
 
@@ -62,7 +62,9 @@ If a new pool includes a peer's public endpoint, keep a more-specific uplink rou
 
 Add a network to the client's **Server Allowed IPs** to reach it through that client. With **Routing Table** set to `off`, peer changes take effect live and you manage the host routes yourself. [Server Allowed IPs](./clients.md#server-allowed-ips)
 
-With `auto` or a numeric table, adding the first or removing the last gateway for IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`) restarts the tunnel and briefly disconnects clients. Changing the routing table for an existing default also restarts the tunnel. Switching peers while the same default remains in the same table takes effect live, as do changes to ordinary network routes.
+With `auto` or a numeric table, select **Restart Interface** after adding the first or removing the last gateway for IPv4 (`0.0.0.0/0`) or IPv6 (`::/0`). You also need to restart when changing the table for an existing default route. Saving these changes keeps clients connected. The restart briefly disconnects them and applies all saved interface settings together.
+
+Switching gateways for the same default in the same table takes effect immediately, as do ordinary site routes. A new managed default waits for restart before the peer can use it. If you disable or remove the last gateway, wg-easy revokes its access immediately. The old route can still direct traffic into the tunnel until you restart, so that traffic may be unreachable in the meantime.
 
 If you use `auto` with a default route and custom Linux routing rules, check the two priorities immediately before the unconditional main table lookup for that address family. For example, if `from all lookup main` has priority `32766`, wg-easy needs `32764` and `32765` free to start the tunnel. Higher-priority rules can send matching traffic outside the VPN. **Admin Panel → Interface** shows the affected rule if there is a conflict.
 
@@ -91,6 +93,8 @@ Server hooks run commands when the VPN starts or stops. The default hooks allow 
 
 - **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. With per-client filtering enabled, wg-easy blocks incoming tunnel traffic until PostUp finishes and wg-easy verifies the peers and their firewall rules. A route to a client's network may still be waiting for a conflict to clear.
 - **PreDown** runs before shutdown. **PostDown** runs afterward.
+
+A shutdown hook can change a prerequisite for the new interface. For example, it might take the new listen port. If wg-easy rejects the restart after a successful PreDown, it can keep the previous interface up. Readiness stays false until a successful restart. After PostDown the interface is already gone, so wg-easy can only try to recreate the previous network. Correct the reported problem and select **Restart Interface** again. A completed shutdown hook runs only once for its original interface.
 
 Each hook runs in a fresh Bash shell and preserves line breaks between commands. In the exported `.conf` file, each hook occupies one line and line breaks become spaces. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
 

@@ -30,8 +30,8 @@ export async function databaseFixture(url = ':memory:') {
   return { db, connection, store };
 }
 
-export async function vpnDatabaseFixture() {
-  const { db, store } = await databaseFixture();
+export async function vpnDatabaseFixture(url?: string) {
+  const { db, store } = await databaseFixture(url);
   await db.insert(schema.user).values({
     id: 1,
     username: 'admin',

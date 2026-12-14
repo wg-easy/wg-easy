@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -96,7 +97,7 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	m.tunnels[name] = tunnelRuntime{record: &state.HookRecord{Name: name, Filtering: true, FilterID: owner}}
+	m.generation(name).runtime = tunnelRuntime{record: &state.HookRecord{Name: name, Filtering: true, FilterID: owner}}
 	cfg.Clients = nil
 	if err := m.UpdatePeers(name, &cfg, func(func(bool) error) error {
 		t.Fatal("attempted to write to an unidentified device")
@@ -152,9 +153,9 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	generation := managedLink{index: r.Index, group: r.LinkGroup}
-	m.active[name] = generation
-	m.tunnels[name] = tunnelRuntime{record: r}
-	if err := m.stop(name, automaticTeardown); !errors.Is(err, ErrForeignLink) || m.tunnels[name].record != nil {
+	m.generation(name).link = generation
+	m.generation(name).runtime = tunnelRuntime{record: r}
+	if err := m.stop(name, automaticTeardown); !errors.Is(err, ErrForeignLink) || m.generation(name).runtime.record != nil {
 		t.Fatalf("expected unfinished teardown: %v", err)
 	}
 	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
@@ -184,11 +185,11 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		t.Fatalf("retry with a foreign namespace: %v", err)
 	}
 	r.Namespace = ns
-	m.active[name] = managedLink{index: r.Index, group: r.LinkGroup + 1}
+	m.generation(name).link = managedLink{index: r.Index, group: r.LinkGroup + 1}
 	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("retry with a foreign generation: %v", err)
 	}
-	m.active[name] = generation
+	m.generation(name).link = generation
 	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("access retry did not close the owned policy: %v", err)
 	}
@@ -196,8 +197,8 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := firewall.Apply(ctx, name, true, owner, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	m.configured[name] = configuredTunnel{rebuild: true}
-	if _, err := m.restartTunnel(name, "wireguard", tunnelConfig{}, nil); !errors.Is(err, unix.ELOOP) {
+	m.generation(name).base = configuredTunnel{kind: "wireguard", rebuild: true}
+	if err := m.ApplySettings(name, Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)
@@ -248,14 +249,14 @@ func TestAccessSuspensionVerifiesGeneration(t *testing.T) {
 	if err := m.raise(name); err != nil {
 		t.Fatal(err)
 	}
-	track := m.active[name]
+	track := m.generation(name).link
 	other := track
 	other.group ^= 1
-	m.active[name] = other
+	m.generation(name).link = other
 	if err := m.suspendGeneration(name, nil); !errors.Is(err, ErrForeignLink) {
 		t.Errorf("accepted a different generation: %v", err)
 	}
-	m.active[name] = track
+	m.generation(name).link = track
 	link, err := netlink.LinkByIndex(track.index)
 	if err != nil {
 		t.Fatal(err)

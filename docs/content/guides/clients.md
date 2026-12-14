@@ -144,7 +144,7 @@ Enter each comma-separated value below as a separate row in the form.
 
 Enter networks the server can reach through this client, such as a LAN behind it. wg-easy includes each enabled client's own VPN addresses automatically. If several clients list the same network, the last one in the server configuration receives traffic for it. Each client's assigned VPN address still belongs to that client.
 
-If wg-easy manages routes, adding the first or removing the last gateway for `0.0.0.0/0` or `::/0` briefly disconnects all clients. Disabling or expiring the last gateway has the same effect. [Server routing settings](./admin.md#routing-through-a-client)
+If wg-easy manages routes, select **Admin Panel → Interface → Restart Interface** after adding the first or removing the last gateway for `0.0.0.0/0` or `::/0`. Disabling or expiring a gateway revokes access immediately. If it was the last gateway, traffic can still follow the old route until you restart. [Server routing settings](./admin.md#routing-through-a-client)
 
 ### DNS
 

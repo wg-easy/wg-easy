@@ -23,6 +23,8 @@ async function routingAdmin(request: APIRequestContext, origin: string) {
   return {
     peer,
     post,
+    status: () => json(iface),
+    restart: () => post(iface + '/restart'),
     table: (routingTable: string) => post(iface, { ...settings, routingTable }),
   };
 }
@@ -60,8 +62,13 @@ for (const backend of ['wg', 'awg'] as const) {
       const fileTable = `$(sed -n 's/^Table = //p' "$CONFIG_FILE")`;
       const log = (phase: string) =>
         `[[ $TABLE == {{table}} ]] && echo "${phase} $TABLE ${fileTable}" >> /tmp/hooks`;
-      const rule = (action: string) =>
-        `if grep -Eq '^AllowedIPs = .*0[.]0[.]0[.]0/0(,|$)' "$CONFIG_FILE"; then ip -4 rule ${action} pref 12000 to ${target} table "${fileTable}"; fi`;
+      const rule = (action: 'add' | 'del') => {
+        const condition =
+          action === 'add'
+            ? `grep -Eq '^AllowedIPs = .*0[.]0[.]0[.]0/0(,|$)' "$CONFIG_FILE"`
+            : 'ip -4 rule show pref 12000 | grep -q .';
+        return `if ${condition}; then ip -4 rule ${action} pref 12000 to ${target} table "${fileTable}"; fi`;
+      };
       await api.post('/api/admin/hooks', {
         preUp: log('PreUp'),
         postUp: [log('PostUp'), rule('add')].join('; '),
@@ -131,6 +138,9 @@ for (const backend of ['wg', 'awg'] as const) {
         await traffic('100');
       }
       await api.post(other.url, other.settings);
+      await traffic('100');
+      expect(await api.status()).toMatchObject({ restartRequired: true });
+      await api.restart();
       const move = [
         'PreUp 100 100',
         'PostUp 100 100',
@@ -155,13 +165,16 @@ for (const backend of ['wg', 'awg'] as const) {
       const restart =
         '\nPreDown 200 200\nPostDown 200 200\nPreUp 200 200\nPostUp 200 200';
       await routes([v4, v6]);
+      await api.restart();
       expect(await app.read('/tmp/hooks')).toBe(move + restart);
       await routes([v6]);
+      await api.restart();
       expect(await app.read('/tmp/hooks')).toBe(move + restart.repeat(2));
       expect(
         await app.execServer(['ip', '-4', 'rule', 'show', 'pref', '12000'])
       ).toBe('');
       await routes([]);
+      await api.restart();
       expect(await app.read('/tmp/hooks')).toBe(move + restart.repeat(3));
     });
 
@@ -214,6 +227,10 @@ for (const backend of ['wg', 'awg'] as const) {
         rules(),
       ]);
       await gateway.routes(['0.0.0.0/0', '::/0']);
+      expect(await index()).toBe(originalIndex);
+      expect(await app.read('/tmp/hooks')).toBe('pre\nup');
+      expect(await api.status()).toMatchObject({ restartRequired: true });
+      await api.restart();
       const dualStackIndex = await index();
       expect(dualStackIndex).not.toBe(originalIndex);
       expect(await app.read('/tmp/hooks')).toBe('pre\nup\ndown\npost\npre\nup');
@@ -274,6 +291,7 @@ for (const backend of ['wg', 'awg'] as const) {
         'dev underlay6'
       );
       await gateway.routes(['0.0.0.0/0']);
+      await api.restart();
       expect((await rules())[1]).toBe(originalRules[1]);
       for (const table of ['mangle', 'raw']) {
         expect(
@@ -283,6 +301,7 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(await mark()).toBe(socketMark);
       expect(await lookup('203.0.113.1')).toContain('dev wg0');
       await gateway.routes(['0.0.0.0/0', '::/0']);
+      await api.restart();
       const sourceDefault = [
         'default',
         'from',
@@ -296,6 +315,7 @@ for (const backend of ['wg', 'awg'] as const) {
       ];
       await app.execServer(['ip', '-6', 'route', 'add', ...sourceDefault]);
       await api.table('100');
+      await api.restart();
       for (const family of ['-4', '-6']) {
         expect(await defaults(family)).toContain('default table 100');
       }
@@ -307,6 +327,7 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(await lookup('203.0.113.1')).toContain('dev wg0');
       await app.execServer(['ip', '-4', 'rule', 'del', ...selector]);
       await api.table('off');
+      await api.restart();
       expect(
         await app.execServer(['ip', '-6', 'route', 'show', 'table', '100'])
       ).toContain('from 2001:db8:1::/64');
@@ -318,9 +339,11 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(allowed).toContain('::/0');
 
       await api.table('auto');
+      await api.restart();
       expect(await lookup('203.0.113.1')).toContain('dev wg0');
       expect(await lookup('2001:db8::1')).toContain('dev wg0');
       await gateway.routes([]);
+      await api.restart();
       expect(await mark()).toBe('off');
       expect(await rules()).toEqual(originalRules);
     });
@@ -331,7 +354,7 @@ test('keeps host routing precedence when automatic policy has no free priorities
   page,
   app,
 }) => {
-  test.slow(); // Wait for maintenance to apply the saved policy.
+  test.slow();
   const request = page.request;
   const api = await routingAdmin(request, app.url);
   // Load the admin page before Docker changes the browser host's network.
@@ -340,6 +363,7 @@ test('keeps host routing precedence when automatic policy has no free priorities
   await expect(notice).toBeHidden();
   const peer = await api.peer('Default gateway');
   await peer.routes(['0.0.0.0/0']);
+  await api.restart();
   const witness = await api.peer('Connected peer');
   await app.connectClient(await witness.config());
   const iface = '/api/admin/interface';
@@ -364,11 +388,10 @@ test('keeps host routing precedence when automatic policy has no free priorities
   await ip('rule', 'add', 'pref', '32765', ...selector);
   const before = await ip('rule', 'show');
 
-  const requestDefault = () =>
-    request.post(peer.url, {
-      headers: { Origin: app.url },
-      data: { ...peer.settings, serverAllowedIps: ['0.0.0.0/0', '::/0'] },
-    });
+  const requestDefault = async () => {
+    await peer.routes(['0.0.0.0/0', '::/0']);
+    return request.post(iface + '/restart', { headers: { Origin: app.url } });
+  };
   const failed = await requestDefault();
   expect(failed.status()).toBe(409);
   const reason = (await failed.json()).message;
@@ -394,10 +417,12 @@ test('keeps host routing precedence when automatic policy has no free priorities
   const port = page.getByLabel('Port', { exact: true });
   await port.fill('51830');
 
-  // Leave precisely two priorities free for the maintenance retry.
+  // The corrected priority is consumed by the explicit restart.
   await ip('rule', 'add', 'pref', '32763', ...selector);
   await ip('rule', 'del', 'pref', '32765', ...selector);
-  await expect(notice).toBeHidden({ timeout: 75_000 });
+  await expect(notice).toBeVisible();
+  await api.restart();
+  await expect(notice).toBeHidden({ timeout: 75000 });
   await expect(port).toHaveValue('51830');
   await peer.routes(['0.0.0.0/0', '::/0', '192.0.2.0/24']);
   expect(await ip('route', 'get', '2001:db8::18')).toContain('dev wg0');
@@ -440,14 +465,17 @@ test('allocates a socket mark outside host rule masks in both families', async (
   // The usual 51820 socket mark sends the handshake through the host's table.
   expect(await route('51820')).toContain('table 600');
   await peer.routes(['0.0.0.0/0']);
+  await api.restart();
   const assigned = await mark();
   expect(Number(assigned) & 0xff).not.toBe(0x6c);
   expect(Number(assigned)).toBeGreaterThanOrEqual(0x80000000);
   expect(await route(assigned)).not.toContain('table 600');
 
   await peer.routes(['0.0.0.0/0', '::/0']);
+  await api.restart();
   expect(await mark()).toBe(assigned);
   await peer.routes([]);
+  await api.restart();
   expect(await mark()).toBe('off');
   expect(await route('51820')).toContain('table 600');
 
@@ -456,17 +484,19 @@ test('allocates a socket mark outside host rule masks in both families', async (
   const inverted = ['pref', '79', 'not', 'fwmark', exemption, 'table', '604'];
   await ip('-6', 'rule', 'add', ...inverted);
   await peer.routes(['0.0.0.0/0']);
+  await api.restart();
   expect(await mark()).toBe(exemption);
   await peer.routes([]);
+  await api.restart();
   await ip('-6', 'rule', 'del', ...inverted);
 
   // Every nonzero mark now matches at least one host rule.
   const originalIndex = await app.read('/sys/class/net/wg0/ifindex');
   await ip('-4', 'rule', 'add', 'pref', '82', 'fwmark', '0/1', 'table', '602');
   await ip('-6', 'rule', 'add', 'pref', '83', 'fwmark', '1/1', 'table', '603');
-  const blocked = await request.post(peer.url, {
+  await peer.routes(['0.0.0.0/0']);
+  const blocked = await request.post('/api/admin/interface/restart', {
     headers: { Origin: app.url },
-    data: { ...peer.settings, serverAllowedIps: ['0.0.0.0/0'] },
   });
   expect(blocked.status()).toBe(409);
   expect((await blocked.json()).message).toContain('No firewall mark');
@@ -501,6 +531,7 @@ test('uses a PreUp socket mark and leaves a host replacement rule alone during t
   );
   await ip('-4', 'route', 'add', '192.0.2.0/24', 'dev', 'eth0', 'table', '601');
   await peer.routes(['0.0.0.0/0']);
+  await api.restart();
   expect(await app.show('fwmark')).toBe('0x258');
   const rules = async () =>
     JSON.parse(await ip('-4', '-N', '-j', '-d', 'rule', 'show')) as {
@@ -525,6 +556,7 @@ test('uses a PreUp socket mark and leaves a host replacement rule alone during t
   await ip('-4', 'rule', 'del', 'not', ...selector);
   await ip('-4', 'rule', 'add', ...selector);
   await api.table('off');
+  await api.restart();
   expect(await rules()).toContainEqual(
     expect.objectContaining({
       priority: lookup.priority,
@@ -601,6 +633,7 @@ test.describe('strict reverse-path filtering', () => {
     await ip('route', 'del', connected.dst, 'dev', 'eth0');
     await app.execClient(['wg-quick', 'down', 'wg0']);
     await gateway.routes(['0.0.0.0/0']);
+    await api.restart();
     expect(await app.execServer(['ip', 'route', 'get', endpoint])).toContain(
       'dev wg0'
     );
@@ -645,6 +678,7 @@ test.describe('IPv4-only automatic routing', () => {
       '51821'
     );
     await peer.routes(['0.0.0.0/0']);
+    await api.restart();
     expect(
       await ip('-4', 'route', 'show', 'table', '51822', 'exact', 'default')
     ).toContain('default dev wg0');

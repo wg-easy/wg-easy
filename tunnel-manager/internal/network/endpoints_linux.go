@@ -203,7 +203,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 	if err != nil {
 		return err
 	}
-	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.tunnels[name].daemon != nil}
+	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.generation(name).runtime.daemon != nil}
 	peerCount := len(s.peers)
 	if s.peers == nil {
 		// A device-only save keeps every peer.
@@ -211,10 +211,10 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		peerCount = len(device.Peers)
 	} else {
 		paths.endpoints, _ = control.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
-			return paths.checkPoolEndpoint(m.active[name].index, s.addresses, ep)
+			return paths.checkPoolEndpoint(m.generation(name).link.index, s.addresses, ep)
 		})
 	}
-	return s.checkPadding(name, paths, peerCount, m.configured[name].autoMTU)
+	return s.checkPadding(name, paths, peerCount, m.generation(name).base.autoMTU)
 }
 
 // A replacement link starts without learned endpoints. Resolve and check the
@@ -229,7 +229,7 @@ func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, pat
 		return err
 	}
 	paths.endpoints = endpoints
-	if err := s.checkReplacementPools(r, paths, m.active[name].hookRoutes); err != nil {
+	if err := s.checkReplacementPools(r, paths, m.generation(name).link.hookRoutes); err != nil {
 		return err
 	}
 	return m.checkRestartMTU(r, s, paths)
@@ -247,10 +247,10 @@ func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths rou
 	inputs.departingIndex = r.Index
 	inputs.poolsMayDefer = len(paths.replacementRoutes.passive) != 0
 	if padding != 0 && s.hasRestartHooks(r) {
-		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.configured[name].preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
+		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.generation(name).base.preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
-		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.configured[name].postUp {
+		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.generation(name).base.postUp {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PostUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
 		// Down hooks can withdraw host routes. Up hooks can choose a mark,

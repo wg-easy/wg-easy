@@ -142,7 +142,7 @@ func privateXtablesModule(t *testing.T, extension string) (private, module strin
 	return private, module
 }
 
-func TestApplyRechecksRoutedReplies(t *testing.T) {
+func TestStagedGatewayRechecksRoutedReplies(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-live-ct"
 	private, module := privateXtablesModule(t, "libxt_conntrack.so")
@@ -163,14 +163,17 @@ func TestApplyRechecksRoutedReplies(t *testing.T) {
 	if rules := runCommand(t, "iptables", "-S", "WG_CLIENTS_"+name); !strings.Contains(rules, "--ctdir REPLY") {
 		t.Fatal("serving filter lacks the routed reply:", rules)
 	}
-	// Adding a default route requires ApplySettings to restart automatically.
+	// The save stages the gateway. Only the explicit restart runs PreDown.
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
 	s.Hooks = hooks.Commands{}
-	err = m.ApplySettings(name, s)
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
+		t.Fatal(err)
+	}
+	err = replace(m, name, "wireguard", s, "IPv4")
 	live, statusErr := m.Status(name)
 	if !errors.Is(err, network.ErrRoutedReply) || !errors.Is(err, network.ErrRestartRejected) ||
 		statusErr != nil || live == nil || !live.Up || live.Index != serving.Index || m.Ready(t.Context(), name) {
-		t.Fatalf("automatic restart lost its serving generation (index %d): %+v (%v), apply: %v", serving.Index, live, statusErr, err)
+		t.Fatalf("explicit restart lost its serving generation (index %d): %+v (%v), apply: %v", serving.Index, live, statusErr, err)
 	}
 	if peers := runCommand(t, "wg", "show", name, "peers"); peers != s.Clients[0].PublicKey {
 		t.Fatal("previous peer missing:", peers)
@@ -185,8 +188,8 @@ func TestApplyRechecksRoutedReplies(t *testing.T) {
 	if err := os.Symlink(module, private); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ApplySettings(name, s); err != nil {
-		t.Fatal("automatic restart retry after restoring conntrack:", err)
+	if err := replace(m, name, "wireguard", s, "IPv4"); err != nil {
+		t.Fatal("explicit restart retry after restoring conntrack:", err)
 	}
 	live, err = m.Status(name)
 	if err != nil || live == nil || !live.Up || live.Index == serving.Index || !m.Ready(t.Context(), name) {

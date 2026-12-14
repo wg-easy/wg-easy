@@ -13,7 +13,7 @@ test('a cold restart keeps saved client addresses while new interfaces have IPv6
     if (!settings.disableIpv6) {
       throw new Error('net.ipv6.conf.default.disable_ipv6=1');
     }
-    return true;
+    return 'ticket';
   });
   await expect(lifecycle.restart()).rejects.toThrow('disable_ipv6');
   expect((await store.clients.get(1))?.ipv6Address).toBe(original);

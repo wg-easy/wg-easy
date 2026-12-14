@@ -63,13 +63,28 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 				t.Fatal(err)
 			}
 			port := s.Device.ListenPort
+			s.AddressPlan = strings.Repeat("a", 64)
+			s.Network = &network.NetworkSettings{IPv4CIDR: "10.91.0.0/24", IPv6CIDR: "fd08::/64"}
+			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
+			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
 			s.Device.ListenPort = tc.port
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
-				t.Fatal(err)
+			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
+			_, err = m.PrepareStart(name, "wireguard", true, true, nil, s)
+			want := "retained"
+			if tc.phase == "PostDown" {
+				want = "restored"
+				if port == tc.port {
+					want = "recovery"
+				}
 			}
-			err = m.Recover(name, true)
+			if failure, ok := errors.AsType[*network.ReplacementError](err); !ok || failure.Outcome != want {
+				t.Fatalf("want %s after rejection, got %+v", want, failure)
+			}
 			if !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatalf("port acquired during %s: %v", tc.phase, err)
+			}
+			if plan, planErr := m.StartedPlan(name); planErr != nil || plan != nil {
+				t.Fatalf("rejected restart confirmed proposed addresses: %+v (%v)", plan, planErr)
 			}
 			if port == tc.port {
 				if errors.Is(err, network.ErrRestartRejected) {
@@ -84,8 +99,11 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 				t.Fatalf("did not restore the previous settings: %v", err)
 			}
 			current, err := m.Status(name)
-			if err != nil || current == nil || !current.Up || !current.Owned || (tc.phase == "PreDown" && current.Index != original.Index) {
+			if err != nil || current == nil || !current.Up || !current.Owned || (tc.phase == "PreDown") != (current.Index == original.Index) || m.Ready(t.Context(), name) != (tc.phase == "PostDown") {
 				t.Fatalf("serving generation after rejected restart: %+v (%v)", current, err)
+			}
+			if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.8.0.2/32") || strings.Contains(got, "10.91.0.2/32") {
+				t.Fatalf("wrong serving addresses: %s", got)
 			}
 			if got := runCommand(t, "wg", "show", name, "listen-port"); got != strconv.Itoa(int(port)) {
 				t.Fatalf("serving port = %s, want %d", got, port)
@@ -96,21 +114,21 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("completed hook = %q (%v)", data, err)
 			}
-			if tc.phase == "PreDown" {
-				runCommand(t, "wg", "set", "wg-port-owner", "listen-port", "0")
-				s.Hooks.PreDown = ""
-				if _, err := m.PrepareRestart(name, nil, s); err != nil {
-					t.Fatal(err)
-				}
-				if err := m.Recover(name, true); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-					t.Fatal(err)
-				}
-				if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
-					t.Fatalf("retry replayed PreDown: %q (%v)", data, err)
-				}
+			runCommand(t, "wg", "set", "wg-port-owner", "listen-port", "0")
+			if err := replace(m, name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+				t.Fatalf("retry replayed %s: %q (%v)", tc.phase, data, err)
+			}
+			if plan, err := m.StartedPlan(name); err != nil || plan == nil || !plan.Managed || plan.AddressPlan != s.AddressPlan {
+				t.Fatalf("retry plan: %+v (%v)", plan, err)
+			}
+			if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.91.0.2/32") {
+				t.Fatalf("retry addresses: %s", got)
+			}
+			if got := runCommand(t, "wg", "show", name, "listen-port"); got != strconv.Itoa(int(tc.port)) {
+				t.Fatalf("replacement port = %s, want %d", got, tc.port)
 			}
 		})
 	}

@@ -15,7 +15,7 @@ import (
 )
 
 func (m *Manager) lifetime(name string) context.Context {
-	if p := m.tunnels[name].daemon; p != nil {
+	if p := m.generation(name).runtime.daemon; p != nil {
 		return p.Lifetime()
 	}
 	return context.Background()
@@ -53,94 +53,123 @@ func (routes *routePlan) restoreLearned(journal *state.HookJournal, name, namesp
 }
 
 func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {
-	checked := m.checkedStart
-	m.checkedStart = checkedStart{}
+	m.generation(name).replacement.clear()
 	s, err := input.startConfig(name)
 	if err != nil {
 		return nil, err
-	}
-	endpoints := input.CheckedEndpoints
-	if driver := checked.driver; driver != nil {
-		if driver.name == name && driver.kind == kind {
-			s.driver = driver
-			if checked.endpoints != nil {
-				endpoints = checked.endpoints
-			}
-		} else if endpoints != nil || checked.endpoints != nil {
-			return nil, errors.New("tunnel identity changed after restart preflight")
-		}
 	}
 	routes, err := s.routePlan()
 	if err != nil {
 		return nil, err
 	}
-	if endpoints != nil {
-		for i := range s.peers {
-			peer := &s.peers[i]
-			key, err := wgtypes.ParseKey(peer.PublicKey)
-			if err != nil {
-				return nil, err
-			}
-			checked := endpoints[key.String()]
-			if peer.Endpoint != nil {
-				if err := peer.UseCheckedEndpoint(checked); err != nil {
-					return nil, err
-				}
-			} else if checked.Endpoint == "" && checked.Address.IsValid() {
-				if routes.learned == nil {
-					routes.learned = make(map[wgtypes.Key]netip.AddrPort)
-				}
-				routes.learned[key] = checked.Address
-			}
-		}
-	}
-	return m.startTunnel(name, kind, s, routes, s.CheckedEndpoints != nil)
+	return m.executeStart(name, kind, startPlan{next: s, routes: routes, addressPlan: input.AddressPlan})
 }
 
-func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePlan, replacing bool) (_ *Status, err error) {
-	// A legacy endpoint's UDP service may be unknown on this host. Report
-	// invalid peers before creating a link or running its startup hooks.
-	if err := vpn.ValidatePeers(s.peers); err != nil {
-		return nil, err
+// A cold preflight only resolves configured peers. Learned addresses stay
+// in the routing journal and never become configured device endpoints.
+func (s tunnelConfig) useEndpoints(endpoints map[string]vpn.CheckedEndpoint) error {
+	if endpoints == nil {
+		return nil
 	}
-	if err := m.createDown(name, kind, s.driver); err != nil {
-		return nil, err
-	}
-	defer func() {
+	for i := range s.peers {
+		peer := &s.peers[i]
+		if peer.Endpoint == nil {
+			continue
+		}
+		key, err := wgtypes.ParseKey(peer.PublicKey)
 		if err != nil {
-			err = errors.Join(err, m.Stop(name))
+			return err
+		}
+		if err := peer.UseCheckedEndpoint(endpoints[key.String()]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A startup owns all transient resources between create and publication.
+// The journal owns recovery across process death. It is released before
+// cleanup reopens it, including on an error after a hook has run.
+type startup struct {
+	startPlan
+	m             *Manager
+	name, kind    string
+	ctx           context.Context
+	cancel        context.CancelFunc
+	journal       *state.HookJournal
+	record        *state.HookRecord
+	configDir     string
+	preUpMark     uint32
+	deferred      []netip.Prefix
+	pendingRoutes error
+	autoMTU       *mtuInputs
+	mtuBeforeHook int
+	link          *Status
+}
+
+func (m *Manager) executeStart(name, kind string, plan startPlan) (*Status, error) {
+	x := startup{m: m, name: name, kind: kind, startPlan: plan}
+	return x.execute(startSteps())
+}
+
+func (x *startup) execute(steps []startStep) (_ *Status, err error) {
+	defer func() {
+		if x.journal != nil {
+			x.journal.Release()
+		}
+		if x.cancel != nil {
+			x.cancel()
+			if err != nil {
+				err = errors.Join(err, x.m.Stop(x.name))
+			}
 		}
 	}()
-	ctx, cancel := m.operationContext(m.lifetime(name))
-	defer cancel()
-	journal, err := m.owner.OpenHookJournal()
-	if err != nil {
-		return nil, err
+	for _, step := range steps {
+		if err := step.run(x); err != nil {
+			return nil, err
+		}
 	}
-	defer journal.Release()
-	configDir, err := m.writeStartupConfig(journal, name, s)
-	if err != nil {
-		return nil, err
+	return x.link, nil
+}
+
+func (x *startup) create() error {
+	if err := vpn.ValidatePeers(x.next.peers); err != nil {
+		return err
 	}
+	if err := x.m.createDown(x.name, x.kind, x.next.driver); err != nil {
+		return err
+	}
+	x.ctx, x.cancel = x.m.operationContext(x.m.lifetime(x.name))
+	var err error
+	x.journal, err = x.m.owner.OpenHookJournal()
+	return err
+}
+
+func (x *startup) export() error {
+	var err error
+	x.configDir, err = x.m.writeStartupConfig(x.journal, x.name, x.next)
+	return err
+}
+
+func (x *startup) restoreEndpoints() error {
+	m, name, s := x.m, x.name, x.next
 	namespace, err := networkNamespace()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := routes.restoreLearned(journal, name, namespace); err != nil {
-		return nil, err
+	if err := x.routes.restoreLearned(x.journal, name, namespace); err != nil {
+		return err
 	}
-	linkState := m.active[name]
-	linkState.learned = routes.learned
-	m.active[name] = linkState
+	m.generation(name).link.learned = x.routes.learned
 	record := &state.HookRecord{
 		Name:      name,
-		Index:     m.active[name].index,
-		LinkGroup: m.active[name].group,
+		Index:     m.generation(name).link.index,
+		LinkGroup: m.generation(name).link.group,
 		Namespace: namespace,
 		Env: hooks.Environment{
 			Table:       s.RoutingTable,
 			MTU:         s.MTU,
-			Amnezia:     kind == vpn.AmneziaWG,
+			Amnezia:     x.kind == vpn.AmneziaWG,
 			DisableIPv6: s.DisableIPv6,
 		},
 		Filtering: *s.Firewall.Enabled,
@@ -151,150 +180,184 @@ func (m *Manager) startTunnel(name, kind string, s tunnelConfig, routes *routePl
 	if record.Filtering {
 		record.FilterID = rand.Uint64() | 1
 	}
-	if err := s.checkStartFirewall(ctx, name, record.FilterID); err != nil {
-		return nil, err
+
+	x.record = record
+	return nil
+}
+
+func (x *startup) preUp() error {
+	s := x.next
+	if err := s.checkStartFirewall(x.ctx, x.name, x.record.FilterID); err != nil {
+		return err
 	}
-	if err := journal.Save(record, state.HookStarting); err != nil {
-		return nil, err
+	if err := x.journal.Save(x.record, state.HookStarting); err != nil {
+		return err
 	}
-	if record.Filtering || routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
+	if x.record.Filtering || x.routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
 		// The previous manager cannot recover host rules if this link disappears.
-		if err := journal.MarkLegacyHook(record); err != nil {
-			return nil, err
+		if err := x.journal.MarkLegacyHook(x.record); err != nil {
+			return err
 		}
 	}
-	preUpMark, err := m.runPreUp(ctx, journal, record, s.Hooks.PreUp, configDir)
-	if err != nil {
-		return nil, err
-	}
-	deferred, err := m.configureNewLink(name, s)
-	if err != nil {
-		return nil, err
-	}
+
+	var err error
+	x.preUpMark, err = x.m.runPreUp(x.ctx, x.journal, x.record, s.Hooks.PreUp, x.configDir)
+	return err
+}
+
+func (x *startup) configure() error {
+	var err error
+	x.deferred, err = x.m.configureNewLink(x.name, x.next)
+	return err
+}
+
+func (x *startup) installRoutes() error {
+	routes, s := x.routes, x.next
 	beforePostUp := *routes
 	if s.Hooks.PostUp != "" {
 		// An existing tunnel route can carry traffic while PostUp installs a
 		// more specific route. Reconcile all explicit sites after the hook.
 		beforePostUp.explicitSites = nil
 	}
-	pendingRoutes, err := m.startRoutes(ctx, &beforePostUp, record, journal, deferred)
+	var err error
+	x.pendingRoutes, err = x.m.startRoutes(x.ctx, &beforePostUp, x.record, x.journal, x.deferred)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// Endpoint MTU detection uses the routes and socket mark installed above.
-	autoMTU, err := m.configureMTU(name, s.MTU, s.DisableIPv6, nil)
-	if err != nil {
-		return nil, err
-	}
-	if record.Filtering {
+	x.autoMTU, err = x.m.configureMTU(x.name, s.MTU, s.DisableIPv6, nil)
+	return err
+}
+
+func (x *startup) postUp() error {
+	s := x.next
+	if x.record.Filtering {
 		apply := firewall.Apply
 		if s.Hooks.PostUp != "" {
 			// A hook can prepend ACCEPT rules ahead of INPUT and FORWARD.
 			// Keep an earlier drop until its changes have been reconciled.
-			err := firewall.InstallPostUpGuard(ctx, name, !s.DisableIPv6, record.FilterID, func() error {
-				record.PostUpGuard = true
-				return journal.Save(record, record.Phase)
+			err := firewall.InstallPostUpGuard(x.ctx, x.name, !s.DisableIPv6, x.record.FilterID, func() error {
+				x.record.PostUpGuard = true
+				return x.journal.Save(x.record, x.record.Phase)
 			})
 			if err != nil {
-				return nil, err
+				return err
 			}
 			apply = firewall.ApplyGuarded
 		}
-		if err := apply(ctx, name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
-			return nil, err
+		if err := apply(x.ctx, x.name, !s.DisableIPv6, x.record.FilterID, s.Firewall); err != nil {
+			return err
 		}
 	}
 
-	mtuBeforeHook, err := m.runPostUp(journal, record, s.Hooks.PostUp, configDir)
-	if err != nil {
-		return nil, err
-	}
+	var err error
+	x.mtuBeforeHook, err = x.m.runPostUp(x.journal, x.record, s.Hooks.PostUp, x.configDir)
+	return err
+}
+
+func (x *startup) verify() error {
+	s := x.next
+	var err error
 	if s.Hooks.PostUp != "" {
-		if err := m.checkPostUpSources(ctx, record, s); err != nil {
-			return nil, err
+		if err := x.m.checkPostUpSources(x.ctx, x.record, s); err != nil {
+			return err
 		}
 	}
 	if len(s.peers) > 0 || s.Hooks.PostUp != "" {
-		device, err := m.routingStats(m.sessionContext, name)
+		device, err := x.m.routingStats(x.m.sessionContext, x.name)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		paths := m.deviceEndpoints(name, device)
-		hints := routes.durableHints(device.Peers)
+		paths := x.m.deviceEndpoints(x.name, device)
+		hints := x.routes.durableHints(device.Peers)
 		// Record this observation even when a pool conflict rolls back startup.
 		if len(hints) > 0 {
-			if err := saveLearned(journal, record, hints); err != nil {
-				return nil, err
+			if err := saveLearned(x.journal, x.record, hints); err != nil {
+				return err
 			}
 		}
-		if len(deferred) > 0 {
-			if err := checkPoolRoutes(record.Index, deferred, paths, false, hookRouteChanges{}); err != nil {
-				return nil, err
+		if len(x.deferred) > 0 {
+			if err := checkPoolRoutes(x.record.Index, x.deferred, paths, false, hookRouteChanges{}); err != nil {
+				return err
 			}
-			if err := m.EnsureAddresses(name, deferred); err != nil {
-				return nil, err
+			if err := x.m.EnsureAddresses(x.name, x.deferred); err != nil {
+				return err
 			}
 		}
-		siteErr, err := m.syncRoutePlanWithStats(name, routes, record.Gateway, device)
+		siteErr, err := x.m.syncRoutePlanWithStats(x.name, x.routes, x.record.Gateway, device)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		pendingRoutes = siteErr
-		if err := paths.checkStartedPools(record.Index, s.addresses); err != nil {
-			return nil, err
+		x.pendingRoutes = siteErr
+		if err := paths.checkStartedPools(x.record.Index, s.addresses); err != nil {
+			return err
 		}
 	}
 	if s.Hooks.PostUp != "" {
-		if mtuBeforeHook != 0 {
-			autoMTU, err = m.refreshPostUpMTU(name, s.DisableIPv6, mtuBeforeHook)
-			if replacing && errors.Is(err, ErrAutomaticMTU) {
+		if x.mtuBeforeHook != 0 {
+			x.autoMTU, err = x.m.refreshPostUpMTU(x.name, s.DisableIPv6, x.mtuBeforeHook)
+			if x.replacing && errors.Is(err, ErrAutomaticMTU) {
 				// A previously successful hook can change an external route on
 				// this run. Keep the link serving and retry MTU on the next apply.
-				pendingRoutes = errors.Join(pendingRoutes, err)
-				autoMTU = nil
+				x.pendingRoutes = errors.Join(x.pendingRoutes, err)
+				x.autoMTU = nil
 			} else if err != nil {
-				return nil, err
+				return err
 			}
 		}
-		if record.Filtering {
-			if err := firewall.Apply(ctx, name, !s.DisableIPv6, record.FilterID, s.Firewall); err != nil {
-				return nil, err
+		if x.record.Filtering {
+			if err := firewall.Apply(x.ctx, x.name, !s.DisableIPv6, x.record.FilterID, s.Firewall); err != nil {
+				return err
 			}
 		}
 	}
-	tunnel := m.tunnels[name]
-	tunnel.record = record
-	m.tunnels[name] = tunnel
-	link, err := m.activeLink(name)
+
+	return nil
+}
+
+func (x *startup) publish() error {
+	s := x.next
+	g := x.m.generation(x.name)
+	g.runtime.record = x.record
+	link, err := x.m.activeLink(x.name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	link.PendingRoutes = pendingRoutes
+	link.PendingRoutes = x.pendingRoutes
 	base := configuredTunnel{
-		kind:      kind,
+		kind:      x.kind,
 		network:   s.Network,
 		addresses: s.addresses,
-		table:     routes.table,
+		table:     x.routes.table,
 		port:      s.Device.ListenPort,
+		amnezia:   s.Device.Amnezia,
 		mtu:       s.MTU,
-		autoMTU:   autoMTU,
-		defaults:  routes.defaults,
-		preUpMark: preUpMark,
-
-		postUp: s.Hooks.PostUp,
+		autoMTU:   x.autoMTU,
+		defaults:  x.routes.defaults,
+		preUpMark: x.preUpMark,
+		postUp:    s.Hooks.PostUp,
 	}
 	if s.Hooks.PreUp != "" {
 		base.preUpFile = s.preUpFile()
 	}
-	if err := saveLearned(journal, record, m.active[name].savedLearned); err != nil {
-		return nil, err
+	if err := saveLearned(x.journal, x.record, g.link.savedLearned); err != nil {
+		return err
 	}
-	if err := releasePostUpGuard(ctx, journal, record); err != nil {
-		return nil, err
+	if err := releasePostUpGuard(x.ctx, x.journal, x.record); err != nil {
+		return err
 	}
-	m.configured[name] = base
-	m.setReady(name, true)
-	return link, nil
+	if x.addressPlan != "" {
+		// This is the last fallible step before reporting success. A crash
+		// after this checkpoint can be reconciled against the live generation.
+		if err := x.m.confirmAddressPlan(x.journal, x.record, x.addressPlan); err != nil {
+			return err
+		}
+		link.AddressPlan = x.record.AddressPlan
+	}
+	g.base = base
+	x.m.setReady(x.name, true)
+	x.link = link
+	return nil
 }
 
 func (m *Manager) configureNewLink(name string, s tunnelConfig) ([]netip.Prefix, error) {
@@ -309,7 +372,7 @@ func (m *Manager) configureNewLink(name string, s tunnelConfig) ([]netip.Prefix,
 	}
 	addresses := s.addresses
 	var deferred []netip.Prefix
-	link := m.active[name]
+	link := m.generation(name).link
 	if len(link.learned) > 0 {
 		device, err := m.routingStats(ctx, name)
 		if err != nil {
@@ -364,10 +427,7 @@ func (m *Manager) runPreUp(ctx context.Context, journal *state.HookJournal, reco
 	if command == "" {
 		return 0, nil
 	}
-	if err := m.runStartupHook(ctx, journal, record, state.HookPreUp, command, configDir); err != nil {
-		return 0, err
-	}
-	if err := m.saveHookOutcome(journal, record, state.HookPreUpDone); err != nil {
+	if err := m.journalHook(ctx, journal, record, state.HookPreUp, command, configDir); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -390,7 +450,7 @@ func (m *Manager) runPreUp(ctx context.Context, journal *state.HookJournal, reco
 // A successful PostUp arms the down hooks before the route and firewall checks.
 func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord, command, configDir string) (int, error) {
 	if command == "" {
-		return 0, m.saveHookOutcome(journal, record, state.HookReady)
+		return 0, m.generation(record.Name).checkpointOutcome(record, state.HookReady, journal.Save)
 	}
 	var mtuBeforeHook int
 	if record.Env.MTU == 0 {
@@ -400,26 +460,10 @@ func (m *Manager) runPostUp(journal *state.HookJournal, record *state.HookRecord
 		}
 		mtuBeforeHook = link.MTU
 	}
-	if err := m.runStartupHook(m.lifetime(record.Name), journal, record, state.HookPostUp, command, configDir); err != nil {
-		return 0, err
-	}
-	if err := m.saveHookOutcome(journal, record, state.HookReady); err != nil {
+	if err := m.journalHook(m.lifetime(record.Name), journal, record, state.HookPostUp, command, configDir); err != nil {
 		return 0, err
 	}
 	return mtuBeforeHook, nil
-}
-
-// A confirmed launch failure leaves only the previous phase's effects to inspect.
-func (m *Manager) runStartupHook(ctx context.Context, journal *state.HookJournal, record *state.HookRecord, phase state.HookPhase, command, configDir string) error {
-	previous := record.Phase
-	if err := m.markHook(journal, record, phase); err != nil {
-		return err
-	}
-	err := m.runHook(ctx, record, command, configDir, journal)
-	if errors.Is(err, hooks.ErrNotStarted) && !errors.Is(err, hooks.ErrUnconfirmedGroup) {
-		return errors.Join(err, m.saveHookOutcome(journal, record, previous))
-	}
-	return err
 }
 
 // PostUp can replace the link or reassign a source prefix or preshared key.

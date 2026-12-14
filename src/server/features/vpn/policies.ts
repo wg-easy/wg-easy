@@ -52,7 +52,7 @@ export function assertClientAddresses(
     const field = `ipv${version}Address` as const;
     const cidr = network[`ipv${version}Cidr`];
     // A failed cold start can leave the old peer address in a staged pool.
-    // The next successful start renumbers it before installing any peers.
+    // The next successful start commits its replacement address.
     const changed = addresses[field] !== normalizeStoredAddress(current[field]);
     if (!containsCidr(cidr, addresses[field])) {
       if (changed) {

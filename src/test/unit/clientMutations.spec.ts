@@ -235,7 +235,7 @@ describe('client mutation sequencing', () => {
     'reports a deletion during hook repair according to confirmed link absence (%s)',
     async (tunnelGone) => {
       const hold = Object.assign(new Error('PostDown failed'), { status: 503 });
-      manager.recover.mockRejectedValueOnce(hold);
+      manager.prepareReplacement.mockRejectedValueOnce(hold);
       await expect(restart()).rejects.toThrow('PostDown failed');
       manager.recover.mockRejectedValueOnce(
         Object.assign(hold, { tunnelGone })
@@ -585,7 +585,7 @@ describe('client creation and settings', () => {
     await start();
     expect(manager.startTunnel).toHaveBeenCalledOnce();
     await restart();
-    expect(manager.prepareRestart.mock.lastCall?.[1]).toEqual([]);
+    expect(manager.prepareReplacement.mock.lastCall?.[1]).toEqual([]);
 
     const form = await clients.get(1);
     const saveSites = (serverAllowedIps: string[]) =>
@@ -667,7 +667,7 @@ describe('client creation and settings', () => {
         ) {
           throw new Error('Could not resolve endpoint');
         }
-        return true;
+        return 'ticket';
       });
       manager.startTunnel.mockClear();
       await start();

@@ -177,26 +177,15 @@ func testStartUsesCheckedDNSAnswer(t *testing.T, cold bool) {
 	s.Clients = testClients(wgtypes.Key{1})
 	s.Clients[0].ServerEndpoint = new(endpoint)
 	want := netip.MustParseAddrPort("192.0.2.42:51821")
-	if cold {
-		check := s
-		check.ResolveEndpoints = true
-		if err := m.CheckStart(name, "wireguard", nil, check); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		checked, err := m.PrepareRestart(name, nil, s)
-		if err != nil || checked[s.Clients[0].PublicKey] != (vpn.CheckedEndpoint{Endpoint: endpoint, Address: want}) {
-			t.Fatalf("restart preflight = %v, %v", checked, err)
-		}
-		if err := m.Recover(name, true); err != nil {
-			t.Fatal(err)
-		}
-		s.CheckedEndpoints = checked
+	s.ResolveEndpoints = cold
+	ticket, err := m.PrepareStart(name, "wireguard", !cold, true, nil, s)
+	if err != nil || ticket == "" {
+		t.Fatalf("prepare: %v", err)
 	}
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("DNS is unavailable after preflight")
 	}}
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	if _, err := m.Activate(name, "wireguard", ticket); err != nil {
 		t.Fatal(err)
 	}
 	peers, err := m.PeerStats(t.Context(), name)

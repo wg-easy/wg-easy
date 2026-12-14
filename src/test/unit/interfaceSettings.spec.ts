@@ -430,7 +430,7 @@ describe('interface settings', () => {
     manager.checkStart.mockImplementationOnce(async (_settings, families) => {
       expect(families).toEqual(['IPv4']);
       await store.clients.update(1, { enabled: false });
-      return true;
+      return 'ticket';
     });
 
     await expect(settings.restart(admin)).rejects.toMatchObject({

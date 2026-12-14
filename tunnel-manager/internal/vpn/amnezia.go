@@ -150,10 +150,16 @@ func (d *Device) Settings() DeviceSettings {
 	return settings
 }
 
+// WithPadding keeps the recorded transport and driver rollback in sync.
+func (s AmneziaSettings) WithPadding(previous AmneziaSettings) AmneziaSettings {
+	s.S1, s.S2, s.S3, s.S4 = previous.S1, previous.S2, previous.S3, previous.S4
+	s.HeaderProtectionKey = previous.HeaderProtectionKey
+	return s
+}
+
 // RestorePadding leaves peer changes in place, including revocations.
 func (d *Device) RestorePadding(settings, previous AmneziaSettings) error {
-	settings.S1, settings.S2, settings.S3, settings.S4 = previous.S1, previous.S2, previous.S3, previous.S4
-	settings.HeaderProtectionKey = previous.HeaderProtectionKey
+	settings = settings.WithPadding(previous)
 	var cfg wgtypes.Config
 	restart, err := d.savedAmneziaChanges(settings, &cfg)
 	if err != nil {

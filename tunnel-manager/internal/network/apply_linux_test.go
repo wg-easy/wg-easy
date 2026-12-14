@@ -481,9 +481,11 @@ func TestStagedPortHookConfig(t *testing.T) {
 	saved()
 	s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/24"}
 	saved()
-	// A route-induced restart uses the old port for both generations' hooks.
+	// The down hook must see the serving port even with a pending default.
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
-	saved()
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
+		t.Fatal(err)
+	}
 	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
 		t.Fatalf("listen port on replacement generation: %s", port)
 	}
@@ -659,7 +661,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			}
 			s.Clients = s.Clients[:1]
 			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
-			if err := m.ApplySettings(name, s); err != nil {
+			if err := replace(m, name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			if got := runCommand(t, "ip", "-4", "route", "show", "table", "200"); !strings.Contains(got, "default dev "+name) || !strings.Contains(got, next) {
@@ -984,7 +986,7 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 	s.Clients = testClients(next, "::/0", "198.51.100.0/24")
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
 	for range 2 {
-		if err := m.ApplySettings(name, s); !errors.Is(err, policy.ErrPriorities) {
+		if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrPriorities) {
 			t.Fatalf("expected priority conflict: %v", err)
 		}
 		routes := runCommand(t, "ip", "-4", "route", "show", "dev", name)
@@ -1002,7 +1004,7 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "2001:db8:1::/64")
 	runCommand(t, "ip", "-6", "route", "add", "2001:db8:1::/64", "dev", "lo")
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) || strings.Count(err.Error(), "conflicting route") != 1 {
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || strings.Count(err.Error(), "conflicting route") != 1 {
 		t.Fatalf("expected a single startup route conflict: %v", err)
 	}
 	gateway, err := m.Status(name)
@@ -1023,7 +1025,7 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 		t.Fatalf("withdrawing the pending site restarted the gateway: %+v (%v)", link, err)
 	}
 	s.Clients = []network.ClientSettings{}
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "ip", "-6", "rule", "show"); strings.Contains(got, "suppress_prefixlength") {
@@ -1104,8 +1106,8 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("explicit restart allowed a numeric default conflict: %v", err)
 	}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) || !errors.Is(err, network.ErrPendingDefaultRoutes) {
-		t.Fatalf("expected a numeric default conflict: %v", err)
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
+		t.Fatalf("expected a pending default: %v", err)
 	}
 	if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !live.Up {
 		t.Fatalf("lost serving generation: %+v (%v)", live, err)
@@ -1120,7 +1122,7 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	// A route installed by an operator or hook on the old link will disappear
 	// during teardown even when it has a gateway and is not manager-owned.
 	runCommand(t, "ip", "-4", "route", "add", "default", "via", "10.8.0.2", "dev", name, "table", "200")
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "cat", log); got != "up 100\ndown 100\nup 200" {
@@ -1146,7 +1148,7 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 	runCommand(t, "ip", "route", "add", "default", "dev", "lo", "table", "200")
 	s.RoutingTable = "200"
 	s.Clients[0].ServerAllowedIPs = []string{site, "0.0.0.0/0"}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("expected blocked restart: %v", err)
 	}
 	if got := runCommand(t, "ip", "route", "show", "table", "100", "exact", site); !strings.Contains(got, "dev "+name) {
@@ -1156,7 +1158,7 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 		t.Fatal("site moved before restart:", got)
 	}
 	runCommand(t, "ip", "route", "del", "default", "dev", "lo", "table", "200")
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
@@ -1192,7 +1194,7 @@ func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
 	runCommand(t, "ip", "route", "add", "default", "dev", "lo", "table", "300")
 	s.RoutingTable = "300"
 	s.Clients[0].ServerAllowedIPs = []string{site, "0.0.0.0/0"}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("expected blocked restart: %v", err)
 	}
 	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
@@ -1218,11 +1220,11 @@ func TestNumericIPv6DefaultChecksReplacementMetric(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "lo", "table", "200", "metric", "2048")
 	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "lo", "table", "200", "metric", "1024")
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("accepted an equally preferred default: %v", err)
 	}
 	runCommand(t, "ip", "-6", "route", "del", "default", "dev", "lo", "table", "200", "metric", "1024")
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "ip", "-6", "route", "show", "table", "200", "exact", "default"); !strings.Contains(got, "dev "+name) || !strings.Contains(got, "metric 2048") {
@@ -1564,7 +1566,7 @@ func TestNumericDefaultMultipathRestart(t *testing.T) {
 				runCommand(t, "ip", tc.family, "route", "add", "default", "table", "200", "nexthop", "via", tc.old1, "dev", name, "nexthop", "via", addr, "dev", link)
 			}
 			s.RoutingTable = "200"
-			err = m.ApplySettings(name, s)
+			err = replace(m, name, "wireguard", s)
 			if tc.survives {
 				if !errors.Is(err, network.ErrRouteConflict) {
 					t.Fatalf("expected surviving multipath default to block restart, got %v", err)

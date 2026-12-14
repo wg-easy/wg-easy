@@ -14,15 +14,30 @@ import (
 
 var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation")
 
+// Access reconciliation can change peer keys, source ownership and
+// filtering. It never submits transport, endpoint or route changes.
+type accessPolicy struct {
+	peers  []vpn.Peer
+	filter *firewall.Config
+}
+
+func (s tunnelConfig) accessPolicy() accessPolicy {
+	peers := make([]vpn.Peer, len(s.peers))
+	for i, p := range s.peers {
+		peers[i] = vpn.Peer{ID: p.ID, PublicKey: p.PublicKey, PreSharedKey: p.PreSharedKey, AllowedIPs: p.AllowedIPs}
+	}
+	return accessPolicy{peers: peers, filter: s.Firewall}
+}
+
 // A rejected restart still commits the saved access policy to the serving
 // generation. Port, route and endpoint checks do not participate in this write.
-func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause error) error {
-	r := m.tunnels[name].record
+func (m *Manager) reconcileRejectedUpdate(name string, policy accessPolicy, cause error) error {
+	r := m.generation(name).runtime.record
 	if r == nil {
 		return cause
 	}
-	err := m.UpdatePeers(name, s.Firewall, func(beforePeers func(bool) error) error {
-		return m.applyPeerAccess(name, s, beforePeers, false)
+	err := m.UpdatePeers(name, policy.filter, func(beforePeers func(bool) error) error {
+		return m.applyPeerAccess(name, policy, beforePeers, false)
 	})
 	if err != nil {
 		// The serving link can retain packet guards until a live apply succeeds.
@@ -31,13 +46,13 @@ func (m *Manager) reconcileRejectedUpdate(name string, s tunnelConfig, cause err
 	return cause
 }
 
-func (m *Manager) applyPeerAccess(name string, s tunnelConfig, beforePeers func(bool) error, retainedOnly bool) error {
+func (m *Manager) applyPeerAccess(name string, policy accessPolicy, beforePeers func(bool) error, retainedOnly bool) error {
 	device, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err == nil {
-		err = device.ApplyPeerAccess(s.peers, beforePeers, retainedOnly)
+		err = device.ApplyPeerAccess(policy.peers, beforePeers, retainedOnly)
 		device.Release()
 	}
-	if err != nil && beforePeers == nil && m.tunnels[name].record != nil {
+	if err != nil && beforePeers == nil && m.generation(name).runtime.record != nil {
 		// An unfiltered device has no packet guards if its control write fails.
 		return errors.Join(err, m.suspendGeneration(name, nil), m.stopForRebuild(name))
 	}
@@ -48,11 +63,12 @@ var ErrRebuildRequired = errors.New("tunnel requires a rebuild with its previous
 
 // Fail closed while retaining the running settings for the next valid apply.
 func (m *Manager) stopForRebuild(name string) error {
-	base, ok := m.configured[name]
+	base := m.generation(name).base
+	ok := base.kind != ""
 	err := m.Stop(name)
 	if ok {
 		base.rebuild = true
-		m.configured[name] = base
+		m.generation(name).base = base
 		return errors.Join(err, ErrRebuildRequired)
 	}
 	return err
@@ -61,7 +77,7 @@ func (m *Manager) stopForRebuild(name string) error {
 // Teardown can fail before the link is removed and after the live record is
 // cleared. Retry the original filter even when its link still cannot be read.
 func (m *Manager) suspendPendingAccess(name string) error {
-	r := m.tunnels[name].stoppingFilter
+	r := m.generation(name).runtime.stoppingFilter
 	if r == nil {
 		return m.suspendGeneration(name, nil)
 	}
@@ -69,7 +85,7 @@ func (m *Manager) suspendPendingAccess(name string) error {
 	if err != nil {
 		return err
 	}
-	generation := m.active[name]
+	generation := m.generation(name).link
 	if !m.owner.Held() || namespace != r.Namespace || r.Name != name ||
 		generation.index == 0 || generation.index != r.Index || generation.group == 0 || generation.group != r.LinkGroup {
 		return ErrForeignLink
@@ -98,11 +114,11 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 // ReconcileAccess enforces revocations when the application rejects saved
 // settings. It never applies a device configuration or starts a new generation.
 func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
-	if m.tunnels[name].record == nil {
+	if m.generation(name).runtime.record == nil {
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
 		// or the remaining, verified link is suspended.
-		if m.active[name].index != 0 {
+		if m.generation(name).link.index != 0 {
 			return m.suspendPendingAccess(name)
 		}
 		link, err := m.Status(name)
@@ -125,7 +141,8 @@ func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]P
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
-	err := m.reconcileRejectedUpdate(name, s, cause)
+	s = s.servingGrants(m.generation(name).base)
+	err := m.reconcileRejectedUpdate(name, s.accessPolicy(), cause)
 	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
 }
 
@@ -133,7 +150,7 @@ func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error
 // operation. When filtering is involved, apply must call beforePeers before
 // its first write and whenever partial verification reduces the saved policy.
 func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(beforePeers func(ownershipMatches bool) error) error) error {
-	r := m.tunnels[name].record
+	r := m.generation(name).runtime.record
 	enabled, err := cfg.Filtering()
 	if err != nil {
 		return err
@@ -214,7 +231,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 			return stop(err)
 		}
 	}
-	m.setReady(name, !m.tunnels[name].preDownCompleted)
+	m.setReady(name, !m.generation(name).runtime.preDownCompleted)
 	return nil
 }
 

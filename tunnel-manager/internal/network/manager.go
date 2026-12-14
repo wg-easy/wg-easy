@@ -38,6 +38,7 @@ type Status struct {
 	MTU           int    `json:"mtu"`
 	Up            bool   `json:"up"`
 	Owned         bool   `json:"owned"`
+	AddressPlan   string `json:"addressPlan,omitempty"`
 	PendingRoutes error  `json:"-"`
 	group         uint32
 	altNames      []string
@@ -69,32 +70,45 @@ type hookRouteChanges struct {
 	unknown bool
 }
 
-type preparedRestart struct {
-	running, next tunnelConfig
-	learned       map[wgtypes.Key]netip.AddrPort
-}
-
 // A userspace executable identifies the daemon whose capabilities were checked.
 // Kernel replacements carry only the protocol kind.
 type restartDriver struct {
-	name       string
 	kind       string
 	executable os.FileInfo
 }
 
-type checkedStart struct {
-	driver    *restartDriver
-	endpoints map[string]vpn.CheckedEndpoint
-}
-
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
-	preDownCompleted bool             // A rejected replacement kept the link after running PreDown.
-	prepared         *preparedRestart // Explicit restart snapshot, with DNS already resolved.
+	preDownCompleted bool // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process
 	record           *state.HookRecord
 	// Keep the serving filter's identity until stopLink removes this generation.
 	stoppingFilter *state.HookRecord
+}
+
+// A generation owns its link, serving settings and teardown checkpoints.
+// The slot outlives link removal until PostDown and journal cleanup finish.
+// Only the lifecycle goroutine accesses it. Readers use peerDevices.
+type generation struct {
+	link        managedLink
+	runtime     tunnelRuntime
+	base        configuredTunnel
+	cleanup     *state.HookRecord
+	checkpoint  *hookCheckpoint
+	replacement replacement
+}
+
+func (g *generation) tracked() bool {
+	return g.link.index != 0 || g.link.group != 0 || g.link.device != nil
+}
+
+func (m *Manager) generation(name string) *generation {
+	g := m.generations[name]
+	if g == nil {
+		g = &generation{}
+		m.generations[name] = g
+	}
+	return g
 }
 
 type Manager struct {
@@ -103,13 +117,7 @@ type Manager struct {
 	cleanupContext context.Context
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
-	active         map[string]managedLink
-	tunnels        map[string]tunnelRuntime
-	checkedStart   checkedStart // Carries preflight results to the next start RPC.
-	// Link removal can finish before the generation's firewall, PostDown and journal.
-	pendingCleanup map[string]*state.HookRecord
-	hookOutcomes   map[string]hookCheckpoint
-	configured     map[string]configuredTunnel
+	generations    map[string]*generation
 	crashes        chan error
 }
 
@@ -118,11 +126,7 @@ func NewManager(configDir string) *Manager {
 		sessionContext: context.Background(),
 		cleanupContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
-		active:         make(map[string]managedLink),
-		tunnels:        make(map[string]tunnelRuntime),
-		pendingCleanup: make(map[string]*state.HookRecord),
-		hookOutcomes:   make(map[string]hookCheckpoint),
-		configured:     make(map[string]configuredTunnel),
+		generations:    make(map[string]*generation),
 		crashes:        make(chan error, 1),
 	}
 	m.writeMTU = m.setMTU
@@ -187,7 +191,8 @@ func (m *Manager) status(name string, record *state.HookRecord) (*Status, error)
 	if err != nil || current == nil {
 		return nil, err
 	}
-	active, tracked := m.active[name]
+	g := m.generation(name)
+	active, tracked := g.link, g.tracked()
 	if current.Name != name || (tracked && (active.group != current.group || (active.index != 0 && active.index != current.Index))) {
 		return current, nil
 	}
@@ -201,7 +206,7 @@ func (m *Manager) status(name string, record *state.HookRecord) (*Status, error)
 		if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {
 			return current, nil
 		}
-		daemon := m.tunnels[name].daemon
+		daemon := g.runtime.daemon
 		if daemon != nil {
 			current.Kind = daemon.Kind
 		} else {
@@ -227,7 +232,7 @@ func (m *Manager) activeLink(name string) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	if link == nil || !link.Owned || m.active[name].index == 0 || !m.owner.Held() {
+	if link == nil || !link.Owned || m.generation(name).link.index == 0 || !m.owner.Held() {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	return link, nil
@@ -267,7 +272,7 @@ func (m *Manager) WireGuardControl(name string) (vpn.Control, error) {
 	if err != nil {
 		return vpn.Control{}, err
 	}
-	device := peerDevice{link: *link, daemon: m.tunnels[name].daemon}
+	device := peerDevice{link: *link, daemon: m.generation(name).runtime.daemon}
 	return device.control(), nil
 }
 
@@ -306,12 +311,11 @@ func (m *Manager) raise(name string) error {
 
 // Recovery may find the same link after a failed stop. Keep its known routes.
 func (m *Manager) trackLink(name string, current *Status) {
-	link := m.active[name]
+	link := &m.generation(name).link
 	if link.routes == nil {
 		link.routes = make(routeState)
 	}
 	link.index, link.group = current.Index, current.group
-	m.active[name] = link
 }
 
 func (m *Manager) checkNewLink(name, kind string) error {
@@ -321,7 +325,7 @@ func (m *Manager) checkNewLink(name, kind string) error {
 	if !vpn.ValidKind(kind) {
 		return errors.New("unsupported tunnel kind")
 	}
-	if _, ok := m.active[name]; ok {
+	if m.generation(name).tracked() {
 		return fmt.Errorf("stop interface %s before starting another generation", name)
 	}
 	current, err := lookup(name)
@@ -381,10 +385,10 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 	if err != nil {
 		return errors.Join(fmt.Errorf("create %s: %w", name, err), m.Stop(name))
 	}
-	m.tunnels[name] = tunnelRuntime{daemon: process}
-	delete(m.pendingCleanup, name)
+	g := &generation{runtime: tunnelRuntime{daemon: process}}
+	m.generations[name] = g
 	device := &peerDevice{link: Status{Name: name, Kind: kind}, daemon: process}
-	m.active[name] = managedLink{group: group, device: device}
+	g.link = managedLink{group: group, device: device}
 	current, err := m.status(name, nil)
 	if err == nil && (current == nil || !current.Owned || current.Kind != kind) {
 		err = fmt.Errorf("interface %s changed during startup", name)
@@ -408,12 +412,11 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 
 func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	m.peerDevices.Delete(name)
-	if tunnel := m.tunnels[name]; tunnel.daemon != nil {
+	if tunnel := &m.generation(name).runtime; tunnel.daemon != nil {
 		if err := tunnel.daemon.Stop(m.cleanupContext); err != nil {
 			return err
 		}
 		tunnel.daemon = nil
-		m.tunnels[name] = tunnel
 	}
 	if err := removeCheckedLink(name, func() (*Status, error) {
 		if record != nil {
@@ -431,15 +434,15 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	if err := recoverSockets(name, socketID(owner, name)); err != nil {
 		return err
 	}
-	delete(m.active, name)
-	delete(m.tunnels, name)
+	g := m.generation(name)
+	g.link, g.runtime = managedLink{}, tunnelRuntime{}
 	return nil
 }
 
 // Close finishes pending teardown, stops active links and releases the volume lease.
 func (m *Manager) Close() error {
 	defer m.peerDevices.Clear()
-	clear(m.configured)
+
 	if !m.owner.Held() {
 		return nil
 	}
@@ -449,13 +452,19 @@ func (m *Manager) Close() error {
 	m.sessionContext, m.cleanupContext = ctx, ctx
 	defer func() { m.sessionContext, m.cleanupContext = parent, previousCleanup }()
 	var err error
-	for name := range m.pendingCleanup {
+	for name, g := range m.generations {
+		if g.cleanup == nil {
+			continue
+		}
 		err = errors.Join(err, m.stop(name, resumeRecordedTeardown))
 	}
-	for name, link := range m.active {
+	for name, g := range m.generations {
+		if !g.tracked() {
+			continue
+		}
+		link := g.link
 		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, shutdownTeardown, name, nil))
 	}
-	clear(m.active)
-	clear(m.pendingCleanup)
+	clear(m.generations)
 	return errors.Join(err, m.owner.Close())
 }

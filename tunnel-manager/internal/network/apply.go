@@ -12,7 +12,10 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-var ErrPendingDefaultRoutes = errors.New("saved default routes are waiting for a tunnel restart")
+var (
+	ErrPendingDefaultRoutes = errors.New("saved default routes are waiting for a tunnel restart")
+	ErrPendingTransport     = errors.New("saved AmneziaWG parameters require a fresh interface")
+)
 
 // Crash recovery gets a new baseline from SQLite after teardown.
 type configuredTunnel struct {
@@ -24,6 +27,7 @@ type configuredTunnel struct {
 	table     tableSetting
 	network   *NetworkSettings
 	port      uint16
+	amnezia   *vpn.AmneziaSettings
 	mtu       int
 	autoMTU   *mtuInputs
 	defaults  defaultRoutes
@@ -35,7 +39,7 @@ var ErrAutomaticMTU = errors.New("automatic MTU")
 // The saved export can advance while down hooks still need their generation's
 // table, port and MTU. Publish their file before replacing the public export.
 func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) error {
-	r := m.tunnels[name].record
+	r := m.generation(name).runtime.record
 	if r != nil && !r.HasDownHooks() {
 		return m.owner.WriteConfig(name, s.config)
 	}
@@ -59,7 +63,7 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 	if err != nil {
 		return err
 	}
-	if routes == nil || routes.table != runningTable || routes.defaults != m.configured[name].defaults {
+	if routes == nil || routes.table != runningTable || routes.defaults != m.generation(name).base.defaults {
 		if err := j.PreserveDownConfig(name); err != nil {
 			return err
 		}
@@ -89,7 +93,7 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 // A partial apply can change both peer ownership and a subset of the routes.
 // Only publish prefixes that the running peer and routing table both confirm.
 func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
-	r := m.tunnels[name].record
+	r := m.generation(name).runtime.record
 	if partial && r.HasDownHooks() {
 		var err error
 		plan, err = m.captureDownConfig(r, &s, plan)
@@ -115,8 +119,8 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 	if plan == nil {
 		// Access reconciliation keeps this generation's interface and endpoint
 		// settings. Inspect its existing routes without installing staged sites.
-		base := m.configured[r.Name]
-		endpointPlan = m.active[r.Name].routePlan
+		base := m.generation(r.Name).base
+		endpointPlan = m.generation(r.Name).link.routePlan
 		table, err := parseRoutingTable(r.Env.Table)
 		if err != nil {
 			return nil, err
@@ -158,14 +162,12 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 // ApplySettings accepts the application's complete snapshot. The running addresses
 // and port stay with this generation until an explicit restart.
 func (m *Manager) ApplySettings(name string, input Startup) (err error) {
-	base, ok := m.configured[name]
-	if !ok {
+	g := m.generation(name)
+	base := g.base
+	if base.kind == "" {
 		return errors.New("use tunnel.start before applying tunnel updates")
 	}
-	if tunnel := m.tunnels[name]; tunnel.prepared != nil {
-		tunnel.prepared = nil
-		m.tunnels[name] = tunnel
-	}
+	g.replacement.clear()
 	saved, err := input.parseConfig()
 	if err != nil {
 		return err
@@ -177,74 +179,86 @@ func (m *Manager) ApplySettings(name string, input Startup) (err error) {
 	// Stop clears the baseline. If an apply takes the link down and cannot
 	// finish startup, the next apply can rebuild with the latest peers.
 	defer func() {
-		if _, kept := m.configured[name]; err != nil && !kept {
+		if err != nil && m.generation(name).base.kind == "" {
 			base.rebuild = true
-			m.configured[name] = base
+			m.generation(name).base = base
 		}
 	}()
 	routes, err := s.routePlan()
 	if err != nil {
 		return m.rejectSettings(name, s, err)
 	}
-	var pendingDefaults, routeErr error
-	if routes.defaults != base.defaults {
-		pendingDefaults = ErrPendingDefaultRoutes
+	if base.rebuild {
+		return m.rebuildServing(name, base, s, routes)
 	}
-	var servingRoutes *routePlan
-	var deviceRestart bool
-	if r := m.tunnels[name].record; r != nil && !base.rebuild {
-		servingRoutes, deviceRestart, routeErr, err = m.applyLive(r, s, routes)
-		if err != nil || (pendingDefaults == nil && !deviceRestart) {
-			return errors.Join(pendingDefaults, err, routeErr, m.exportLiveUpdate(name, s, servingRoutes, err != nil || routeErr != nil))
+	if g.runtime.record == nil {
+		return ErrRebuildRequired
+	}
+	return m.reconcileLive(g.runtime.record, liveUpdate{config: s, routes: routes}, nil)
+}
+
+// The recovery path is deliberately outside live reconciliation. Only
+// this path may recreate the old network after a fail-closed stop.
+func (m *Manager) rebuildServing(name string, base configuredTunnel, s tunnelConfig, routes *routePlan) error {
+	var pending error
+	if routes.defaults != base.defaults {
+		pending = ErrPendingDefaultRoutes
+		var err error
+		s, routes, err = s.forServingStart(name, base, hooks.Environment{})
+		if err != nil {
+			return err
 		}
 	}
 	s.replyFamilies = s.activeReplyFamilies()
-	link, err := m.restartTunnel(name, base.kind, s, routes)
-	if err != nil {
-		// A blocked preflight leaves the old generation serving its site routes.
-		if m.tunnels[name].record != nil {
-			err = errors.Join(err, routeErr)
+	plan := servingPlan(s, routes)
+	if err := m.stopForReplacement(name, &plan); err != nil {
+		if m.generation(name).runtime.stoppingFilter != nil {
+			err = errors.Join(err, m.suspendPendingAccess(name))
 		}
-		// Publish the save even when the restart failed before writing it.
-		return errors.Join(pendingDefaults, err, m.exportLiveUpdate(name, s, servingRoutes, deviceRestart || routeErr != nil))
+		return err
 	}
-	return link.PendingRoutes
+	link, err := m.executeStart(name, base.kind, plan)
+	if err != nil {
+		return err
+	}
+	if link.PendingRoutes != nil {
+		return errors.Join(pending, link.PendingRoutes)
+	}
+	return pending
 }
 
-// Check the proposed gateway while the old tunnel is still serving traffic. Startup
-// publishes the new configuration between the old down hooks and the new up hooks.
-func (m *Manager) restartTunnel(name, kind string, s tunnelConfig, routes *routePlan) (*Status, error) {
-	if m.configured[name].rebuild {
-		// Deleting the link can succeed before its firewall or hook journal
-		// is cleaned up. Finish that generation before creating the next one.
-		if err := m.stopForReplacement(name, &s, routes); err != nil {
-			if m.tunnels[name].stoppingFilter != nil {
-				err = errors.Join(err, m.suspendPendingAccess(name))
-			}
-			return nil, err
+type liveUpdate struct {
+	config tunnelConfig
+	routes *routePlan
+}
+
+// A routing conflict can reject a replacement while still allowing a live
+// save. Both paths publish the same verified down-hook snapshot.
+func (m *Manager) reconcileLive(r *state.HookRecord, u liveUpdate, conflict error) error {
+	base := m.generation(r.Name).base
+	serving, restart, routeErr, applyErr := m.applyLive(r, u.config, u.routes)
+	pending := conflict
+	if conflict != nil {
+		if applyErr != nil {
+			policy := u.config.servingGrants(m.generation(r.Name).base).accessPolicy()
+			applyErr = m.reconcileRejectedUpdate(r.Name, policy, applyErr)
 		}
-	} else if old := m.tunnels[name].record; old != nil {
-		if err := m.checkRestart(old, &s, routes); err != nil {
-			return nil, m.reconcileRejectedUpdate(name, s, err)
-		}
-		if err := m.rememberLearned(old, routes.learned); err != nil {
-			return nil, m.reconcileRejectedUpdate(name, s, err)
-		}
-		err := m.teardown(name, automaticTeardown, name, &preparedRestart{running: s, next: s, learned: routes.learned})
-		if !errors.Is(err, ErrRestartRejected) {
-			delete(m.configured, name)
-		}
-		if err != nil {
-			return nil, err
-		}
+	} else if u.routes.defaults != base.defaults {
+		pending = ErrPendingDefaultRoutes
+	} else if restart {
+		pending = ErrPendingTransport
 	}
-	return m.startTunnel(name, kind, s, routes, true)
+	exportErr := m.exportLiveUpdate(r.Name, u.config, serving, restart || applyErr != nil || routeErr != nil)
+	if applyErr != nil || routeErr != nil || exportErr != nil {
+		return errors.Join(pending, applyErr, routeErr, exportErr)
+	}
+	return pending
 }
 
 // A failed teardown can leave its original link up after clearing the live
 // record. Recheck that generation before resuming the journaled deletion.
-func (m *Manager) stopForReplacement(name string, s *tunnelConfig, routes *routePlan) error {
-	if m.active[name].index == 0 {
+func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
+	if m.generation(name).link.index == 0 {
 		return m.stop(name, resumeRecordedTeardown)
 	}
 	j, err := m.owner.OpenHookJournal()
@@ -262,18 +276,15 @@ func (m *Manager) stopForReplacement(name string, s *tunnelConfig, routes *route
 			return err
 		}
 		if link != nil && link.Up {
-			if err := m.checkRestart(r, s, routes); err != nil {
+			if err := m.admitReplacement(r, plan); err != nil {
 				if !r.Filtering {
-					if accessErr := m.applyPeerAccess(name, *s, nil, true); accessErr != nil {
+					if accessErr := m.applyPeerAccess(name, plan.next.accessPolicy(), nil, true); accessErr != nil {
 						return errors.Join(err, accessErr, m.suspendGeneration(name, r))
 					}
 				}
 				return err
 			}
-			if err := m.rememberLearned(r, routes.learned); err != nil {
-				return err
-			}
-			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: *s, next: *s, learned: routes.learned})
+			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: plan.next, startPlan: *plan})
 		}
 	}
 	return m.stop(name, resumeRecordedTeardown)
@@ -294,7 +305,8 @@ func (s tunnelConfig) transportPadding() int {
 }
 
 func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePlan) (serving *routePlan, restart bool, routeErr, err error) {
-	base := m.configured[r.Name]
+	base := m.generation(r.Name).base
+	s = s.servingGrants(base)
 	updateMTU := s.MTU == 0 || s.MTU != base.mtu
 	liveTable := routes.table
 	if routes.defaults != base.defaults {
@@ -318,10 +330,13 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		})
 		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
 		deviceApplied = applyErr == nil || partial
+		if deviceApplied && !restart {
+			m.generation(r.Name).base.amnezia = s.Device.Amnezia
+		}
 		if applyErr == nil {
-			if routes.defaults != m.configured[r.Name].defaults {
+			if routes.defaults != m.generation(r.Name).base.defaults {
 				serving, routeErr = m.syncLiveSites(r, s, liveTable, nil)
-			} else if !restart {
+			} else {
 				// A route conflict must still allow verified peers' permissions.
 				serving = routes
 				routeErr = errors.Join(m.syncRoutePlan(r.Name, routes, r.Gateway))
@@ -332,7 +347,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		if beforePeers == nil {
 			// An unfiltered link has no packet guards. A failed peer write can
 			// leave the old key or source prefixes active, even with Table=off.
-			accessErr := m.applyPeerAccess(r.Name, s, nil, true)
+			accessErr := m.applyPeerAccess(r.Name, s.accessPolicy(), nil, true)
 			if accessErr != nil || !partial {
 				return errors.Join(applyErr, accessErr)
 			}
@@ -346,7 +361,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		if verifyErr != nil {
 			return errors.Join(applyErr, verifyErr)
 		}
-		if partial && !restart {
+		if partial {
 			serving, routeErr = m.syncLiveSites(r, s, liveTable, verified)
 		}
 		if filtering {
@@ -369,17 +384,17 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	})
 	// Only a live device write can change S4. Its matching MTU is still
 	// required when a later peer verification or filter update failed.
-	if restart || !updateMTU || m.tunnels[r.Name].record != r {
+	if restart || !updateMTU || m.generation(r.Name).runtime.record != r {
 		return serving, restart, routeErr, errors.Join(err, peerErr)
 	}
 	// Route reconciliation may have moved sites to a new serving table.
-	base = m.configured[r.Name]
+	base = m.generation(r.Name).base
 	var mtuErr error
 	if deviceApplied {
 		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
 		if mtuErr == nil {
 			base.mtu = s.MTU
-			m.configured[r.Name] = base
+			m.generation(r.Name).base = base
 			return serving, restart, routeErr, errors.Join(err, peerErr)
 		}
 	}
@@ -390,7 +405,10 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 			mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
 		} else {
 			base.autoMTU = nil
-			m.configured[r.Name] = base
+			if base.amnezia != nil {
+				base.amnezia = new(base.amnezia.WithPadding(*previousPadding))
+			}
+			m.generation(r.Name).base = base
 		}
 	}
 	return serving, restart, routeErr, errors.Join(err, peerErr, mtuErr)
@@ -399,7 +417,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 // Reconcile sites under the running defaults. After a partial update only
 // prefixes owned by their intended live peer may receive a route.
 func (m *Manager) syncLiveSites(r *state.HookRecord, s tunnelConfig, table tableSetting, verified vpn.SourceOwners) (*routePlan, error) {
-	defaults := m.configured[r.Name].defaults
+	defaults := m.generation(r.Name).base.defaults
 	plan, err := s.desiredRoutes(table, &defaults, verified)
 	if err != nil {
 		return nil, err
