@@ -11,7 +11,7 @@ const composeFile = fileURLToPath(
   new URL('../../../docker-compose.test.yml', import.meta.url)
 );
 
-type App = {
+export type App = {
   url: string;
   peers: () => Promise<string[]>;
   publicKey: (privateKey: string) => Promise<string>;
@@ -62,6 +62,7 @@ export const test = base.extend<{
   networkMtu: number;
   strictReversePath: boolean;
   ipv6: boolean;
+  disableNewIPv6: boolean;
   backend: 'wg' | 'awg';
   interfaceName: string;
 }>({
@@ -70,6 +71,7 @@ export const test = base.extend<{
   networkMtu: [1500, { option: true }],
   initialized: [true, { option: true }],
   ipv6: [false, { option: true }],
+  disableNewIPv6: [false, { option: true }],
   backend: ['wg', { option: true }],
   interfaceName: ['wg0', { option: true }],
   app: [
@@ -77,6 +79,7 @@ export const test = base.extend<{
       {
         initialized,
         ipv6,
+        disableNewIPv6,
         backend,
         interfaceName,
         keepNamespace,
@@ -120,6 +123,7 @@ export const test = base.extend<{
               E2E_RP_FILTER: strictReversePath ? '1' : '0',
               E2E_INITIALIZED: String(initialized),
               E2E_DISABLE_IPV6: String(!ipv6),
+              E2E_DISABLE_NEW_IPV6: disableNewIPv6 ? '1' : '0',
             },
             timeout: 120_000,
             maxBuffer: 4 * 1024 * 1024,

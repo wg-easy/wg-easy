@@ -37,12 +37,12 @@ func withSocket(path string, owner os.FileInfo, operation func(string) error) er
 
 // Recover releases socket names left by SIGKILL while holding the installation lease.
 func Recover(name, kind, control string) error {
-	return inspectSockets(name, kind, control, nil, true)
+	return inspectSockets(name, kind, control, vpn.Control{}, true)
 }
 
 // CheckRecovery verifies the slots teardown must reclaim before PostDown.
 // The serving socket's own links become recoverable when its daemon stops.
-func CheckRecovery(name, kind, control string, serving *Process) error {
+func CheckRecovery(name, kind, control string, serving vpn.Control) error {
 	return inspectSockets(name, kind, control, serving, false)
 }
 
@@ -75,11 +75,11 @@ func CheckPublicHandoff(name, kind, control string, serving *Process) error {
 	return &os.PathError{Op: "publish socket", Path: public, Err: os.ErrExist}
 }
 
-func inspectSockets(name, kind, control string, serving *Process, remove bool) error {
+func inspectSockets(name, kind, control string, serving vpn.Control, remove bool) error {
 	staging, private, public := socketPaths(name, kind, control)
-	if serving != nil && serving.Kind == kind && serving.ControlName == controlName(control) {
+	if serving.SocketInode != nil && serving.Kind == kind && serving.Name == controlName(control) {
 		// Stop also releases the published name if the other entries vanished.
-		if err := withSocket(public, serving.socket, state.CheckRemoval); err != nil {
+		if err := withSocket(public, serving.SocketInode, state.CheckRemoval); err != nil {
 			return err
 		}
 	}
@@ -91,7 +91,7 @@ func inspectSockets(name, kind, control string, serving *Process, remove bool) e
 		if err != nil {
 			return err
 		}
-		if serving == nil || !os.SameFile(info, serving.socket) {
+		if serving.SocketInode == nil || !os.SameFile(info, serving.SocketInode) {
 			if err := checkInactiveSocket(path, info); err != nil {
 				return err
 			}

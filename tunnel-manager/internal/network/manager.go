@@ -42,6 +42,7 @@ type Status struct {
 	PendingRoutes error  `json:"-"`
 	group         uint32
 	altNames      []string
+	inheritedTUN  bool
 }
 
 // The volume lease covers the link index and the routes installed on it.
@@ -79,6 +80,7 @@ type restartDriver struct {
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
+	pendingRoutes    bool // Startup published this generation with unfinished route work.
 	preDownCompleted bool // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process
 	record           *state.HookRecord
@@ -118,6 +120,7 @@ type Manager struct {
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
 	generations    map[string]*generation
+	controllers    map[string]*controller
 	crashes        chan error
 }
 
@@ -127,6 +130,7 @@ func NewManager(configDir string) *Manager {
 		cleanupContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
 		generations:    make(map[string]*generation),
+		controllers:    make(map[string]*controller),
 		crashes:        make(chan error, 1),
 	}
 	m.writeMTU = m.setMTU
@@ -137,11 +141,20 @@ func NewManager(configDir string) *Manager {
 // grace for journaled recovery, firewall containment and temporary probe cleanup
 // before Close gets its own eight seconds for the down hooks.
 func (m *Manager) BeginSession(ctx context.Context) func() {
+	// A reused manager retains its journal checkpoints, but a new caller
+	// must prepare its own proposal from a fresh SQLite snapshot.
+	discardProposals := func() {
+		for _, g := range m.generations {
+			g.replacement.clear()
+		}
+	}
+	discardProposals()
 	parent, previousCleanup := m.sessionContext, m.cleanupContext
 	cleanup, cancel := shutdown.WithGrace(ctx, context.WithoutCancel(ctx), shutdown.CleanupGrace)
 	m.sessionContext, m.cleanupContext = ctx, cleanup
 	return func() {
 		cancel()
+		discardProposals()
 		m.sessionContext, m.cleanupContext = parent, previousCleanup
 	}
 }
@@ -208,6 +221,11 @@ func (m *Manager) status(name string, record *state.HookRecord) (*Status, error)
 		}
 		daemon := g.runtime.daemon
 		if daemon != nil {
+			if record != nil {
+				if err := daemon.CheckControl(); err != nil {
+					return nil, errors.Join(ErrForeignLink, err)
+				}
+			}
 			current.Kind = daemon.Kind
 		} else {
 			ctx := m.sessionContext
@@ -220,6 +238,7 @@ func (m *Manager) status(name string, record *state.HookRecord) (*Status, error)
 			}
 			if kind != "" {
 				current.Kind = kind
+				current.inheritedTUN = true
 			}
 		}
 	}
@@ -411,16 +430,12 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 }
 
 func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
-	m.peerDevices.Delete(name)
-	if tunnel := &m.generation(name).runtime; tunnel.daemon != nil {
-		if err := tunnel.daemon.Stop(m.cleanupContext); err != nil {
-			return err
-		}
-		tunnel.daemon = nil
-	}
-	if err := removeCheckedLink(name, func() (*Status, error) {
+	inspect := func() (*Status, error) {
 		if record != nil {
-			link, _, err := m.linkForTeardown(record)
+			link, same, err := m.linkForTeardown(record)
+			if err == nil && !same {
+				return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+			}
 			return link, err
 		}
 		link, err := m.status(name, nil)
@@ -428,7 +443,23 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 		}
 		return link, err
-	}); err != nil {
+	}
+	tunnel := &m.generation(name).runtime
+	if tunnel.daemon != nil {
+		// PreDown can change the generation. Closing the daemon's TUN
+		// descriptor removes the link before the netlink deletion check.
+		if _, err := inspect(); err != nil {
+			return err
+		}
+	}
+	m.peerDevices.Delete(name)
+	if tunnel.daemon != nil {
+		if err := tunnel.daemon.Stop(m.cleanupContext); err != nil {
+			return err
+		}
+		tunnel.daemon = nil
+	}
+	if err := removeCheckedLink(name, inspect); err != nil {
 		return err
 	}
 	if err := recoverSockets(name, socketID(owner, name)); err != nil {
@@ -466,5 +497,6 @@ func (m *Manager) Close() error {
 		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, shutdownTeardown, name, nil))
 	}
 	clear(m.generations)
+	clear(m.controllers)
 	return errors.Join(err, m.owner.Close())
 }

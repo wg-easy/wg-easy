@@ -1,6 +1,7 @@
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
 import { testKey } from '../helpers/wireguardKeys';
+import { outcome, pendingSync } from '../helpers/tunnelManager';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as settings from '#server/features/vpn/interface';
@@ -194,7 +195,9 @@ describe('interface settings', () => {
     const { store, manager } = await settingsFixture();
     await store.interfaces.update({ firewallEnabled: true });
     await vpn.start();
-    manager.applyTunnel.mockRejectedValueOnce(new Error('MTU unavailable'));
+    manager.applyTunnel.mockRejectedValueOnce(
+      pendingSync(true, 'MTU unavailable')
+    );
     const data = InterfaceUpdateSchema.parse({
       ...(await store.interfaces.get()),
       mtu: 1400,
@@ -227,6 +230,13 @@ describe('interface settings', () => {
       mtu: 1420,
       index: 1,
       pendingRoutes: 'site route already exists',
+      outcome: outcome({
+        operation: 'start',
+        generation: 'started',
+        next: 'sync',
+        syncPending: true,
+        restartRequired: false,
+      }),
     });
     await expect(settings.restart(admin)).rejects.toThrow(
       'site route already exists'
@@ -359,7 +369,10 @@ describe('interface settings', () => {
     const before = await store.interfaces.get();
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
     const probes: { check: unknown; enabled: boolean }[] = [];
-    manager.check.mockImplementation(async (_name, check) => {
+    async function observe(check: {
+      filterTables?: boolean;
+      replyFamilies?: string[];
+    }) {
       const current = await store.transaction(async (tx) => {
         const network = await tx.interfaces.get();
         if (check.filterTables) {
@@ -378,7 +391,14 @@ describe('interface settings', () => {
         return network;
       });
       probes.push({ check, enabled: current.firewallEnabled });
+    }
+    manager.check.mockImplementation(async (_name, check) => {
+      await observe(check);
       return true;
+    });
+    manager.checkStart.mockImplementation(async (_settings, replyFamilies) => {
+      await observe({ replyFamilies });
+      return 'cold';
     });
 
     await settings.update(

@@ -455,10 +455,11 @@ func TestPrepareRestartAfterSocketCleanupFailure(t *testing.T) {
 	const name = "wg-retry"
 	m := testManager(t, dir)
 	s := testStartup(t)
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Socket recovery checks both backends after the link has been deleted.
+	// The other backend's generated slot is needed even on a kernel restart.
 	owner, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-link-owner"))
 	if err != nil {
 		t.Fatal(err)
@@ -476,6 +477,15 @@ func TestPrepareRestartAfterSocketCleanupFailure(t *testing.T) {
 	t.Cleanup(func() { _ = os.Remove(obstacle) })
 	if err := m.Recover(name, false); err == nil || !strings.Contains(err.Error(), obstacle) {
 		t.Fatalf("expected socket cleanup failure: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Index != original.Index || link.Up {
+		t.Fatalf("recovery must suspend the generation before blocked cleanup: %+v (%v)", link, err)
+	}
+	// The link can disappear independently while recovery is interrupted.
+	// An absent link does not prove that the socket was removed too.
+	runCommand(t, "ip", "link", "del", name)
+	if err := m.Recover(name, false); err == nil || !strings.Contains(err.Error(), obstacle) {
+		t.Fatalf("expected socket cleanup failure after link disappeared: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("link survived partial teardown: %+v (%v)", link, err)
@@ -710,5 +720,63 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatalf("start on released port: %v", err)
+	}
+}
+
+func TestListenPortTakenAfterPreparation(t *testing.T) {
+	for _, kind := range []string{"wireguard", "amneziawg"} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-bind"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].IPv4Address = "10.8.0.42"
+			if _, err := m.StartTunnel(name, kind, s); err != nil {
+				t.Fatal(err)
+			}
+			s.AddressPlan = strings.Repeat("a", 64)
+			s.Device.ListenPort = 51901
+			s.Network.IPv4CIDR = "10.91.0.0/24"
+			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
+			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+			if err != nil || ticket == "" {
+				t.Fatalf("prepare: %v", err)
+			}
+			// Preparation has released both the old link and the probe socket.
+			holder, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 51901})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = m.Activate(name, kind, ticket)
+			closeTestResource(t, holder)
+			if !errors.Is(err, unix.EADDRINUSE) || !strings.Contains(err.Error(), "51901") {
+				t.Errorf("missing bind failure for the proposed port: %v", err)
+			}
+			if o := m.Outcome(name); o.Operation != "activate" || o.Generation != network.Absent || o.Ready || !o.RestartRequired || o.Next != network.Recover {
+				t.Fatalf("failed activation: %+v", o)
+			}
+			if link, err := m.Status(name); err != nil || link != nil {
+				t.Fatalf("link after bind failure: %+v (%v)", link, err)
+			}
+			if plan, err := m.StartedPlan(name); err != nil || plan != nil {
+				t.Fatalf("confirmed failed activation: %+v (%v)", plan, err)
+			}
+			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
+			ticket, err = m.PrepareStart(name, kind, false, true, nil, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Activate(name, kind, ticket); err != nil {
+				t.Fatal(err)
+			}
+			if o := m.Outcome(name); o.Generation != network.Started || !o.Ready || o.RestartRequired || o.Next != network.Maintain {
+				t.Fatalf("corrected retry: %+v", o)
+			}
+			if plan, err := m.StartedPlan(name); err != nil || plan == nil || !plan.Managed || plan.AddressPlan != s.AddressPlan {
+				t.Fatalf("unconfirmed corrected retry: %+v (%v)", plan, err)
+			}
+		})
 	}
 }

@@ -38,15 +38,14 @@ func RecoveryControl(name, kind, id string) (vpn.Control, func() error, error) {
 	}
 	check := func() error {
 		for _, path := range []string{private, public} {
-			info, err := os.Lstat(path)
-			if err != nil {
+			if err := checkControlAlias(path, inode); err != nil {
 				return err
-			}
-			if info.Mode()&os.ModeSocket == 0 || !os.SameFile(info, inode) {
-				return fmt.Errorf("userspace control socket changed at %s", path)
 			}
 		}
 		return nil
+	}
+	if err := check(); err != nil {
+		return vpn.Control{}, nil, err
 	}
 	return vpn.Control{Name: controlName(id), Kind: kind, Userspace: true, SocketInode: inode}, check, nil
 }
@@ -70,6 +69,27 @@ func (p *Process) Control() vpn.Control {
 		Name: p.ControlName, Kind: p.Kind, Userspace: true, SocketInode: p.socket,
 		PacketSyntax: p.PacketSyntax, HeaderRanges: p.HeaderRanges,
 	}
+}
+
+// CheckControl rejects a replaced private name. A supervised process can
+// still be stopped by its handle after the alias has already been removed.
+func (p *Process) CheckControl() error {
+	err := checkControlAlias(vpn.UserspaceSocketPath(p.Kind, p.ControlName), p.socket)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func checkControlAlias(path string, inode os.FileInfo) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || !os.SameFile(info, inode) {
+		return fmt.Errorf("userspace control socket changed at %s", path)
+	}
+	return nil
 }
 
 func checkInactiveSocket(path string, info os.FileInfo) error {

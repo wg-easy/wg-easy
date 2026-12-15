@@ -198,7 +198,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.generation(name).base = configuredTunnel{kind: "wireguard", rebuild: true}
-	if err := m.ApplySettings(name, Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}); !errors.Is(err, unix.ELOOP) {
+	if err := m.RecoverServing(name, Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)

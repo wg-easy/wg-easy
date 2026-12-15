@@ -20,6 +20,95 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
+func TestRevocationChecksEarlierKeyBytes(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-key-history"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, vpn.WireGuard, s); err != nil {
+		t.Fatal(err)
+	}
+	// A partial rotation and an ambiguous reassignment left the earlier
+	// identity on the device. Its saved spelling has nonzero padding bits.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	old := s.Clients[0].PublicKey
+	last := strings.IndexByte(alphabet, old[len(old)-2])
+	legacy := old[:len(old)-2] + string(alphabet[last+1]) + "="
+	s.RevokedKeys = []string{testKey(t).PublicKey().String(), legacy}
+	s.Clients[0].ID = 2
+	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, network.ErrAccessPending) {
+		t.Fatalf("ambiguous key reuse: %v", err)
+	}
+	if o := m.Outcome(name); o.AccessConfirmed || o.Ready || !o.SyncPending || o.Next != network.Rebuild {
+		t.Fatalf("active retired key: %+v", o)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Up {
+		t.Fatalf("unverified generation was not suspended: %+v (%v)", link, err)
+	}
+	s.Clients[0].PublicKey = testKey(t).PublicKey().String()
+	if err := m.RecoverServing(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if o := m.Outcome(name); !o.AccessConfirmed || !o.Ready || o.Generation != network.Restored {
+		t.Fatalf("corrected retry: %+v", o)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+		t.Fatal("expected only the reassigned peer's corrected key")
+	}
+}
+
+func TestRevocationNeedsFreshDeviceRead(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-read-access"
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, vpn.AmneziaWG, s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !control.Userspace {
+		t.Skip("requires a userspace control socket")
+	}
+	if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 {
+		t.Fatal("expected a peer before revocation")
+	}
+	// The public interface still exists but the private control is unavailable.
+	private := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	if err := os.Rename(private, private+".owned"); err != nil {
+		t.Fatal(err)
+	}
+	s.RevokedKeys = []string{s.Clients[0].PublicKey}
+	s.Clients = []network.ClientSettings{}
+	err = m.ApplySettings(name, s)
+	if renameErr := os.Rename(private+".owned", private); renameErr != nil {
+		t.Fatal(renameErr)
+	}
+	if !errors.Is(err, network.ErrAccessPending) {
+		t.Fatalf("revocation with unavailable peer read: %v", err)
+	}
+	if o := m.Outcome(name); o.AccessConfirmed || o.Ready || !o.SyncPending || o.Generation != network.Unknown {
+		t.Fatalf("unverified revocation: %+v", o)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Up {
+		t.Fatalf("unverified generation was not suspended: %+v (%v)", link, err)
+	}
+	if err := m.RecoverServing(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if o := m.Outcome(name); !o.AccessConfirmed || !o.Ready || o.Generation != network.Restored {
+		t.Fatalf("corrected retry: %+v", o)
+	}
+	if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 0 {
+		t.Fatal("retired key survived recovery")
+	}
+}
+
 func TestPartialUnfilteredPeerWriteSuspendsUnreachableDevice(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
@@ -261,7 +350,7 @@ func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	}
 }
 
-func TestAccessFailureCanRebuildOnNextApply(t *testing.T) {
+func TestAccessFailureRequiresServingRecovery(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-access"
 	dir := t.TempDir()
@@ -276,6 +365,7 @@ fi`
 	if err := os.WriteFile(filepath.Join(dir, name+".conf.interrupt-cleanup"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	s.MTU = 1400
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -292,19 +382,64 @@ fi`
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("unfiltered link after access failure: %+v (%v)", link, err)
 	}
-	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.ENOTEMPTY) {
-		t.Fatalf("apply did not retry unfinished teardown: %v", err)
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRebuildRequired) || errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("live apply must leave unfinished teardown to recovery: %v", err)
+	}
+	if got := m.Outcome(name); got.Next != network.Rebuild || !got.SyncPending || got.Ready {
+		t.Fatalf("lost serving recovery after a save: %+v", got)
+	}
+	if err := m.RecoverServing(name, s); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("recovery did not retry unfinished teardown: %v", err)
+	}
+	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("restart bypassed unfinished teardown: %v", err)
+	}
+	if got := m.Outcome(name); got.Next != network.Rebuild || !got.SyncPending || got.Ready {
+		t.Fatalf("rejected restart lost serving recovery: %+v", got)
 	}
 	for _, path := range []string{filepath.Join(dir, name+".conf.interrupt-cleanup"), filepath.Join(dir, ".wg-easy", "down-configs", name+".conf", "obstacle")} {
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := m.ApplySettings(name, s); err != nil {
+	// The next recovery must use the latest grants but the previous network
+	// and transport. A staged table without a default is a later live edit.
+	s.Network.IPv4CIDR = "10.91.0.0/24"
+	s.AddressPlan = "must-not-confirm"
+	s.ReplacementClients = testClients(testKey(t))
+	s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+	s.Device.ListenPort, s.MTU, s.RoutingTable = 51901, 1300, "100"
+	s.Clients[0].IPv4Address = "10.8.0.42"
+	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/24"}
+	if err := m.RecoverServing(name, s); err != nil {
 		t.Fatal("retry after correcting the settings:", err)
 	}
 	if got := runCommand(t, "wg", "show", name, "peers"); got != key.PublicKey().String() {
 		t.Fatal("missing peer after rebuild")
+	}
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.8.0.42/32") || strings.Contains(got, "10.91.") {
+		t.Fatal("incorrect serving addresses:", got)
+	}
+	if got := runCommand(t, "wg", "show", name, "listen-port"); got != "51820" {
+		t.Fatal("unexpected serving port:", got)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.MTU != 1400 {
+		t.Fatalf("recovery applied pending transport: %+v (%v)", link, err)
+	}
+	if plan, err := m.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("recovery confirmed a renumber: %+v (%v)", plan, err)
+	}
+	if got := m.Outcome(name); got.Generation != network.Restored || !got.Ready || !got.RestartRequired || !got.SyncPending || got.Next != network.Sync {
+		t.Fatalf("missing live retry after recovery: %+v", got)
+	}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.MTU != 1300 {
+		t.Fatalf("live retry did not apply pending MTU: %+v (%v)", link, err)
+	}
+	if got := m.Outcome(name); !got.RestartRequired || got.SyncPending || got.Next != network.Maintain {
+		t.Fatalf("live retry left the wrong work pending: %+v", got)
 	}
 
 	// Explicit restart rejects the occupied staged port. Losing access control
@@ -323,7 +458,7 @@ fi`
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, syscall.EADDRINUSE) || !errors.Is(err, network.ErrRebuildRequired) {
 		t.Fatalf("rejected preflight with failed access reconciliation: %v", err)
 	}
-	if err := m.ApplySettings(name, s); err != nil {
+	if err := m.RecoverServing(name, s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "wg", "show", name, "listen-port"); got != servingPort {
@@ -939,5 +1074,53 @@ func TestFilterCleanupPreservesReferencedRules(t *testing.T) {
 	}
 	if got := runCommand(t, "iptables", "-S"); strings.Contains(got, chain) || strings.Contains(got, "WG_OWNER_") {
 		t.Fatalf("cleanup retry left the filter behind: %s", got)
+	}
+}
+
+func TestIncomingFilterChainHandoff(t *testing.T) {
+	for _, phase := range []string{"PreDown", "PostDown", "PreUp"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-chain"
+			const chain = "WG_CLIENTS_" + name
+			const release = "ip6tables -X " + chain
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.DisableIPv6 = true
+			s.Firewall.Enabled = new(true)
+			s.Clients = testClients(testKey(t))
+			switch phase {
+			case "PreDown":
+				s.Hooks.PreDown = release
+			case "PostDown":
+				s.Hooks.PostDown = release
+			}
+			original, err := m.StartTunnel(name, vpn.WireGuard, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runCommand(t, "ip6tables", "-N", chain)
+			s.DisableIPv6 = false
+			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
+			if phase == "PreUp" {
+				s.Hooks.PreUp = release
+				if err := replace(m, name, vpn.WireGuard, s); err == nil || !strings.Contains(err.Error(), chain) {
+					t.Fatalf("PreUp was allowed to take the chain: %v", err)
+				}
+				if live, err := m.Status(name); err != nil || live == nil || live.Index != original.Index || !m.Ready(t.Context(), name) {
+					t.Fatalf("original IPv4 generation: %+v (%v)", live, err)
+				}
+				runCommand(t, "ip6tables", "-X", chain)
+				s.Hooks.PreUp = ""
+			}
+			if err := replace(m, name, vpn.WireGuard, s); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"iptables", "ip6tables"} {
+				for _, parent := range []string{"INPUT", "FORWARD"} {
+					runCommand(t, tool, "-C", parent, "-i", name, "-j", chain)
+				}
+			}
+		})
 	}
 }

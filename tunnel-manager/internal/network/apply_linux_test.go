@@ -582,6 +582,61 @@ func TestRejectedLiveDeviceAppliesRetainedPeerAccess(t *testing.T) {
 	}
 }
 
+func TestPartialSiteMoveExportsVerifiedServingConfiguration(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name = "wg-live-site"
+	const installed, blocked = "192.0.2.0/24", "203.0.113.0/24"
+	s := testStartup(t)
+	s.DisableIPv6, s.RoutingTable, s.MTU = true, "100", 1400
+	s.Clients = testClients(testKey(t))
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	s.Hooks.PostDown = `[[ "$TABLE" == 100 && "$MTU" == 1400 ]] && cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "link", "set", "lo", "up")
+	runCommand(t, "ip", "route", "add", blocked, "dev", "lo", "table", "200")
+	s.Device.ListenPort, s.RoutingTable, s.MTU = 51901, "200", 1300
+	s.Clients = testClients(testKey(t), installed, blocked)
+	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("partial route update: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Index != original.Index || link.MTU != 1300 {
+		t.Fatalf("live link after partial apply: %+v (%v)", link, err)
+	}
+	if routes := runCommand(t, "ip", "route", "show", "table", "200"); !strings.Contains(routes, installed+" dev "+name) || !strings.Contains(routes, blocked+" dev lo") {
+		t.Fatalf("partial routes: %s", routes)
+	}
+	key := s.Clients[0].PublicKey
+	if got := runCommand(t, "wg", "show", name, "endpoints"); got != key+"\t198.51.100.1:51820" {
+		t.Fatal("serving peer and endpoint:", got)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	// The cleanup command still targets the original table and MTU. Its
+	// peer list must use only the routes verified on the live table.
+	for _, file := range []struct{ path, port, table, mtu, sites string }{
+		{captured, "51820", "100", "1400", installed},
+		{filepath.Join(dir, name+".conf"), "51901", "200", "1300", installed + ", " + blocked},
+	} {
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{"Table = " + file.table, "MTU = " + file.mtu, "ListenPort = " + file.port, "PublicKey = " + key, "Endpoint = 198.51.100.1:51820", "AllowedIPs = 10.8.0.2/32, " + file.sites} {
+			if !bytes.Contains(data, []byte("\n"+line+"\n")) {
+				t.Errorf("%s has the wrong %s", filepath.Base(file.path), strings.SplitN(line, " ", 2)[0])
+			}
+		}
+	}
+}
+
 func TestPartialPeerRoutes(t *testing.T) {
 	resolver := net.DefaultResolver
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
@@ -601,9 +656,14 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Hooks.PostDown = "true"
 			s.Clients = testClients(key, old, "0.0.0.0/0")
 			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
+			revoked := testClients(testKey(t))[0]
+			revoked.ID, revoked.IPv4Address = 7, "10.8.0.8"
+			s.Clients = append(s.Clients, revoked)
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
+			s.Clients = s.Clients[:1]
+			s.RevokedKeys = []string{revoked.PublicKey, testKey(t).PublicKey().String()}
 			key = testKey(t)
 			bad := testClients(key, unresolved)[0]
 			bad.ID, bad.IPv4Address, bad.ServerEndpoint = 2, "10.8.0.3", new("unavailable.invalid:51820")
@@ -622,6 +682,12 @@ func TestPartialPeerRoutes(t *testing.T) {
 				err := m.ApplySettings(name, s)
 				if err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 					t.Fatalf("expected a peer DNS failure: %v", err)
+				}
+				if o := m.Outcome(name); !o.AccessConfirmed || !o.SyncPending || o.Generation != network.Retained {
+					t.Fatalf("revocation during partial apply: %+v", o)
+				}
+				if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+					t.Fatal("expected only the retained peer after revocation")
 				}
 				if table == "100" {
 					for path, endpoint := range map[string]string{

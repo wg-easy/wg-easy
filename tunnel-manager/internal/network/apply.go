@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"net/netip"
+	"reflect"
 	"strings"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -59,11 +60,10 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 		}
 		routes = nil
 	}
-	runningTable, err := parseRoutingTable(r.Env.Table)
-	if err != nil {
-		return err
-	}
-	if routes == nil || routes.table != runningTable || routes.defaults != m.generation(name).base.defaults {
+	// A site can move tables without rearming the shutdown hooks. Compare
+	// route ownership against the live table before publishing their peers.
+	base := m.generation(name).base
+	if routes == nil || routes.table != base.table || routes.defaults != base.defaults {
 		if err := j.PreserveDownConfig(name); err != nil {
 			return err
 		}
@@ -116,16 +116,12 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 	}
 
 	endpointPlan := plan
+	base := m.generation(r.Name).base
 	if plan == nil {
 		// Access reconciliation keeps this generation's interface and endpoint
 		// settings. Inspect its existing routes without installing staged sites.
-		base := m.generation(r.Name).base
 		endpointPlan = m.generation(r.Name).link.routePlan
-		table, err := parseRoutingTable(r.Env.Table)
-		if err != nil {
-			return nil, err
-		}
-		plan, err = s.desiredRoutes(table, &base.defaults, verified)
+		plan, err = s.desiredRoutes(base.table, &base.defaults, verified)
 		if err != nil {
 			return nil, err
 		}
@@ -154,6 +150,7 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 	}
 	// Read the device settings from the same observation as the retained peers.
 	s.Device = new(live.Settings())
+	// Keep the table and MTU that the matching up hooks used for setup.
 	s.MTU, s.RoutingTable, s.Hooks = r.Env.MTU, r.Env.Table, s.downHooks
 	s.downConfig = s.renderInterface() + peers.String()
 	return plan, nil
@@ -162,52 +159,81 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 // ApplySettings accepts the application's complete snapshot. The running addresses
 // and port stay with this generation until an explicit restart.
 func (m *Manager) ApplySettings(name string, input Startup) (err error) {
+	defer m.beginApply(name, apply, input).finish(&err)
 	g := m.generation(name)
-	base := g.base
-	if base.kind == "" {
+	g.replacement.clear()
+	if g.base.kind == "" {
 		return errors.New("use tunnel.start before applying tunnel updates")
 	}
-	g.replacement.clear()
-	saved, err := input.parseConfig()
+	if g.base.rebuild || g.runtime.record == nil {
+		return ErrRebuildRequired
+	}
+	u, err := m.planUpdate(name, input)
 	if err != nil {
 		return err
+	}
+	return m.reconcileLive(g.runtime.record, u, nil)
+}
+
+func (m *Manager) planUpdate(name string, input Startup) (liveUpdate, error) {
+	saved, err := input.parseConfig()
+	if err != nil {
+		return liveUpdate{}, err
 	}
 	s, err := m.prepareUpdate(name, saved)
 	if err != nil {
-		return err
+		return liveUpdate{}, err
 	}
-	// Stop clears the baseline. If an apply takes the link down and cannot
-	// finish startup, the next apply can rebuild with the latest peers.
-	defer func() {
-		if err != nil && m.generation(name).base.kind == "" {
-			base.rebuild = true
-			m.generation(name).base = base
-		}
-	}()
 	routes, err := s.routePlan()
 	if err != nil {
-		return m.rejectSettings(name, s, err)
+		return liveUpdate{}, m.rejectSettings(name, s, err)
 	}
-	if base.rebuild {
-		return m.rebuildServing(name, base, s, routes)
-	}
-	if g.runtime.record == nil {
-		return ErrRebuildRequired
-	}
-	return m.reconcileLive(g.runtime.record, liveUpdate{config: s, routes: routes}, nil)
+	return liveUpdate{config: s, routes: routes}, nil
 }
 
-// The recovery path is deliberately outside live reconciliation. Only
-// this path may recreate the old network after a fail-closed stop.
-func (m *Manager) rebuildServing(name string, base configuredTunnel, s tunnelConfig, routes *routePlan) error {
-	var pending error
-	if routes.defaults != base.defaults {
-		pending = ErrPendingDefaultRoutes
-		var err error
-		s, routes, err = s.forServingStart(name, base, hooks.Environment{})
+// RecoverServing resumes a fail-closed stop with the current grants. The
+// serving plan cannot carry a startup ticket or a replacement address plan.
+func (m *Manager) RecoverServing(name string, input Startup) (err error) {
+	a := m.beginApply(name, rebuild, input)
+	defer func() { a.finish(&err) }()
+	g := m.generation(name)
+	if restore := g.replacement.restore; restore != nil && !m.controller(name).last.InspectionHold {
+		g.replacement.clear()
+		a.restoring = true
+		saved, err := input.parseConfig()
 		if err != nil {
 			return err
 		}
+		current, err := m.prepareUpdate(name, saved)
+		if err != nil {
+			return err
+		}
+		link, err := m.restoreAfterPostDown(name, restore, current)
+		if err != nil {
+			return err
+		}
+		return link.PendingRoutes
+	}
+	base := g.base
+	if !base.rebuild || m.controller(name).last.InspectionHold {
+		return errors.New("no automatic serving recovery is available")
+	}
+	u, err := m.planUpdate(name, input)
+	if err != nil {
+		return err
+	}
+	s, routes := u.config, u.routes
+	var pending error
+	if routes.defaults != base.defaults {
+		pending = ErrPendingDefaultRoutes
+	}
+	// A compatible transport or site table change still needs a live sync
+	// after the previous configuration has been restored.
+	a.retryLive = s.MTU != base.mtu || !reflect.DeepEqual(s.Device.Amnezia, base.amnezia) ||
+		(pending == nil && routes.table != base.table)
+	s, routes, err = s.forServingStart(name, base, hooks.Environment{})
+	if err != nil {
+		return err
 	}
 	s.replyFamilies = s.activeReplyFamilies()
 	plan := servingPlan(s, routes)
@@ -219,6 +245,7 @@ func (m *Manager) rebuildServing(name string, base configuredTunnel, s tunnelCon
 	}
 	link, err := m.executeStart(name, base.kind, plan)
 	if err != nil {
+		m.generation(name).base = base
 		return err
 	}
 	if link.PendingRoutes != nil {
@@ -250,6 +277,7 @@ func (m *Manager) reconcileLive(r *state.HookRecord, u liveUpdate, conflict erro
 	}
 	exportErr := m.exportLiveUpdate(r.Name, u.config, serving, restart || applyErr != nil || routeErr != nil)
 	if applyErr != nil || routeErr != nil || exportErr != nil {
+		m.controller(r.Name).syncPending = true
 		return errors.Join(pending, applyErr, routeErr, exportErr)
 	}
 	return pending
@@ -330,7 +358,9 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 		})
 		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
 		deviceApplied = applyErr == nil || partial
-		if deviceApplied && !restart {
+		// A rebuild must always have the last compatible pair available.
+		// Commit a changed transport with its MTU only after both succeed.
+		if deviceApplied && !restart && !updateMTU {
 			m.generation(r.Name).base.amnezia = s.Device.Amnezia
 		}
 		if applyErr == nil {
@@ -393,7 +423,7 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	if deviceApplied {
 		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
 		if mtuErr == nil {
-			base.mtu = s.MTU
+			base.mtu, base.amnezia = s.MTU, s.Device.Amnezia
 			m.generation(r.Name).base = base
 			return serving, restart, routeErr, errors.Join(err, peerErr)
 		}
@@ -401,10 +431,19 @@ func (m *Manager) applyLive(r *state.HookRecord, s tunnelConfig, routes *routePl
 	// A rejected device write can leave the old padding in place. In
 	// particular, raising a manual MTU could exceed that transport's limit.
 	if previousPadding != nil {
-		if rollbackErr := m.restoreServingMTU(r.Name, s, *previousPadding); rollbackErr != nil {
-			mtuErr = errors.Join(mtuErr, rollbackErr, m.stopForRebuild(r.Name))
+		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, *previousPadding); rollbackErr != nil {
+			// A forced stop runs the armed hooks before reconcileLive can
+			// publish its snapshot. Include any verified peer and site edits.
+			var exportErr error
+			if r.HasDownHooks() {
+				exportErr = m.exportLiveUpdate(r.Name, s, serving, true)
+			}
+			mtuErr = errors.Join(mtuErr, rollbackErr, exportErr, m.stopForRebuild(r.Name))
 		} else {
-			base.autoMTU = nil
+			base.autoMTU = inputs
+			if deviceApplied {
+				base.amnezia = s.Device.Amnezia
+			}
 			if base.amnezia != nil {
 				base.amnezia = new(base.amnezia.WithPadding(*previousPadding))
 			}

@@ -1,7 +1,70 @@
 import { expect, test } from './fixtures';
+import { restartScenario } from './restartScenario';
 
 test.describe('AmneziaWG padding', () => {
   test.use({ backend: 'awg', ipv6: true });
+
+  for (const phase of ['preDown', 'postDown'] as const) {
+    test(`rechecks the proposed port's MTU after ${phase}`, async ({
+      app,
+      request,
+      api,
+    }) => {
+      const iface = '/api/admin/interface';
+      const response = await request.post(iface, {
+        headers: api.headers,
+        data: { ...(await api.json(iface)), mtu: null, s4: 64 },
+      });
+      if (response.status() === 422) {
+        expect((await response.json()).message).toContain(
+          'S3 and S4 require AmneziaWG 2.0 or newer'
+        );
+        test.skip(true, 'The installed AmneziaWG driver lacks S4 support');
+      }
+      expect(response.ok()).toBe(true);
+      const scenario = await restartScenario(app, api, request);
+      const endpoint = '198.51.100.77';
+      await api.post(scenario.client, {
+        ...(await api.json(scenario.client)),
+        serverEndpoint: endpoint + ':51821',
+      });
+      await app.shell('ip rule add pref 100 ipproto udp sport 51901 table 600');
+      const route = `ip route replace ${endpoint}/32 dev eth0 table 600 mtu`;
+      const original = await scenario.stage(phase, route + ' 1360');
+
+      async function expectTransport(mtu: number) {
+        const device = await app.execServer(['awg', 'showconf', 'wg0']);
+        expect(device.split('\n').filter((s) => s.startsWith('S4 = '))).toEqual(
+          ['S4 = 64']
+        );
+        expect(await app.show('endpoints')).toBe(
+          scenario.peer.publicKey + '\t' + endpoint + ':51821'
+        );
+        expect(await app.read('/sys/class/net/wg0/mtu')).toBe(String(mtu));
+      }
+
+      async function observe() {
+        await expectTransport(1376);
+        expect(
+          await app.shell(
+            `ip route get ${endpoint} ipproto udp sport 51901 dport 51821`
+          )
+        ).toContain('mtu 1360');
+        return scenario.expectPreviousNetwork();
+      }
+      await expectTransport(1376);
+      const previous = await scenario.expectRejectedTwice(
+        phase,
+        original,
+        observe
+      );
+
+      await app.shell(route + ' 1450');
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(previous);
+      await expectTransport(1326);
+    });
+  }
 
   test('keeps the serving profile when padding exceeds the path MTU', async ({
     app,

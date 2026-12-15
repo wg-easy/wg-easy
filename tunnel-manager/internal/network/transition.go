@@ -3,6 +3,7 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -50,26 +51,41 @@ func (phase transitionPhase) needsPortProbe(changed, preUp bool) bool {
 	}
 }
 
-// Admission walks the same operations as activation. A probe predicts what
-// can be checked at this point. It never substitutes for the actual write.
-// The final operations use facts that only exist on the new generation.
-type startStep struct {
-	name  string
-	check func(*admission) error
-	run   func(*startup) error
+// The same order drives checks, journaled teardown and activation. The
+// caller rereads the saved snapshot between release and create. Each probe
+// predicts a consumer's needs, never replacing its fallible operation.
+// A nil check means the evidence only exists during execution.
+type lifecycleStep struct {
+	name string
+	// A handoff permits an earlier pending hook to supply the resource.
+	// Each fresh admission walks the remaining commands in consumer order.
+	hook    state.HookPhase
+	handoff bool
+	check   func(*admission) error
+	down    func(*teardown) error
+	up      func(*startup) error
 }
 
-func startSteps() []startStep {
-	return []startStep{
-		{"create", (*admission).driver, (*startup).create},
-		{"export", (*admission).environment, (*startup).export},
-		{"endpoints", (*admission).endpoints, (*startup).restoreEndpoints},
-		{"preUp", (*admission).guards, (*startup).preUp},
-		{"configure", (*admission).port, (*startup).configure},
-		{"routes", (*admission).paths, (*startup).installRoutes},
-		{"postUp", nil, (*startup).postUp},
-		{"verify", nil, (*startup).verify},
-		{"publish", nil, (*startup).publish},
+func lifecycleSteps() []lifecycleStep {
+	return []lifecycleStep{
+		{name: "guard", check: (*admission).servingGuards, down: (*teardown).guard},
+		{name: "preDown", hook: state.HookPreDown, down: (*teardown).preDown},
+		{name: "snapshot", down: (*teardown).snapshot},
+		{name: "delete", handoff: true, check: (*admission).cleanup, down: (*teardown).delete},
+		{name: "withdraw", handoff: true, check: (*admission).withdraw, down: (*teardown).withdraw},
+		{name: "postDown", hook: state.HookPostDown, down: (*teardown).postDown},
+		{name: "release", down: (*teardown).release},
+
+		{name: "create", check: (*admission).driver, up: (*startup).create},
+		{name: "export", handoff: true, check: (*admission).export, up: (*startup).export},
+		{name: "endpoints", check: (*admission).endpoints, up: (*startup).restoreEndpoints},
+		{name: "preUp", hook: state.HookPreUp, check: (*admission).guards, up: (*startup).preUp},
+		{name: "configure", check: (*admission).port, up: (*startup).configure},
+		{name: "addresses", handoff: true, check: (*admission).ipv6, up: (*startup).addresses},
+		{name: "routes", check: (*admission).paths, up: (*startup).installRoutes},
+		{name: "postUp", hook: state.HookPostUp, handoff: true, check: (*admission).clientRules, up: (*startup).postUp},
+		{name: "verify", up: (*startup).verify},
+		{name: "publish", up: (*startup).publish},
 	}
 }
 
@@ -84,21 +100,20 @@ type admission struct {
 	phase        transitionPhase
 	old          *state.HookRecord
 	needs        requirements
+	checkOnly    bool // A standalone Check cannot run hooks to free host resources.
 	resolve      bool
 	previousPort int
 	peers        []vpn.PeerStat
 	// PostDown has released the old link and its port.
 	departed      *state.HookRecord
 	journal       *state.HookJournal
-	hints         map[string]netip.AddrPort
 	postDownPaths routeEndpoints
-	restore       bool
 }
 
-func (m *Manager) checkRestart(old *state.HookRecord, plan *startPlan) error {
+func (m *Manager) checkRestart(old *state.HookRecord, plan *startPlan, prepare bool) error {
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
-	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan}
+	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan, checkOnly: !prepare}
 	return a.validate()
 }
 
@@ -119,41 +134,98 @@ func (m *Manager) checkAfterPreDown(r *state.HookRecord, p *preparedRestart, nam
 func (m *Manager) checkAfterPostDown(j *state.HookJournal, r *state.HookRecord, p *preparedRestart, paths routeEndpoints) error {
 	a := admission{m: m, ctx: m.sessionContext, phase: afterPostDown, name: r.Name, kind: p.next.driver.kind,
 		startPlan: &p.startPlan, departed: r, journal: j, previousPort: int(p.running.Device.ListenPort), postDownPaths: paths}
-	err := a.validate()
-	if err != nil && a.restore {
-		return m.restoreAfterPostDown(r, p, err)
-	}
-	return err
+	return a.validate()
 }
 
-// A proposal-specific failure retains a verified serving link, or allows a
-// restoration after removal. A shared resource failure can prevent both.
-func (a *admission) reject(err error) error {
+// A replacement prerequisite can be specific to the proposal or shared
+// with any attempt to recreate the previous network. A probe identifies
+// this dependency without deciding which generation can safely serve.
+type prerequisiteFailure struct {
+	cause  error
+	shared bool
+}
+
+func (e prerequisiteFailure) Error() string { return e.cause.Error() }
+func (e prerequisiteFailure) Unwrap() error { return e.cause }
+
+func proposalBlocker(err error) error {
 	if err == nil {
 		return nil
 	}
-	switch a.phase {
-	case afterPreDown:
-		return errors.Join(ErrRestartRejected, err)
-	case afterPostDown:
-		a.restore = true
-	}
-	return err
+	return prerequisiteFailure{cause: err}
 }
 
 func (a *admission) validate() error {
 	a.needs = requiredNow(a.old, a.next)
-	if a.needs.cleanup {
-		if err := a.m.checkSocketCleanup(a.old.Name, a.old.Owner); err != nil {
-			return a.reject(err)
+	canCheck := true
+	for _, step := range lifecycleSteps() {
+		if step.down != nil && a.old == nil {
+			continue
 		}
-	}
-	for _, step := range startSteps() {
-		if step.check != nil {
+		if step.check != nil && (canCheck || !step.handoff) {
 			if err := step.check(a); err != nil {
-				return err
+				return fmt.Errorf("%s: %w", step.name, err)
 			}
 		}
+		// The journal clears completed down commands. The next generation
+		// already contains the commands after template expansion.
+		switch step.hook {
+		case state.HookPreDown:
+			canCheck = a.needs.cleanup
+		case state.HookPostDown:
+			canCheck = a.needs.create
+		case state.HookPreUp:
+			canCheck = a.needs.configure
+		case state.HookPostUp:
+			canCheck = canCheck && a.next.Hooks.PostUp == ""
+		}
+	}
+	return nil
+}
+
+func (a *admission) servingGuards() error {
+	r := a.old
+	if r.Phase != state.HookReady || !r.Filtering {
+		return nil
+	}
+	// The serving filter must be guarded before PreDown can run.
+	if err := firewall.Check(a.ctx, r.Name, !r.Env.DisableIPv6, r.FilterID); err != nil {
+		return proposalBlocker(err)
+	}
+	return proposalBlocker(firewall.CheckRules(a.ctx, r.Name, !r.Env.DisableIPv6, nil))
+}
+
+func (a *admission) cleanup() error {
+	return proposalBlocker(a.m.checkRemoval(a.ctx, a.old, vpn.Control{}))
+}
+
+func (m *Manager) checkRemoval(ctx context.Context, r *state.HookRecord, serving vpn.Control) error {
+	if daemon := m.generation(r.Name).runtime.daemon; daemon != nil {
+		serving = daemon.Control()
+	}
+	if err := checkSocketSlots(r.Name, r.Owner, serving); err != nil {
+		return err
+	}
+	if r.Filtering {
+		// PreDown can release operator references. PostDown runs too late.
+		return firewall.CheckRemoval(ctx, r.Name, !r.Env.DisableIPv6, r.FilterID)
+	}
+	return nil
+}
+
+func (a *admission) withdraw() error {
+	return proposalBlocker(checkWithdrawal(a.ctx, a.old))
+}
+
+func checkWithdrawal(ctx context.Context, r *state.HookRecord) error {
+	if r.Gateway != nil {
+		if err := r.Gateway.GatewayFilter.CheckRemoval(ctx, r.Name); err != nil {
+			return err
+		}
+	}
+	// The guard already checked these tools unless PreDown has run.
+	if r.Filtering && r.Phase != state.HookReady {
+		return firewall.Check(ctx, r.Name, !r.Env.DisableIPv6, r.FilterID)
 	}
 	return nil
 }
@@ -177,6 +249,14 @@ func (a *admission) driver() error {
 		s.driver = driver
 		return a.probeColdDriver()
 	case beforeDown:
+		// Resuming preparation refreshes host dependencies without selecting
+		// a different backend for an already checked proposal.
+		if s.driver != nil {
+			if err := s.driver.recheck(s.Device.Amnezia); err != nil {
+				return err
+			}
+			break
+		}
 		driver, err := m.checkReplacementDriver(ctx, a.old, s.Device.Amnezia)
 		if err != nil {
 			return err
@@ -189,48 +269,52 @@ func (a *admission) driver() error {
 		fallthrough
 	case afterPreDown:
 		if a.needs.create {
-			if err := s.driver.checkAfterDown(s.Device.Amnezia); err != nil {
-				return a.reject(err)
+			if err := s.driver.recheck(s.Device.Amnezia); err != nil {
+				return proposalBlocker(err)
 			}
 		}
 	}
 	if a.old != nil && a.needs.create {
-		return a.reject(m.checkSocketPublication(a.old, s.driver, true))
+		return proposalBlocker(m.checkSocketPublication(a.old, s.driver, true))
 	}
 	return nil
 }
 
 func (a *admission) probeColdDriver() error {
 	s, driver := a.next, a.next.driver
+	if driver.executable != nil {
+		// Startup must publish a socket and launch the selected daemon even
+		// without PreUp or transport options. Use the normal creation journal
+		// so a crash during the probe can be recovered after a name change.
+		return a.m.probeColdDriver(a.ctx, a.name, driver, s.Device.Amnezia)
+	}
+	// Kernel creation also recovers both drivers' generated sockets. A
+	// recovered PostDown may have changed them since the old link stopped.
 	owner, err := a.m.owner.Claim()
 	if err != nil {
 		return err
 	}
-	if driver.executable != nil && (s.Hooks.PreUp != "" || s.Device.Amnezia != nil) {
-		// An AmneziaWG daemon defines its own packet grammar. Also probe
-		// before a PreUp command can leave external effects.
-		// Use the normal creation journal so a crash during the daemon probe
-		// can be recovered even if the configured interface name later changes.
-		if err := a.m.probeColdDriver(a.ctx, a.name, driver, s.Device.Amnezia); err != nil {
-			return err
-		}
-	} else if err := a.m.checkSocketCleanup(a.name, owner); err != nil {
-		// Kernel creation also recovers both drivers' generated sockets. A
-		// recovered PostDown may have changed them since the old link stopped.
-		return err
+	return checkSocketSlots(a.name, owner, vpn.Control{})
+}
+
+// A down hook may change the directory entry. The real atomic rename
+// precedes PreUp and can still fail after a successful target check.
+func (a *admission) export() error {
+	if err := a.m.owner.CheckConfigTarget(a.name); err != nil {
+		return prerequisiteFailure{cause: err, shared: true}
 	}
 	return nil
 }
 
-func (a *admission) environment() error {
-	if !a.needs.create {
-		return nil
+// A down hook may change the namespace default and PreUp may override
+// it on the new interface. PostUp runs too late for gateway assignment.
+func (a *admission) ipv6() error {
+	if !a.next.DisableIPv6 {
+		if err := checkIPv6Default(); err != nil {
+			return prerequisiteFailure{cause: err, shared: true}
+		}
 	}
-	err := a.m.checkStartupEnvironment(a.name, a.next)
-	if a.old != nil {
-		return a.reject(err)
-	}
-	return err
+	return nil
 }
 
 func (a *admission) endpoints() error {
@@ -243,10 +327,11 @@ func (a *admission) endpoints() error {
 		}
 		return m.restoreStartupEndpoints(a.routes, name, ns)
 	case beforeDown:
-		if !r.HasDownHooks() {
-			if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil {
-				return err
-			}
+		// Read eligible snapshots before persisting the admission result.
+		// Otherwise rewriting a cached hint makes it newer than a snapshot
+		// under a former name. A down hook may still repair a failed read.
+		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil && !r.HasDownHooks() {
+			return err
 		}
 		live, err := m.recoveredStats(m.sessionContext, r)
 		if err != nil {
@@ -257,11 +342,9 @@ func (a *admission) endpoints() error {
 		inheritEndpoints(live, m.generation(name).link.learned)
 		a.peers, a.previousPort = live.Peers, live.ListenPort
 	case afterPostDown:
-		hints, err := a.journal.RestoreLearned(name, a.departed.Namespace)
-		if err != nil {
-			return err
-		}
-		a.hints = a.startupHints(hints)
+		// Carry the observation checked at release across the snapshot
+		// reread. A missing journal at activation cannot erase it.
+		return a.routes.restoreLearned(a.journal, name, a.departed.Namespace)
 	}
 	return nil
 }
@@ -269,23 +352,30 @@ func (a *admission) endpoints() error {
 func (a *admission) guards() error {
 	s, old := a.next, a.old
 	if err := s.checkHookCommands(old); err != nil {
-		return a.reject(err)
+		return proposalBlocker(err)
 	}
-	if a.needs.configure || a.phase == coldStart {
-		if err := a.m.checkReplyFamilies(a.ctx, s.replyFamilies); err != nil {
-			return a.reject(err)
-		}
+	if !a.needs.create || !*s.Firewall.Enabled {
+		return nil
 	}
-	if a.phase == beforeDown || a.needs.create {
-		if err := s.checkFilterTransition(a.ctx, a.name, old); err != nil {
-			return a.reject(err)
-		}
-	} else if old.Filtering {
-		if err := firewall.Check(a.ctx, a.name, !old.Env.DisableIPv6, old.FilterID); err != nil {
-			return a.reject(err)
-		}
+	var id uint64
+	if old != nil {
+		id = old.FilterID
 	}
-	return a.reject(s.checkFilterRules(a.ctx, a.name, old))
+	if err := s.checkStartFirewall(a.ctx, a.name, id); err != nil {
+		return proposalBlocker(err)
+	}
+	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !s.DisableIPv6, nil))
+}
+
+// The first client policy is installed after PreUp and before PostUp.
+func (a *admission) clientRules() error {
+	if err := a.m.checkReplyFamilies(a.ctx, a.next.replyFamilies); err != nil {
+		return proposalBlocker(err)
+	}
+	if !*a.next.Firewall.Enabled {
+		return nil
+	}
+	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !a.next.DisableIPv6, a.next.Firewall))
 }
 
 func (a *admission) port() error {
@@ -294,24 +384,28 @@ func (a *admission) port() error {
 	if !a.phase.needsPortProbe(changed, a.next.Hooks.PreUp != "") {
 		return nil
 	}
-	err := CheckListenPort(a.name, port)
-	if !changed {
-		return err
+	if err := CheckListenPort(a.name, port); err != nil {
+		// After deletion an occupied unchanged port blocks restoration too.
+		return prerequisiteFailure{cause: err, shared: !changed}
 	}
-	return a.reject(err)
+	return nil
 }
 
 func (a *admission) paths() error {
+	mark, err := a.gatewayMark()
+	if err != nil {
+		return proposalBlocker(err)
+	}
 	switch a.phase {
 	case coldStart:
-		return a.coldPaths()
+		return a.coldPaths(mark)
 	case afterPostDown:
-		return a.releasedPaths()
+		return a.releasedPaths(mark)
 	}
 	m, r, s := a.m, a.old, a.next
-	paths, err := m.restartPaths(a.ctx, r, s, a.routes, a.phase == beforeDown || a.needs.configure)
-	if err != nil {
-		return a.reject(err)
+	paths := routeEndpoints{
+		replacementRoutes: a.routes, departingGateway: r.Gateway, noLowerBroadcast: m.generation(r.Name).link.noLowerBroadcast,
+		listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: s.driver.executable != nil,
 	}
 	history := m.generation(r.Name).link.hookRoutes
 	if err := a.routes.checkLearnedRoutes(r, s, paths, a.peers, history); err != nil {
@@ -324,10 +418,10 @@ func (a *admission) paths() error {
 	if err := s.checkReplacementPools(r, paths, history); err != nil {
 		return err
 	}
-	return a.reject(m.checkRestartMTU(r, s, paths))
+	return proposalBlocker(m.checkRestartMTU(r, s, paths))
 }
 
-func (a *admission) coldPaths() error {
+func (a *admission) coldPaths(mark uint32) error {
 	if !a.needs.configure {
 		return nil
 	}
@@ -337,7 +431,7 @@ func (a *admission) coldPaths() error {
 	if err != nil {
 		return err
 	}
-	if err := a.m.checkColdRoutes(a.ctx, a.name, a.next, a.routes, driver, checked); err != nil {
+	if err := a.checkColdRoutes(checked, mark); err != nil {
 		return err
 	}
 	if a.resolve {
@@ -346,27 +440,23 @@ func (a *admission) coldPaths() error {
 	return nil
 }
 
-func (a *admission) releasedPaths() error {
+func (a *admission) releasedPaths(mark uint32) error {
 	s, paths := a.next, a.postDownPaths
-	if s.Hooks.PreUp == "" {
+	if a.needs.configure {
 		plan := a.routes
-		mark, err := plan.checkGateway(a.ctx, a.name, s, 0, nil)
-		if err != nil {
-			return a.reject(err)
-		}
 		paths.replacementRoutes = plan
 		paths.listenPort = int(s.Device.ListenPort)
 		paths.firewallMark = int(mark)
 		paths.endpoints = s.checkedPoolEndpoints(nil)
 		if err := s.checkColdMTU(a.name, paths, plan); err != nil {
 			if errors.Is(err, ErrAutomaticMTU) {
-				return a.reject(err)
+				return proposalBlocker(err)
 			}
 			return err
 		}
 	}
 	upHooks := s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
-	paths.endpoints = s.checkedPoolEndpoints(a.hints)
+	paths.endpoints = s.checkedPoolEndpoints(a.routes.learned)
 	if upHooks {
 		// An up hook can change policy before the final pool check.
 		paths.replacementRoutes = nil
@@ -375,7 +465,7 @@ func (a *admission) releasedPaths() error {
 	// The old index can already have been reused. No link is departing now.
 	if err := checkPoolRoutes(0, s.addresses, paths, upHooks, hookRouteChanges{}); err != nil {
 		if errors.Is(err, ErrRouteConflict) {
-			return a.reject(err)
+			return proposalBlocker(err)
 		}
 		return err
 	}

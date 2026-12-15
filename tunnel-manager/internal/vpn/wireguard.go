@@ -38,7 +38,7 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err != nil {
 		return false, err
 	}
-	restart, err = d.applyDevice(settings, desired, checkDevice)
+	restart, err = d.applyDevice(ctx, settings, desired, checkDevice)
 	if err != nil {
 		return false, err
 	}
@@ -49,7 +49,7 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	return restart, nil
 }
 
-func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, checkDevice func(*Device) error) (restart bool, err error) {
+func (d *Device) applyDevice(ctx context.Context, settings DeviceSettings, desired *desiredPeerSet, checkDevice func(*Device) error) (restart bool, err error) {
 	private, public, err := settings.validate(desired)
 	if err != nil {
 		return false, err
@@ -80,6 +80,17 @@ func (d *Device) applyDevice(settings DeviceSettings, desired *desiredPeerSet, c
 	if !reflect.ValueOf(cfg).IsZero() {
 		if err := d.configure(cfg); err != nil {
 			return false, fmt.Errorf("configure WireGuard device: %w", err)
+		}
+		// A smaller S4 may authorize a larger link MTU. Confirm the
+		// effective transport before treating this as a completed write.
+		if cfg.S4 != nil && *cfg.S4 != d.S4 {
+			live, err := d.control.Stats(ctx, d.Name)
+			if err != nil {
+				return false, fmt.Errorf("verify transport padding: %w", err)
+			}
+			if live.TransportPadding != *cfg.S4 {
+				return false, errors.New("driver did not apply the requested transport padding")
+			}
 		}
 	}
 	return restart, nil
@@ -117,6 +128,24 @@ func (desired *desiredPeerSet) ownershipMatches(liveCount int) bool {
 		}
 	}
 	return true
+}
+
+// VerifyActivation checks the device after up hooks, including unfiltered
+// peers. A successful write alone cannot confirm a replacement allocation.
+func (d *Device) VerifyActivation(settings DeviceSettings, peers []Peer) error {
+	desired, err := desiredPeers(peers, fullPeerConfig)
+	if err != nil {
+		return err
+	}
+	_, public, err := settings.validate(desired)
+	if err != nil {
+		return err
+	}
+	d.matchLivePeers(peers, desired)
+	if d.PublicKey != public || d.ListenPort != int(settings.ListenPort) || !desired.ownershipMatches(len(d.Peers)) {
+		return errors.New("replacement device or peer grants differ from the prepared addresses")
+	}
+	return nil
 }
 
 func (d *Device) preparePeers(peers []Peer, scope peerScope, beforePeers func(bool) error) (*desiredPeerSet, error) {

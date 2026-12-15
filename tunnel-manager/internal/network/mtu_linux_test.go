@@ -183,3 +183,21 @@ func TestMTUAfterRemovalUsesScopedIPv6Metrics(t *testing.T) {
 		}
 	}
 }
+
+// LoseNextMTUAck lets the kernel change the live link before reporting an
+// error. The observer sees the device immediately before any rollback write.
+func LoseNextMTUAck(m *Manager, beforeRollback func(int) error) {
+	m.writeMTU = func(link *Status, mtu int) error {
+		m.writeMTU = func(current *Status, restore int) error {
+			m.writeMTU = m.setMTU
+			if err := beforeRollback(restore); err != nil {
+				return err
+			}
+			return m.setMTU(current, restore)
+		}
+		if err := m.setMTU(link, mtu); err != nil {
+			return err
+		}
+		return unix.EIO
+	}
+}

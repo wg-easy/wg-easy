@@ -30,7 +30,7 @@ func (m *Manager) Check(name string, filter bool, families []string, s Startup) 
 	return err
 }
 
-// CheckStart checks a cold renumber after journal recovery. PreUp can
+// CheckStart checks a cold renumber or routed replies after recovery. PreUp can
 // establish DNS and routes, but startup needs a link and export before PreUp.
 func (m *Manager) CheckStart(name, kind string, families []string, input Startup) error {
 	m.generation(name).replacement.clear()
@@ -63,13 +63,12 @@ func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace str
 	return routes.restoreLearned(journal, name, namespace)
 }
 
-func (m *Manager) checkColdRoutes(ctx context.Context, name string, s tunnelConfig, routes *routePlan, driver *restartDriver, checked map[string]vpn.CheckedEndpoint) error {
-	paths := routeEndpoints{replacementRoutes: routes, futureInterface: name, listenPort: int(s.Device.ListenPort), userspace: driver.executable != nil}
-	mark, err := routes.checkGateway(ctx, name, s, 0, nil)
-	if err != nil {
-		return err
+func (a *admission) checkColdRoutes(checked map[string]vpn.CheckedEndpoint, mark uint32) error {
+	name, s, routes := a.name, a.next, a.routes
+	paths := routeEndpoints{
+		replacementRoutes: routes, futureInterface: name, userspace: s.driver.executable != nil,
+		listenPort: int(s.Device.ListenPort), firewallMark: int(mark),
 	}
-	paths.firewallMark = int(mark)
 	for _, endpoint := range checked {
 		paths.endpoints = append(paths.endpoints, endpoint.Address)
 	}
@@ -83,6 +82,7 @@ func (m *Manager) checkColdRoutes(ctx context.Context, name string, s tunnelConf
 		// can leave a pool unassigned until PostUp supplies a host route.
 		addressPaths := paths
 		addressPaths.firewallMark, addressPaths.replacementRoutes = 0, nil
+		var err error
 		initial.addresses, _, err = s.initialAddresses(0, addressPaths)
 		if err != nil {
 			return err
@@ -217,8 +217,12 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	if err := m.checkReplyFamilies(ctx, families); err != nil {
-		return nil, m.rejectSettings(name, running, err)
+	// A standalone check asks whether the host supports a save now.
+	// Only a prepared replacement can run hooks before installing policy.
+	if !prepare {
+		if err := m.checkReplyFamilies(ctx, families); err != nil {
+			return nil, m.rejectSettings(name, running, err)
+		}
 	}
 	plan, err := running.routePlan()
 	if err != nil {
@@ -243,8 +247,13 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
-	candidate := startPlan{next: next, routes: nextPlan, replacing: true, addressPlan: input.AddressPlan}
-	if err := m.checkRestart(r, &candidate); err != nil {
+	// Masked sites can become active after expiry. Use the families the
+	// caller computed against the proposed addresses throughout admission.
+	if prepare {
+		next.replyFamilies = slices.Clone(families)
+	}
+	candidate := startPlan{next: next, routes: nextPlan, addressPlan: input.AddressPlan}
+	if err := m.checkRestart(r, &candidate, prepare); err != nil {
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 			return nil, m.rejectSettings(name, running, err)
 		}
@@ -256,7 +265,6 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err := m.rememberLearned(r, nextPlan.learned); err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
-	candidate.next.replyFamilies = slices.Clone(families)
 	proposal := &preparedRestart{Ticket: rand.Text(), running: running, startPlan: candidate}
 	m.generation(name).replacement.prepare(proposal)
 	return proposal, nil
@@ -277,19 +285,6 @@ func (m *Manager) checkAmnezia(ctx context.Context, name string, s *vpn.AmneziaS
 
 func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
 	return r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
-}
-
-// Evaluate after the last down hook that can change either prerequisite.
-// Startup publishes the export before PreUp. PreUp can still enable IPv6
-// on the new interface before startup assigns the gateway.
-func (m *Manager) checkStartupEnvironment(name string, s tunnelConfig) error {
-	if err := m.owner.CheckConfigTarget(name); err != nil {
-		return err
-	}
-	if s.DisableIPv6 || s.Hooks.PreUp != "" {
-		return nil
-	}
-	return checkIPv6Default()
 }
 
 func (s tunnelConfig) checkHookCommands(r *state.HookRecord) error {
@@ -319,103 +314,48 @@ func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filte
 	return nil
 }
 
-func (s tunnelConfig) checkFilterTransition(ctx context.Context, name string, r *state.HookRecord) error {
-	var filterID uint64
-	if r != nil {
-		filterID = r.FilterID
-		if r.Filtering && (!*s.Firewall.Enabled || !r.Env.DisableIPv6 && s.DisableIPv6) {
-			// Withdrawing the old filter can require more families than startup.
-			if err := firewall.Check(ctx, name, !r.Env.DisableIPv6, filterID); err != nil {
-				return err
-			}
-		}
-	}
-	return s.checkStartFirewall(ctx, name, filterID)
-}
-
-func (s tunnelConfig) checkFilterRules(ctx context.Context, name string, r *state.HookRecord) error {
-	needs := requiredNow(r, s)
-	if needs.cleanup && r.Filtering {
-		// PostDown runs after the old chains have been deleted. Only PreDown
-		// can still detach an operator rule that references one of them.
-		if err := firewall.CheckRemoval(ctx, name, !r.Env.DisableIPv6, r.FilterID); err != nil {
-			return err
-		}
-	}
-	replacement := needs.create && *s.Firewall.Enabled
-	// A filtered serving generation needs its own guards before PreDown.
-	// The replacement probe covers them too when it checks the same families.
-	if r != nil && r.Phase == state.HookReady && r.Filtering && (!replacement || !r.Env.DisableIPv6 && s.DisableIPv6) {
-		if err := firewall.CheckRules(ctx, name, !r.Env.DisableIPv6, nil); err != nil {
-			return err
-		}
-	}
-	if !replacement {
-		return nil
-	}
-	policy := s.Firewall
-	if !needs.configure {
-		// Startup installs guards before PreUp. The hook can supply the
-		// extensions required by its client rules afterwards.
-		policy = nil
-	}
-	return firewall.CheckRules(ctx, name, !s.DisableIPv6, policy)
-}
-
-func (m *Manager) restartPaths(ctx context.Context, r *state.HookRecord, s tunnelConfig, routes *routePlan, checkNextGateway bool) (routeEndpoints, error) {
-	var mark uint32
-	if base := m.generation(r.Name).base; base.preUpMark != 0 && r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
-		r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile() {
-		mark = base.preUpMark
-	}
-	next := routes
-	if !checkNextGateway {
-		next = nil
-	}
-	mark, err := next.checkGateway(ctx, r.Name, s, mark, r)
-	return routeEndpoints{
-		replacementRoutes: routes, departingGateway: r.Gateway, noLowerBroadcast: m.generation(r.Name).link.noLowerBroadcast,
-		listenPort: int(s.Device.ListenPort), firewallMark: int(mark), userspace: s.driver.executable != nil,
-	}, err
-}
-
-// A remaining PostDown or PreUp can establish the replacement gateway's
-// prerequisites. Even then, cleanup needs the old gateway's recorded rules.
-func (p *routePlan) checkGateway(ctx context.Context, name string, s tunnelConfig, mark uint32, r *state.HookRecord) (uint32, error) {
-	var next policy.Families
-	if p != nil {
-		next = p.defaults.automatic()
-	}
+// A pending hook may release a priority, a numeric default or a firewall
+// extension. Warm path checks still need the proposed socket mark.
+func (a *admission) gatewayMark() (uint32, error) {
+	s, r, routes := a.next, a.old, a.routes
 	var old *policy.Gateway
 	var removingIndex int
+	var mark uint32
 	if r != nil {
 		old, removingIndex = r.Gateway, r.Index
+		if base := a.m.generation(r.Name).base; base.preUpMark != 0 && r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
+			r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile() {
+			mark = base.preUpMark
+		}
 	}
-	// PreDown can restore a cleanup prerequisite. PostDown runs after removal.
-	if old != nil && r.PreDown == "" {
-		if err := old.GatewayFilter.CheckRemoval(ctx, name); err != nil {
+	next := routes.defaults.automatic()
+	if next == (policy.Families{}) {
+		if (a.checkOnly || a.needs.configure) && !routes.table.automatic {
+			return mark, routes.checkNumericDefaults(removingIndex)
+		}
+		return mark, nil
+	}
+	if !a.checkOnly && !a.needs.configure {
+		if a.phase != beforeDown {
+			return mark, nil
+		}
+		// With no families to install, Prepare selects the socket mark
+		// against host policy without claiming priorities or a sysctl.
+		next = policy.Families{}
+	}
+	gateway, _, err := next.Prepare(mark, s.DisableIPv6, old, removingIndex)
+	if err != nil {
+		return 0, err
+	}
+	if a.needs.configure {
+		if err := firewall.CheckGatewayTables(a.ctx, next.IPv4, next.IPv6); err != nil {
+			return 0, err
+		}
+		if err := gateway.CheckFirewall(a.ctx, a.name, s.Device.ListenPort, s.addresses); err != nil {
 			return 0, err
 		}
 	}
-	if next != (policy.Families{}) {
-		gateway, _, err := next.Prepare(mark, s.DisableIPv6, old, removingIndex)
-		if err != nil {
-			return 0, err
-		}
-		if requiredNow(r, s).configure {
-			if err := firewall.CheckGatewayTables(ctx, next.IPv4, next.IPv6); err != nil {
-				return 0, err
-			}
-			if err := gateway.CheckFirewall(ctx, name, s.Device.ListenPort, s.addresses); err != nil {
-				return 0, err
-			}
-		}
-		return gateway.Mark, nil
-	}
-	if p != nil && !p.table.automatic {
-		return mark, p.checkNumericDefaults(removingIndex)
-	}
-	return mark, nil
+	return gateway.Mark, nil
 }
 
 // CheckListenPort probes a port that no serving generation needs to retain.

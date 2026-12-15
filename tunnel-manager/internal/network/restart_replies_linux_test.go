@@ -202,3 +202,85 @@ func TestStagedGatewayRechecksRoutedReplies(t *testing.T) {
 		t.Fatal("replacement gateway missing:", route)
 	}
 }
+
+func TestRoutedReplyHandoff(t *testing.T) {
+	for _, phase := range []string{"PreDown", "PostDown", "PreUp", "cold PreUp", "no routed site"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-ct-repair"
+			private, module := privateXtablesModule(t, "libxt_conntrack.so")
+			repair := fmt.Sprintf("ln -s %q %q", module, private)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Firewall.Enabled = new(true)
+			key := testKey(t)
+			s.Clients = testClients(key)
+			switch phase {
+			case "PreDown":
+				s.Hooks.PreDown = repair
+			case "PostDown":
+				s.Hooks.PostDown = repair
+			}
+			cold := phase == "cold PreUp"
+			if !cold {
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.Hooks = hooks.Commands{}
+			if phase == "PreUp" || cold {
+				s.Hooks.PreUp = repair
+			}
+			if err := os.Remove(private); err != nil {
+				t.Fatal(err)
+			}
+			var families []string
+			if phase != "no routed site" {
+				s.Clients = testClients(key, "2001:db8:20::/64")
+				families = []string{"IPv6"}
+			}
+			ticket, err := m.PrepareStart(name, "wireguard", !cold, true, families, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+				t.Fatal(err)
+			}
+			rules := runCommand(t, "ip6tables", "-S", "WG_CLIENTS_"+name)
+			if strings.Contains(rules, "--ctdir REPLY") != (len(families) > 0) || !m.Ready(t.Context(), name) {
+				t.Fatalf("unexpected replacement filter: %s", rules)
+			}
+		})
+	}
+}
+
+func TestRoutedReplyChangedAfterPreparation(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-ct-late"
+	private, module := privateXtablesModule(t, "libxt_conntrack.so")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	// The caller includes sites that are masked by active peers and can
+	// become effective on expiry. The installed policy alone omits them.
+	s.Clients = testClients(testKey(t))
+	ticket, err := m.PrepareStart(name, "wireguard", false, false, []string{"IPv6"}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrRoutedReply) {
+		t.Fatalf("installed a policy without IPv6 routed replies: %v", err)
+	}
+	if live, err := m.Status(name); err != nil || live != nil || m.Ready(t.Context(), name) {
+		t.Fatalf("unverified filter left a serving link: %+v (%v)", live, err)
+	}
+	if err := os.Symlink(module, private); err != nil {
+		t.Fatal(err)
+	}
+	if err := replace(m, name, "wireguard", s, "IPv6"); err != nil {
+		t.Fatal(err)
+	}
+}

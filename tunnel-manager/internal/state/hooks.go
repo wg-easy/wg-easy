@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,10 @@ type HookRecord struct {
 	Name string `json:"name"`
 	// Written only after the replacement has finished startup. HookReady
 	// alone means PostUp completed and the down hooks are armed.
-	AddressPlan string            `json:"addressPlan,omitempty"`
+	AddressPlan  string         `json:"addressPlan,omitempty"`
+	AddressProof string         `json:"addressProof,omitempty"`
+	Gateways     []netip.Prefix `json:"gateways,omitempty"`
+
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
 	LinkGroup   uint32            `json:"linkGroup,omitempty"`

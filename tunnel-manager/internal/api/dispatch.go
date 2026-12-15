@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
 type completedRequest struct {
@@ -33,14 +35,20 @@ func (q *requestQueue) sent() {
 
 // At EOF allow one request per reader to finish, including a final JSON
 // request delivered with EOF before its worker had a chance to receive it.
-func (q *requestQueue) closeReads(output *json.Encoder) (int, error) {
+// Never dispatch queued lifecycle work on a disconnected session. A pending
+// manual restart could acknowledge the hook interrupted by this same EOF.
+func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 	keep := 0
-	if !q.active && len(q.pending) > 0 {
+	if reader && !q.active && len(q.pending) > 0 {
 		keep = 1
 	}
 	canceled := q.pending[keep:]
 	for _, req := range canceled {
-		if err := output.Encode(response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}); err != nil {
+		reply := response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}
+		if op, _ := req.lifecycle(); op != "" {
+			reply.Outcome = &network.Outcome{Operation: op, Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
+		}
+		if err := output.Encode(reply); err != nil {
 			return 0, err
 		}
 	}
@@ -93,8 +101,8 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 				}
 			}
 			if inputs == nil {
-				for _, queue := range []*requestQueue{&peerStats, &readiness} {
-					canceled, err := queue.closeReads(output)
+				for _, queue := range []*requestQueue{&lifecycle, &peerStats, &readiness} {
+					canceled, err := queue.close(output, queue != &lifecycle)
 					if err != nil {
 						return err
 					}

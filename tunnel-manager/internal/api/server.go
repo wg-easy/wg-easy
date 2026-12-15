@@ -39,26 +39,98 @@ type request struct {
 }
 
 type response struct {
-	ID              uint64 `json:"id,omitempty"`
-	Result          any    `json:"result,omitempty"`
-	Status          int    `json:"status,omitempty"`
-	Error           string `json:"error,omitempty"`
-	RoutingRestart  bool   `json:"routingRestart,omitempty"`
-	RestartRejected bool   `json:"restartRejected,omitempty"`
-	RestartOutcome  string `json:"restartOutcome,omitempty"`
-	SyncRequired    bool   `json:"syncRequired,omitempty"`
-	TunnelGone      bool   `json:"tunnelGone,omitempty"`
+	ID      uint64           `json:"id,omitempty"`
+	Outcome *network.Outcome `json:"outcome,omitempty"`
+	Result  any              `json:"result,omitempty"`
+	Status  int              `json:"status,omitempty"`
+	Error   string           `json:"error,omitempty"`
 }
 
 const peerStatsMethod = "tunnel.peerStats"
 const readyMethod = "tunnel.ready"
 
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
-	result, err := req.execute(ctx, manager)
-	if err != nil {
-		return errorResponse(req, manager, err)
+	op, run := req.lifecycle()
+	var result any
+	var err error
+	if run != nil {
+		result, err = run(manager)
+	} else {
+		result, err = req.execute(ctx, manager)
 	}
-	return response{ID: req.ID, Result: result}
+	reply := response{ID: req.ID, Result: result}
+	if err != nil {
+		reply = errorResponse(req, manager, err)
+	}
+	// Concurrent read workers never touch controller state.
+	if op != "" {
+		reply.Outcome = new(manager.Outcome(req.Params.Name))
+	}
+	return reply
+}
+
+// Keep each operation beside its handler. EOF can identify the expected
+// reply without dispatching the command or reading a previous outcome.
+func (req *request) lifecycle() (network.Operation, func(*network.Manager) (any, error)) {
+	if req.ID == 0 {
+		return "", nil
+	}
+	p := &req.Params
+	switch req.Method {
+	case "tunnel.prepare":
+		return "prepare", func(m *network.Manager) (any, error) {
+			return m.PrepareStart(p.Name, p.Kind, p.Warm, p.ManualRestart, p.ReplyFamilies, p.Startup)
+		}
+	case "tunnel.start":
+		if p.Ticket != "" {
+			return "activate", func(m *network.Manager) (any, error) {
+				return startResult(m.Activate(p.Name, p.Kind, p.Ticket))
+			}
+		}
+		return "start", func(m *network.Manager) (any, error) {
+			return startResult(m.StartTunnel(p.Name, p.Kind, p.Startup))
+		}
+	case "tunnel.apply":
+		return "apply", func(m *network.Manager) (any, error) {
+			return updateResult(m.ApplySettings(p.Name, p.Startup))
+		}
+	case "tunnel.rebuild":
+		return "rebuild", func(m *network.Manager) (any, error) {
+			return updateResult(m.RecoverServing(p.Name, p.Startup))
+		}
+	case "tunnel.reconcileAccess":
+		return "access", func(m *network.Manager) (any, error) {
+			return true, m.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
+		}
+	case "tunnel.recover":
+		return "recover", func(m *network.Manager) (any, error) {
+			return true, m.Recover(p.Name, p.ManualRestart, p.RevokedKeys...)
+		}
+	}
+	return "", nil
+}
+
+func startResult(link *network.Status, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	reply := struct {
+		*network.Status
+		PendingRoutes string `json:"pendingRoutes,omitempty"`
+	}{Status: link}
+	if link.PendingRoutes != nil {
+		reply.PendingRoutes = link.PendingRoutes.Error()
+	}
+	return reply, nil
+}
+
+func updateResult(err error) (any, error) {
+	if network.OnlyPendingRestart(err) {
+		return struct {
+			RestartReason string `json:"restartReason"`
+		}{err.Error()}, nil
+	}
+	return true, err
 }
 
 func (req *request) execute(ctx context.Context, manager *network.Manager) (any, error) {
@@ -75,45 +147,12 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		return manager.Ready(ctx, p.Name), nil
 	case "tunnel.startedPlan":
 		return manager.StartedPlan(p.Name)
-	case "tunnel.prepare":
-		return manager.PrepareStart(p.Name, p.Kind, p.Warm, p.ManualRestart, p.ReplyFamilies, p.Startup)
-	case "tunnel.start":
-		var link *network.Status
-		var err error
-		if p.Ticket != "" {
-			link, err = manager.Activate(p.Name, p.Kind, p.Ticket)
-		} else {
-			link, err = manager.StartTunnel(p.Name, p.Kind, p.Startup)
-		}
-		if err != nil {
-			return nil, err
-		}
-		reply := struct {
-			*network.Status
-			PendingRoutes string `json:"pendingRoutes,omitempty"`
-		}{Status: link}
-		if link.PendingRoutes != nil {
-			reply.PendingRoutes = link.PendingRoutes.Error()
-		}
-		return reply, nil
-	case "tunnel.apply":
-		err := manager.ApplySettings(p.Name, p.Startup)
-		if err == network.ErrPendingDefaultRoutes || err == network.ErrPendingTransport {
-			return struct {
-				RestartReason string `json:"restartReason"`
-			}{err.Error()}, nil
-		}
-		return true, err
 	case "tunnel.maintainRoutes":
 		return true, manager.MaintainRoutes(p.Name)
-	case "tunnel.reconcileAccess":
-		return true, manager.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
 	case "tunnel.check":
 		return true, manager.Check(p.Name, p.FilterTables, p.ReplyFamilies, p.Startup)
 	case "tunnel.saveHeldConfig":
 		return true, manager.SaveHeldConfig(p.Name, p.Startup)
-	case "tunnel.recover":
-		return true, manager.Recover(p.Name, p.ManualRestart)
 	default:
 		return nil, errors.New("unknown method")
 	}
@@ -121,22 +160,13 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 
 func errorResponse(req *request, manager *network.Manager, err error) response {
 	_, policyConflict := errors.AsType[policy.AllocationError](err)
-	reply := response{
-		ID:              req.ID,
-		Error:           err.Error(),
-		RoutingRestart:  policyConflict || errors.Is(err, network.ErrPendingDefaultRoutes),
-		RestartRejected: errors.Is(err, network.ErrRestartRejected),
-		SyncRequired:    errors.Is(err, network.ErrRebuildRequired) || errors.Is(err, network.ErrAccessPending),
-	}
-	if failure, ok := errors.AsType[*network.ReplacementError](err); ok {
-		reply.RestartOutcome = failure.Outcome
-	}
+	reply := response{ID: req.ID, Error: err.Error()}
+	routing := network.RestartCauseFor(err) == network.Routing
 	_, invalidPeer := errors.AsType[vpn.PeerConfigError](err)
 	_, dnsFailure := errors.AsType[*net.DNSError](err)
 	switch {
 	case errors.Is(err, network.ErrHookHold), errors.Is(err, hooks.ErrUnconfirmedGroup):
 		reply.Status = http.StatusServiceUnavailable
-		reply.TunnelGone = errors.Is(err, network.ErrHookHold) && manager.HeldTunnelGone(req.Params.Name)
 	case errors.Is(err, firewall.ErrMissingTool):
 		reply.Status = http.StatusBadRequest
 	case policyConflict, errors.Is(err, network.ErrRouteConflict),
@@ -145,10 +175,11 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 	case invalidPeer, errors.Is(err, network.ErrAutomaticMTU), errors.Is(err, network.ErrRoutedReply),
 		errors.Is(err, vpn.ErrPacketDescription), errors.Is(err, vpn.ErrAmneziaSettings):
 		reply.Status = http.StatusUnprocessableEntity
-	case dnsFailure, reply.RoutingRestart:
+	case dnsFailure, routing:
 		reply.Status = http.StatusInternalServerError
 	}
-	if !reply.RoutingRestart {
+	// A pending restoration has no final serving state to report yet.
+	if !routing || (req.Method == "tunnel.prepare" && manager.Outcome(req.Params.Name).RestorePending) {
 		return reply
 	}
 	reply.Error = strings.TrimSuffix(reply.Error, ".") + ". "

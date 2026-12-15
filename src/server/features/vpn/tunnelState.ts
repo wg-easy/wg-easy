@@ -1,3 +1,4 @@
+import { lifecycleOutcome, type LifecycleOutcome } from './tunnelManager';
 import type { Saved } from './tunnelSettings';
 
 import type { InterfaceType } from '#db/repositories/interface/types';
@@ -19,15 +20,22 @@ type Serving = {
 };
 
 export type TunnelState =
-  | { phase: 'starting' | 'repair' | 'held'; current?: never }
+  | { phase: 'starting' | 'repair' | 'held'; current?: never; next?: never }
   | {
-      phase: 'serving' | 'retained' | 'restored' | 'sync' | 'recovery';
+      phase: 'serving';
       current: Serving;
+      next: LifecycleOutcome['next'];
+      restartRequired: boolean;
     };
 
-export function serving(saved: Saved, phase: 'serving' | 'sync'): TunnelState {
+export function serving(
+  saved: Saved,
+  { next, restartRequired }: Pick<LifecycleOutcome, 'next' | 'restartRequired'>
+): TunnelState {
   return {
-    phase,
+    phase: 'serving',
+    next,
+    restartRequired,
     current: {
       network: stagedSettings(saved.network),
       settings: { network: saved.network, hooks: saved.hooks },
@@ -36,54 +44,49 @@ export function serving(saved: Saved, phase: 'serving' | 'sync'): TunnelState {
 }
 
 export function requiresStart(state: TunnelState) {
-  return !state.current || state.phase === 'recovery';
+  return !state.current || state.next === 'recover';
 }
 
-// A retained or restored generation needs an explicit restart for staged
-// settings. Recovery may still need the old settings to enforce revocations.
+// Saved-data repair and unfinished address publication are application gates.
+// Once a generation is managed, Go selects the work that may run against it.
 export function automaticWork(state: TunnelState) {
-  switch (state.phase) {
-    case 'starting':
-    case 'recovery':
-      return 'start';
-    case 'sync':
-      return 'sync';
-    case 'serving':
-    case 'retained':
-    case 'restored':
-    case 'repair':
-    case 'held':
-      return 'none';
+  return state.next ?? (state.phase === 'starting' ? 'recover' : 'hold');
+}
+
+export function afterOutcome(
+  state: TunnelState,
+  outcome: LifecycleOutcome
+): TunnelState {
+  if (outcome.next === 'hold') {
+    return { phase: 'held' };
   }
+  if (!state.current) {
+    return state;
+  }
+  // Staging a CIDR is a SQLite-only edit. Keep its notice tied to the
+  // saved fields, even if they change again before another sync.
+  return {
+    ...state,
+    next: outcome.next,
+    restartRequired: outcome.restartRequired && !outcome.stagedOnly,
+  };
+}
+
+export function errorOutcome(error: unknown) {
+  return error instanceof Error && 'outcome' in error
+    ? lifecycleOutcome.safeParse(error.outcome).data
+    : undefined;
 }
 
 export function failedTransition(state: TunnelState, error: unknown) {
-  const cause = error instanceof Error ? error : undefined;
-  const held = cause && 'status' in cause && cause.status === 503;
-  const routing =
-    cause && 'routingRestart' in cause && cause.routingRestart === true;
-  const sync = cause && 'syncRequired' in cause && cause.syncRequired === true;
-  const outcome =
-    cause && 'restartOutcome' in cause ? cause.restartOutcome : undefined;
-  let next = state;
-  if (held) {
-    next = { phase: 'held' };
-  } else if (state.current) {
-    if (sync && state.phase !== 'recovery') {
-      next = { phase: 'sync', current: state.current };
-    } else if (outcome === 'recovery') {
-      next = { phase: 'recovery', current: state.current };
-    } else if (
-      state.phase !== 'sync' &&
-      (outcome === 'restored' || outcome === 'retained')
-    ) {
-      // A rejected restart cannot confirm a previously pending live sync.
-      next = { phase: outcome, current: state.current };
-    }
+  const outcome = errorOutcome(error);
+  if (outcome) {
+    state = afterOutcome(state, outcome);
   }
   return {
-    state: next,
-    routing: !!routing && !held,
-    message: cause?.message ?? String(error),
+    state,
+    outcome,
+    routing: outcome?.restartCause === 'routing' && state.phase !== 'held',
+    message: error instanceof Error ? error.message : String(error),
   };
 }

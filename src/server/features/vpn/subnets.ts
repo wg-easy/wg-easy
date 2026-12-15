@@ -59,7 +59,10 @@ export async function renumberClients(
   for (const client of clients) {
     const update = changes.get(client.id);
     if (update) {
-      await tx.clients.update(client.id, update);
+      const { rowsAffected } = await tx.clients.update(client.id, update);
+      if (rowsAffected !== 1) {
+        throw new Error('Could not publish every replacement client address');
+      }
       Object.assign(client, update);
     }
   }

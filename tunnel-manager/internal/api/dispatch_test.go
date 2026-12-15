@@ -105,3 +105,46 @@ func testBusyReader(t *testing.T, busyMethod string) {
 		t.Fatalf("active poll: %+v, %v", got, err)
 	}
 }
+
+func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
+	requests := []struct{ method, ticket, operation string }{
+		{"tunnel.prepare", "", "prepare"},
+		{"tunnel.start", "", "start"},
+		{"tunnel.start", "prepared", "activate"},
+		{"tunnel.apply", "", "apply"},
+		{"tunnel.rebuild", "", "rebuild"},
+		{"tunnel.reconcileAccess", "", "access"},
+		{"tunnel.recover", "", "recover"},
+		{"tunnel.check", "", ""},
+	}
+	input := make(chan readResult, len(requests)+1)
+	for i, entry := range requests {
+		req := &request{ID: uint64(i + 1), Method: entry.method}
+		req.Params.Ticket = entry.ticket
+		input <- readResult{req: req}
+	}
+	input <- readResult{err: io.EOF}
+	var output bytes.Buffer
+	// No command worker is available before EOF. The dispatcher must
+	// drain accepted requests without executing any of them.
+	if err := dispatch(input, nil, nil, nil, nil, json.NewEncoder(&output), nil); err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(&output)
+	for i, entry := range requests {
+		var got response
+		if err := decoder.Decode(&got); err != nil || got.ID != uint64(i+1) || got.Status != 503 || got.Error == "" {
+			t.Fatalf("canceled %s: %+v (%v)", entry.method, got, err)
+		}
+		if entry.operation == "" {
+			if got.Outcome != nil {
+				t.Fatal("check returned a lifecycle outcome")
+			}
+			continue
+		}
+		o := got.Outcome
+		if o == nil || string(o.Operation) != entry.operation || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || o.Next != "recover" {
+			t.Errorf("canceled %s must not confirm any effects: %+v", entry.operation, o)
+		}
+	}
+}

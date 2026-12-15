@@ -1,14 +1,17 @@
 package network_test
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -168,6 +171,28 @@ func TestDownHookChangesBash(t *testing.T) {
 	}
 }
 
+func userspaceReplacement(t *testing.T) (string, string) {
+	t.Helper()
+	kind := "wireguard"
+	if _, err := netlink.GenlFamilyGet(kind); err == nil {
+		if os.Getenv("E2E_WG_DRIVER") == "userspace" {
+			t.Fatal("expected the packaged userspace WireGuard driver")
+		}
+		kind = "amneziawg"
+	}
+	if _, err := netlink.GenlFamilyGet(kind); err == nil {
+		t.Skip("both replacements select a kernel driver")
+	}
+	original, err := exec.LookPath(supervisor.Executable(kind))
+	if err != nil {
+		if os.Getenv("E2E_WG_DRIVER") != "" {
+			t.Fatal(err)
+		}
+		t.Skipf("requires the %s userspace daemon: %v", kind, err)
+	}
+	return kind, original
+}
+
 func TestDownHookChangesDriver(t *testing.T) {
 	// The TUN case changes the view of /dev/net for the hook and subsequent
 	// starts. Keep that mount private even when the suite runs on a host.
@@ -188,23 +213,7 @@ func TestDownHookChangesDriver(t *testing.T) {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		t.Fatal(err)
 	}
-	kind := "wireguard"
-	if _, err := netlink.GenlFamilyGet(kind); err == nil {
-		if os.Getenv("E2E_WG_DRIVER") == "userspace" {
-			t.Fatal("expected the packaged userspace WireGuard driver")
-		}
-		kind = "amneziawg"
-	}
-	if _, err := netlink.GenlFamilyGet(kind); err == nil {
-		t.Skip("both replacements select a kernel driver")
-	}
-	original, err := exec.LookPath(supervisor.Executable(kind))
-	if err != nil {
-		if os.Getenv("E2E_WG_DRIVER") != "" {
-			t.Fatal(err)
-		}
-		t.Skipf("requires the %s userspace daemon: %v", kind, err)
-	}
+	kind, original := userspaceReplacement(t)
 	for _, tc := range []struct {
 		phase, change string
 	}{
@@ -267,7 +276,8 @@ func TestDownHookChangesDriver(t *testing.T) {
 			device := *s.Device
 			device.ListenPort++
 			s.Device = &device
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			proposal, err := m.PrepareRestart(name, nil, s)
+			if err != nil {
 				t.Fatal(err)
 			}
 			err = m.Recover(name, true)
@@ -275,7 +285,7 @@ func TestDownHookChangesDriver(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := m.StartTunnel(name, kind, s); err != nil {
+				if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
 					t.Fatalf("replacement with the restored executable: %v", err)
 				}
 				return
@@ -302,5 +312,104 @@ func TestDownHookChangesDriver(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Restrict one ioctl on this test thread only. Keep the extra lock so Go
+// discards the thread, and its filter, after leaving the network namespace.
+func denyTUNIoctl(t *testing.T, request uint32) {
+	t.Helper()
+	runtime.LockOSThread()
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The second 64-bit syscall argument starts at byte 24 of seccomp_data.
+	offset := uint32(24)
+	if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
+		offset += 4
+	}
+	filter := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.SYS_IOCTL, Jf: 3},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offset},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: request, Jf: 1},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+	}
+	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, 0, uintptr(unsafe.Pointer(&program))); errno != 0 {
+		t.Fatal(errno)
+	}
+}
+
+func TestRestartRequiresTUNCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ioctl uint32
+	}{
+		{"TUNGETFEATURES", unix.TUNGETFEATURES},
+		{"TUNSETIFF", unix.TUNSETIFF},
+		{"TUNSETOWNER", unix.TUNSETOWNER},
+		{"TUNSETGROUP", unix.TUNSETGROUP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			kind, _ := userspaceReplacement(t)
+			const name = "wg-tun-check"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			original := startPreparedDriver(t, m, name, kind, s)
+			denyTUNIoctl(t, tc.ioctl)
+			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+			if tc.ioctl != unix.TUNGETFEATURES {
+				if !errors.Is(err, unix.EPERM) {
+					t.Fatalf("admitted a driver without permission to create a TUN: %v", err)
+				}
+				if got, err := m.Status(name); err != nil || got == nil || got.Index != original.Index {
+					t.Fatalf("original interface after rejection: %+v (%v)", got, err)
+				}
+			} else if err != nil {
+				t.Fatalf("optional TUN query blocked preparation: %v", err)
+			} else if _, err := m.Activate(name, kind, ticket); err != nil {
+				t.Fatal(err)
+			}
+			if !m.Ready(t.Context(), name) {
+				t.Fatal("serving tunnel lost readiness")
+			}
+			if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+				t.Fatalf("serving peer after restart: %+v (%v)", peers, err)
+			}
+			links, err := netlink.LinkList()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, link := range links {
+				if link.Type() == "tuntap" && link.Attrs().Name != name {
+					t.Fatalf("leaked TUN %q", link.Attrs().Name)
+				}
+			}
+		})
+	}
+}
+
+func TestActivationReleasesPartiallyCreatedTUN(t *testing.T) {
+	enterNetworkNamespace(t)
+	kind, _ := userspaceReplacement(t)
+	const name = "wg-partial-tun"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The driver has the descriptor but hasn't marked the new link yet.
+	denyTUNIoctl(t, unix.TUNSETOWNER)
+	if _, err := m.Activate(name, kind, ticket); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("creation after permission was withdrawn: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("partial TUN survived failed creation: %+v (%v)", link, err)
 	}
 }

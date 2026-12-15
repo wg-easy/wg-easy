@@ -143,3 +143,65 @@ func TestDownHookChangesConfigExport(t *testing.T) {
 		})
 	}
 }
+
+func TestExportCanFailAfterAdmission(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%v", warm), func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-export"
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			path := filepath.Join(dir, name+".conf")
+			if warm {
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log := filepath.Join(dir, "pre-up")
+			s.Hooks.PreUp = fmt.Sprintf("echo ran >> %q", log)
+			s.AddressPlan = strings.Repeat("c", 64)
+			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if warm {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
+				t.Fatalf("atomic export should fail: %v", err)
+			}
+			if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("PreUp ran without an export: %v", err)
+			}
+			if result := m.Outcome(name); result.Generation != network.Absent || result.Ready || result.Next != network.Recover {
+				t.Fatalf("failed activation: %+v", result)
+			}
+			if plan, err := m.StartedPlan(name); err != nil || plan != nil {
+				t.Fatalf("confirmed failed activation: %+v (%v)", plan, err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+				t.Fatalf("PreUp after repair: %q, %v", data, err)
+			}
+			if plan, err := m.StartedPlan(name); err != nil || plan == nil || plan.AddressPlan != s.AddressPlan || !m.Ready(t.Context(), name) {
+				t.Fatalf("unconfirmed corrected retry: %+v (%v)", plan, err)
+			}
+		})
+	}
+}

@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -33,11 +35,42 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 		"",
 	}, "\n")
 
-	var output bytes.Buffer
-	if err := api.Serve(io.NopCloser(strings.NewReader(input)), &output, network.NewManager(t.TempDir())); err != nil {
+	// Keep the session open for every diagnostic. EOF cancels queued work.
+	server, client := net.Pipe()
+	defer client.Close()
+	manager := network.NewManager(t.TempDir())
+	finished := make(chan error, 1)
+	go func() { finished <- api.Serve(server, server, manager) }()
+	if _, err := io.WriteString(client, input+"\n"); err != nil {
 		t.Fatal(err)
 	}
-	if got := output.String(); got != want {
+	var diagnostics bytes.Buffer
+	decoder := json.NewDecoder(client)
+	for range strings.Count(input, "\n") + 1 {
+		var reply struct {
+			ID      uint64           `json:"id,omitempty"`
+			Result  any              `json:"result,omitempty"`
+			Error   string           `json:"error,omitempty"`
+			Outcome *network.Outcome `json:"outcome,omitempty"`
+		}
+		if err := decoder.Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		if (reply.ID >= 4) != (reply.Outcome != nil) {
+			t.Fatalf("unexpected lifecycle outcome on reply %d: %+v", reply.ID, reply.Outcome)
+		}
+		reply.Outcome = nil
+		if err := json.NewEncoder(&diagnostics).Encode(reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if got := diagnostics.String(); got != want {
 		t.Errorf("unexpected replies:\n%s\nwant:\n%s", got, want)
 	}
 }

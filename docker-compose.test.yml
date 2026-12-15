@@ -42,6 +42,8 @@ services:
   wg-easy-recovery:
     extends: wg-easy
     profiles: [recovery]
+    sysctls:
+      net.ipv6.conf.default.disable_ipv6: "${E2E_DISABLE_NEW_IPV6:-0}"
     # Keep the network namespace alive when the test kills the server process.
     command: ["dumb-init", "sleep", "infinity"]
 

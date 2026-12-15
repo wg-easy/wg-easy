@@ -280,3 +280,46 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartRequiresUsablePostUpMTU(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	const name, endpoint = "wg-post-mtu", "198.51.100.77"
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.DisableIPv6 = true
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.Network.IPv4CIDR = "10.91.0.0/24"
+	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
+	s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+	s.AddressPlan = strings.Repeat("a", 64)
+	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 100"
+	ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrAutomaticMTU) {
+		t.Fatalf("activation with an unusable PostUp route: %+v (%v)", link, err)
+	}
+	if plan, err := m.StartedPlan(name); err != nil || plan != nil || m.Ready(t.Context(), name) {
+		t.Fatalf("invalid MTU confirmed the new addresses: %+v (%v)", plan, err)
+	}
+	runCommand(t, "ip", "route", "replace", endpoint+"/32", "dev", "wan", "mtu", "1500")
+	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
+	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 1400"
+	ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := m.Activate(name, "wireguard", ticket)
+	if err != nil || link.MTU != 1340 || link.AddressPlan != s.AddressPlan || !m.Ready(t.Context(), name) {
+		t.Fatalf("corrected path: %+v (%v)", link, err)
+	}
+}

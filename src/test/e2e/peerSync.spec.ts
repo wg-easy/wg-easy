@@ -1,4 +1,5 @@
 import { expect, test } from './fixtures';
+import { generation, restartScenario } from './restartScenario';
 
 for (const backend of ['wg', 'awg'] as const) {
   test.describe(backend, () => {
@@ -113,6 +114,75 @@ for (const [field, invalid, message] of [
     expect((await app.peers()).sort()).toEqual(expectedKeys);
   });
 }
+
+test.describe('partial rotation', () => {
+  test.use({ ipv6: true });
+
+  test('a disable after a partial rotation survives restart rejection and the next down hook', async ({
+    api,
+    app,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const original = await scenario.stage(
+      'postDown',
+      'cp "$CONFIG_FILE" /tmp/serving.conf'
+    );
+    const witness = await api.create('Unresolvable endpoint');
+    const other = await api.json(witness);
+    const iface = '/api/admin/interface';
+    const sql = (statement: string) =>
+      app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+      ${statement}`,
+      ]);
+    const invalid = await request.post(witness, {
+      headers: api.headers,
+      data: { ...other, serverEndpoint: 'unavailable.invalid:51820' },
+    });
+    expect(invalid.status()).toBe(500);
+    const rotation = await request.post(scenario.client + '/rotateKeyPair', {
+      headers: api.headers,
+    });
+    expect(rotation.status()).toBe(500);
+    const rotated = (await api.json(scenario.client)).publicKey;
+    expect(rotated).not.toBe(scenario.peer.publicKey);
+    expect((await app.peers()).sort()).toEqual(
+      [rotated, other.publicKey].sort()
+    );
+    await expect(api.post(iface + '/restart')).rejects.toThrow();
+    expect(await generation(app)).toEqual(original);
+    expect(await scenario.savedAddress()).toBe('10.8.0.42');
+
+    await api.post(scenario.client + '/disable');
+    expect(
+      await sql(
+        `console.log(db.prepare("SELECT enabled FROM clients_table WHERE id=?").get(${scenario.peer.id}).enabled)`
+      )
+    ).toBe('0');
+    expect(await generation(app)).toEqual(original);
+    expect(await app.peers()).toEqual([other.publicKey]);
+    expect((await api.json(iface)).syncReason).toContain('resolve endpoint');
+    // Repair the row directly so a successful live save cannot rewrite the
+    // shutdown snapshot between the partial update and PostDown.
+    await sql(
+      `db.prepare("UPDATE clients_table SET server_endpoint=NULL WHERE id=?").run(${other.id})`
+    );
+    await api.post(iface + '/restart');
+    const captured = await app.read('/tmp/serving.conf');
+    expect(captured.match(/^PublicKey = .+$/gm)).toEqual([
+      'PublicKey = ' + other.publicKey,
+    ]);
+    expect(captured).toContain('AllowedIPs = ' + other.ipv4Address + '/32');
+    expect(await app.read('/tmp/runs')).toBe('ran');
+    expect((await generation(app)).linkGroup).not.toBe(original.linkGroup);
+    expect(await app.peers()).toEqual([other.publicKey]);
+    expect(await scenario.savedAddress()).toBe('10.91.0.2');
+    expect(await app.show('allowed-ips')).toContain('10.91.0.3/32');
+  });
+});
 
 test('disable, deletion and expiry revoke running peers despite a failing endpoint lookup', async ({
   request,

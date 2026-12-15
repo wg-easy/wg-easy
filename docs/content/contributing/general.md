@@ -31,6 +31,19 @@ To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
 Run `go -C tunnel-manager test ./...` from the repository root. The Linux network tests need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isolated VPN interfaces. CI runs these tests on pull requests.
 
+### Replaying tunnel lifecycle failures
+
+CI runs six seeded sequences against the application and a test tunnel manager. The packaged tests replay the short sequences for seeds 12 and 13 against SQLite and Linux. Even seeds trigger a port conflict in PreDown. Odd seeds trigger it in PostDown.
+
+On failure, the test reports the first violated guarantee, expected and actual state, and the shortest sequence it reproduced within its replay budget. Run these commands from `src` with the reported seed and comma-separated actions. Omit `WG_LIFECYCLE_REPLAY` to regenerate the sequence.
+
+```sh
+WG_LIFECYCLE_SEED=12 WG_LIFECYCLE_REPLAY=save,restart,disable pnpm test:unit test/unit/lifecycleModel.spec.ts
+WG_LIFECYCLE_SEED=12 pnpm test:e2e lifecycleModel.spec.ts
+```
+
+The long unit sequences also use `restage`, `failSync` and `maintain` to vary the subnet, fail a live update and run maintenance on demand. Keep a newly discovered failure as a deterministic regression with its seed and actions.
+
 ## Documentation
 
 To edit a page online, select `edge` in the version dropdown and click the edit button.

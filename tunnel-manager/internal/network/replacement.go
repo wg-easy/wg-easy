@@ -1,11 +1,19 @@
 package network
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
 // A start plan carries the exact peer, driver and route inputs to be used by
@@ -13,18 +21,18 @@ import (
 type startPlan struct {
 	next        tunnelConfig
 	routes      *routePlan
-	replacing   bool
 	addressPlan string
 }
 
 // Restoration and live rebuilds carry only the serving settings.
 func servingPlan(s tunnelConfig, routes *routePlan) startPlan {
-	return startPlan{next: s, routes: routes, replacing: true}
+	return startPlan{next: s, routes: routes}
 }
 
 type preparedRestart struct {
-	Ticket  string
-	running tunnelConfig
+	Ticket        string
+	refreshGrants bool
+	running       tunnelConfig
 	startPlan
 }
 
@@ -39,7 +47,16 @@ const (
 	awaitingActivation
 )
 
+// Restoring the previous network must wait for a new SQLite read. Retain
+// its driver and route hints, never the pre-hook authorization snapshot.
+type restoration struct {
+	driver  *restartDriver
+	env     hooks.Environment
+	learned map[wgtypes.Key]netip.AddrPort
+}
+
 type replacement struct {
+	restore  *restoration
 	phase    replacementPhase
 	proposal *preparedRestart
 }
@@ -75,7 +92,8 @@ func (r *replacement) activate(kind, ticket string) (startPlan, error) {
 
 // PrepareStart runs the checks and any down hooks before the caller
 // re-reads SQLite. An empty ticket requests fresh cold preparation.
-func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []string, input Startup) (string, error) {
+func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []string, input Startup) (ticket string, err error) {
+	defer m.beginApply(name, prepare, input).finish(&err)
 	if !validName(name) {
 		return "", errInvalidName
 	}
@@ -85,13 +103,15 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 		if g.base.kind != "" && g.base.kind != kind {
 			return "", errors.New("tunnel protocol changed during restart")
 		}
-		before := g.link.device
 		proposal, err := m.PrepareRestart(name, families, input)
+		if proposal != nil {
+			proposal.refreshGrants = true
+		}
 		if err == nil {
 			err = m.recover(name, manual, proposal)
 		}
 		if err != nil {
-			return "", m.replacementFailure(name, before, err)
+			return "", err
 		}
 		if proposal == nil {
 			return "", nil
@@ -106,39 +126,21 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 	return attempt.proposal.Ticket, nil
 }
 
-func (m *Manager) Activate(name, kind, ticket string) (*Status, error) {
+func (m *Manager) Activate(name, kind, ticket string) (link *Status, err error) {
+	a := m.begin(name, activate, nil)
+	defer func() { a.finish(&err) }()
 	plan, err := m.generation(name).replacement.activate(kind, ticket)
 	if err != nil {
 		return nil, err
 	}
+	a.clients = plan.next.Clients
 	return m.executeStart(name, kind, plan)
-}
-
-// A rejected restart can retain the original link or restore the previous
-// settings on a different link. Both can have the same name and index.
-type ReplacementError struct {
-	Outcome string
-	cause   error
-}
-
-func (e *ReplacementError) Error() string { return e.cause.Error() }
-func (e *ReplacementError) Unwrap() error { return e.cause }
-
-func (m *Manager) replacementFailure(name string, before *peerDevice, cause error) error {
-	outcome := "recovery"
-	if link, err := m.activeLink(name); err == nil && link.Up && m.generation(name).runtime.record != nil {
-		outcome = "retained"
-		if before != m.generation(name).link.device {
-			outcome = "restored"
-		}
-	}
-	return &ReplacementError{Outcome: outcome, cause: cause}
 }
 
 // Manual restarts, live rebuilds and interrupted teardowns all recheck the
 // serving generation here before starting (or resuming) its down hooks.
 func (m *Manager) admitReplacement(r *state.HookRecord, plan *startPlan) error {
-	if err := m.checkRestart(r, plan); err != nil {
+	if err := m.checkRestart(r, plan, true); err != nil {
 		return err
 	}
 	return m.rememberLearned(r, plan.routes.learned)
@@ -149,16 +151,63 @@ type StartedPlan struct {
 	Managed     bool   `json:"managed"`
 }
 
-func (m *Manager) confirmAddressPlan(j *state.HookJournal, r *state.HookRecord, plan string) error {
-	link, err := m.activeLink(r.Name)
+// Bind a verified plan to its generation and cryptokey routing table.
+// Device iteration order, roaming endpoints and counters can change while
+// the same allocation is serving. Keep the digest and required gateway prefixes in the journal.
+func addressProof(r *state.HookRecord, device *vpn.Device) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%q %q %q %d %d %s %s %d\n", r.AddressPlan, r.Namespace, r.Name, r.Index, r.LinkGroup,
+		recordedKind(r), device.PublicKey, device.ListenPort)
+	fmt.Fprintln(h, r.Gateways)
+	peers := slices.Clone(device.Peers)
+	slices.SortFunc(peers, func(a, b wgtypes.Peer) int {
+		return bytes.Compare(a.PublicKey[:], b.PublicKey[:])
+	})
+	for _, peer := range peers {
+		h.Write(peer.PublicKey[:])
+		h.Write(peer.PresharedKey[:])
+		prefixes := make([]netip.Prefix, len(peer.AllowedIPs))
+		for i, ip := range peer.AllowedIPs {
+			prefixes[i] = iputil.PrefixFromIPNet(ip).Masked()
+		}
+		slices.SortFunc(prefixes, netip.Prefix.Compare)
+		fmt.Fprintln(h, prefixes)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (x *startup) confirmActivation() error {
+	device, err := vpn.OpenDevice(x.ctx, x.m, x.name)
+	if err != nil {
+		return err
+	}
+	device.Release()
+	if err := device.VerifyActivation(*x.next.Device, x.next.peers); err != nil {
+		return err
+	}
+	r := x.record
+	link, err := x.m.activeLink(r.Name)
 	if err != nil {
 		return err
 	}
 	if !link.Up || link.Index != r.Index || !link.hasRecordMarker(r) {
 		return fmt.Errorf("replacement %s is not serving", r.Name)
 	}
-	r.AddressPlan = plan
-	return j.Save(r, state.HookReady)
+	if err := verifyGateways(r.Index, x.next.addresses); err != nil {
+		return err
+	}
+	if x.addressPlan == "" {
+		return nil
+	}
+	confirmed := *r
+	confirmed.AddressPlan = x.addressPlan
+	confirmed.Gateways = x.next.addresses
+	confirmed.AddressProof = addressProof(&confirmed, device)
+	if err := x.journal.Save(&confirmed, state.HookReady); err != nil {
+		return err
+	}
+	*r = confirmed
+	return nil
 }
 
 // StartedPlan runs before recovery can remove a previous manager's link.
@@ -180,29 +229,41 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 	}
 	defer j.Release()
 	r, err := j.Read(name)
-	if err != nil || r == nil || r.AddressPlan == "" {
+	if err != nil || r == nil || r.AddressPlan == "" || r.AddressProof == "" {
 		return nil, err
 	}
 	if r.Phase != state.HookReady || r.PostUpGuard || r.Failed != "" || r.LinkGroup == 0 {
 		return nil, nil
 	}
-	link, _, err := m.linkForTeardown(r)
+	link, same, err := m.linkForTeardown(r)
 	if errors.Is(err, ErrForeignLink) {
 		return nil, nil
 	}
-	if err != nil || link == nil || !link.Up {
+	if err != nil || !same || link == nil || !link.Up {
 		return nil, err
 	}
-	managed := m.generation(name).runtime.record != nil
-	if managed && !m.Ready(m.sessionContext, name) {
-		return nil, nil
-	}
-	if !managed {
-		// In particular, verify a surviving daemon's private socket against
-		// its published alias. Recover handles an unresponsive generation.
-		if _, err := m.recoveredStats(m.sessionContext, r); err != nil {
+	active := m.generation(name).runtime.record
+	managed := active != nil
+	var device *vpn.Device
+	if managed {
+		if active.AddressProof != r.AddressProof || !m.Ready(m.sessionContext, name) {
 			return nil, nil
 		}
+		device, err = vpn.OpenDevice(m.sessionContext, m, name)
+		if err == nil {
+			device.Release()
+		}
+	} else {
+		device, err = readInherited(m, r, func(control vpn.Control) (*vpn.Device, error) {
+			live, err := control.Open(m.sessionContext, name)
+			if err == nil {
+				live.Release()
+			}
+			return live, err
+		})
+	}
+	if err != nil || addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 || verifyGateways(r.Index, r.Gateways) != nil {
+		return nil, nil
 	}
 	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed}, nil
 }

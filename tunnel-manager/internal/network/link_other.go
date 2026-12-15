@@ -30,7 +30,7 @@ func create(context.Context, string, string, string, uint32, *restartDriver, cha
 }
 func recoverLegacyStagedLink(string, string) error       { return errLinuxRequired }
 func recoverSockets(string, string) error                { return errLinuxRequired }
-func (*Manager) checkSocketCleanup(string, string) error { return errLinuxRequired }
+func checkSocketSlots(string, string, vpn.Control) error { return errLinuxRequired }
 func (*Manager) checkSocketPublication(*state.HookRecord, *restartDriver, bool) error {
 	return errLinuxRequired
 }
@@ -39,9 +39,10 @@ func (*Manager) bringUp(*Status) error                             { return errL
 func (*Manager) setMTU(*Status, int) error                         { return errLinuxRequired }
 func removeCheckedLink(string, func() (*Status, error)) error      { return errLinuxRequired }
 
-func ensureAddress(int, netip.Prefix) error                      { return errLinuxRequired }
-func checkIPv6Default() error                                    { return errLinuxRequired }
-func (*restartDriver) checkAfterDown(*vpn.AmneziaSettings) error { return errLinuxRequired }
+func verifyGateways(int, []netip.Prefix) error            { return errLinuxRequired }
+func ensureAddress(int, netip.Prefix) error               { return errLinuxRequired }
+func checkIPv6Default() error                             { return errLinuxRequired }
+func (*restartDriver) recheck(*vpn.AmneziaSettings) error { return errLinuxRequired }
 func newLinkDriver(string, *vpn.AmneziaSettings) (*restartDriver, error) {
 	return nil, errLinuxRequired
 }
@@ -61,8 +62,8 @@ func checkPoolRoutes(int, []netip.Prefix, routeEndpoints, bool, hookRouteChanges
 func (routeEndpoints) checkStartedPools(int, []netip.Prefix) error {
 	return errLinuxRequired
 }
-func (m *Manager) restoreServingMTU(string, tunnelConfig, vpn.AmneziaSettings) error {
-	return errLinuxRequired
+func (m *Manager) restoreServingMTU(string, tunnelConfig, vpn.AmneziaSettings) (*mtuInputs, error) {
+	return nil, errLinuxRequired
 }
 func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error {
 	return errLinuxRequired

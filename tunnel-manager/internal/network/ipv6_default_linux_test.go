@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"golang.org/x/sys/unix"
@@ -23,10 +24,15 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 		m := testManager(t, t.TempDir())
 		s := testStartup(t)
 		for _, tc := range []struct {
-			preUp             string
+			preUp, postUp     string
 			ipv4Only, allowed bool
-		}{{"{{mtu}}", false, false}, {"true", false, true}, {"", true, true}} {
-			s.DisableIPv6, s.Hooks.PreUp = tc.ipv4Only, tc.preUp
+		}{
+			{"{{mtu}}", "", false, false},
+			{"", "true", false, false},
+			{"true", "", false, true},
+			{"", "", true, true},
+		} {
+			s.DisableIPv6, s.Hooks.PreUp, s.Hooks.PostUp = tc.ipv4Only, tc.preUp, tc.postUp
 			params, err := json.Marshal(struct {
 				network.Startup
 				Name string `json:"name"`
@@ -82,6 +88,13 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
+			s.Hooks.PreUp, s.Hooks.PostUp = "{{mtu}}", "true"
+			originalLink, err := netlink.LinkByName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			group := originalLink.Attrs().Group
 			pools := *s.Network
 			pools.IPv6CIDR = "fd09::/64"
 			s.Network = &pools
@@ -106,38 +119,56 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			if phase != "prepare" && errors.Is(err, network.ErrRestartRejected) != (phase != "PostDown") {
 				t.Fatalf("wrong serving-state result after %s: %v", phase, err)
 			}
-			live, err := m.Status(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if phase == "PostDown" {
-				if live != nil || m.Ready(t.Context(), name) {
-					t.Fatalf("reported a serving generation after PostDown: %+v", live)
+			checkRejected := func() {
+				t.Helper()
+				live, err := m.Status(name)
+				if err != nil {
+					t.Fatal(err)
 				}
-			} else {
-				// PreDown may have changed forwarding on the serving link.
-				ready := m.Ready(t.Context(), name)
-				if live == nil || !live.Owned || !live.Up || live.Index != original.Index || ready != (phase != "PreDown") {
-					t.Fatalf("lost serving link: %+v", live)
-				}
-				if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, s.Clients[0].PublicKey) || !strings.Contains(got, "fd08::2/128") || strings.Contains(got, "fd09::2") {
-					t.Fatalf("serving peer addresses changed: %s", got)
-				}
-			}
-			if phase == "PreDown" || phase == "PostDown" {
-				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "0")
-				if phase == "PreDown" {
-					if _, err := m.PrepareRestart(name, nil, s); err != nil {
-						t.Fatal(err)
+				if phase == "PostDown" {
+					if live != nil || m.Ready(t.Context(), name) {
+						t.Fatalf("reported a serving generation after PostDown: %+v", live)
+					}
+				} else {
+					// PreDown may have changed forwarding on the serving link.
+					ready := m.Ready(t.Context(), name)
+					if live == nil || !live.Owned || !live.Up || live.Index != original.Index || ready != (phase != "PreDown") {
+						t.Fatalf("lost serving link: %+v", live)
+					}
+					if link, err := netlink.LinkByName(name); err != nil || link.Attrs().Group != group {
+						t.Fatalf("changed generation on rejection: %+v (%v)", link, err)
+					}
+					if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, s.Clients[0].PublicKey) || !strings.Contains(got, "fd08::2/128") || strings.Contains(got, "fd09::2") {
+						t.Fatalf("serving peer addresses changed: %s", got)
 					}
 				}
-				if err := m.Recover(name, true); err != nil {
+			}
+			checkRejected()
+			if phase == "PreDown" || phase == "PostDown" {
+				warm := phase == "PreDown"
+				if !warm {
+					s.Clients = s.ReplacementClients
+				}
+				if _, err := m.PrepareStart(name, "wireguard", warm, true, nil, s); err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
+					t.Fatalf("second rejection after %s: %v", phase, err)
+				}
+				checkRejected()
+				if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
+					t.Fatalf("down hook after two rejections = %q (%v)", data, err)
+				}
+				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "0")
+				ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
+				if err != nil {
 					t.Fatal(err)
 				}
-				s.Clients = s.ReplacementClients
-				s.Hooks.PreDown, s.Hooks.PostDown = "", ""
-				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				if _, err := m.Activate(name, "wireguard", ticket); err != nil {
 					t.Fatal(err)
+				}
+				if link, err := netlink.LinkByName(name); err != nil || link.Attrs().Group == group || !m.Ready(t.Context(), name) {
+					t.Fatalf("replacement did not start: %+v (%v)", link, err)
+				}
+				if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, s.Clients[0].PublicKey) || !strings.Contains(got, "fd09::2/128") || strings.Contains(got, "fd08::2") {
+					t.Fatalf("incorrect replacement peer: %s", got)
 				}
 				if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 					t.Fatalf("down hook on retry = %q (%v)", data, err)
@@ -145,7 +176,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			}
 		})
 	}
-	for _, mode := range []string{"IPv4 only", "PreUp enables IPv6", "PreDown restores default", "PostDown restores default"} {
+	for _, mode := range []string{"IPv4 only", "cold PreUp enables IPv6", "PreUp enables IPv6", "PreDown restores default", "PostDown restores default"} {
 		t.Run(mode, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			proc := writableIPv6Conf(t)
@@ -160,8 +191,11 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 				s.Hooks.PreDown = fmt.Sprintf("echo 1 > %q", knob)
 				s.Hooks.PostDown = fmt.Sprintf("echo 0 > %q", knob)
 			}
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-				t.Fatal(err)
+			warm := mode != "cold PreUp enables IPv6"
+			if warm {
+				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if mode != "PostDown restores default" {
 				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
@@ -170,17 +204,14 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			switch mode {
 			case "IPv4 only":
 				s.DisableIPv6 = true
-			case "PreUp enables IPv6":
+			case "PreUp enables IPv6", "cold PreUp enables IPv6":
 				s.Hooks.PreUp = fmt.Sprintf("echo 0 > %q", filepath.Join(proc, "%i/disable_ipv6"))
 			}
-			proposal, err := m.PrepareRestart(name, nil, s)
+			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
+			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
 				t.Fatal(err)
 			}
 			if addrs := runCommand(t, "ip", "-6", "addr", "show", "dev", name); strings.Contains(addrs, "fd08::1/64") == s.DisableIPv6 {

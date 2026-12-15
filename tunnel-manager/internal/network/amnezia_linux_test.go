@@ -164,6 +164,9 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	s.Device.Amnezia = &vpn.AmneziaSettings{}
 	s.Device.ListenPort++
 	if err := manager.ApplySettings(name, s); errors.Is(err, network.ErrPendingTransport) {
+		if o := manager.Outcome(name); o.RestartCause != network.Transport || !o.RestartRequired || o.SyncPending || o.Next != network.Maintain {
+			t.Fatalf("staged transport reset: %+v", o)
+		}
 		if serving := read(); serving.ListenPort != fresh.ListenPort || serving.H1 != custom.H1 {
 			t.Fatal("staged reset changed the serving transport")
 		}
@@ -701,12 +704,12 @@ func TestBlockedRestartExportsServingAmneziaSettings(t *testing.T) {
 	s.Device.Amnezia = nil
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
-	for _, operation := range []string{"apply", "prepare restart"} {
+	for _, operation := range []string{"apply", "check restart"} {
 		var err error
 		if operation == "apply" {
 			err = m.ApplySettings(name, s)
 		} else {
-			_, err = m.PrepareRestart(name, nil, s)
+			err = m.Check(name, false, nil, s)
 		}
 		var want error = policy.ErrPriorities
 		if operation == "apply" {
@@ -995,4 +998,142 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestLostMTUAcknowledgementRestoresServingTransport(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	const name, site = "wg-mtu-ack", "203.0.113.0/24"
+	s := testStartup(t)
+	s.DisableIPv6, s.RoutingTable, s.MTU = true, "100", 1340
+	s.Clients = testClients(testKey(t))
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	s.Hooks.PostDown = `[[ "$TABLE" == 100 && "$MTU" == 1340 ]] && cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	original, err := m.StartTunnel(name, "amneziawg", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
+	s.Clients[0].ServerAllowedIPs = []string{site}
+	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
+	s.MTU, s.RoutingTable = 1280, "200"
+	read := func() *vpn.Device {
+		t.Helper()
+		d, err := vpn.OpenDevice(t.Context(), m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Release()
+		return d
+	}
+	network.LoseNextMTUAck(m, func(mtu int) error {
+		if padding := read().S4; padding != 64 || mtu != 1340 {
+			t.Errorf("raising MTU to %d with S4=%d", mtu, padding)
+		}
+		return nil
+	})
+	if err := m.ApplySettings(name, s); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("lost acknowledgement: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Index != original.Index || link.MTU != 1340 || !m.Ready(t.Context(), name) {
+		t.Fatalf("live link after rollback: %+v (%v)", link, err)
+	}
+	d := read()
+	if d.S4 != 64 || len(d.Peers) != 1 || d.Peers[0].PublicKey.String() != s.Clients[0].PublicKey || d.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
+		t.Fatalf("rollback lost the serving padding or retained peer changes (S4=%d)", d.S4)
+	}
+	if routes := runCommand(t, "ip", "route", "show", "table", "200"); !strings.Contains(routes, site+" dev "+name) {
+		t.Fatalf("missing retained site: %s", routes)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct{ path, table, mtu, padding string }{
+		{captured, "100", "1340", "64"},
+		{filepath.Join(dir, name+".conf"), "200", "1280", "100"},
+	} {
+		data, err := os.ReadFile(file.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range []string{"Table = " + file.table, "MTU = " + file.mtu, "S4 = " + file.padding, "PublicKey = " + s.Clients[0].PublicKey, "Endpoint = " + *s.Clients[0].ServerEndpoint, "AllowedIPs = 10.8.0.2/32, " + site} {
+			if !strings.Contains(string(data), "\n"+line+"\n") {
+				t.Errorf("%s has the wrong %s", filepath.Base(file.path), strings.SplitN(line, " ", 2)[0])
+			}
+		}
+	}
+}
+
+func TestFailedMTURollbackRebuildsPreviousTransport(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	captured := filepath.Join(dir, "postdown.conf")
+	t.Setenv("WG_TEST_DOWN_CONFIG", captured)
+	m := testManager(t, dir)
+	const name = "wg-mtu-rebuild"
+	s := testStartup(t)
+	s.MTU, s.RoutingTable = 1340, "100"
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_DOWN_CONFIG"`
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
+	s.Device.ListenPort, s.MTU = 51901, 1280
+	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
+	s.Clients[0].ServerAllowedIPs = []string{"203.0.113.0/24"}
+	network.LoseNextMTUAck(m, func(int) error { return syscall.EINVAL })
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRebuildRequired) || !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("failed rollback: %v", err)
+	}
+	if got := m.Outcome(name); got.Generation != network.Absent || got.Ready || got.Next != network.Rebuild {
+		t.Fatalf("after failed rollback: %+v", got)
+	}
+	data, err := os.ReadFile(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"Endpoint = 198.51.100.1:51820", "AllowedIPs = 10.8.0.2/32, fd08::2/128, 203.0.113.0/24", "S4 = 64", "ListenPort = 51820"} {
+		if !strings.Contains(string(data), "\n"+line+"\n") {
+			t.Errorf("forced shutdown did not see %s", line)
+		}
+	}
+	if err := m.RecoverServing(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check := func(mtu, padding int, next network.Action) {
+		t.Helper()
+		d, err := vpn.OpenDevice(t.Context(), m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Release()
+		if d.S4 != padding || d.ListenPort != 51820 || len(d.Peers) != 1 || d.Peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+			t.Fatalf("serving S4=%d, port %d, peers %d", d.S4, d.ListenPort, len(d.Peers))
+		}
+		if link, err := m.Status(name); err != nil || link == nil || link.MTU != mtu {
+			t.Fatalf("expected MTU %d: %+v (%v)", mtu, link, err)
+		}
+		if got := m.Outcome(name); !got.Ready || !got.RestartRequired || got.Next != next {
+			t.Fatalf("recovery work: %+v", got)
+		}
+	}
+	check(1340, 64, network.Sync)
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check(1280, 100, network.Maintain)
 }

@@ -327,6 +327,24 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	if link, err := m.StartTunnel(name, "wireguard", s); err != nil || !errors.Is(link.PendingRoutes, network.ErrRouteConflict) || !strings.Contains(link.PendingRoutes.Error(), endpoint) {
 		t.Fatalf("cold start missed pending endpoint conflict: %+v (%v)", link, err)
 	}
+	if o := m.Outcome(name); o.Generation != network.Started || !o.SyncPending || o.RestartRequired || o.Next != network.Sync {
+		t.Fatalf("pending site on new generation: %+v", o)
+	}
+	// A rejected proposal cannot clear unrelated site work on the serving link.
+	s.Device.ListenPort = 51911
+	holder, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 51911})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestResource(t, holder)
+	for range 2 {
+		if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, unix.EADDRINUSE) {
+			t.Fatal("expected blocked restart:", err)
+		}
+		if o := m.Outcome(name); o.Generation != network.Retained || !o.SyncPending || !o.RestartRequired || o.Next != network.Sync {
+			t.Fatalf("lost pending site after restart rejection: %+v", o)
+		}
+	}
 	checkPath()
 
 	// A more-specific underlay route protects the socket even with the site in main.
@@ -334,6 +352,10 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil || !strings.Contains(siteRoute(), "dev "+name) {
 		t.Fatalf("site retry with an uplink route: %v", err)
 	}
+	if o := m.Outcome(name); o.Generation != network.Retained || o.SyncPending || !o.RestartRequired || o.Next != network.Maintain {
+		t.Fatalf("corrected site with staged port: %+v", o)
+	}
+	s.Device.ListenPort = 51820
 	checkPath()
 	runCommand(t, "ip", "-6", "route", "del", endpoint+"/128", "dev", "wan")
 	// A peer with no saved endpoint retains its live (possibly roamed) address.
@@ -495,6 +517,123 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	}
 	if route := runCommand(t, "ip", "route", "get", "198.51.100.42"); !strings.Contains(route, "dev "+name) {
 		t.Fatalf("missing connected pool after PostUp: %s", route)
+	}
+}
+
+// Replace the snapshot under a former name, using the IPv4-mapped
+// spelling of the new observation to exercise the actual socket family.
+func moveRoamingSnapshot(path string) string {
+	return fmt.Sprintf(`mv %q %q && sed -i 's/192\.0\.2\.9/[::ffff:198.51.100.99]/' %q`, path, path+"-old", path+"-old")
+}
+
+func TestSilentRestartUsesFresherJournal(t *testing.T) {
+	for _, phase := range []string{"admission", "PreDown"} {
+		t.Run(phase, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-silent"
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "192.0.2.9:51821")
+			journal := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
+			move := moveRoamingSnapshot(journal)
+			s.Hooks.PostDown = "true"
+			if phase == "PreDown" {
+				s.Hooks.PreDown = move
+			}
+			ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			link, err := m.Activate(name, "wireguard", ticket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The passive device has no live endpoint. A valid observation under
+			// the former name must outrank the address cached at startup.
+			if phase == "admission" {
+				runCommand(t, "sh", "-c", move)
+			}
+			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
+			s.Network.IPv4CIDR = "198.51.100.0/24"
+			s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
+			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+			if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
+				t.Fatalf("cached hint masked a newer observation: %v", err)
+			}
+			if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || !got.Owned {
+				t.Fatalf("lost the serving generation: %+v (%v)", got, err)
+			}
+			if m.Ready(t.Context(), name) != (phase == "admission") {
+				t.Fatalf("unexpected readiness after rejection at %s", phase)
+			}
+		})
+	}
+}
+
+func TestActivationKeepsPostDownEndpoint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint = "wg-late", "198.51.100.99"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+	dir := t.TempDir()
+	journal := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	key := s.Clients[0].PublicKey
+	// A snapshot under a former name becomes eligible after teardown.
+	s.Hooks.PostDown = moveRoamingSnapshot(journal)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
+	s.Hooks.PostDown = ""
+	s.Network.IPv4CIDR = "198.51.100.0/24"
+	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
+	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The path checked at release can disappear during the SQLite reread.
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
+	if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
+		t.Fatalf("activation forgot the latest observation: %v", err)
+	}
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("failed activation left a tunnel: %+v (%v)", link, err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = testManager(t, dir)
+	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
+	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("cold retry missed the failed path: %v", err)
+	}
+	s.Hooks.PostUp = "ip route add " + endpoint + "/32 dev wan"
+	ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(runCommand(t, "wg", "show", name, "endpoints")); len(got) != 2 || got[0] != key || got[1] != "(none)" {
+		t.Fatalf("expected a silent peer: %v", got)
+	}
+	if got := runCommand(t, "ip", "route", "get", endpoint, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan") {
+		t.Fatalf("PostUp did not protect the endpoint: %s", got)
 	}
 }
 

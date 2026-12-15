@@ -40,7 +40,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 ## Interface Settings
 
-- **Port** is the UDP port on which the server listens. To change it on a running interface, free the new port before selecting **Restart Interface** and keep it available through the down hooks. On a cold start, or when reclaiming the previous port after `PostDown`, a `PreUp` hook can free the port before it exits. Set the public port that clients connect to under **Config**.
+- **Port** is the UDP port on which the server listens. Set the public port that clients connect to under **Config**.
 - **Device** is the network interface used by the default forwarding rules, such as `eth0`.
 - **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
@@ -50,11 +50,21 @@ If PostUp changes the interface MTU, wg-easy preserves that value during live sa
 
 With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
+### Change the listen port
+
+On a running interface, free the new port before selecting **Restart Interface**. wg-easy checks it before teardown and again after `PreDown` and `PostDown`. A `PreUp` hook runs too late to free a changed port on this restart.
+
+The running interface can keep its current port until shutdown. When reclaiming that same port after `PostDown`, or starting from a stopped tunnel, you can use `PreUp` to release the port before the driver binds it.
+
+The checks reserve no socket. If another listener takes the port after the final check, the driver can still fail to bind. The replacement stays offline and client addresses stay unchanged. Free the port, [check any hook effects](#if-a-hook-fails) and select **Restart Interface** again.
+
 ### Change the VPN address range
 
 Use **Change CIDR** to save a new address range. For example, `10.8.0.0/24` gives the server the address `10.8.0.1`. To use a different server address in that range, enter it directly, such as `10.8.0.15/24`. The same rule applies to IPv6. An IPv4 `/32` or IPv6 `/128` pool assigns its only address to the server. Choose a larger pool to add clients.
 
-Select **Restart Interface** to apply the new range, port and device. Clients briefly disconnect. Until then, downloads use the current addresses, and adding a client requires space in both ranges. Startup hooks see the proposed addresses in `$CONFIG_FILE`. wg-easy saves the new client addresses after the replacement finishes startup. If startup fails, the previous addresses stay in the database for the next attempt. After the restart, give a new profile to each client whose address changed. An automatic restart after a tunnel process crashes can also apply these saved settings.
+Select **Restart Interface** to apply the new range, port and device. Clients disconnect during replacement. Until then, downloads use the current addresses, and adding a client requires space in both ranges. Startup hooks see the proposed addresses in `$CONFIG_FILE`.
+
+wg-easy saves the new client addresses together after verifying startup and checking that the saved settings still match. If startup fails, the previous addresses stay in the database. If the database update fails or the manager's reply is lost, readiness stays false while wg-easy checks whether it can finish the update on the running tunnel. After a successful change, give a new profile to each client whose address changed. Recovery after a tunnel process crashes can also apply staged settings.
 
 If a new pool includes a peer's public endpoint, keep a more-specific uplink route in place across the restart. When the running tunnel has shutdown hooks, wg-easy excludes main-table routes that Linux reported as added or changed during its startup hooks. It identifies each route by prefix and metric. If a startup command finds an identical route already in place, Linux may leave it untouched. Make sure your shutdown hooks preserve any existing uplink route the replacement needs.
 
@@ -72,8 +82,31 @@ Inside the wg-easy container, run `ip -4 rule show` or `ip -6 rule show`. In the
 
 ### When a change needs attention
 
-- **Restart required** means a saved setting needs a restart or the last restart failed. Check the reason shown before selecting **Restart Interface**. For a failed hook, follow the [hook recovery steps](#if-a-hook-fails).
-- **Retrying saved changes** means wg-easy will try the update again automatically. If the message names a conflicting route or an unreachable peer, check the rule or address it identifies.
+**Restart required** means a saved setting needs a restart or the last restart failed. **Retrying saved changes** means live work remains. Both notices can appear together. For example, wg-easy can retry a conflicting site route on the current network while a new subnet waits for **Restart Interface**. If a failed live change requires recreating the tunnel, wg-easy first uses its previous network settings with current client permissions.
+
+After a rejected restart, check the reason under **Interface** and the response from `GET /api/health`. A ready tunnel returns 204. A 503 means wg-easy cannot report it ready, even if Linux still shows the link as up.
+
+| What happened                                            | What to expect                                                                                                                                               |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A check failed before shutdown                           | The original interface can keep serving. Correct the reported problem and retry.                                                                             |
+| PreDown finished and the original interface was retained | Forwarding may already have changed. Readiness stays false until a successful restart. Check the hook's effects before retrying.                             |
+| PostDown finished and the previous network was restored  | A new interface serves the previous port and addresses. The proposed network still waits for restart.                                                        |
+| The previous network could not be restored               | A shared problem such as an unwritable configuration directory can block both networks. Correct it promptly. Automatic recovery can start the saved network. |
+| A hook failed or its result is uncertain                 | Automatic startup waits for inspection. Follow the [hook recovery steps](#if-a-hook-fails) before acknowledging it with **Restart Interface**.               |
+
+To distinguish retention from restoration, compare the following values inside the container before and after the attempt. Substitute your interface name for `wg0` and use `awg` for AmneziaWG.
+
+```sh
+cat /proc/sys/kernel/random/boot_id
+readlink /proc/self/ns/net
+cat /sys/class/net/wg0/ifindex /sys/class/net/wg0/netdev_group
+wg show wg0 listen-port
+wg show wg0 allowed-ips
+```
+
+In the same network namespace, an unchanged index and group identify the retained interface. A new group with the old listener and peer addresses indicates a recreated network. The interface name and index alone can be reused. Check client traffic as well, especially after a hook changed forwarding.
+
+If you see **Live access removal is pending**, the change was saved but wg-easy could not verify removal of every affected key or confirm that the tunnel is gone. Check the running peers and resolve the reported problem. A disabled row alone cannot confirm live removal. An unrelated routing error can remain after a successful revocation.
 
 ### Per-Client Firewall
 
@@ -94,7 +127,7 @@ Server hooks run commands when the VPN starts or stops. The default hooks allow 
 - **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. With per-client filtering enabled, wg-easy blocks incoming tunnel traffic until PostUp finishes and wg-easy verifies the peers and their firewall rules. A route to a client's network may still be waiting for a conflict to clear.
 - **PreDown** runs before shutdown. **PostDown** runs afterward.
 
-A shutdown hook can change a prerequisite for the new interface. For example, it might take the new listen port. If wg-easy rejects the restart after a successful PreDown, it can keep the previous interface up. Readiness stays false until a successful restart. After PostDown the interface is already gone, so wg-easy can only try to recreate the previous network. Correct the reported problem and select **Restart Interface** again. A completed shutdown hook runs only once for its original interface.
+A shutdown hook can change a prerequisite for the new interface, such as the [listen port](#change-the-listen-port). A retry skips shutdown commands already completed for the same interface. A restored tunnel is a new instance and has its own shutdown hooks. See [When a change needs attention](#when-a-change-needs-attention).
 
 Each hook runs in a fresh Bash shell and preserves line breaks between commands. In the exported `.conf` file, each hook occupies one line and line breaks become spaces. Hook output is omitted from the logs. Redirect output to a file if you need it for troubleshooting.
 
@@ -109,7 +142,9 @@ Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, `echo o
 | `{{ipv4Cidr}}`, `{{ipv6Cidr}}` | VPN subnets in CIDR notation. For example, `10.8.0.15/24` expands to `10.8.0.0/24`. |
 | `{{port}}`, `{{uiPort}}`       | VPN listen port and web UI port, respectively                                       |
 
-wg-easy saves shutdown hooks when the tunnel starts. If you edit one while the tunnel is running, the next shutdown uses the original command and routing table.
+wg-easy saves shutdown hooks when the tunnel starts. The next shutdown uses those commands and the original routing table and configured MTU for cleanup, even after a live edit. With automatic MTU, `$MTU` stays empty. Edits to the commands take effect on the next tunnel.
+
+Read `$CONFIG_FILE` inside a hook. The public server file can already contain staged changes. The shutdown file keeps the original cleanup settings and includes verified peer changes. After a partial update, wg-easy checks which peer addresses, routes and endpoints took effect. If it cannot verify them, the last saved shutdown file may still be in use.
 
 Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$CONFIG_FILE`, `cmd`, `get_fwmark` and Bash extended globs. For new hooks, use the placeholders above. To read the active firewall mark, run `wg show {{interface}} fwmark` or `awg show {{interface}} fwmark` for AmneziaWG.
 
@@ -121,7 +156,7 @@ If `PreDown` exits with an error, wg-easy records the failure, removes the inter
 
 The app waits up to five minutes for each tunnel-manager request, including time spent running hooks. If a request times out, the app ends the manager process and starts recovery from the saved settings. A hook interrupted by the timeout may require manual recovery.
 
-The admin panel stays available when a failed or interrupted hook leaves the VPN down. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
+The admin panel stays available when a failed or interrupted hook leaves the VPN down. An inspection hold survives container restarts and upgrades from older hook failure records. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 
 If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
 
