@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -11,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -83,59 +84,6 @@ func recoverLegacyStagedLink(owner, name string) error {
 		}
 		return nil, nil
 	})
-}
-
-// Keep the volume and interface hash from socketID in a separate probe name.
-// The daemon needs a public socket even for an unconfigured probe TUN.
-func replacementProbeName(control string) string {
-	return "wgp" + strings.TrimPrefix(control, "wgt")
-}
-
-func recoverSockets(name, control string) error {
-	return visitSocketNames(name, control, supervisor.Recover)
-}
-
-func checkSocketSlots(name, owner string, serving vpn.Control) error {
-	return visitSocketNames(name, socketID(owner, name), func(name, kind, control string) error {
-		return supervisor.CheckRecovery(name, kind, control, serving)
-	})
-}
-
-func visitSocketNames(name, control string, visit func(name, kind, control string) error) error {
-	probe := replacementProbeName(control)
-	for _, backend := range []string{vpn.WireGuard, vpn.AmneziaWG} {
-		if err := visit(name, backend, control); err != nil {
-			return err
-		}
-		if err := visit(probe, backend, probe); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Manager) checkSocketPublication(r *state.HookRecord, d *restartDriver, serving bool) error {
-	control := socketID(r.Owner, r.Name)
-	if !serving {
-		// Startup recovers private names on both backends before creating a link.
-		if err := recoverSockets(r.Name, control); err != nil {
-			return err
-		}
-	}
-	if d.executable == nil {
-		return nil
-	}
-	if serving {
-		if err := supervisor.CheckPublicHandoff(r.Name, d.kind, control, m.generation(r.Name).runtime.daemon); err != nil {
-			return err
-		}
-		probe := replacementProbeName(control)
-		if err := supervisor.Recover(probe, d.kind, probe); err != nil {
-			return err
-		}
-		return supervisor.CheckSocketPublication(probe, d.kind, probe, true)
-	}
-	return supervisor.CheckSocketPublication(r.Name, d.kind, control, false)
 }
 
 func checkAlternateNames() error {
@@ -237,34 +185,6 @@ func newLinkDriver(kind string, settings *vpn.AmneziaSettings) (*restartDriver, 
 	return &restartDriver{kind: kind, executable: binary}, nil
 }
 
-func (d *restartDriver) checkExecutable() error {
-	binary, err := userspaceExecutable(d.kind)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(binary, d.executable) || binary.Size() != d.executable.Size() || !binary.ModTime().Equal(d.executable.ModTime()) {
-		return fmt.Errorf("userspace %s executable changed after restart preflight", d.kind)
-	}
-	return nil
-}
-
-func (d *restartDriver) recheck(settings *vpn.AmneziaSettings) error {
-	if d.executable != nil {
-		if err := d.checkExecutable(); err != nil {
-			return err
-		}
-		return checkTUNAccess()
-	}
-	driver, err := newLinkDriver(d.kind, settings)
-	if err != nil {
-		return err
-	}
-	if driver.executable != nil {
-		return fmt.Errorf("kernel %s driver unavailable after restart preflight", d.kind)
-	}
-	return nil
-}
-
 func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecord, settings *vpn.AmneziaSettings) (*restartDriver, error) {
 	kind := recordedKind(r)
 	daemon := m.generation(r.Name).runtime.daemon
@@ -288,6 +208,11 @@ func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecor
 }
 
 func probeUserspaceReplacement(ctx, cleanupCtx context.Context, name, kind string, settings *vpn.AmneziaSettings) (err error) {
+	// A changed executable needs the probe socket now, before any down
+	// hook or normal teardown can reclaim a previous probe's aliases.
+	if err := supervisor.Recover(name, kind, name); err != nil {
+		return err
+	}
 	process, err := createUserspace(ctx, name, kind, name, 0, nil)
 	if err != nil {
 		return err
@@ -501,6 +426,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		expected = recordedKind(record)
 	}
 	daemon := m.generation(name).runtime.daemon
+	var verifySocket func() error
 	inspect := func() (*Status, error) {
 		current, err := lookupIndex(record.Index)
 		if err != nil || current == nil {
@@ -518,6 +444,20 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 				if err != nil {
 					return nil, err
 				}
+				// An interrupted hook may have replaced a control alias.
+				// Without our own TUN descriptor, authenticate the inherited
+				// socket on both sides of tagging before changing the link.
+				if current.Name != name || record.Owner == "" || !vpn.ValidKind(expected) {
+					return nil, ErrForeignLink
+				}
+				if verifySocket == nil {
+					_, verifySocket, err = supervisor.RecoveryControl(name, expected, socketID(record.Owner, name))
+				} else {
+					err = verifySocket()
+				}
+				if err != nil {
+					return nil, errors.Join(ErrForeignLink, err)
+				}
 			}
 		}
 		if !vpn.ValidKind(kind) || (expected != "" && kind != expected) {
@@ -525,7 +465,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		}
 		return current, nil
 	}
-	retirePeers := record.Phase == state.HookPreDown && !record.Filtering
+	retirePeers := retireInterruptedPeers(record)
 	link, err := inspect()
 	if err == nil && link != nil {
 		if retirePeers && link.Kind == "tuntap" && daemon != nil {

@@ -320,3 +320,34 @@ func TestRestartCannotObservePreviousGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestServingSaveInvalidatesInterruptedPreflight(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name, kind = "wg-live-save", "wireguard"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	original, err := m.StartTunnel(name, kind, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort = 51901
+	proposal, err := m.PrepareRestart(name, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clients = []network.ClientSettings{}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := m.Status(name); err != nil || link == nil || link.Index != original.Index || !link.Up ||
+		runCommand(t, "wg", "show", name, "peers") != "" || runCommand(t, "wg", "show", name, "listen-port") != "51820" {
+		t.Fatalf("lost the original serving network or retained the peer: %+v (%v)", link, err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Activate(name, kind, proposal.Ticket); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("recovery made the superseded preflight eligible for activation: %v", err)
+	}
+}

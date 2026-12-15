@@ -46,7 +46,8 @@ func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 	for _, req := range canceled {
 		reply := response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}
 		if op, _ := req.lifecycle(); op != "" {
-			reply.Outcome = &network.Outcome{Operation: op, Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
+			reply.Outcome = unverified(op)
+			reply.Outcome.Intent = req.reconcile.Intent
 		}
 		if err := output.Encode(reply); err != nil {
 			return 0, err
@@ -55,6 +56,10 @@ func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 	clear(canceled)
 	q.pending = q.pending[:keep]
 	return len(canceled), nil
+}
+
+func unverified(op network.Operation) *network.Outcome {
+	return &network.Outcome{Operation: op, Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
 }
 
 const maxQueuedReads = 8

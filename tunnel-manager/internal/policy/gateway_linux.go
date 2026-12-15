@@ -177,32 +177,62 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}
-		live, err = readRules(r.IPv6)
-		if err != nil {
+		if err := g.verifyRule(r); err != nil {
 			return err
-		}
-		owned := false
-		for _, other := range live {
-			if other.priority != r.Priority {
-				continue
-			}
-			if owned || !g.matches(other, r) {
-				return occupiedPriority(r.IPv6, r.Priority)
-			}
-			owned = true
-		}
-		if !owned {
-			return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
-		}
-		pair, err := priorities(g.hostRules(live, r.IPv6), r.IPv6)
-		if err != nil {
-			return err
-		}
-		if !slices.Contains(pair, r) {
-			return fmt.Errorf("%w: main rule changed during installation", ErrPriorities)
 		}
 	}
 	return nil
+}
+
+func (g *Gateway) verifyRule(r RoutingRule) error {
+	live, err := readRules(r.IPv6)
+	if err != nil {
+		return err
+	}
+	owned := false
+	for _, other := range live {
+		if other.priority != r.Priority {
+			continue
+		}
+		if owned || !g.matches(other, r) {
+			return occupiedPriority(r.IPv6, r.Priority)
+		}
+		owned = true
+	}
+	if !owned {
+		return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
+	}
+	pair, err := priorities(g.hostRules(live, r.IPv6), r.IPv6)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(pair, r) {
+		return fmt.Errorf("%w: main rule changed during installation", ErrPriorities)
+	}
+	return nil
+}
+
+// PostUp can replace a tagged rule, take over a priority or change the
+// socket selector after the initial installation was verified.
+func (g *Gateway) Verify(ctx context.Context, name string, mark uint32) error {
+	if g.Mark != mark {
+		return fmt.Errorf("gateway mark changed on %s: expected %d, got %d", name, g.Mark, mark)
+	}
+	for _, r := range g.Rules {
+		if err := g.verifyRule(r); err != nil {
+			return err
+		}
+	}
+	return g.GatewayFilter.Verify(ctx, name)
+}
+
+func (g *Gateway) CheckRemoval(ctx context.Context, name string) error {
+	for _, rule := range g.Rules {
+		if _, err := g.removableRule(rule); err != nil {
+			return err
+		}
+	}
+	return g.GatewayFilter.CheckRemoval(ctx, name)
 }
 
 func (g *Gateway) Remove(ctx context.Context, name string, save func() error) error {

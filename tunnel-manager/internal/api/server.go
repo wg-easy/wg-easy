@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -23,19 +24,43 @@ import (
 )
 
 type request struct {
-	ID     uint64 `json:"id"`
-	Method string `json:"method"`
-	Params struct {
-		Name string `json:"name"`
-		Kind string `json:"kind"`
-		network.Startup
-		ExportFields  map[int]network.PeerExport `json:"exportFields"`
-		FilterTables  bool                       `json:"filterTables"`
-		ReplyFamilies []string                   `json:"replyFamilies"`
-		Ticket        string                     `json:"ticket"`
-		Warm          bool                       `json:"warm"`
-		ManualRestart bool                       `json:"manualRestart"`
-	} `json:"params"`
+	reconcile network.ReconcileRequest
+	rejected  bool
+	ID        uint64    `json:"id"`
+	Method    string    `json:"method"`
+	Params    saveProbe `json:"params"`
+}
+
+// Only the inputs to save-time checks cross this boundary. In particular,
+// a full restart plan can reconcile grants and belongs to tunnel.reconcile.
+type saveProbe struct {
+	Name          string   `json:"name"`
+	FilterTables  bool     `json:"filterTables"`
+	ReplyFamilies []string `json:"replyFamilies"`
+	DisableIPv6   bool     `json:"disableIpv6"`
+	MTU           int      `json:"mtu"`
+	Device        *struct {
+		Amnezia *vpn.AmneziaSettings `json:"amnezia"`
+	} `json:"device"`
+	Clients []struct {
+		PublicKey      string  `json:"publicKey"`
+		ServerEndpoint *string `json:"serverEndpoint"`
+	} `json:"clients"`
+}
+
+func (p saveProbe) check(m *network.Manager) error {
+	s := network.Startup{DisableIPv6: p.DisableIPv6, MTU: p.MTU}
+	if p.Device != nil {
+		s.Device = &vpn.DeviceSettings{Amnezia: p.Device.Amnezia}
+	}
+	if p.Clients != nil {
+		s.Clients = make([]network.ClientSettings, len(p.Clients))
+		for i, client := range p.Clients {
+			s.Clients[i].PublicKey = client.PublicKey
+			s.Clients[i].ServerEndpoint = client.ServerEndpoint
+		}
+	}
+	return m.Check(p.Name, p.FilterTables, p.ReplyFamilies, s)
 }
 
 type response struct {
@@ -48,12 +73,17 @@ type response struct {
 
 const peerStatsMethod = "tunnel.peerStats"
 const readyMethod = "tunnel.ready"
+const reconcileMethod = "tunnel.reconcile"
 
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
 	op, run := req.lifecycle()
 	var result any
 	var err error
-	if run != nil {
+	// Read workers never consult the session's mutable continuation.
+	read := req.Method == peerStatsMethod || req.Method == readyMethod || req.Method == "ping"
+	if !read && req.Method != reconcileMethod && manager.AwaitingResponse() {
+		err = network.ErrInvalidReconcile
+	} else if run != nil {
 		result, err = run(manager)
 	} else {
 		result, err = req.execute(ctx, manager)
@@ -64,7 +94,12 @@ func handle(ctx context.Context, req *request, manager *network.Manager) respons
 	}
 	// Concurrent read workers never touch controller state.
 	if op != "" {
-		reply.Outcome = new(manager.Outcome(req.Params.Name))
+		if errors.Is(err, network.ErrInvalidReconcile) {
+			reply.Outcome = unverified(op)
+		} else {
+			reply.Outcome = new(manager.Outcome(req.reconcile.Name))
+		}
+		reply.Outcome.Intent = req.reconcile.Intent
 	}
 	return reply
 }
@@ -75,62 +110,15 @@ func (req *request) lifecycle() (network.Operation, func(*network.Manager) (any,
 	if req.ID == 0 {
 		return "", nil
 	}
-	p := &req.Params
-	switch req.Method {
-	case "tunnel.prepare":
-		return "prepare", func(m *network.Manager) (any, error) {
-			return m.PrepareStart(p.Name, p.Kind, p.Warm, p.ManualRestart, p.ReplyFamilies, p.Startup)
-		}
-	case "tunnel.start":
-		if p.Ticket != "" {
-			return "activate", func(m *network.Manager) (any, error) {
-				return startResult(m.Activate(p.Name, p.Kind, p.Ticket))
+	if req.Method == reconcileMethod {
+		return "reconcile", func(m *network.Manager) (any, error) {
+			if req.rejected {
+				return nil, network.ErrInvalidReconcile
 			}
-		}
-		return "start", func(m *network.Manager) (any, error) {
-			return startResult(m.StartTunnel(p.Name, p.Kind, p.Startup))
-		}
-	case "tunnel.apply":
-		return "apply", func(m *network.Manager) (any, error) {
-			return updateResult(m.ApplySettings(p.Name, p.Startup))
-		}
-	case "tunnel.rebuild":
-		return "rebuild", func(m *network.Manager) (any, error) {
-			return updateResult(m.RecoverServing(p.Name, p.Startup))
-		}
-	case "tunnel.reconcileAccess":
-		return "access", func(m *network.Manager) (any, error) {
-			return true, m.ReconcileAccess(p.Name, p.Startup, p.ExportFields)
-		}
-	case "tunnel.recover":
-		return "recover", func(m *network.Manager) (any, error) {
-			return true, m.Recover(p.Name, p.ManualRestart, p.RevokedKeys...)
+			return m.Reconcile(req.reconcile)
 		}
 	}
 	return "", nil
-}
-
-func startResult(link *network.Status, err error) (any, error) {
-	if err != nil {
-		return nil, err
-	}
-	reply := struct {
-		*network.Status
-		PendingRoutes string `json:"pendingRoutes,omitempty"`
-	}{Status: link}
-	if link.PendingRoutes != nil {
-		reply.PendingRoutes = link.PendingRoutes.Error()
-	}
-	return reply, nil
-}
-
-func updateResult(err error) (any, error) {
-	if network.OnlyPendingRestart(err) {
-		return struct {
-			RestartReason string `json:"restartReason"`
-		}{err.Error()}, nil
-	}
-	return true, err
 }
 
 func (req *request) execute(ctx context.Context, manager *network.Manager) (any, error) {
@@ -145,14 +133,13 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		return readPeerStats(ctx, manager, p.Name)
 	case readyMethod:
 		return manager.Ready(ctx, p.Name), nil
-	case "tunnel.startedPlan":
-		return manager.StartedPlan(p.Name)
-	case "tunnel.maintainRoutes":
-		return true, manager.MaintainRoutes(p.Name)
+
 	case "tunnel.check":
-		return true, manager.Check(p.Name, p.FilterTables, p.ReplyFamilies, p.Startup)
-	case "tunnel.saveHeldConfig":
-		return true, manager.SaveHeldConfig(p.Name, p.Startup)
+		if req.rejected {
+			return nil, errors.New("invalid tunnel check")
+		}
+		return true, p.check(manager)
+
 	default:
 		return nil, errors.New("unknown method")
 	}
@@ -169,7 +156,7 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 		reply.Status = http.StatusServiceUnavailable
 	case errors.Is(err, firewall.ErrMissingTool):
 		reply.Status = http.StatusBadRequest
-	case policyConflict, errors.Is(err, network.ErrRouteConflict),
+	case errors.Is(err, network.ErrInvalidReconcile), errors.Is(err, network.ErrStaleSnapshot), policyConflict, errors.Is(err, network.ErrRouteConflict),
 		errors.Is(err, network.ErrForeignLink), errors.Is(err, network.ErrLinkExists), errors.Is(err, state.ErrConfigBusy):
 		reply.Status = http.StatusConflict
 	case invalidPeer, errors.Is(err, network.ErrAutomaticMTU), errors.Is(err, network.ErrRoutedReply),
@@ -179,7 +166,7 @@ func errorResponse(req *request, manager *network.Manager, err error) response {
 		reply.Status = http.StatusInternalServerError
 	}
 	// A pending restoration has no final serving state to report yet.
-	if !routing || (req.Method == "tunnel.prepare" && manager.Outcome(req.Params.Name).RestorePending) {
+	if !routing || (req.Method == reconcileMethod && manager.Outcome(req.Params.Name).RestorePending) {
 		return reply
 	}
 	reply.Error = strings.TrimSuffix(reply.Error, ".") + ". "
@@ -200,16 +187,35 @@ type readResult struct {
 	err error
 }
 
+// The reconciliation envelope has its own strict schema. A permissive Startup
+// decode could silently drop a ticket or address plan from a grant response.
+func decodeRequest(line []byte) *request {
+	req := new(request)
+	if json.Unmarshal(line, req) != nil {
+		req.Method = ""
+		return req
+	}
+	if req.Method == "tunnel.check" {
+		req.rejected = jsonv2.Unmarshal(line, req, jsonv2.RejectUnknownMembers(true)) != nil
+	} else if req.Method == reconcileMethod {
+		var command struct {
+			ID     uint64                   `json:"id"`
+			Method string                   `json:"method"`
+			Params network.ReconcileRequest `json:"params"`
+		}
+		req.rejected = jsonv2.Unmarshal(line, &command, jsonv2.RejectUnknownMembers(true)) != nil
+		req.reconcile = command.Params
+	}
+	return req
+}
+
 func readRequests(input io.Reader, requests chan<- readResult, done <-chan struct{}) {
 	reader := bufio.NewReader(input)
 	for {
 		line, err := reader.ReadBytes('\n')
 		var req *request
 		if len(line) != 0 {
-			req = new(request)
-			if json.Unmarshal(line, req) != nil {
-				req.Method = ""
-			}
+			req = decodeRequest(line)
 		}
 		select {
 		case requests <- readResult{req, err}:

@@ -43,3 +43,21 @@ esac
 		}
 	}
 }
+
+func TestGatewayRemoveRejectsRuleSurvivingSuccessfulCommand(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$5" in
+    -C|-D) exit 0 ;;
+    *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	g := GatewayFilter{Tag: "wg-test", Filters: []GatewayRule{{Kind: RestoreMark}}}
+	if err := g.Remove(t.Context(), "wg0"); err == nil || !strings.Contains(err.Error(), RestoreMark) {
+		t.Fatalf("withdrawal acknowledged a surviving gateway rule: %v", err)
+	}
+}

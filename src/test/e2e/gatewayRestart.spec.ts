@@ -116,6 +116,41 @@ for (const blocker of [
   }
 }
 
+test('retains the IPv6 gateway when PreDown introduces a competing rule at its priority', async ({
+  app,
+  api,
+  request,
+}) => {
+  const scenario = await restartScenario(app, api, request);
+  const peer = await api.json(scenario.client);
+  await api.post(scenario.client, { ...peer, serverAllowedIps: ['::/0'] });
+  const other = 'pref 32765 ipproto tcp lookup 600 protocol 242';
+  const original = await scenario.arm('preDown', 'ip -6 rule add ' + other);
+  const rules = () => app.shell('ip -6 rule show pref 32765');
+  const gateway = await rules();
+  expect(gateway).toMatch(/not from all fwmark .* lookup/);
+  await api.post(scenario.client, { ...peer, serverAllowedIps: [] });
+  await scenario.stageNetwork();
+  await scenario.expectRejectedTwice('preDown', original, async () => {
+    expect((await api.json(iface)).restartReason).toContain(
+      'ambiguous routing rule'
+    );
+    const competing = (await rules()).split('\n');
+    expect(competing).toHaveLength(2);
+    expect(competing).toContain(gateway);
+    expect(competing).toContainEqual(
+      expect.stringMatching(/ipproto tcp lookup 600/)
+    );
+    return scenario.expectPreviousNetwork();
+  });
+
+  await app.shell('ip -6 rule del ' + other);
+  expect(await rules()).toBe(gateway);
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+  expect(await rules()).toBe('');
+});
+
 test('keeps the original gateway until fresh recovery can withdraw its firewall rules', async ({
   app,
   api,
@@ -159,4 +194,67 @@ test('keeps the original gateway until fresh recovery can withdraw its firewall 
   await app.shell(`mv /tmp/connmark.so ${connmark}`);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(original);
+});
+
+test('rejects a gateway when PostUp removes a verified mark rule', async ({
+  app,
+  api,
+  request,
+}) => {
+  await api.post(iface, {
+    ...(await api.json(iface)),
+    firewallEnabled: true,
+    routingTable: 'auto',
+  });
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
+  const sites = ['::/0'];
+  await api.post(scenario.client, {
+    ...(await api.json(scenario.client)),
+    serverAllowedIps: sites,
+  });
+  const operator = 'PREROUTING -i other0 -j RETURN';
+  await app.shell(
+    `ip6tables -t mangle -A ${operator} && touch /tmp/remove-rule`
+  );
+  await api.post('/api/admin/hooks', {
+    preUp: '',
+    preDown: '',
+    postDown: '',
+    postUp: `set -e
+for tool in iptables ip6tables; do
+  for direction in -i -o; do
+    "$tool" -C FORWARD "$direction" wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP
+  done
+  "$tool" -S | grep -q '^-A WG_OWNER_.* -j WG_CLIENTS_wg0$'
+done
+if test -f /tmp/remove-rule; then
+  ip6tables -t mangle -S PREROUTING 1 | grep -q -- '--restore-mark'
+  ip6tables -t mangle -D PREROUTING 1
+fi
+echo guarded >> /tmp/guards`,
+  });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await scenario.expectRejected({ ready: false });
+    expect(await app.read('/tmp/guards')).toBe(
+      'guarded\n'.repeat(attempt).trim()
+    );
+    await app.shell('test ! -e /sys/class/net/wg0');
+    await app.shell(`ip6tables -t mangle -C ${operator}`);
+    for (const tool of ['iptables', 'ip6tables']) {
+      expect(await app.shell(`${tool} -S`)).not.toMatch(
+        /WG_OWNER_|WG_CLIENTS_|wg-easy rebuild/
+      );
+      expect(await app.shell(`${tool} -t raw -S`)).not.toContain('wg-easy-');
+    }
+    expect(await app.shell('ip6tables -t mangle -S')).not.toContain('wg-easy-');
+  }
+  await app.execServer(['rm', '/tmp/remove-rule']);
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original, sites);
+  await app.shell(`ip6tables -t mangle -C ${operator}`);
+  expect(await app.shell('ip6tables -t mangle -S PREROUTING 1')).toContain(
+    '--restore-mark'
+  );
+  expect(await app.read('/tmp/guards')).toBe('guarded\nguarded\nguarded');
 });

@@ -69,6 +69,7 @@ func OnlyPendingRestart(err error) bool {
 // Outcome describes observed effects independently of the operation's error.
 // In particular, a completed PreDown can leave an intact, unready tunnel.
 type Outcome struct {
+	Intent          Intent       `json:"intent,omitempty"`
 	RestorePending  bool         `json:"restorePending,omitempty"`
 	Operation       Operation    `json:"operation"`
 	Generation      Generation   `json:"generation"`
@@ -85,6 +86,10 @@ type Outcome struct {
 // Only the lifecycle worker accesses controllers. Pending work belongs to the
 // interface across stopLink, creation and restoration of a different generation.
 type controller struct {
+	serving bool  // A published generation, even while its teardown is interrupted.
+	repair  bool  // Saved validation failed before cold preparation.
+	hold    error // Preserve the original diagnostic until acknowledged.
+
 	last        Outcome
 	syncPending bool
 	departed    *state.HookRecord // Identity for a fresh absence check after teardown.
@@ -110,7 +115,7 @@ type attempt struct {
 	retryLive bool
 	restoring bool
 	clients   []ClientSettings
-	revoked   []string
+	revoked   map[wgtypes.Key]bool
 	device    *vpn.DeviceStats
 }
 
@@ -126,8 +131,12 @@ func (m *Manager) begin(name string, op Operation, clients []ClientSettings) att
 }
 
 func (m *Manager) beginApply(name string, op Operation, input Startup) attempt {
+	return m.beginUpdate(name, op, input.desired(), input.RevokedKeys)
+}
+
+func (m *Manager) beginUpdate(name string, op Operation, input desiredConfig, revoked []string) attempt {
 	a := m.begin(name, op, input.Clients)
-	a.revoked = input.RevokedKeys
+	a.revoked = retiredKeys(revoked)
 	base := m.generation(name).base
 	if base.network != nil && input.Device != nil && input.Network != nil {
 		a.staged = input.Device.ListenPort != base.port || input.Network.Uplink != base.network.Uplink ||
@@ -150,7 +159,7 @@ func (a *attempt) observe() Generation {
 			if err == nil && same && link == nil {
 				return Absent
 			}
-		} else if link, err := lookup(name); err == nil && link == nil && !g.tracked() {
+		} else if m.untrackedTunnelGone(name, false) {
 			return Absent
 		}
 		return Unknown
@@ -186,11 +195,41 @@ func (a *attempt) observe() Generation {
 	return Restored
 }
 
+// Compare key bytes. Historical rows can spell the same key with different
+// base64 padding bits. Invalid text cannot be a device key.
+func retiredKeys(public []string) map[wgtypes.Key]bool {
+	if len(public) == 0 {
+		return nil
+	}
+	retired := make(map[wgtypes.Key]bool, len(public))
+	for _, text := range public {
+		if key, err := wgtypes.ParseKey(text); err == nil {
+			retired[key] = true
+		}
+	}
+	return retired
+}
+
+var errRetiredGrant = errors.New("a saved client still requests a key pending removal")
+
+// A partial rotation may have left another client claiming an earlier key.
+// Reject before installing that grant, even briefly, on a serving generation.
+func (a attempt) checkGrants() error {
+	if a.revoked != nil {
+		for _, client := range a.clients {
+			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil && a.revoked[key] {
+				return errRetiredGrant
+			}
+		}
+	}
+	return nil
+}
+
 // A rejected restart can still reconcile access. Check the actual keys,
 // independently of readiness, routing and the replacement's return code.
 func (a attempt) confirmAccess(generation Generation, err error) bool {
 	if generation == Absent {
-		if len(a.revoked) > 0 {
+		if a.revoked != nil {
 			if errors.Is(err, ErrHookHold) {
 				return a.m.HeldTunnelGone(a.name)
 			}
@@ -206,17 +245,12 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 	if generation == Unknown || a.device == nil {
 		return false
 	}
-	if len(a.revoked) > 0 {
-		// Compare key bytes. Historical rows can spell the same key with
-		// different base64 padding bits. Invalid text cannot be a device key.
-		retired := make(map[wgtypes.Key]bool, len(a.revoked))
-		for _, public := range a.revoked {
-			if key, err := wgtypes.ParseKey(public); err == nil {
-				retired[key] = true
-			}
+	if a.revoked != nil {
+		if errors.Is(err, errRetiredGrant) {
+			return false
 		}
 		for _, peer := range a.device.Peers {
-			if retired[peer.PublicKey] {
+			if a.revoked[peer.PublicKey] {
 				return false
 			}
 		}
@@ -255,7 +289,7 @@ func (a attempt) finish(err *error) {
 		c.departed = &state.HookRecord{Name: r.Name, Namespace: r.Namespace, LinkGroup: r.LinkGroup, Index: r.Index}
 		c.departed.Env.Amnezia = r.Env.Amnezia
 	}
-	if len(a.revoked) > 0 && !o.AccessConfirmed {
+	if a.revoked != nil && !o.AccessConfirmed {
 		*err = errors.Join(*err, ErrAccessPending)
 		// A guard or a down link can contain access, but neither proves
 		// peer removal. Keep the journal for a retry on the serving network.

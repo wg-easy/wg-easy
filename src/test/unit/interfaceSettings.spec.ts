@@ -1,7 +1,6 @@
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
 import { testKey } from '../helpers/wireguardKeys';
-import { outcome, pendingSync } from '../helpers/tunnelManager';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as settings from '#server/features/vpn/interface';
@@ -88,8 +87,8 @@ describe('interface settings', () => {
       });
       expect(await store.interfaces.get()).toEqual(before);
       expect(await download(admin, 1)).toEqual(profile);
-      expect(manager.applyTunnel).not.toHaveBeenCalled();
-      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(manager.serving).not.toHaveBeenCalled();
+      expect(manager.cold).not.toHaveBeenCalled();
     }
   );
 
@@ -108,7 +107,7 @@ describe('interface settings', () => {
       expect(await store.transaction((tx) => tx.interfaces.get())).toEqual(
         before
       );
-      await store.clients.update(1, { serverEndpoint: 'next.example:51820' });
+      await store.clients.update(1, { serverEndpoint: 'localhost:51820' });
       return true;
     });
 
@@ -116,11 +115,11 @@ describe('interface settings', () => {
       status: 409,
     });
     expect(await store.interfaces.get()).toEqual(before);
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.cold).not.toHaveBeenCalled();
 
     await settings.update(admin, data);
     expect(manager.check.mock.lastCall?.[1].clients?.[0]?.serverEndpoint).toBe(
-      'next.example:51820'
+      'localhost:51820'
     );
     expect((await store.interfaces.get()).mtu).toBe(1400);
   });
@@ -160,15 +159,15 @@ describe('interface settings', () => {
         restartReason:
           'Correct the saved MTU or routing table in the admin panel.',
       });
-      expect(manager.recover).toHaveBeenCalled();
-      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(manager.begin).toHaveBeenCalled();
+      expect(manager.cold).not.toHaveBeenCalled();
 
       const saved = await settings.get(admin);
       await settings.update(
         admin,
         InterfaceUpdateSchema.parse({ ...saved, mtu: 1400, routingTable: '10' })
       );
-      expect(manager.startTunnel).toHaveBeenCalledOnce();
+      expect(manager.cold).toHaveBeenCalledOnce();
       expect(await settings.get(admin)).toMatchObject({
         mtu: 1400,
         routingTable: '10',
@@ -182,7 +181,7 @@ describe('interface settings', () => {
     const { store, manager } = await settingsFixture();
     await store.interfaces.update({ mtu: 1200 });
     await vpn.start();
-    expect(manager.startTunnel).toHaveBeenCalledWith(
+    expect(manager.cold).toHaveBeenCalledWith(
       expect.objectContaining({ mtu: 1280 })
     );
     expect(await settings.get(admin)).toMatchObject({
@@ -195,60 +194,46 @@ describe('interface settings', () => {
     const { store, manager } = await settingsFixture();
     await store.interfaces.update({ firewallEnabled: true });
     await vpn.start();
-    manager.applyTunnel.mockRejectedValueOnce(
-      pendingSync(true, 'MTU unavailable')
-    );
+    await manager.control('fault', 'mtu');
     const data = InterfaceUpdateSchema.parse({
       ...(await store.interfaces.get()),
       mtu: 1400,
     });
     await expect(settings.update(admin, data)).rejects.toThrow(
-      'MTU unavailable'
+      'simulated failure: mtu'
     );
     expect(await settings.get(admin)).toMatchObject({
       restartRequired: false,
       restartReason: undefined,
-      syncReason: 'MTU unavailable',
+      syncReason: 'simulated failure: mtu',
     });
+    await manager.control('fault');
     await vpn.maintain();
     expect((await settings.get(admin)).syncReason).toBeUndefined();
     await vpn.maintain();
-    expect(manager.applyTunnel).toHaveBeenCalledTimes(2);
-    for (const [update] of manager.applyTunnel.mock.calls) {
+    expect(manager.serving).toHaveBeenCalledTimes(2);
+    for (const [update] of manager.serving.mock.calls) {
       expect(update).toMatchObject({ mtu: 1400, firewall: { enabled: true } });
     }
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    expect(manager.cold).toHaveBeenCalledOnce();
   });
 
   test('shows a site route deferred during startup until live reconciliation succeeds', async () => {
-    const { manager } = await settingsFixture();
-    manager.startTunnel.mockResolvedValueOnce({
-      name: 'wg0',
-      kind: 'wireguard',
-      owned: true,
-      up: true,
-      mtu: 1420,
-      index: 1,
-      pendingRoutes: 'site route already exists',
-      outcome: outcome({
-        operation: 'start',
-        generation: 'started',
-        next: 'sync',
-        syncPending: true,
-        restartRequired: false,
-      }),
-    });
+    const { store, manager } = await settingsFixture();
+    await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+    await manager.control('fault', 'pending-route');
     await expect(settings.restart(admin)).rejects.toThrow(
-      'site route already exists'
+      'simulated failure: pending-route'
     );
     expect(await settings.get(admin)).toMatchObject({
       restartRequired: false,
-      syncReason: 'site route already exists',
+      syncReason: 'simulated failure: pending-route',
     });
+    await manager.control('fault');
     await vpn.maintain();
     expect((await settings.get(admin)).syncReason).toBeUndefined();
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.cold).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
   });
 
   test('never returns the server private key or removes it from storage', async () => {
@@ -301,7 +286,7 @@ describe('interface settings', () => {
     expect(await store.userConfigs.get()).toEqual(defaults);
     expect(manager.check).not.toHaveBeenCalled();
 
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.cold).not.toHaveBeenCalled();
   });
 
   test.each([false, true])(
@@ -354,12 +339,12 @@ describe('interface settings', () => {
     await settings.update(admin, data);
 
     expect(await store.interfaces.get()).toMatchObject(data);
-    expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
+    expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
       device: { listenPort: 51830 },
       mtu: 1280,
     });
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
-    expect(manager.startTunnel.mock.lastCall?.[0].firewall).toMatchObject({
+    expect(manager.cold).toHaveBeenCalledOnce();
+    expect(manager.cold.mock.lastCall?.[0].firewall).toMatchObject({
       enabled: true,
     });
   });
@@ -396,9 +381,10 @@ describe('interface settings', () => {
       await observe(check);
       return true;
     });
-    manager.checkStart.mockImplementation(async (_settings, replyFamilies) => {
-      await observe({ replyFamilies });
-      return 'cold';
+    manager.reply.mockImplementation(async (_, command) => {
+      if ('resume' in command && 'cold' in command.resume) {
+        await observe({ replyFamilies: command.resume.cold.replyFamilies });
+      }
     });
 
     await settings.update(
@@ -410,7 +396,7 @@ describe('interface settings', () => {
       { check: { replyFamilies: ['IPv4'] }, enabled: false },
       { check: { replyFamilies: ['IPv4'] }, enabled: true },
     ]);
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    expect(manager.cold).toHaveBeenCalledOnce();
   });
 
   test('rejects an interface save when the required reply family changes during its probe', async () => {
@@ -434,7 +420,7 @@ describe('interface settings', () => {
       status: 409,
     });
     expect(await store.interfaces.get()).toEqual(before);
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
     await settings.update(admin, data);
     expect(manager.check.mock.lastCall?.[1].replyFamilies).toEqual(['IPv6']);
     expect((await store.interfaces.get()).firewallEnabled).toBe(true);
@@ -447,12 +433,12 @@ describe('interface settings', () => {
       ipv4Cidr: '10.9.0.1/24',
     });
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
-    manager.checkStart.mockImplementationOnce(async (_settings, families) => {
-      expect(families).toEqual(['IPv4']);
-      await store.clients.update(1, { enabled: false });
-      return 'ticket';
+    manager.reply.mockImplementation(async (_, command) => {
+      if ('resume' in command && 'cold' in command.resume) {
+        expect(command.resume.cold.replyFamilies).toEqual(['IPv4']);
+        await store.clients.update(1, { enabled: false });
+      }
     });
-
     await expect(settings.restart(admin)).rejects.toMatchObject({
       status: 409,
     });
@@ -460,9 +446,10 @@ describe('interface settings', () => {
       ipv4Address: '10.8.0.2',
       enabled: false,
     });
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(await vpn.tunnelReady()).toBe(false);
+    manager.reply.mockReset();
     await settings.restart(admin);
-    expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+    expect(manager.cold.mock.lastCall?.[0].clients).toEqual([]);
     expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
   });
 
@@ -481,7 +468,7 @@ describe('interface settings', () => {
 
     expect((await store.interfaces.get()).firewallEnabled).toBe(false);
 
-    expect(manager.startTunnel.mock.lastCall?.[0].firewall).toEqual({
+    expect(manager.cold.mock.lastCall?.[0].firewall).toEqual({
       enabled: false,
     });
   });
@@ -499,7 +486,7 @@ describe('interface settings', () => {
     await settings.updateHooks(admin, hooks);
 
     expect(await settings.getHooks(admin)).toMatchObject(hooks);
-    expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
+    expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
       device: { listenPort: 51830 },
       hooks,
     });
@@ -529,7 +516,7 @@ describe('interface settings', () => {
 
     expect(await settings.getDefaults(admin)).toMatchObject(defaults);
     expect(await store.clients.get(1)).toEqual(existing);
-    expect(manager.startTunnel.mock.lastCall?.[0].firewall).toMatchObject({
+    expect(manager.cold.mock.lastCall?.[0].firewall).toMatchObject({
       defaultAllowedIps: defaults.defaultAllowedIps,
     });
 
@@ -583,7 +570,7 @@ test('checks saved AmneziaWG fields before asking the driver about capabilities'
     ).rejects.toMatchObject({ status: 422 });
   }
   expect(manager.check).not.toHaveBeenCalled();
-  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(manager.cold).not.toHaveBeenCalled();
   expect(await store.interfaces.get()).toEqual(network);
   await settings.update(admin, { ...network, i1: '<c>' });
   expect(

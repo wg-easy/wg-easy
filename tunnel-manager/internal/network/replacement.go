@@ -100,16 +100,8 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 	g := m.generation(name)
 	g.replacement.clear()
 	if warm {
-		if g.base.kind != "" && g.base.kind != kind {
-			return "", errors.New("tunnel protocol changed during restart")
-		}
-		proposal, err := m.PrepareRestart(name, families, input)
-		if proposal != nil {
-			proposal.refreshGrants = true
-		}
-		if err == nil {
-			err = m.recover(name, manual, proposal)
-		}
+		intent := restartIntent{kind: kind, manual: manual}
+		proposal, err := m.reconcileRestart(name, intent, families, input)
 		if err != nil {
 			return "", err
 		}
@@ -147,8 +139,9 @@ func (m *Manager) admitReplacement(r *state.HookRecord, plan *startPlan) error {
 }
 
 type StartedPlan struct {
-	AddressPlan string `json:"addressPlan"`
-	Managed     bool   `json:"managed"`
+	AddressPlan string
+	Managed     bool
+	proof       string
 }
 
 // Bind a verified plan to its generation and cryptokey routing table.
@@ -262,8 +255,19 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 			return live, err
 		})
 	}
-	if err != nil || addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 || verifyGateways(r.Index, r.Gateways) != nil {
+	// A failed observation is not a mismatch. Preserve the journal and
+	// serving link until the caller can retry the failed host read.
+	if err != nil {
+		return nil, err
+	}
+	if addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 {
 		return nil, nil
 	}
-	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed}, nil
+	if err := verifyGateways(r.Index, r.Gateways); err != nil {
+		if errors.Is(err, errMissingGateway) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed, proof: r.AddressProof}, nil
 }

@@ -319,37 +319,44 @@ func (j *HookJournal) Names() ([]string, error) {
 	return names, nil
 }
 
-// SoleHeldGeneration identifies a completed Go teardown whose rollback marker
-// accounts for the hold. A Node journal or a retired generation may describe
-// another serving interface, even in a different network namespace.
-func (j *HookJournal) SoleHeldGeneration() *HookRecord {
+// CompletedTeardown reports whether the journal is clear or contains only
+// a completed teardown held for inspection. In the latter case the caller
+// must still check the recorded name, namespace and index.
+func (j *HookJournal) CompletedTeardown() (*HookRecord, bool) {
 	entries, err := readJournalEntries(j.File)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var held *HookRecord
+	var marker bool
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), "retired-wg-easy-") {
-			return nil
+			return nil, false
+		}
+		if entry.Name() == legacyHookMarker {
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				return nil, false
+			}
+			marker = info.Size() != 0
 		}
 		name, ok := strings.CutPrefix(entry.Name(), hookPrefix)
 		if !ok {
 			continue
 		}
 		if held != nil {
-			return nil
+			return nil, false
 		}
 		held, err = j.Read(name)
 		if err != nil || held == nil || held.Phase != HookHeld || held.Filtering || held.PostUpGuard || held.Gateway != nil {
-			return nil
+			return nil, false
 		}
 	}
-	if held != nil {
-		if ours, err := j.OwnsLegacyHook(held); err != nil || !ours {
-			return nil
-		}
+	if held == nil {
+		return nil, !marker
 	}
-	return held
+	ours, err := j.OwnsLegacyHook(held)
+	return held, err == nil && ours
 }
 
 func (j *HookJournal) Read(name string) (*HookRecord, error) {

@@ -50,7 +50,7 @@ test('requires a legacy peer to use valid routes, firewall destinations and an e
   });
   vi.spyOn(console, 'error').mockImplementation(() => {});
   await start();
-  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(manager.cold).not.toHaveBeenCalled();
 
   const form = await store.clients.getPublic(1);
   await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
@@ -60,12 +60,10 @@ test('requires a legacy peer to use valid routes, firewall destinations and an e
     serverAllowedIps: ['192.0.2.0/24'],
     allowedIps: ['198.51.100.0/24'],
     firewallIps: ['198.51.100.8:53/udp'],
-    serverEndpoint: 'vpn.example.com:51820',
+    serverEndpoint: 'localhost:51820',
   };
   await updateClient(post('client/1', { ...form, ...repaired }));
-  expect(manager.startTunnel.mock.lastCall?.[0].clients[0]).toMatchObject(
-    repaired
-  );
+  expect(manager.cold.mock.lastCall?.[0].clients[0]).toMatchObject(repaired);
 });
 
 test.each(['wireguard', 'amneziawg'] as const)(

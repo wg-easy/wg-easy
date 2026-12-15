@@ -1,0 +1,247 @@
+import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { createClient } from '@libsql/client';
+import { expect, onTestFinished, vi } from 'vitest';
+
+import { simulatedManager } from './simulatedManager';
+import { vpnDatabaseFixture } from './database';
+import {
+  profileAddresses,
+  watchPublications,
+  type Driver,
+} from './lifecycleModel';
+import { testKey } from './wireguardKeys';
+import { requestEvent } from './request';
+
+import health from '#server/api/health.get';
+import * as clients from '#server/features/vpn/clients';
+import * as lifecycle from '#server/features/vpn/lifecycle';
+import { download } from '#server/features/vpn/provisioning';
+import { interfaceUpdateSchemas } from '#shared/contracts/interface';
+import { roles } from '#shared/utils/permissions';
+
+vi.mock('#server/utils/config', () => ({
+  WG_ENV: {
+    WG_INTERFACE: 'wg0',
+    WG_KIND: 'wireguard',
+    PORT: '51821',
+    DISABLE_IPV6: false,
+  },
+}));
+
+let running = false;
+export async function simulatedHost(
+  preDown = '',
+  {
+    postDown = '',
+    backend = 'kernel',
+    rejectMessage = 'listen port',
+    filtering = false,
+    learned = '',
+    automaticMTU = false,
+  } = {}
+) {
+  // Shrinking a mismatch can create another fixture within this test.
+  if (running) {
+    await lifecycle.stop();
+  }
+  running = true;
+  const { dir, control, live, crashBeforeReply } =
+    await simulatedManager(backend);
+  const url = 'file:' + join(dir, 'wg-easy.db');
+  const { store } = await vpnDatabaseFixture(url);
+  const observer = createClient({ url });
+  onTestFinished(() => {
+    running = false;
+    observer.close();
+  });
+  await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+  const peer = (await store.clients.get(1))!;
+  await observer.executeMultiple(watchPublications(peer.id));
+  if (filtering) {
+    await store.interfaces.update({ firewallEnabled: true });
+  }
+  if (automaticMTU) {
+    await store.interfaces.update({ mtu: null });
+  }
+  const network = await store.interfaces.get();
+  const settings = interfaceUpdateSchemas.wireguard.parse(network);
+  const count = (command: string) =>
+    ['echo ran >> "$WG_TEST_HOST/runs"', command].filter(Boolean).join(' && ');
+  const onlyPostDown = !preDown && !!postDown;
+  await store.hooks.update({
+    preUp: '',
+    postUp: '',
+    preDown: onlyPostDown ? '' : count(preDown),
+    postDown: onlyPostDown ? count(postDown) : postDown,
+  });
+  await control('runs');
+  if (learned) {
+    await mkdir(join(dir, '.wg-easy'), { mode: 0o700 });
+    await writeFile(
+      join(dir, '.wg-easy/go-learned-wg0'),
+      JSON.stringify({
+        namespace: 'simulated',
+        peers: { [peer.publicKey]: learned },
+      }),
+      { mode: 0o600 }
+    );
+  }
+  await lifecycle.start();
+  expect(await lifecycle.tunnelReady()).toBe(true);
+  const { generation: original } = await live();
+  await lifecycle.commit(
+    (tx) => tx.hooks.update({ preDown: '', postDown: '' }),
+    'live'
+  );
+  const admin = { id: 1, role: roles.ADMIN };
+  const observe = async () => {
+    const status = lifecycle.interfaceStatus(await store.interfaces.get());
+    const saved = await observer.execute(
+      'SELECT ipv4_address, (SELECT count(*) FROM publications) AS publications FROM clients_table WHERE id=1'
+    );
+    const response = await health(requestEvent('http://localhost/api/health'));
+    expect([204, 503]).toContain(response.status);
+    return {
+      address: String(saved.rows[0]?.ipv4_address),
+      publications: Number(saved.rows[0]?.publications),
+      profile: profileAddresses((await download(admin, 1)).contents),
+      ready: response.status === 204,
+      restartRequired: status.restartRequired,
+      syncPending: !!status.syncReason,
+      hookRuns: (await readFile(join(dir, 'runs'), 'utf8'))
+        .split('\n')
+        .filter(Boolean).length,
+    };
+  };
+  let rotations = 0;
+  const driver: Driver = {
+    conflict: 'early',
+    original,
+    key: peer.publicKey,
+    ipv6: peer.ipv6Address,
+    async step(action) {
+      let rejected = false;
+      switch (action) {
+        case 'save':
+        case 'restage':
+          await lifecycle.commitInterface({
+            ...settings,
+            port: action === 'save' ? 51901 : 51902,
+          });
+          await lifecycle.stageCidrs({
+            ipv4Cidr: action === 'save' ? '10.91.0.0/24' : '10.92.0.0/24',
+            ipv6Cidr: network.ipv6Cidr,
+          });
+          break;
+        case 'expire':
+          await store.clients.update(1, { expiresAt: '2000-01-01' });
+          await lifecycle.maintain();
+          expect((await store.clients.get(1))?.enabled).toBe(false);
+          break;
+        case 'rotate':
+          await lifecycle.commitClient(admin, (tx) =>
+            tx.clients.update(1, { publicKey: testKey(52 + rotations++) })
+          );
+          break;
+        case 'armCheckpoint':
+          await lifecycle.commit(
+            (tx) =>
+              tx.hooks.update({
+                preDown: count(
+                  'if test -s "$WG_TEST_HOST/block-checkpoint"; then record="$WG_TEST_HOST/.wg-easy/go-hooks-$INTERFACE" && mv "$record" "$record.previous" && mkdir "$record"; fi'
+                ),
+              }),
+            'live'
+          );
+          break;
+        case 'checkpoint': {
+          await lifecycle.commit(
+            (tx) => tx.hooks.update({ preDown: '' }),
+            'live'
+          );
+          const file = join(dir, '.wg-easy/go-hooks-wg0');
+          await control('block-checkpoint', 'yes');
+          try {
+            await expect(lifecycle.restart()).rejects.toThrow(
+              /directory|exists/
+            );
+          } finally {
+            await control('block-checkpoint');
+          }
+          rejected = true;
+          await rmdir(file);
+          await rename(file + '.previous', file);
+          break;
+        }
+        case 'enable':
+        case 'disable':
+          if (action === 'enable') {
+            await store.clients.update(1, { expiresAt: null });
+          }
+          await clients.apply(admin, 1, action);
+          break;
+        case 'maintain':
+          await lifecycle.maintain();
+          break;
+        case 'interrupt': {
+          // A retained generation may already be unready. Use an ordinary
+          // observation that always reaches the process, without EOF cleanup.
+          await crashBeforeReply('"id":', () =>
+            expect(lifecycle.peerStats('wg0')).rejects.toThrow('Tunnel manager')
+          );
+          await lifecycle.maintain();
+          break;
+        }
+        case 'beforeWrite':
+        case 'lostAck':
+        case 'failSync': {
+          const fault = {
+            beforeWrite: 'before:peers',
+            lostAck: 'after:peers',
+            failSync: 'read-routes',
+          }[action];
+          await control('fault', fault);
+          try {
+            await expect(
+              lifecycle.commitClient(admin, (tx) =>
+                tx.clients.update(
+                  1,
+                  action === 'failSync'
+                    ? { name: 'Updated' }
+                    : action === 'beforeWrite'
+                      ? { serverEndpoint: '198.51.100.1:51820' }
+                      : { serverAllowedIps: ['192.0.2.10/32'] }
+                )
+              )
+            ).rejects.toThrow(fault);
+            rejected = true;
+          } finally {
+            await control('fault');
+          }
+          break;
+        }
+        case 'release':
+          await control('occupied');
+          break;
+        case 'restart':
+          await lifecycle.restart().catch((error: Error) => {
+            if (!error.message.includes(rejectMessage)) {
+              throw error;
+            }
+            rejected = true;
+          });
+          break;
+        default:
+          throw new Error('Unsupported action ' + action);
+      }
+      return {
+        ...(await observe()),
+        ...(await live(action !== 'checkpoint', true)),
+        rejected,
+      };
+    },
+  };
+  return { driver, control, live, observe, dir, store, crashBeforeReply };
+}

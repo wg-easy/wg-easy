@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"os/exec"
 	"slices"
-	"syscall"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -44,14 +42,20 @@ func (m *Manager) CheckStart(name, kind string, families []string, input Startup
 	}
 	s.replyFamilies = slices.Clone(families)
 	plan := startPlan{next: s, routes: routes, addressPlan: input.AddressPlan}
-	ctx, cancel := m.operationContext(m.lifetime(name))
-	defer cancel()
-	check := admission{m: m, ctx: ctx, name: name, kind: kind, phase: coldStart, startPlan: &plan, resolve: input.ResolveEndpoints}
-	if err := check.validate(); err != nil {
+	if err := m.admitColdStart(name, kind, &plan, input.ResolveEndpoints); err != nil {
 		return err
 	}
 	m.generation(name).replacement.stage(&preparedRestart{Ticket: rand.Text(), startPlan: plan})
 	return nil
+}
+
+// Restoration needs the same first-consumer checks as a cold replacement.
+// Only CheckStart may stage a proposal and issue its ticket.
+func (m *Manager) admitColdStart(name, kind string, plan *startPlan, resolve bool) error {
+	ctx, cancel := m.operationContext(m.lifetime(name))
+	defer cancel()
+	check := admission{m: m, ctx: ctx, name: name, kind: kind, phase: coldStart, startPlan: plan, resolve: resolve}
+	return check.validate()
 }
 
 func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
@@ -61,45 +65,6 @@ func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace str
 	}
 	defer journal.Release()
 	return routes.restoreLearned(journal, name, namespace)
-}
-
-func (a *admission) checkColdRoutes(checked map[string]vpn.CheckedEndpoint, mark uint32) error {
-	name, s, routes := a.name, a.next, a.routes
-	paths := routeEndpoints{
-		replacementRoutes: routes, futureInterface: name, userspace: s.driver.executable != nil,
-		listenPort: int(s.Device.ListenPort), firewallMark: int(mark),
-	}
-	for _, endpoint := range checked {
-		paths.endpoints = append(paths.endpoints, endpoint.Address)
-	}
-	devicePaths := paths
-	for _, ep := range routes.learned {
-		paths.endpoints = append(paths.endpoints, netip.AddrPortFrom(ep.Addr().Unmap(), ep.Port()))
-	}
-	initial := s
-	if len(routes.learned) > 0 && s.Hooks.PostUp != "" {
-		// Address assignment precedes gateway setup. A remembered peer
-		// can leave a pool unassigned until PostUp supplies a host route.
-		addressPaths := paths
-		addressPaths.firewallMark, addressPaths.replacementRoutes = 0, nil
-		var err error
-		initial.addresses, _, err = s.initialAddresses(0, addressPaths)
-		if err != nil {
-			return err
-		}
-	}
-	// The initial MTU uses the gateway mark and configured device peers.
-	// The journal's routing-only hints never supply a device endpoint.
-	if err := initial.checkColdMTU(name, devicePaths, routes); err != nil {
-		return err
-	}
-	if s.Hooks.PostUp != "" {
-		return nil
-	}
-	// The cold manager has never observed this kernel install a lower
-	// broadcast. Leave that uncertain local route to the final startup check.
-	paths.noLowerBroadcast = true
-	return checkPoolRoutes(0, s.addresses, paths, false, hookRouteChanges{})
 }
 
 func (m *Manager) probeColdDriver(ctx context.Context, name string, driver *restartDriver, settings *vpn.AmneziaSettings) (err error) {
@@ -309,72 +274,51 @@ func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filte
 		return err
 	}
 	if s.Hooks.PostUp != "" {
-		return firewall.CheckPostUpGuard(ctx, !s.DisableIPv6)
+		return firewall.CheckPostUpGuard(ctx, name, !s.DisableIPv6, filterID)
 	}
 	return nil
 }
 
 // A pending hook may release a priority, a numeric default or a firewall
 // extension. Warm path checks still need the proposed socket mark.
-func (a *admission) gatewayMark() (uint32, error) {
+func (a *admission) gateway() error {
 	s, r, routes := a.next, a.old, a.routes
 	var old *policy.Gateway
 	var removingIndex int
-	var mark uint32
 	if r != nil {
 		old, removingIndex = r.Gateway, r.Index
 		if base := a.m.generation(r.Name).base; base.preUpMark != 0 && r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
 			r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile() {
-			mark = base.preUpMark
+			a.mark = base.preUpMark
 		}
 	}
 	next := routes.defaults.automatic()
 	if next == (policy.Families{}) {
-		if (a.checkOnly || a.needs.configure) && !routes.table.automatic {
-			return mark, routes.checkNumericDefaults(removingIndex)
+		if (a.checkOnly || a.due(throughPreUp)) && !routes.table.automatic {
+			return proposalBlocker(routes.checkNumericDefaults(removingIndex))
 		}
-		return mark, nil
+		return nil
 	}
-	if !a.checkOnly && !a.needs.configure {
+	if !a.checkOnly && !a.due(throughPreUp) {
 		if a.phase != beforeDown {
-			return mark, nil
+			return nil
 		}
 		// With no families to install, Prepare selects the socket mark
 		// against host policy without claiming priorities or a sysctl.
 		next = policy.Families{}
 	}
-	gateway, _, err := next.Prepare(mark, s.DisableIPv6, old, removingIndex)
+	gateway, _, err := next.Prepare(a.mark, s.DisableIPv6, old, removingIndex)
 	if err != nil {
-		return 0, err
+		return proposalBlocker(err)
 	}
-	if a.needs.configure {
-		if err := firewall.CheckGatewayTables(a.ctx, next.IPv4, next.IPv6); err != nil {
-			return 0, err
-		}
-		if err := gateway.CheckFirewall(a.ctx, a.name, s.Device.ListenPort, s.addresses); err != nil {
-			return 0, err
-		}
+	a.mark = gateway.Mark
+	if !a.due(throughPreUp) {
+		return nil
 	}
-	return gateway.Mark, nil
-}
-
-// CheckListenPort probes a port that no serving generation needs to retain.
-func CheckListenPort(name string, port uint16) error {
-	// WireGuard binds both available outer families even on IPv4-only tunnels.
-	// Startup binds again after the old generation releases its sockets.
-	for _, family := range []string{"udp4", "udp6"} {
-		conn, err := net.ListenUDP(family, &net.UDPAddr{Port: int(port)})
-		if errors.Is(err, syscall.EAFNOSUPPORT) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("check listen port for %s: %w", name, err)
-		}
-		if err := conn.Close(); err != nil {
-			return err
-		}
+	if err := firewall.CheckGatewayTables(a.ctx, next.IPv4, next.IPv6); err != nil {
+		return proposalBlocker(err)
 	}
-	return nil
+	return proposalBlocker(gateway.CheckFirewall(a.ctx, a.name, s.Device.ListenPort, s.addresses))
 }
 
 func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {

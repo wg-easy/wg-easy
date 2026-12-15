@@ -63,6 +63,11 @@ var ErrRebuildRequired = errors.New("tunnel requires a rebuild with its previous
 
 // Fail closed while retaining the running settings for the next valid apply.
 func (m *Manager) stopForRebuild(name string) error {
+	// A discarded start has no published network to rebuild. Keep its
+	// serving record so the next teardown can retry peer withdrawal.
+	if m.generation(name).runtime.unpublished != nil {
+		return ErrAccessPending
+	}
 	base := m.generation(name).base
 	ok := base.kind != ""
 	err := m.Stop(name)
@@ -111,13 +116,25 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 	return err
 }
 
-// ReconcileAccess enforces revocations when the application rejects saved
-// settings. It never applies a device configuration or starts a new generation.
-func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) (err error) {
-	defer m.beginApply(name, access, input).finish(&err)
+// An access update can change grants and filtering, never the transport,
+// routes or network. A target key may predate the latest saved rotation.
+type accessUpdate struct {
+	grantSettings
+	RevokedKeys []string `json:"revokedKeys"`
+}
+
+func (m *Manager) withdrawAccess(name string, s desiredConfig) error {
+	s.Clients = []ClientSettings{}
+	return m.applyAccess(name, accessUpdate{grantSettings: grantSettings{desiredConfig: s}})
+}
+
+func (m *Manager) applyAccess(name string, input accessUpdate) (err error) {
+	a := m.beginUpdate(name, access, input.desiredConfig, input.RevokedKeys)
+	defer a.finish(&err)
 	g := m.generation(name)
-	// Even with no serving link, a prepared start can still grant the old keys.
-	g.replacement.clear()
+	// Discard any proposal that could still grant the old keys. A pending
+	// restoration contains only the previous network and needs fresh grants.
+	g.replacement = replacement{restore: g.replacement.restore}
 	if g.runtime.record == nil {
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
@@ -131,7 +148,10 @@ func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]P
 		}
 		return ErrForeignLink
 	}
-	saved, err := input.configWithExport(rejected)
+	if err := a.checkGrants(); err != nil {
+		return err
+	}
+	saved, err := input.configWithExport(input.ExportFields)
 	if err != nil {
 		return err
 	}

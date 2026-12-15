@@ -1,50 +1,12 @@
 package network
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
-
-func TestRequirementsFollowHookConsumers(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		old   *state.HookRecord
-		preUp string
-		want  requirements
-	}{
-		{"cold", nil, "", requirements{create: true, configure: true}},
-		{"before PreDown", &state.HookRecord{PreDown: "prepare"}, "", requirements{}},
-		{"before PostDown", &state.HookRecord{PostDown: "repair"}, "", requirements{cleanup: true}},
-		{"before delete", &state.HookRecord{}, "", requirements{cleanup: true, create: true, configure: true}},
-		{"before delete with PreUp", &state.HookRecord{}, "repair", requirements{cleanup: true, create: true}},
-		{"after deletion with PreUp", nil, "repair", requirements{create: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := tunnelConfig{desiredConfig: desiredConfig{Hooks: hooks.Commands{PreUp: tc.preUp}}}
-			if got := requiredNow(tc.old, s); got != tc.want {
-				t.Fatalf("got %+v, want %+v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestListenPortHandoff(t *testing.T) {
-	for _, tc := range []struct {
-		phase                transitionPhase
-		changed, preUp, want bool
-	}{
-		{coldStart, true, false, true}, {coldStart, true, true, false},
-		{beforeDown, false, false, false}, {beforeDown, true, true, true},
-		{afterPreDown, false, false, false}, {afterPreDown, true, true, true},
-		{afterPostDown, false, false, true}, {afterPostDown, false, true, false}, {afterPostDown, true, true, true},
-	} {
-		if tc.phase.needsPortProbe(tc.changed, tc.preUp) != tc.want {
-			t.Errorf("unexpected port decision for %+v", tc)
-		}
-	}
-}
 
 func TestReplacementTransitions(t *testing.T) {
 	proposal := &preparedRestart{Ticket: "warm", startPlan: startPlan{addressPlan: "pending", next: tunnelConfig{driver: &restartDriver{kind: "wireguard"}}}}
@@ -72,4 +34,55 @@ func TestReplacementTransitions(t *testing.T) {
 		t.Fatal("lost address plan", err)
 	}
 	requireRejected()
+}
+
+// Observe the probes scheduled by the real admission traversal, without
+// touching the host. The two delete probes cover cleanup and withdrawal.
+func TestRequirementsFollowHookConsumers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		phase    transitionPhase
+		commands hooks.Commands
+		want     string
+	}{
+		{"before PreDown", beforeDown, hooks.Commands{PreDown: "repair"}, "guard"},
+		{"only PostDown remains", afterPreDown, hooks.Commands{PostDown: "repair"}, "guard delete delete"},
+		{"before deletion", afterPreDown, hooks.Commands{PostDown: "{{mtu}}"}, "guard delete delete create export preUp addresses postUp"},
+		{"PreUp cannot repair creation", beforeDown, hooks.Commands{PreUp: "repair"}, "guard delete delete create export preUp"},
+		{"after deletion", afterPostDown, hooks.Commands{PreUp: "repair"}, "create export preUp"},
+		{"PostUp cannot repair addresses or policy", coldStart, hooks.Commands{PostUp: "repair"}, "create export preUp addresses postUp"},
+		{"empty PreUp", coldStart, hooks.Commands{PreUp: "{{mtu}}"}, "create export preUp addresses postUp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := phaseAdmission(tc.phase, tc.commands)
+			var probes []string
+			steps := lifecycleSteps()
+			for _, step := range steps {
+				for i, req := range step.requires {
+					step.requires[i].check = func(*admission) error {
+						if req.handoff != 0 || step.name == "guard" {
+							probes = append(probes, step.name)
+						}
+						return nil
+					}
+				}
+			}
+			if err := a.checkSteps(steps); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(probes, " "); got != tc.want {
+				t.Fatalf("admission probes %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func phaseAdmission(phase transitionPhase, commands hooks.Commands) admission {
+	expanded := (hooks.Variables{}).Expand(commands)
+	a := admission{phase: phase, startPlan: &startPlan{}}
+	if phase == beforeDown || phase == afterPreDown {
+		a.old = &state.HookRecord{PreDown: expanded.PreDown, PostDown: expanded.PostDown}
+	}
+	a.next.Hooks = expanded
+	return a
 }

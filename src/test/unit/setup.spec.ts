@@ -3,7 +3,7 @@ import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import { databaseFixture } from '../helpers/database';
 import { resetCryptoMocks } from '../helpers/crypto';
 import { legacyBackup } from '../helpers/legacyBackup';
-import { mockVpnHost } from '../helpers/vpn';
+import { vpnHost } from '../helpers/vpn';
 
 import * as setup from '#server/features/setup';
 import { getIpInformation } from '#server/utils/ip';
@@ -19,7 +19,7 @@ vi.mock('#server/utils/ip', async (original) => ({
 async function fixture() {
   const database = await databaseFixture();
   resetCryptoMocks();
-  const { manager } = mockVpnHost();
+  const { manager } = await vpnHost();
   const ipInformation = vi
     .mocked(getIpInformation)
     .mockReset()
@@ -27,7 +27,8 @@ async function fixture() {
   return {
     ...database,
     ipInformation,
-    up: manager.startTunnel,
+    up: manager.cold,
+    control: manager.control,
   };
 }
 
@@ -61,13 +62,14 @@ describe('setup', () => {
   });
 
   test('retains a completed setup and retries the selected listener after a host failure', async () => {
-    const { up } = await fixture();
+    const { up, control } = await fixture();
     await setup.createAdministrator('admin', 'a-long-password');
-    up.mockRejectedValueOnce(new Error('Tunnel unavailable'));
+    await control('fault', 'before:bind');
     await expect(
       setup.configureEndpoint('vpn.example.com', 51830)
-    ).rejects.toThrow('Tunnel unavailable');
+    ).rejects.toThrow('before:bind');
     expect(await setup.status()).toEqual({ done: true, step: 0 });
+    await control('fault');
     await maintain();
     expect(up).toHaveBeenCalledTimes(2);
     expect(up.mock.calls[1]?.[0]).toMatchObject({
@@ -336,14 +338,15 @@ describe('setup', () => {
   test.each([false, true])(
     'preserves imported keys, client addresses, and the gateway (retry=%s)',
     async (failRestart) => {
-      const { store, up } = await fixture();
+      const { store, up, control } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const file = JSON.stringify(legacyBackup);
       if (failRestart) {
-        up.mockRejectedValueOnce(new Error('Restart failed'));
+        await control('fault', 'before:bind');
         await expect(setup.importConfiguration(file)).rejects.toThrow(
-          'Restart failed'
+          'before:bind'
         );
+        await control('fault');
         await maintain();
       } else {
         await setup.importConfiguration(file);

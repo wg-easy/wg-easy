@@ -1,0 +1,223 @@
+//go:build simhost
+
+package network
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"os"
+	"slices"
+	"syscall"
+
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+func networkNamespace() (string, error) { return "simulated", nil }
+
+func newLinkGroup() uint32 { return simhost.NextGroup() }
+
+func lookup(name string) (*Status, error) {
+	if err := simhost.Fault("lookup"); err != nil {
+		return nil, err
+	}
+	l, err := simhost.Read()
+	if err != nil || l == nil || l.Device.Name != name {
+		return nil, err
+	}
+	kind := l.Protocol
+	if l.Device.Type == wgtypes.Userspace {
+		kind = "tuntap"
+	}
+	return &Status{Name: name, Kind: kind, Index: l.Index, group: l.Group, Up: l.Up, MTU: l.MTU}, nil
+}
+
+func lookupIndex(index int) (*Status, error) {
+	if err := simhost.Fault("lookup"); err != nil {
+		return nil, err
+	}
+	l, err := simhost.Read()
+	if err != nil || l == nil || l.Index != index {
+		return nil, err
+	}
+	return lookup(l.Device.Name)
+}
+
+func CheckListenPort(name string, port uint16) error {
+	if err := simhost.Fault("probe"); err != nil {
+		return err
+	}
+	l, err := simhost.Read()
+	if err == nil {
+		err = simhost.Binding(int(port))
+	}
+	if err == nil && l != nil && (l.Up || l.Device.Type == wgtypes.Userspace) && l.Device.ListenPort == int(port) {
+		err = syscall.EADDRINUSE
+	}
+	if err != nil {
+		return fmt.Errorf("check listen port for %s: %w", name, err)
+	}
+	return nil
+}
+
+func create(_ context.Context, name, kind, control string, group uint32, driver *restartDriver, _ chan<- error) (*supervisor.Process, error) {
+	if driver == nil {
+		var err error
+		driver, err = newLinkDriver(kind, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ns, _ := networkNamespace()
+	if err := simhost.OnCreate(name); err != nil {
+		return nil, err
+	}
+	l := simhost.Link{MTU: 1420, Namespace: ns, Index: int(group) + 1, Group: group, Protocol: kind, Device: wgtypes.Device{Name: name, Type: wgtypes.LinuxKernel}}
+	if kind == vpn.AmneziaWG {
+		l.Device.IsAmnezia, l.Device.AmneziaVersion = true, wgtypes.AWG31
+	}
+	if driver.executable != nil {
+		if err := driver.checkExecutable(); err != nil {
+			return nil, err
+		}
+		l.Device.Type = wgtypes.Userspace
+		return supervisor.StartSimulated(&l, control, driver.executable)
+	}
+	return nil, l.Write()
+}
+
+func removeCheckedLink(_ string, inspect func() (*Status, error)) error {
+	l, err := inspect()
+	if err != nil || l == nil {
+		return err
+	}
+	return simhost.Remove()
+}
+
+func linkAt(index int) (*simhost.Link, error) {
+	l, err := simhost.Read()
+	if err != nil {
+		return nil, err
+	}
+	if l == nil || l.Index != index {
+		return nil, ErrForeignLink
+	}
+	return l, nil
+}
+
+func (*Manager) bringUp(s *Status) error {
+	l, err := linkAt(s.Index)
+	if err != nil {
+		return err
+	}
+	l.Up = true
+	if l.Device.Type == wgtypes.Userspace {
+		return l.Write()
+	}
+	return l.Bind("raise")
+}
+
+func (m *Manager) suspendGeneration(name string, r *state.HookRecord) error {
+	status, err := m.status(name, r)
+	if err != nil || status == nil {
+		return err
+	}
+	if !status.Owned || r != nil && !status.hasRecordMarker(r) {
+		return ErrForeignLink
+	}
+	l, err := linkAt(status.Index)
+	if err != nil {
+		return err
+	}
+	if retireInterruptedPeers(r) {
+		if daemon := m.generation(name).runtime.daemon; daemon != nil {
+			return daemon.Stop(m.cleanupContext)
+		}
+		if l.Device.Type == wgtypes.LinuxKernel {
+			l.Device.Peers = nil
+		}
+	}
+	l.Up = false
+	return l.Write()
+}
+
+func ensureAddress(index int, p netip.Prefix) error {
+	l, err := linkAt(index)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(l.Addresses, p) {
+		l.Addresses = append(l.Addresses, p)
+	}
+	return l.Write()
+}
+
+func verifyGateways(index int, p []netip.Prefix) error {
+	if err := simhost.Fault("read-addresses"); err != nil {
+		return err
+	}
+	l, err := linkAt(index)
+	if err != nil {
+		return err
+	}
+	for _, prefix := range p {
+		if !slices.Contains(l.Addresses, prefix) {
+			return errMissingGateway
+		}
+	}
+	return nil
+}
+
+func (*Manager) checkReplacementDriver(_ context.Context, r *state.HookRecord, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+	return newLinkDriver(recordedKind(r), nil)
+}
+
+func userspaceExecutable(string) (os.FileInfo, error) { return simhost.Executable() }
+func checkTUNAccess() error                           { return simhost.Fault("tun") }
+
+func newLinkDriver(kind string, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+	driver := &restartDriver{kind: kind}
+	userspace, err := simhost.Userspace()
+	if err != nil || !userspace {
+		return driver, err
+	}
+	if driver.executable, err = userspaceExecutable(kind); err != nil {
+		return nil, err
+	}
+	if err := checkTUNAccess(); err != nil {
+		return nil, err
+	}
+	return driver, simhost.ProbeExecutable()
+}
+
+func (*Manager) observePoolBroadcast(string, []netip.Prefix) func() { return func() {} }
+func (*Manager) watchHookRoutes(string) func()                      { return func() {} }
+func recoverLegacyStagedLink(string, string) error                  { return nil }
+func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
+func (*routePlan) syncRoutes(*linkBatch, routeState, routeState, routeEndpoints) (error, error) {
+	return simhost.Fault("pending-route"), simhost.Fault("read-routes")
+}
+func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwners) error {
+	return simhost.Fault("read-routes")
+}
+func (*routePlan) checkNumericDefaults(int) error { return nil }
+func (*routePlan) checkLearnedSites(int, routeEndpoints, hookRouteChanges) error {
+	return nil
+}
+func (*Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error { return nil }
+
+func (*Manager) setMTU(link *Status, mtu int) error {
+	l, err := linkAt(link.Index)
+	if err != nil {
+		return err
+	}
+	if err := simhost.Fault("mtu"); err != nil {
+		return err
+	}
+	l.MTU = mtu
+	return l.Write()
+}

@@ -7,12 +7,6 @@ import { createClient } from '@libsql/client';
 import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { testKey } from '../helpers/wireguardKeys';
-import {
-  accessAfterTeardown,
-  outcome,
-  pendingSync,
-  recovered,
-} from '../helpers/tunnelManager';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
@@ -39,71 +33,71 @@ async function fileBackedVpn() {
   return { ...fixture, observer, addresses };
 }
 
-test('shutdown interrupts a startup hook and drains queued work without reconnecting', async () => {
-  const { store, manager, addresses } = await fileBackedVpn();
-  await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-  vi.spyOn(console, 'error').mockImplementation(() => {});
-  const hookStarted = Promise.withResolvers<undefined>();
-  const hook = Promise.withResolvers<never>();
-  const exited = Promise.withResolvers<undefined>();
-  manager.exited = exited.promise;
-  manager.startTunnel.mockImplementationOnce(() => {
-    hookStarted.resolve(undefined);
-    return hook.promise;
-  });
-  manager.close.mockImplementationOnce(() => {
-    hook.reject(new Error('Startup hook canceled'));
-    return exited.promise;
-  });
-  const startup = lifecycle.start();
-  await hookStarted.promise;
-  const reading = Promise.withResolvers<undefined>();
-  const finishRead = Promise.withResolvers<undefined>();
-  const queuedRead = lifecycle.commit(async (tx) => {
-    reading.resolve(undefined);
-    await finishRead.promise;
-    await tx.interfaces.get();
-    return lifecycle.unchanged;
-  });
-  const queuedMutation = vi.fn();
-  const rejectedWrite = expect(
-    lifecycle.commit(async (tx) => {
-      queuedMutation();
-      await tx.clients.update(1, { ipv4Address: '10.8.0.7' });
-    }, 'peer')
-  ).rejects.toThrow('shutting down');
-  const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
-    'shutting down'
-  );
-  const httpDrained = Promise.withResolvers<undefined>();
-  const stopped = lifecycle.stop(httpDrained.promise);
-  const onStopped = vi.fn();
-  void stopped.then(onStopped);
-  expect(manager.close).toHaveBeenCalledOnce();
-  await startup;
-  await reading.promise;
-  exited.resolve(undefined);
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(onStopped).not.toHaveBeenCalled();
-  await expect(lifecycle.restart()).rejects.toThrow('shutting down');
-  finishRead.resolve(undefined);
-  await queuedRead;
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  expect(onStopped).not.toHaveBeenCalled();
-  await expect(lifecycle.restart()).rejects.toThrow('shutting down');
-  httpDrained.resolve(undefined);
-  await Promise.all([stopped, queuedRestart, rejectedWrite]);
-  expect(queuedMutation).not.toHaveBeenCalled();
-  expect(await addresses()).toEqual(['10.8.0.42']);
-  expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
-});
+test(
+  'shutdown interrupts a startup hook and drains queued work without reconnecting',
+  { timeout: 15_000 },
+  async () => {
+    const { store, manager, addresses } = await fileBackedVpn();
+    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await store.hooks.update({
+      preUp: 'echo ready > "$WG_TEST_HOST/pre-up" && exec sleep 30',
+    });
+    const startup = lifecycle.start();
+    await vi.waitFor(
+      async () =>
+        expect(await readFile(join(manager.dir, 'pre-up'), 'utf8')).toBe(
+          'ready\n'
+        ),
+      { timeout: 5_000 }
+    );
+    const reading = Promise.withResolvers<undefined>();
+    const finishRead = Promise.withResolvers<undefined>();
+    const queuedRead = lifecycle.commit(async (tx) => {
+      reading.resolve(undefined);
+      await finishRead.promise;
+      await tx.interfaces.get();
+      return lifecycle.unchanged;
+    });
+    const queuedMutation = vi.fn();
+    const rejectedWrite = expect(
+      lifecycle.commit(async (tx) => {
+        queuedMutation();
+        await tx.clients.update(1, { ipv4Address: '10.8.0.7' });
+      }, 'peer')
+    ).rejects.toThrow('shutting down');
+    const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
+      'shutting down'
+    );
+    const httpDrained = Promise.withResolvers<undefined>();
+    const stopped = lifecycle.stop(httpDrained.promise);
+    const onStopped = vi.fn();
+    void stopped.then(onStopped);
+    expect(manager.close).toHaveBeenCalledOnce();
+    await startup;
+    await reading.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onStopped).not.toHaveBeenCalled();
+    await expect(lifecycle.restart()).rejects.toThrow('shutting down');
+    finishRead.resolve(undefined);
+    await queuedRead;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(onStopped).not.toHaveBeenCalled();
+    await expect(lifecycle.restart()).rejects.toThrow('shutting down');
+    httpDrained.resolve(undefined);
+    await Promise.all([stopped, queuedRestart, rejectedWrite]);
+    expect(queuedMutation).not.toHaveBeenCalled();
+    expect(await addresses()).toEqual(['10.8.0.42']);
+    expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
+  }
+);
 
 test('reports a committed change when shutdown interrupts apply', async () => {
   const { store, manager } = await vpnFixture();
   await lifecycle.start();
   const applying = Promise.withResolvers<undefined>();
   const applied = Promise.withResolvers<never>();
-  manager.applyTunnel.mockImplementationOnce(() => {
+  manager.servingReply.mockImplementationOnce(() => {
     applying.resolve(undefined);
     return applied.promise;
   });
@@ -186,9 +180,7 @@ test.each(['stage', 'restart'])(
       expect((await store.interfaces.get()).ipv4Cidr).toBe(previous.ipv4Cidr);
     }
     expect(await addresses()).toEqual(['10.8.0.42']);
-    expect(manager.startTunnel).toHaveBeenCalledTimes(
-      operation === 'stage' ? 0 : 1
-    );
+    expect(manager.cold).toHaveBeenCalledTimes(operation === 'stage' ? 0 : 1);
   }
 );
 
@@ -229,413 +221,50 @@ test('an exhausted saved pool waits for repair before another startup', async ()
   await lifecycle.start();
   expect(lifecycle.isRepairingSavedSettings()).toBe(true);
   await lifecycle.maintain();
-  expect(manager.recover).toHaveBeenCalledOnce();
+  expect(manager.reply.mock.lastCall?.[0].outcome.operation).toBe('idle');
+  expect(manager.cold).not.toHaveBeenCalled();
   await store.interfaces.update({ ipv4Cidr: '10.8.0.0/24' });
   await lifecycle.restart();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-});
-
-test.each(['preDown', 'postDown'])(
-  'uses current grants before returning a restart blocked by %s',
-  async (phase) => {
-    const { store, manager, observer, addresses } = await fileBackedVpn();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-    const restore = phase === 'postDown';
-    manager.prepareReplacement.mockImplementationOnce(async () => {
-      await observer.execute('UPDATE clients_table SET enabled = 0 WHERE id=1');
-      throw Object.assign(new Error('port occupied'), {
-        outcome: {
-          ...outcome({
-            generation: restore ? 'absent' : 'retained',
-            ready: false,
-            next: restore ? 'rebuild' : 'routes',
-          }),
-          restorePending: restore,
-        },
-      });
-    });
-    await expect(lifecycle.restart()).rejects.toThrow('port occupied');
-    const grants = restore
-      ? manager.recoverServing.mock.lastCall?.[0]
-      : manager.reconcileAccess.mock.lastCall?.[0].settings;
-    expect(grants?.clients).toEqual([]);
-    expect(grants).not.toHaveProperty('addressPlan');
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    expect(
-      lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
-    ).toBe('port occupied');
-    await lifecycle.restart();
-    expect(manager.startTunnel.mock.lastCall![0].clients).toEqual([]);
-    expect(await addresses()).toEqual(['10.91.0.2']);
-  }
-);
-
-test.each(['retained', 'restored', 'absent', 'activation'] as const)(
-  'publishes addresses only after a corrected restart following %s',
-  async (generation) => {
-    const { store, manager, observer } = await fileBackedVpn();
-    const address = async () =>
-      (
-        await observer.execute(
-          'SELECT ipv4_address FROM clients_table WHERE id=1'
-        )
-      ).rows[0]!.ipv4_address;
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-    const failure = Object.assign(new Error('port occupied'), {
-      outcome: outcome({
-        operation: generation === 'activation' ? 'activate' : 'prepare',
-        generation: generation === 'activation' ? 'unknown' : generation,
-        ready: generation === 'restored',
-        next:
-          generation === 'activation' || generation === 'absent'
-            ? 'recover'
-            : 'routes',
-      }),
-    });
-    if (generation === 'activation') {
-      manager.startTunnel.mockRejectedValueOnce(failure);
-    } else {
-      manager.prepareReplacement.mockRejectedValueOnce(failure);
-    }
-    await expect(lifecycle.restart()).rejects.toThrow('port occupied');
-    expect(await address()).toBe('10.8.0.42');
-    const [original, , replacement] = manager.prepareReplacement.mock.lastCall!;
-    expect(original.clients[0]!.ipv4Address).toBe('10.8.0.42');
-    expect(replacement?.[0]?.ipv4Address).toBe('10.91.0.2');
-    expect(original.addressPlan).toMatch(/^[a-f0-9]{64}$/);
-    expect(
-      lifecycle.interfaceStatus(await store.interfaces.get()).restartRequired
-    ).toBe(true);
-    manager.prepareReplacement.mockResolvedValueOnce('new-proposal');
-    manager.checkStart.mockResolvedValueOnce('new-proposal');
-    await lifecycle.restart();
-    expect(manager.startTunnel.mock.lastCall![0]).toMatchObject({
-      ticket: 'new-proposal',
-      addressPlan: original.addressPlan,
-    });
-    expect(await address()).toBe('10.91.0.2');
-    expect(
-      lifecycle.interfaceStatus(await store.interfaces.get()).restartRequired
-    ).toBe(false);
-  }
-);
-
-test.each([
-  ['retained', false, 'routes'],
-  ['restored', false, 'routes'],
-  ['retained', true, 'sync'],
-  ['restored', true, 'sync'],
-  ['absent', true, 'sync'],
-  ['absent', false, 'recover'],
-  ['unknown', true, 'recover'],
-] as const)(
-  'dispatches the Go decision after %s with live work pending=%s',
-  async (generation, syncPending, work) => {
-    const { store, manager } = await vpnFixture();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-    manager.prepareReplacement.mockRejectedValueOnce(
-      Object.assign(new Error('replacement interrupted'), {
-        status: 503,
-        outcome: outcome({ generation, syncPending, next: work }),
-      })
-    );
-    await expect(lifecycle.restart()).rejects.toThrow(
-      'replacement interrupted'
-    );
-    if (work === 'recover') {
-      manager.reconcileAccess.mockResolvedValueOnce(
-        accessAfterTeardown(work, syncPending)
-      );
-    }
-    expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
-    await lifecycle.maintain();
-    expect(manager.maintainRoutes).toHaveBeenCalledTimes(
-      work === 'routes' ? 1 : 0
-    );
-    expect(manager.applyTunnel).toHaveBeenCalledTimes(work === 'sync' ? 1 : 0);
-    expect(manager.prepareReplacement).toHaveBeenCalledTimes(
-      work === 'recover' ? 2 : 1
-    );
-    expect(manager.startTunnel).toHaveBeenCalledTimes(
-      work === 'recover' ? 2 : 1
-    );
-    const address = work === 'recover' ? '10.91.0.2' : '10.8.0.42';
-    expect((await store.clients.get(1))?.ipv4Address).toBe(address);
-    if (work !== 'recover') {
-      await lifecycle.restart();
-      expect((await store.clients.get(1))?.ipv4Address).toBe('10.91.0.2');
-    }
-  }
-);
-
-test.each(['maintenance', 'revocation'])(
-  'keeps staged addresses when %s verifies the original generation again',
-  async (operation) => {
-    const { store, manager, addresses } = await fileBackedVpn();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-    manager.applyTunnel.mockRejectedValueOnce(
-      Object.assign(new Error('device observation interrupted'), {
-        outcome: outcome({
-          operation: 'apply',
-          generation: 'unknown',
-          ready: false,
-          accessConfirmed: false,
-          syncPending: true,
-          next: 'recover',
-        }),
-      })
-    );
-    await expect(
-      lifecycle.commitClient(admin, (tx) =>
-        tx.clients.update(1, { name: 'Updated' })
-      )
-    ).rejects.toThrow('device observation interrupted');
-    manager.reconcileAccess.mockResolvedValueOnce({
-      result: true,
-      outcome: outcome({
-        operation: 'access',
-        syncPending: true,
-        next: 'sync',
-      }),
-    });
-    if (operation === 'revocation') {
-      await store.clients.update(1, { expiresAt: '2000-01-01' });
-    }
-    await lifecycle.maintain();
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    await lifecycle.maintain();
-    expect(manager.prepareReplacement).not.toHaveBeenCalled();
-    expect(manager.applyTunnel).toHaveBeenCalledTimes(2);
-    if (operation === 'revocation') {
-      expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
-    }
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    await lifecycle.restart();
-    expect(await addresses()).toEqual(['10.91.0.2']);
-  }
-);
-
-test.each(['recover', 'rebuild'] as const)(
-  'a live save cannot start a staged replacement while waiting for %s',
-  async (next) => {
-    const { store, manager } = await vpnFixture();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-    manager.prepareReplacement.mockRejectedValueOnce(
-      Object.assign(new Error('cleanup pending'), {
-        outcome: outcome({ generation: 'absent', ready: false, next }),
-      })
-    );
-    await expect(lifecycle.restart()).rejects.toThrow('cleanup pending');
-    manager.reconcileAccess.mockResolvedValue(accessAfterTeardown(next));
-    await lifecycle.commitClient(admin, (tx) =>
-      tx.clients.update(1, { name: 'Updated while stopped' })
-    );
-    expect(manager.prepareReplacement).toHaveBeenCalledOnce();
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
-    expect(manager.recoverServing).not.toHaveBeenCalled();
-    expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
-    expect(
-      lifecycle.interfaceStatus(await store.interfaces.get()).restartRequired
-    ).toBe(true);
-    await lifecycle.maintain();
-    expect(manager.recoverServing).toHaveBeenCalledTimes(
-      next === 'rebuild' ? 1 : 0
-    );
-    expect((await store.clients.get(1))?.ipv4Address).toBe(
-      next === 'rebuild' ? '10.8.0.42' : '10.91.0.2'
-    );
-  }
-);
-
-test('maintenance recovers the serving network with current grants before retrying live settings', async () => {
-  const { store, manager } = await vpnFixture();
-  await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-  await lifecycle.start();
-  const original = await store.interfaces.get();
-  await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
-  const stopped = outcome({
-    operation: 'apply',
-    generation: 'absent',
-    ready: false,
-    syncPending: true,
-    next: 'rebuild',
-  });
-  manager.applyTunnel.mockRejectedValueOnce(
-    Object.assign(new Error('failed live update'), { outcome: stopped })
-  );
-  await expect(
-    lifecycle.commit((tx) => tx.clients.update(1, { name: 'Updated' }))
-  ).rejects.toThrow('failed live update');
-  expect(await lifecycle.tunnelReady()).toBe(false);
-  await store.clients.update(1, { enabled: false });
-  manager.recoverServing.mockResolvedValueOnce({
-    outcome: outcome({
-      operation: 'rebuild',
-      generation: 'restored',
-      next: 'sync',
-      syncPending: true,
-    }),
-  });
-  await lifecycle.maintain();
-  const [settings] = manager.recoverServing.mock.lastCall!;
-  expect(settings.clients).toEqual([]);
-  expect(settings).not.toHaveProperty('addressPlan');
-  expect(lifecycle.runningSettings(await store.interfaces.get())).toMatchObject(
-    {
-      ipv4Cidr: original.ipv4Cidr,
-      port: original.port,
-    }
-  );
-  expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    {
-      restartRequired: true,
-      syncReason: 'failed live update',
-    }
-  );
-  await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledTimes(2);
-  expect(manager.prepareReplacement).not.toHaveBeenCalled();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    {
-      restartRequired: true,
-      syncReason: undefined,
-    }
-  );
-});
-
-test('a second rejected restart preserves a pending live sync', async () => {
-  const { store, manager } = await vpnFixture();
-  await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-  await lifecycle.start();
-  await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24' });
-  for (const message of ['access pending', 'proposed port in use']) {
-    manager.prepareReplacement.mockRejectedValueOnce(
-      Object.assign(new Error(message), {
-        outcome: outcome({ syncPending: true, next: 'sync' }),
-      })
-    );
-    await expect(lifecycle.restart()).rejects.toThrow(message);
-  }
-  await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledOnce();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-  expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
-  await lifecycle.restart();
-  expect((await store.clients.get(1))?.ipv4Address).toBe('10.91.0.2');
+  expect(manager.cold).toHaveBeenCalledOnce();
 });
 
 test('a staged gateway permits revocation without scheduling a restart', async () => {
   const { store, manager } = await vpnFixture();
   await lifecycle.start();
-  manager.applyTunnel.mockResolvedValueOnce({
-    restartReason: 'gateway pending',
-    outcome: outcome({ operation: 'apply' }),
-  });
   await lifecycle.commitClient(admin, (tx) =>
     tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] })
   );
   expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
     {
       restartRequired: true,
-      restartReason: 'gateway pending',
+      restartReason: expect.stringContaining('default routes'),
       syncReason: undefined,
     }
   );
   await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledOnce();
+  expect(manager.serving).toHaveBeenCalledOnce();
   await lifecycle.commitClient(admin, (tx) =>
     tx.clients.update(1, { enabled: false })
   );
-  expect(manager.applyTunnel.mock.lastCall![0].clients).toEqual([]);
-  expect(manager.prepareReplacement).not.toHaveBeenCalled();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.serving.mock.lastCall![0].clients).toEqual([]);
+  expect(manager.replacement).not.toHaveBeenCalled();
+  expect(manager.cold).toHaveBeenCalledOnce();
   expect(
     lifecycle.interfaceStatus(await store.interfaces.get()).restartRequired
   ).toBe(false);
 });
 
-test('withdrawing a staged gateway clears its notice while an unrelated live edit still needs a retry', async () => {
-  const { store, manager } = await vpnFixture();
-  await lifecycle.start();
-  manager.applyTunnel.mockResolvedValueOnce({
-    restartReason: 'gateway pending',
-    outcome: outcome({ operation: 'apply' }),
-  });
-  const setSites = (serverAllowedIps: string[]) =>
-    lifecycle.commitClient(admin, (tx) =>
-      tx.clients.update(1, { serverAllowedIps })
-    );
-  await setSites(['0.0.0.0/0']);
-  const failure = Object.assign(new Error('site occupied'), {
-    outcome: outcome({
-      operation: 'apply',
-      restartRequired: false,
-      syncPending: true,
-      next: 'sync',
-    }),
-  });
-  manager.applyTunnel.mockRejectedValueOnce(failure);
-  await expect(setSites(['192.0.2.0/24'])).rejects.toThrow('site occupied');
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    {
-      restartRequired: false,
-      restartReason: undefined,
-      syncReason: 'site occupied',
-    }
-  );
-  await lifecycle.maintain();
-  expect(
-    lifecycle.interfaceStatus(await store.interfaces.get()).syncReason
-  ).toBeUndefined();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-});
-
-test('a live retry keeps the failed restart reason until the staged port is withdrawn', async () => {
-  const { store, manager } = await vpnFixture();
-  await lifecycle.start();
-  const { port } = await store.interfaces.get();
-  await store.interfaces.update({ port: port + 1 });
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('occupied port'), {
-      outcome: outcome({ syncPending: true, next: 'sync' }),
-    })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('occupied port');
-  await lifecycle.maintain();
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    { restartReason: 'occupied port', syncReason: undefined }
-  );
-  await store.interfaces.update({ port });
-  expect(
-    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
-  ).toBeUndefined();
-});
-
-test('a second preflight rejection keeps a manual restart pending', async () => {
-  const { manager } = await vpnFixture();
-  await lifecycle.start();
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('listen port is occupied'), {
-      outcome: outcome(),
-    })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('listen port is occupied');
-  await lifecycle.maintain();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-  expect(manager.maintainRoutes).toHaveBeenCalledOnce();
-});
+// A single frame for transport tests. The caller never resumes this request.
+const wireOutcome = {
+  operation: 'idle',
+  generation: 'absent',
+  ready: false,
+  accessConfirmed: true,
+  syncPending: false,
+  restartRequired: true,
+  inspectionHold: false,
+  next: 'recover',
+};
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
@@ -662,19 +291,19 @@ for await (const line of createInterface({ input: process.stdin })) {
   vi.runAllTimers();
   await expect(manager.ping()).resolves.toBe('pong');
   const requests = Promise.allSettled([
-    manager.recover('wg0'),
+    manager.reconcile('wg0', { intent: 'boot' }),
     manager.peerStats('wg0'),
   ]);
   vi.runAllTimers();
   for (const result of await requests) {
     expect(result).toMatchObject({
       status: 'rejected',
-      reason: new Error('Tunnel manager request timed out (tunnel.recover)'),
+      reason: new Error('Tunnel manager request timed out (tunnel.reconcile)'),
     });
   }
   await expect(manager.ping()).rejects.toThrow('timed out');
   expect(await manager.exited).toMatchObject({
-    message: 'Tunnel manager request timed out (tunnel.recover)',
+    message: 'Tunnel manager request timed out (tunnel.reconcile)',
   });
 });
 
@@ -707,8 +336,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     } else {
       probes.push(id);
     }
-  } else if (method === 'tunnel.recover') {
-    console.log(JSON.stringify({id, ...${JSON.stringify(recovered)}}));
+  } else if (method === 'tunnel.reconcile') {
+    console.log(JSON.stringify({id, result:true, outcome:{...${JSON.stringify(wireOutcome)}, intent:params.intent}}));
   } else if (method === 'tunnel.check') {
     const first = polls.shift();
     reply(first, stats(first));
@@ -752,7 +381,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   expect((await otherReads).every((r) => r.status === 'fulfilled')).toBe(true);
 
   const before = manager.peerStats('wg0');
-  await manager.recover('wg0');
+  await manager.reconcile('wg0', { intent: 'boot' });
   const after = manager.peerStats('wg0');
   await manager.check('wg0', {});
   await before;
@@ -786,28 +415,19 @@ test.each(['', 'true'])(
       firewallEnabled: true,
     });
     await store.hooks.update({ preUp });
-    manager.checkStart.mockRejectedValueOnce(
-      Object.assign(new Error('missing driver'), {
-        outcome: outcome({
-          generation: 'absent',
-          ready: false,
-          accessConfirmed: false,
-          next: 'recover',
-        }),
-      })
-    );
-    await expect(lifecycle.restart()).rejects.toThrow('missing driver');
-    expect(manager.checkStart.mock.lastCall).toMatchObject([
-      {
-        clients: [{ ipv4Address: '10.9.0.2' }],
-        hooks: { preUp },
-        firewall: { enabled: true },
-      },
-      ['IPv4'],
-    ]);
+    await manager.control('driver', 'userspace');
+    await manager.control('fault', 'tun');
+    await expect(lifecycle.restart()).rejects.toThrow('simulated failure: tun');
+    expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
+      clients: [{ ipv4Address: '10.9.0.2' }],
+      hooks: { preUp },
+      firewall: { enabled: true },
+      replyFamilies: ['IPv4'],
+    });
     expect(manager.check).not.toHaveBeenCalled();
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(await lifecycle.tunnelReady()).toBe(false);
     expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
+    await manager.control('fault');
     await lifecycle.restart();
     expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
   }
@@ -822,26 +442,11 @@ test.each(['cold', 'warm'])(
       await lifecycle.start();
     }
     await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
-    manager.startTunnel.mockImplementationOnce(async (settings) => {
-      expect(settings.clients[0]?.ipv4Address).toBe('10.9.0.2');
-      expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
-      expect(await lifecycle.tunnelReady()).toBe(false);
-      throw Object.assign(
-        new Error('device configuration failed after PreUp'),
-        {
-          outcome: outcome({
-            operation: 'activate',
-            generation: 'absent',
-            ready: false,
-            accessConfirmed: false,
-            next: 'recover',
-          }),
-        }
-      );
-    });
-    await expect(lifecycle.restart()).rejects.toThrow('after PreUp');
+    await manager.control('fault', 'before:bind');
+    await expect(lifecycle.restart()).rejects.toThrow('before:bind');
     expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.42');
     expect(await lifecycle.tunnelReady()).toBe(false);
+    await manager.control('fault');
     await lifecycle.maintain();
     expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
     expect(await lifecycle.tunnelReady()).toBe(true);
@@ -860,14 +465,18 @@ test.each([
     const { store, manager, addresses } = await fileBackedVpn();
     await store.clients.update(1, { ipv4Address: '10.8.0.42' });
     await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
-    const start = manager.startTunnel.getMockImplementation()!;
-    manager.startTunnel.mockImplementationOnce(async (settings) => ({
-      ...(await start(settings)),
-      outcome: outcome(result),
-    }));
+    manager.reply.mockImplementation(async (reply) => {
+      if (reply.result !== true && 'request' in reply.result) {
+        Object.assign(reply.outcome, result);
+      }
+    });
     await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
+    expect(manager.sent.mock.lastCall?.[0]).toMatchObject({
+      resume: { failure: expect.any(String) },
+    });
     expect(await addresses()).toEqual(['10.8.0.42']);
     expect(await lifecycle.tunnelReady()).toBe(false);
+    manager.reply.mockReset();
     await lifecycle.maintain();
     expect(await addresses()).toEqual(['10.9.0.2']);
     expect(await lifecycle.tunnelReady()).toBe(true);
@@ -882,14 +491,18 @@ test.each([false, true])(
     if (warm) {
       await lifecycle.start();
     }
-    const start = manager.startTunnel.getMockImplementation()!;
-    manager.startTunnel.mockImplementationOnce(async (settings) => {
-      const link = await start(settings);
-      return { ...link, outcome: { ...link.outcome, ready: false } };
+    manager.reply.mockImplementation(async (reply) => {
+      if (reply.result !== true && 'request' in reply.result) {
+        reply.outcome.ready = false;
+      }
     });
     await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
+    expect(manager.sent.mock.lastCall?.[0]).toMatchObject({
+      resume: { failure: expect.any(String) },
+    });
     expect(await addresses()).toEqual(['10.8.0.42']);
     expect(await lifecycle.tunnelReady()).toBe(false);
+    manager.reply.mockReset();
     await lifecycle.maintain();
     expect(await lifecycle.tunnelReady()).toBe(true);
   }
@@ -899,95 +512,18 @@ test('publishes a verified allocation while route reconciliation remains pending
   const { store, manager, addresses } = await fileBackedVpn();
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
-  const start = manager.startTunnel.getMockImplementation()!;
-  manager.startTunnel.mockImplementationOnce(async (settings) => {
-    const link = await start(settings);
-    return {
-      ...link,
-      outcome: { ...link.outcome, next: 'sync', syncPending: true },
-      pendingRoutes: 'route pending',
-    };
-  });
-  await expect(lifecycle.restart()).rejects.toThrow('route pending');
+  await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+  await manager.control('fault', 'pending-route');
+  await expect(lifecycle.restart()).rejects.toThrow('pending-route');
+  await manager.control('fault');
   expect(await addresses()).toEqual(['10.9.0.2']);
   expect(await lifecycle.tunnelReady()).toBe(true);
   await lifecycle.maintain();
-  expect(manager.applyTunnel.mock.lastCall![0].clients[0]!.ipv4Address).toBe(
+  expect(manager.serving.mock.lastCall![0].clients[0]!.ipv4Address).toBe(
     '10.9.0.2'
   );
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.cold).toHaveBeenCalledOnce();
 });
-
-test.each(['managed', 'inherited', 'gone'])(
-  'recovers a lost start reply with a %s generation',
-  async (generation) => {
-    const { store, manager, addresses } = await fileBackedVpn();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
-    manager.startTunnel.mockRejectedValueOnce(new Error('lost reply'));
-    await expect(lifecycle.restart()).rejects.toThrow('lost reply');
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    expect(await lifecycle.tunnelReady()).toBe(false);
-    const addressPlan = manager.startTunnel.mock.lastCall![0].addressPlan!;
-    expect(addressPlan).toMatch(/^[a-f0-9]{64}$/);
-    const managed = generation === 'managed';
-    if (!managed) {
-      await lifecycle.stop();
-    }
-    if (generation !== 'gone') {
-      manager.startedPlan.mockResolvedValueOnce({ addressPlan, managed });
-    }
-    manager.recover.mockClear();
-    manager.recover.mockImplementationOnce(async () => {
-      expect(await addresses()).toEqual([
-        generation === 'gone' ? '10.8.0.42' : '10.9.0.2',
-      ]);
-      return recovered;
-    });
-    await lifecycle.restart();
-    expect(manager.recover).toHaveBeenCalledTimes(managed ? 0 : 1);
-    expect(manager.startTunnel).toHaveBeenCalledTimes(managed ? 1 : 2);
-    expect(await addresses()).toEqual(['10.9.0.2']);
-    expect(await lifecycle.tunnelReady()).toBe(true);
-    expect(manager.applyTunnel).toHaveBeenCalledTimes(managed ? 1 : 0);
-    if (generation === 'inherited') {
-      expect(manager.startTunnel.mock.lastCall![0].addressPlan).toBeUndefined();
-    } else if (generation === 'gone') {
-      expect(manager.startTunnel.mock.lastCall![0].addressPlan).toBe(
-        addressPlan
-      );
-    }
-  }
-);
-
-test.each([true, false])(
-  'withdraws stale access after an up hook changes the peer snapshot (renumber=%s)',
-  async (renumber) => {
-    const { store, observer, addresses, manager } = await fileBackedVpn();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
-    await lifecycle.start();
-    if (renumber) {
-      await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
-    }
-    const start = manager.startTunnel.getMockImplementation()!;
-    manager.startTunnel.mockImplementationOnce(async (settings) => {
-      await observer.execute('UPDATE clients_table SET enabled = 0 WHERE id=1');
-      return start(settings);
-    });
-    manager.recover.mockClear();
-    await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
-    expect(manager.reconcileAccess.mock.lastCall![0].settings.clients).toEqual(
-      []
-    );
-    expect(manager.reconcileAccess).toHaveBeenCalledBefore(manager.recover);
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    expect(await lifecycle.tunnelReady()).toBe(false);
-    await lifecycle.restart();
-    expect(manager.startTunnel.mock.lastCall![0].clients).toEqual([]);
-    expect(await addresses()).toEqual([renumber ? '10.9.0.2' : '10.8.0.42']);
-    expect(await lifecycle.tunnelReady()).toBe(true);
-  }
-);
 
 test.each(["ABORT, 'second address blocked'", 'IGNORE'])(
   'retries a rolled-back address transaction on the serving replacement after RAISE(%s)',
@@ -1010,22 +546,18 @@ test.each(["ABORT, 'second address blocked'", 'IGNORE'])(
     expect(await addresses()).toEqual(['10.8.0.42', '10.8.0.43']);
     expect(await lifecycle.tunnelReady()).toBe(false);
     await observer.execute('DROP TRIGGER reject_second_address');
-    manager.startedPlan.mockResolvedValueOnce({
-      addressPlan: manager.startTunnel.mock.lastCall![0].addressPlan!,
-      managed: true,
-    });
+    const replacement = await manager.live();
     await lifecycle.maintain();
     expect(await addresses()).toEqual(['10.9.0.2', '10.9.0.3']);
     expect(await lifecycle.tunnelReady()).toBe(true);
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
-    expect(manager.recover).toHaveBeenCalledOnce();
+    expect(await manager.live()).toEqual(replacement);
     await observer.execute(`CREATE TRIGGER reject_replay
     BEFORE UPDATE OF ipv4_address ON clients_table
     BEGIN SELECT RAISE(ABORT, 'address already published'); END`);
     await lifecycle.stop();
     await lifecycle.restart();
     expect(await addresses()).toEqual(['10.9.0.2', '10.9.0.3']);
-    expect(manager.startTunnel.mock.lastCall![0].addressPlan).toBeUndefined();
+    expect(manager.cold.mock.lastCall![0].addressPlan).toBeUndefined();
     expect(await lifecycle.tunnelReady()).toBe(true);
   }
 );
@@ -1045,101 +577,32 @@ test.each([
     if (renumber) {
       await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
     }
-    manager.startTunnel.mockClear();
-    const prepare = warm ? manager.prepareReplacement : manager.checkStart;
-    prepare.mockImplementationOnce(async () => {
-      await observer.execute('UPDATE clients_table SET enabled = 0 WHERE id=1');
-      return 'ticket';
+    manager.cold.mockClear();
+    manager.reply.mockImplementation(async ({ result }) => {
+      if (result !== true && 'kind' in result && result.kind === 'snapshot') {
+        await observer.execute(
+          'UPDATE clients_table SET enabled = 0 WHERE id=1'
+        );
+      }
     });
     await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
-    expect(manager.startTunnel).not.toHaveBeenCalled();
     expect(await lifecycle.tunnelReady()).toBe(false);
     expect(await store.clients.get(1)).toMatchObject({
       enabled: false,
       ipv4Address: '10.8.0.42',
     });
+    manager.reply.mockReset();
     await lifecycle.maintain();
     expect(await lifecycle.tunnelReady()).toBe(true);
-    expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+    expect((await manager.live()).peers).toEqual([]);
     expect((await store.clients.get(1))?.ipv4Address).toBe(
       renumber ? '10.9.0.2' : '10.8.0.42'
     );
   }
 );
 
-test('reads the maintenance decision from both successful and rejected manager replies', async () => {
-  const { store } = await vpnFixture();
-  const dir = await mkdtemp(join(tmpdir(), 'wg-outcome-'));
-  const executable = join(dir, 'manager.mjs');
-  const pending = outcome({
-    operation: 'start',
-    generation: 'started',
-    next: 'sync',
-    syncPending: true,
-    restartRequired: false,
-  });
-  const retained = outcome({
-    restartCause: 'routing',
-    syncPending: true,
-    next: 'sync',
-  });
-  const applied = outcome({ operation: 'apply', restartRequired: false });
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-import { createInterface } from 'node:readline';
-let applies = 0;
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
-  const reply = (fields) => console.log(JSON.stringify({ id, ...fields }));
-  switch (method) {
-    case 'tunnel.startedPlan': reply({ result: null }); break;
-    case 'tunnel.recover': reply(${JSON.stringify(recovered)}); break;
-    case 'tunnel.start':
-      reply({ result: {name: 'wg0', kind: 'wireguard', index: 1, mtu: 1420, up: true, owned: true, pendingRoutes: 'route pending'}, outcome: ${JSON.stringify(pending)} });
-      break;
-    case 'tunnel.apply':
-      applies++;
-      reply({ result: true, outcome: ${JSON.stringify(applied)} });
-      break;
-    case 'tunnel.prepare':
-      reply({ error: 'unrelated diagnostic', status: 503, outcome: ${JSON.stringify(retained)} });
-      break;
-    case 'tunnel.ready': reply({ result: applies === 2 }); break;
-    default: reply({ error: 'unexpected request: ' + method });
-  }
-}
-`,
-    { mode: 0o700 }
-  );
-  vi.mocked(ipc.startTunnelManager).mockRestore();
-  const spawn = ipc.startTunnelManager;
-  vi.spyOn(ipc, 'startTunnelManager').mockImplementation(() =>
-    spawn(executable)
-  );
-  onTestFinished(async () => {
-    await lifecycle.stop();
-    await rm(dir, { recursive: true, force: true });
-  });
-  await expect(lifecycle.restart()).rejects.toThrow('route pending');
-  await lifecycle.maintain();
-  await expect(lifecycle.restart()).rejects.toThrow('unrelated diagnostic');
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    {
-      routingRestartReason: 'unrelated diagnostic',
-      restartReason: 'unrelated diagnostic',
-      syncReason: undefined,
-    }
-  );
-  await lifecycle.maintain();
-  expect(await lifecycle.tunnelReady()).toBe(true);
-  expect(
-    lifecycle.interfaceStatus(await store.interfaces.get()).syncReason
-  ).toBeUndefined();
-});
-
 test.each([
-  { result: true, outcome: outcome({ operation: 'apply' }) },
+  { result: true, outcome: { ...wireOutcome, intent: 'save' } },
   { error: 'inspect hooks', status: 503 },
 ])(
   'treats a recovery reply without the matching outcome as a lost reply',
@@ -1162,7 +625,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await manager.close().catch(() => {});
       await rm(dir, { recursive: true, force: true });
     });
-    await expect(manager.recover('wg0')).rejects.toThrow(
+    await expect(manager.reconcile('wg0', { intent: 'boot' })).rejects.toThrow(
       'Invalid tunnel manager reply'
     );
     expect(await manager.exited).toMatchObject({
@@ -1171,115 +634,84 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 );
 
-test('recovers before applying the latest saved subnet and hooks after a manager crash', async () => {
-  const { store } = await vpnFixture();
-  const serverEndpoint = 'branch.example:51820';
+test('recovers the latest subnet and hooks after losing a manager process', async () => {
+  const { store, manager } = await fileBackedVpn();
+  const serverEndpoint = 'localhost:51820';
   await store.clients.update(1, { serverEndpoint });
-  const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
-  const executable = join(dir, 'manager.mjs');
-  const log = join(dir, 'requests');
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-import { appendFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-let plan;
-for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if(method==="tunnel.prepare") plan=params.addressPlan;
-  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, method, params }) + '\\n');
-  const link = { name: 'wg0', kind: 'wireguard', index: 1, mtu: 1420, up: true, owned: true };
-  const result = method === 'tunnel.startedPlan' ? null : method === 'tunnel.prepare' ? 'ticket' : method === 'tunnel.start' ? { ...link, addressPlan: plan } : true;
-  const outcomes = {
-    'tunnel.start': { ...${JSON.stringify(outcome({ generation: 'started', restartRequired: false }))}, operation: params.ticket ? 'activate' : 'start' },
-    'tunnel.prepare': ${JSON.stringify(outcome({ generation: 'absent', ready: false, next: 'recover' }))},
-    'tunnel.apply': ${JSON.stringify(outcome({ operation: 'apply', restartRequired: false }))},
-    'tunnel.recover': ${JSON.stringify(recovered.outcome)},
-  };
-  const outcome = outcomes[method];
-  console.log(JSON.stringify({ id, result, outcome }));
-}
-`,
-    { mode: 0o700 }
-  );
-  vi.mocked(ipc.startTunnelManager).mockRestore();
-  const spawn = ipc.startTunnelManager;
-  vi.spyOn(ipc, 'startTunnelManager').mockImplementation(() =>
-    spawn(executable)
-  );
-  onTestFinished(async () => {
-    await lifecycle.stop();
-    await rm(dir, { recursive: true, force: true });
-  });
-  const requests = async () =>
-    (await readFile(log, 'utf8'))
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line));
   await lifecycle.start();
+  const original = await manager.live();
+  const postDown = 'echo {{ipv4Cidr}} {{port}} >> "$WG_TEST_HOST/post"';
   await lifecycle.stageCidrs({
     ipv4Cidr: '10.9.0.1/24',
     ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
   });
   await lifecycle.commit(async (tx) => {
     await tx.interfaces.update({ port: 51900, firewallEnabled: true });
-    await tx.hooks.update({ postDown: 'new {{ipv4Cidr}} {{port}}' });
+    await tx.hooks.update({ postDown });
   });
-  const live = (await requests()).at(-1);
-  expect(live).toMatchObject({
-    method: 'tunnel.apply',
-    params: {
-      device: { listenPort: 51900 },
-      network: { ipv4Cidr: '10.9.0.1/24' },
-      clients: [{ ipv4Address: '10.8.0.2' }],
-      firewall: { enabled: true },
-      hooks: { postDown: 'new {{ipv4Cidr}} {{port}}' },
-    },
+  const serving = manager.serving.mock.lastCall?.[0];
+  expect(serving).toMatchObject({
+    device: { listenPort: 51900 },
+    network: { ipv4Cidr: '10.9.0.1/24' },
+    clients: [{ ipv4Address: '10.8.0.2' }],
+    firewall: { enabled: true },
+    hooks: { postDown },
   });
-  process.kill(live.pid, 'SIGKILL');
-  await vi.waitFor(
-    async () => {
-      const next = (await requests()).filter((r) => r.pid !== live.pid);
-      expect(next.map((r) => r.method)).toEqual([
-        'tunnel.startedPlan',
-        'tunnel.recover',
-        'tunnel.prepare',
-        'tunnel.start',
-      ]);
-      const { addressPlan, ...settings } = next[2].params;
-      expect(addressPlan).toMatch(/^[a-f0-9]{64}$/);
-      expect(next[3].params).toEqual({
-        name: 'wg0',
-        kind: 'wireguard',
-        ticket: 'ticket',
-      });
-      expect(settings).toMatchObject({
-        replyFamilies: [],
-        resolveEndpoints: true,
-      });
-      expect(settings).toMatchObject({
-        kind: 'wireguard',
-        device: { listenPort: 51900 },
-        firewall: { enabled: true },
-        hooks: { postDown: 'new {{ipv4Cidr}} {{port}}' },
-        clients: [{ ipv4Address: '10.9.0.2' }],
-      });
-    },
-    { timeout: 5000 }
+  for (const field of [
+    'addressPlan',
+    'replacementClients',
+    'token',
+    'fingerprint',
+  ]) {
+    expect(serving).not.toHaveProperty(field);
+  }
+  await manager.crashBeforeReply('"result":true', () =>
+    expect(lifecycle.tunnelReady()).resolves.toBe(false)
   );
-  expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
-  await lifecycle.restart();
-  const replacement = (await requests()).slice(-2);
-  expect(replacement.map((r) => r.method)).toEqual([
-    'tunnel.prepare',
-    'tunnel.start',
-  ]);
-  expect(replacement[0].params.clients).toMatchObject([{ serverEndpoint }]);
-  expect(replacement[1].params).toEqual({
-    name: 'wg0',
+  manager.reply.mockClear();
+  await lifecycle.maintain();
+  const cold = manager.cold.mock.lastCall![0];
+  const { addressPlan } = cold;
+  expect(addressPlan).toMatch(/^[a-f0-9]{64}$/);
+  expect(cold).toMatchObject({
+    replyFamilies: [],
+    fingerprint: addressPlan,
     kind: 'wireguard',
-    ticket: 'ticket',
+    device: { listenPort: 51900 },
+    firewall: { enabled: true },
+    hooks: { postDown },
+    clients: [{ serverEndpoint, ipv4Address: '10.9.0.2' }],
   });
+  expect(manager.sent.mock.lastCall?.[0]).toMatchObject({
+    intent: 'maintain',
+    resume: { publication: { addressPlan, status: 'committed' } },
+  });
+  expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
+  expect((await manager.live()).generation.linkGroup).not.toBe(
+    original.generation.linkGroup
+  );
+  await lifecycle.restart();
+  expect(manager.replacement.mock.lastCall?.[0].clients).toMatchObject([
+    { serverEndpoint },
+  ]);
+  const seen = new Set<string>();
+  let token;
+  for (const [{ result }, command] of manager.reply.mock.calls) {
+    if ('resume' in command) {
+      expect(command.resume.token).toBe(token);
+    }
+    token =
+      result === true || 'restartReason' in result
+        ? undefined
+        : 'request' in result
+          ? result.request.token
+          : result.token;
+    if (token) {
+      expect(seen.has(token)).toBe(false);
+      seen.add(token);
+    }
+  }
+  expect(await readFile(join(manager.dir, 'post'), 'utf8')).toContain('51900');
 });
 
 test('probes newly required reply families before committing, and permits revocations', async () => {
@@ -1299,7 +731,7 @@ test('probes newly required reply families before committing, and permits revoca
   });
   expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
   await lifecycle.commit((tx) => tx.clients.update(1, { enabled: false }));
-  expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.serving.mock.lastCall?.[0].clients).toEqual([]);
 });
 
 test('a rejected manual restart leaves the serving subnet in place until the next explicit restart', async () => {
@@ -1321,28 +753,30 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
     ipv4Cidr: '10.9.0.1/24',
     ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
   });
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('IPv4 probe unavailable'), { outcome: outcome() })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('IPv4 probe unavailable');
-  expect(manager.prepareReplacement.mock.lastCall?.[1]).toEqual(['IPv4']);
+  const original = await manager.live();
+  await manager.control('fault', 'iptables-restore');
+  await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
+  await manager.control('fault');
+  expect(await manager.live()).toEqual(original);
+  expect(manager.replacement.mock.lastCall?.[0].replyFamilies).toEqual([
+    'IPv4',
+  ]);
   await lifecycle.maintain();
-  expect(manager.applyTunnel).not.toHaveBeenCalled();
+  expect(manager.serving).not.toHaveBeenCalled();
   await store.clients.update(1, { expiresAt: new Date(0).toISOString() });
   await lifecycle.maintain();
-  expect(manager.prepareReplacement).toHaveBeenCalledOnce();
-  expect(manager.recover).toHaveBeenCalledOnce();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.replacement).toHaveBeenCalledOnce();
+  expect(manager.cold).toHaveBeenCalledOnce();
   expect(
-    manager.applyTunnel.mock.lastCall?.[0].clients.map((peer) => peer.publicKey)
+    manager.serving.mock.lastCall?.[0].clients.map((peer) => peer.publicKey)
   ).toEqual([testKey(32)]);
   expect((await store.clients.get(2))?.ipv4Address).toBe('10.8.0.3');
   await lifecycle.restart();
-  expect(manager.startTunnel).toHaveBeenCalledTimes(2);
-  expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
+  expect(manager.replacement.mock.lastCall?.[0]).toMatchObject({
     network: { ipv4Cidr: '10.9.0.1/24' },
-    clients: [{ publicKey: testKey(32), ipv4Address: '10.9.0.3' }],
+    replacementClients: [{ publicKey: testKey(32), ipv4Address: '10.9.0.3' }],
   });
+  expect((await store.clients.get(2))?.ipv4Address).toBe('10.9.0.3');
 });
 
 test('preflights reply families using replacement addresses while preserving the serving grants', async () => {
@@ -1355,19 +789,19 @@ test('preflights reply families using replacement addresses while preserving the
     ipv4Cidr: '10.9.0.1/24',
     ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
   });
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('missing conntrack'), { outcome: outcome() })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('missing conntrack');
-  const [serving, families, replacement] =
-    manager.prepareReplacement.mock.lastCall!;
-  expect(families).toEqual(['IPv4']);
-  expect(serving.clients[0]?.ipv4Address).toBe('10.8.0.2');
-  expect(replacement?.[0]?.ipv4Address).toBe('10.9.0.2');
+  const original = await manager.live();
+  await manager.control('fault', 'iptables-restore');
+  await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
+  await manager.control('fault');
+  expect(await manager.live()).toEqual(original);
+  const { clients, replyFamilies, replacementClients } =
+    manager.replacement.mock.lastCall![0];
+  expect(replyFamilies).toEqual(['IPv4']);
+  expect(clients[0]?.ipv4Address).toBe('10.8.0.2');
+  expect(replacementClients?.[0]?.ipv4Address).toBe('10.9.0.2');
   expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
-  expect(manager.recover).toHaveBeenCalledOnce();
   await lifecycle.restart();
-  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(replacement);
+  expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
 });
 
 test('maintenance reports and clears roaming route conflicts without reapplying peer settings', async () => {
@@ -1375,61 +809,29 @@ test('maintenance reports and clears roaming route conflicts without reapplying 
   await store.clients.update(1, { serverAllowedIps: ['198.51.100.0/24'] });
   await lifecycle.start();
   const saved = await store.interfaces.get();
-  const conflict = new Error('conflicting route to peer endpoint 198.51.100.9');
-  manager.maintainRoutes.mockRejectedValueOnce(conflict);
-
-  await expect(lifecycle.maintain()).rejects.toThrow(conflict.message);
-  expect(lifecycle.interfaceStatus(saved).syncReason).toBe(conflict.message);
+  await manager.control('fault', 'read-routes');
+  await expect(lifecycle.maintain()).rejects.toThrow('read-routes');
+  expect(lifecycle.interfaceStatus(saved).syncReason).toContain('read-routes');
+  await manager.control('fault');
   await lifecycle.maintain();
   expect(lifecycle.interfaceStatus(saved).syncReason).toBeUndefined();
-  expect(manager.maintainRoutes).toHaveBeenCalledTimes(2);
-  expect(manager.maintainRoutes).toHaveBeenCalledWith(saved.name);
-  expect(manager.applyTunnel).not.toHaveBeenCalled();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-});
-
-test('maintenance restores access on the serving network after a failed restart preflight', async () => {
-  const { store, manager } = await vpnFixture();
-  await store.interfaces.update({ firewallEnabled: true });
-  await lifecycle.start();
-  const network = await store.interfaces.get();
-  await lifecycle.stageCidrs({
-    ipv4Cidr: '10.9.0.1/24',
-    ipv6Cidr: network.ipv6Cidr,
-  });
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('peer access timed out'), {
-      outcome: outcome({ syncPending: true, next: 'sync' }),
-    })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('peer access timed out');
-  await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledOnce();
-  expect(manager.recover).toHaveBeenCalledOnce();
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
-  expect(lifecycle.runningSettings(await store.interfaces.get()).ipv4Cidr).toBe(
-    network.ipv4Cidr
-  );
-  expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
-  await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledOnce();
+  expect(manager.serving).not.toHaveBeenCalled();
+  expect(manager.cold).toHaveBeenCalledOnce();
 });
 
 test('ordinary cold startup uses the saved settings repaired during recovery', async () => {
   const { store, manager, observer } = await fileBackedVpn();
   await store.interfaces.update({ mtu: 1400.5 });
-  manager.recover.mockImplementationOnce(async () => {
+  manager.reply.mockImplementationOnce(async () => {
     await observer.execute('UPDATE interfaces_table SET mtu = 1400');
-    return recovered;
   });
   await lifecycle.start();
   expect(await lifecycle.tunnelReady()).toBe(true);
-  expect(manager.startTunnel.mock.lastCall?.[0]).toMatchObject({
+  expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     mtu: 1400,
-    ticket: undefined,
+    replyFamilies: [],
     addressPlan: undefined,
   });
-  expect(manager.checkStart).not.toHaveBeenCalled();
 });
 
 test('cold start omits reply probes for gateways that expire during recovery', async () => {
@@ -1441,12 +843,11 @@ test('cold start omits reply probes for gateways that expire during recovery', a
     expiresAt: new Date(now + 1000).toISOString(),
     serverAllowedIps: ['192.0.2.0/24'],
   });
-  manager.recover.mockImplementationOnce(async () => {
+  manager.reply.mockImplementationOnce(async () => {
     clock.mockReturnValue(now + 2000);
-    return recovered;
   });
   await lifecycle.start();
-  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.cold.mock.lastCall?.[0].clients).toEqual([]);
   expect(manager.check).not.toHaveBeenCalled();
 });
 
@@ -1497,46 +898,11 @@ test.each(['peer', 'interface'])(
     expect(
       lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
     ).toContain(peerFirst ? 'mtu' : 'invalid endpoint');
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.cold).not.toHaveBeenCalled();
     await (peerFirst ? repairInterface() : repairPeer());
-    expect(manager.startTunnel).toHaveBeenCalledOnce();
+    expect(manager.cold).toHaveBeenCalledOnce();
   }
 );
-
-test('removes revoked access before a startup retry can fail preflight', async () => {
-  const { store, manager } = await vpnFixture();
-  await lifecycle.start();
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('cleanup pending'), {
-      outcome: outcome({ generation: 'unknown', next: 'recover' }),
-    })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('cleanup pending');
-  manager.reconcileAccess.mockResolvedValue(accessAfterTeardown('recover'));
-  manager.prepareReplacement.mockImplementationOnce(async () => {
-    expect(manager.reconcileAccess.mock.lastCall?.[0].settings.clients).toEqual(
-      []
-    );
-    throw Object.assign(new Error('restart blocked'), {
-      outcome: outcome({ generation: 'absent', ready: false, next: 'recover' }),
-    });
-  });
-  await lifecycle.commitClientAccess(
-    admin,
-    async (tx) => ({
-      result: await tx.clients.setEnabled([1], false),
-      peers: [{ id: 1, publicKey: testKey(31) }],
-    }),
-    'revoke'
-  );
-  expect(manager.reconcileAccess).toHaveBeenCalledOnce();
-  expect(manager.peerStats).not.toHaveBeenCalled();
-  expect(manager.prepareReplacement).toHaveBeenCalledOnce();
-  await expect(lifecycle.maintain()).rejects.toThrow('restart blocked');
-  expect(
-    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
-  ).toBe('restart blocked');
-});
 
 test('shutdown rolls back expiry before live reconciliation', async () => {
   const { store, manager, observer } = await fileBackedVpn();
@@ -1560,63 +926,48 @@ test('shutdown rolls back expiry before live reconciliation', async () => {
     'SELECT enabled FROM clients_table WHERE id=1'
   );
   expect(saved.rows[0]?.enabled).toBe(1);
-  expect(manager.applyTunnel).not.toHaveBeenCalled();
+  expect(manager.serving).not.toHaveBeenCalled();
 });
 
 test('confirms expiry independently of a failed rotation, rejected restart and pending route', async () => {
   const { store, manager, observer } = await fileBackedVpn();
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   await lifecycle.start();
-  manager.applyTunnel.mockRejectedValueOnce(
-    pendingSync(false, 'rotation interrupted')
-  );
+  await manager.control('fault', 'after:peers');
   await expect(
     lifecycle.commit(
       (tx) => tx.clients.update(1, { publicKey: testKey(32) }),
       'peer'
     )
-  ).rejects.toThrow('rotation interrupted');
-  await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24' });
-  manager.prepareReplacement.mockRejectedValueOnce(
-    Object.assign(new Error('port occupied'), {
-      outcome: outcome({
-        syncPending: true,
-        next: 'sync',
-        accessConfirmed: false,
-      }),
-    })
-  );
-  await expect(lifecycle.restart()).rejects.toThrow('port occupied');
+  ).rejects.toThrow('after:peers');
+  await manager.control('fault');
+  await store.interfaces.update({ ipv4Cidr: '10.91.0.0/24', port: 51901 });
+  await manager.control('occupied', '51901');
+  await expect(lifecycle.restart()).rejects.toThrow('listen port');
   await store.clients.update(1, { expiresAt: '2000-01-01' });
-  manager.applyTunnel.mockRejectedValueOnce(
-    Object.assign(new Error('route pending'), {
-      outcome: outcome({
-        operation: 'apply',
-        syncPending: true,
-        next: 'sync',
-        accessConfirmed: true,
-      }),
-    })
-  );
+  await manager.control('fault', 'read-routes');
   await lifecycle.maintain();
   const saved = await observer.execute(
-    'SELECT enabled, ipv4_address FROM clients_table WHERE id=1'
+    'SELECT enabled,ipv4_address FROM clients_table WHERE id=1'
   );
   expect(saved.rows[0]).toMatchObject({
     enabled: 0,
     ipv4_address: '10.8.0.42',
   });
-  expect(manager.applyTunnel.mock.lastCall?.[0]).toMatchObject({
-    clients: [],
-    revokedKeys: [testKey(32), testKey(31)],
-  });
+  expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+    testKey(32),
+    testKey(31),
+  ]);
+  expect((await manager.live()).peers).toEqual([]);
   expect(
     lifecycle.interfaceStatus(await store.interfaces.get()).syncReason
-  ).toBe('route pending');
+  ).toContain('read-routes');
+  await manager.control('fault');
   await lifecycle.maintain();
-  expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.serving.mock.lastCall?.[0].clients).toEqual([]);
+  await manager.control('occupied');
   await lifecycle.restart();
-  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect((await manager.live()).peers).toEqual([]);
 });
 
 test('starts with the preflighted peers when an endpoint expires during teardown', async () => {
@@ -1628,16 +979,15 @@ test('starts with the preflighted peers when an endpoint expires during teardown
     expiresAt: new Date(now + 60000).toISOString(),
   });
   await lifecycle.start();
-  manager.prepareReplacement.mockImplementationOnce(async () => {
+  manager.replacement.mockImplementationOnce(() => {
     clock.mockReturnValue(now + 61000);
-    return 'ticket';
   });
   await lifecycle.restart();
-  const checked = manager.prepareReplacement.mock.lastCall?.[0].clients;
+  const checked = manager.replacement.mock.lastCall?.[0].clients;
   expect(checked).toHaveLength(1);
-  expect(manager.startTunnel.mock.lastCall?.[0].clients).toEqual(checked);
+  expect((await manager.live()).peers).toHaveLength(1);
   await lifecycle.maintain();
-  expect(manager.applyTunnel.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.serving.mock.lastCall?.[0].clients).toEqual([]);
 });
 
 test('rolls back invalid settings before any host preflight or apply', async () => {
@@ -1663,8 +1013,8 @@ test('rolls back invalid settings before any host preflight or apply', async () 
     publicKey: testKey(31),
   });
   expect(manager.check).not.toHaveBeenCalled();
-  expect(manager.applyTunnel).not.toHaveBeenCalled();
-  expect(manager.reconcileAccess).not.toHaveBeenCalled();
+  expect(manager.serving).not.toHaveBeenCalled();
+  expect(manager.grants).not.toHaveBeenCalled();
 });
 
 test('rejects a corrupt saved peer before restart and reconciles only IPv4 access on an IPv4-only server', async () => {
@@ -1696,12 +1046,10 @@ test('rejects a corrupt saved peer before restart and reconciles only IPv4 acces
     }),
     'revoke'
   );
-  expect(manager.reconcileAccess.mock.lastCall?.[0]).toMatchObject({
-    settings: {
-      clients: [
-        { id: 1, serverEndpoint: null, serverAllowedIps: ['192.0.2.0/24'] },
-      ],
-    },
+  expect(manager.grants.mock.lastCall?.[0]).toMatchObject({
+    clients: [
+      { id: 1, serverEndpoint: null, serverAllowedIps: ['192.0.2.0/24'] },
+    ],
     exportFields: {
       1: {
         endpoint: 'broken',
@@ -1709,9 +1057,8 @@ test('rejects a corrupt saved peer before restart and reconciles only IPv4 acces
       },
     },
   });
-  expect(manager.prepareReplacement).not.toHaveBeenCalled();
-  expect(manager.applyTunnel).not.toHaveBeenCalled();
-  expect(manager.recover).toHaveBeenCalledOnce();
+  expect(manager.replacement).not.toHaveBeenCalled();
+  expect(manager.serving).not.toHaveBeenCalled();
   expect((await store.clients.get(2))?.enabled).toBe(false);
 });
 
@@ -1721,13 +1068,12 @@ test('keeps invalid saved peer keys out of a cold start until repaired', async (
   await store.clients.update(1, { preSharedKey: 'secret-material' });
   await lifecycle.start();
   await lifecycle.maintain();
-  expect(manager.startTunnel).not.toHaveBeenCalled();
-  expect(manager.recover).toHaveBeenCalledOnce();
+  expect(manager.cold).not.toHaveBeenCalled();
   expect(log.mock.calls.map((args) => format(...args)).join(' ')).not.toContain(
     'secret-material'
   );
   await lifecycle.commit((tx) => tx.clients.update(1, { preSharedKey: null }));
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.cold).toHaveBeenCalledOnce();
 });
 
 test('saves individual peer repairs while the tunnel is down', async () => {
@@ -1762,12 +1108,12 @@ test('saves individual peer repairs while the tunnel is down', async () => {
     }
   );
   await lifecycle.maintain();
-  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(manager.cold).not.toHaveBeenCalled();
   await lifecycle.commit(
     (tx) => tx.clients.update(2, { serverEndpoint: null }),
     'peer'
   );
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(manager.cold).toHaveBeenCalledOnce();
 });
 
 test.each(['disable', 'delete'])(
@@ -1803,60 +1149,33 @@ test.each(['disable', 'delete'])(
     } else {
       expect(client?.enabled).toBe(false);
     }
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.cold).not.toHaveBeenCalled();
     expect(
       lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
     ).toContain('client 1 has an invalid endpoint');
   }
 );
 
-test('a hook hold during a live rebuild waits for an explicit restart', async () => {
-  const { store, manager } = await vpnFixture();
-  await lifecycle.start();
-  manager.applyTunnel.mockRejectedValueOnce(
-    Object.assign(new Error('PostDown failed'), {
-      status: 409,
-      outcome: outcome({
-        operation: 'apply',
-        generation: 'absent',
-        ready: false,
-        inspectionHold: true,
-        syncPending: true,
-        next: 'hold',
-      }),
-    })
-  );
-  await expect(
-    lifecycle.commit((tx) => tx.clients.update(1, { name: 'new name' }))
-  ).rejects.toThrow('PostDown failed');
-  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
-    {
-      restartRequired: true,
-      restartReason: 'PostDown failed',
-      syncReason: undefined,
-    }
-  );
-  await lifecycle.maintain();
-  expect(manager.applyTunnel).toHaveBeenCalledOnce();
-  expect(manager.saveHeldConfig).toHaveBeenCalledOnce();
-  await lifecycle.restart();
-  expect(manager.recover.mock.lastCall).toEqual(['wg0', true]);
-  expect(manager.startTunnel).toHaveBeenCalledTimes(2);
-});
-
 test('cold routed replies use the prepared hook sequence without a renumber', async () => {
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
-  await store.hooks.update({ preUp: 'restore-extension' });
+  await store.hooks.update({ preUp: 'true' });
   await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
   manager.check.mockRejectedValue(new Error('IPv6 conntrack unavailable'));
 
   await lifecycle.start();
-
-  expect(manager.checkStart.mock.lastCall).toMatchObject([
-    { hooks: { preUp: 'restore-extension' } },
-    ['IPv6'],
-  ]);
-  expect(manager.startTunnel.mock.lastCall?.[0].ticket).toBe('cold');
+  expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
+    hooks: { preUp: 'true' },
+    replyFamilies: ['IPv6'],
+    addressPlan: undefined,
+  });
+  expect(
+    manager.sent.mock.calls.some(
+      ([command]) =>
+        'resume' in command &&
+        'snapshot' in command.resume &&
+        command.resume.operation === 'activate'
+    )
+  ).toBe(true);
   expect(await lifecycle.tunnelReady()).toBe(true);
 });

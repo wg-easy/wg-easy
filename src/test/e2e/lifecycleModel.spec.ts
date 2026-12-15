@@ -1,6 +1,8 @@
 import {
   checkSequence,
+  earlyConflict,
   hookPhase,
+  profileAddresses,
   seeds,
   sequence,
   type Driver,
@@ -13,12 +15,13 @@ const iface = '/api/admin/interface';
 
 test.use({ keepNamespace: true, ipv6: true });
 
-for (const seed of seeds.slice(0, 2)) {
-  test(`packaged lifecycle sequence seed=${seed} (${hookPhase(seed)})`, async ({
-    app,
-    api,
-    request,
-  }) => {
+for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
+  const early = scenarioSeed === null;
+  const seed = scenarioSeed ?? 12;
+  const title = early
+    ? 'packaged port conflict before PreDown'
+    : `packaged lifecycle sequence seed=${seed} (${hookPhase(seed)})`;
+  test(title, async ({ app, api, request }) => {
     test.slow();
     const scenario = await restartScenario(app, api, request);
     const saved = await api.json(iface);
@@ -47,11 +50,16 @@ for (const seed of seeds.slice(0, 2)) {
         await release();
       }
       first = false;
+      const occupy = 'wg set wg-holder listen-port 51901';
       const original = await scenario.arm(
         hookPhase(seed),
-        'wg set wg-holder listen-port 51901'
+        early ? 'true' : occupy
       );
+      if (early) {
+        await app.shell(occupy);
+      }
       return {
+        conflict: early ? 'early' : undefined,
         original,
         key: peer.publicKey,
         ipv6: peer.ipv6Address,
@@ -96,7 +104,8 @@ for (const seed of seeds.slice(0, 2)) {
               return [key, ...allowed.sort()].join(' ');
             });
           return {
-            address: await scenario.savedAddress(),
+            ...(await scenario.allocation()),
+            profile: profileAddresses(await api.download(client)),
             peers,
             port: Number(await app.show('listen-port')),
             generation: await generation(app),
@@ -110,6 +119,11 @@ for (const seed of seeds.slice(0, 2)) {
         },
       };
     }
-    await checkSequence(seed, sequence(seed, 'short'), setup, 6);
+    await checkSequence(
+      seed,
+      early ? earlyConflict : sequence(seed, 'short'),
+      setup,
+      6
+    );
   });
 }

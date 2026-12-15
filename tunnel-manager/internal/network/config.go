@@ -35,14 +35,21 @@ type Startup struct {
 // Only a requested start can authorize a client renumber. Drop the ticket
 // inputs when projecting settings for a live update or a restoration.
 type desiredConfig struct {
-	Clients      []ClientSettings
-	Network      *NetworkSettings
-	Device       *vpn.DeviceSettings
-	Firewall     *firewall.Config
-	MTU          int
-	RoutingTable string
-	Hooks        hooks.Commands
-	DisableIPv6  bool
+	Clients      []ClientSettings    `json:"clients"`
+	Network      *NetworkSettings    `json:"network"`
+	Device       *vpn.DeviceSettings `json:"device"`
+	Firewall     *firewall.Config    `json:"firewall"`
+	MTU          int                 `json:"mtu"`
+	RoutingTable string              `json:"routingTable"`
+	Hooks        hooks.Commands      `json:"hooks"`
+	DisableIPv6  bool                `json:"disableIpv6"`
+}
+
+func (s desiredConfig) startup() Startup {
+	return Startup{
+		Clients: s.Clients, Network: s.Network, Device: s.Device, Firewall: s.Firewall,
+		MTU: s.MTU, RoutingTable: s.RoutingTable, Hooks: s.Hooks, DisableIPv6: s.DisableIPv6,
+	}
 }
 
 func (s Startup) desired() desiredConfig {
@@ -64,7 +71,6 @@ type tunnelConfig struct {
 	config        string
 	hookTemplates hooks.Commands // Re-expand against the serving table and MTU during rollback.
 	hookConfig    string         // Running configuration when the public export contains staged fields.
-	downHooks     hooks.Commands // Hook templates expanded for the recorded table and MTU.
 	downConfig    string         // Teardown configuration with the recorded hook's table and MTU.
 }
 
@@ -91,11 +97,8 @@ func (s tunnelConfig) preUpFile() hookConfigFile {
 }
 
 func (m *Manager) prepareUpdate(name string, saved tunnelConfig) (tunnelConfig, error) {
-	var downEnv *hooks.Environment
-	if r := m.generation(name).runtime.record; r.HasDownHooks() {
-		downEnv = &r.Env
-	}
-	return saved.forGeneration(name, m.generation(name).base, downEnv)
+	g := m.generation(name)
+	return saved.forGeneration(name, g.base, g.runtime.record)
 }
 
 func (s Startup) startConfig(name string) (tunnelConfig, error) {
@@ -157,7 +160,7 @@ func (s tunnelConfig) servingGrants(base configuredTunnel) tunnelConfig {
 	return s
 }
 
-func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downEnv *hooks.Environment) (tunnelConfig, error) {
+func (s tunnelConfig) forGeneration(name string, running configuredTunnel, record *state.HookRecord) (tunnelConfig, error) {
 	saved := s.Network
 	active, port := saved, s.Device.ListenPort
 	if running.network != nil {
@@ -168,7 +171,11 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	if err4 != nil || !v4.Addr().Is4() || err6 != nil || !v6.Addr().Is6() {
 		return tunnelConfig{}, errors.New("server configuration requires IPv4 and IPv6 address pools")
 	}
-	s.addresses = []netip.Prefix{gatewayCIDR(v4)}
+	ipv4 := gatewayCIDR(v4)
+	if ipv4.Addr().IsUnspecified() {
+		return tunnelConfig{}, fmt.Errorf("cannot assign IPv4 gateway %s to %s", ipv4, name)
+	}
+	s.addresses = []netip.Prefix{ipv4}
 	if !s.DisableIPv6 {
 		gateway := gatewayCIDR(v6)
 		addr := gateway.Addr()
@@ -210,19 +217,24 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel, downE
 	if staged {
 		s.hookConfig = s.renderConfig()
 	}
-	if downEnv != nil {
-		s.downHooks = s.Hooks
+	if record.HasDownHooks() {
 		down := s.servingGrants(running)
-		if down.peerConfig == s.peerConfig && downEnv.MTU == s.MTU && downEnv.Table == s.RoutingTable {
-			return s, nil
+		down.cleanupSettings(running, record)
+		if down.peerConfig != s.peerConfig || down.MTU != s.MTU || down.RoutingTable != s.RoutingTable || down.Hooks != s.Hooks {
+			s.downConfig = down.renderConfig()
 		}
-		down.MTU, values.MTU = downEnv.MTU, downEnv.MTU
-		down.RoutingTable, values.Table = downEnv.Table, downEnv.Table
-		down.Hooks = values.Expand(templates)
-		s.downHooks = down.Hooks
-		s.downConfig = down.renderConfig()
 	}
 	return s, nil
+}
+
+// A saved template edit cannot change the commands or environment that
+// were armed when this generation started. A restoration arms its own set.
+func (s *tunnelConfig) cleanupSettings(base configuredTunnel, r *state.HookRecord) {
+	s.MTU, s.RoutingTable = r.Env.MTU, r.Env.Table
+	s.Hooks = hooks.Commands{
+		PreUp: base.preUpFile.command, PostUp: base.postUp,
+		PreDown: r.PreDown, PostDown: r.PostDown,
+	}
 }
 
 // Recovery can recreate the serving network with updated peer permissions.

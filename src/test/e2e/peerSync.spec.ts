@@ -115,6 +115,53 @@ for (const [field, invalid, message] of [
   });
 }
 
+for (const backend of ['wg', 'awg'] as const) {
+  test.describe(`${backend} access`, () => {
+    test.use({ backend, ipv6: true });
+    test('confirms a rotated peer removal when PreDown blocks the export', async ({
+      api,
+      app,
+      request,
+    }) => {
+      const scenario = await restartScenario(app, api, request);
+      const block =
+        'cd /etc/wireguard && mv wg0.conf saved.conf && mkdir wg0.conf';
+      const original = await scenario.arm('preDown', block);
+      const iface = '/api/admin/interface';
+      const release = () =>
+        app.shell(
+          'cd /etc/wireguard && rmdir wg0.conf && mv saved.conf wg0.conf'
+        );
+      await app.shell(block);
+      await expect(
+        api.post(scenario.client + '/rotateKeyPair')
+      ).rejects.toThrow();
+      const rotated = (await api.json(scenario.client)).publicKey;
+      expect(rotated).not.toBe(scenario.peer.publicKey);
+      expect(await app.peers()).toEqual([rotated]);
+      expect((await api.json(iface)).syncReason).toContain('wg0.conf');
+      await release();
+      await scenario.stageNetwork();
+      await scenario.expectRejected({ ready: false });
+      expect(await generation(app)).toEqual(original);
+      expect(await app.peers()).toEqual([rotated]);
+      await api.post(scenario.client + '/disable');
+      expect((await api.json(scenario.client)).enabled).toBe(false);
+      expect((await api.json(iface)).syncReason).toContain('wg0.conf');
+      expect(await generation(app)).toEqual(original);
+      expect(await app.peers()).toEqual([]);
+      expect(await scenario.allocation()).toEqual({
+        address: '10.8.0.42',
+        publications: 0,
+      });
+      expect((await request.get('/api/health')).status()).toBe(503);
+      await release();
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(original, 'disabled');
+    });
+  });
+}
+
 test.describe('partial rotation', () => {
   test.use({ ipv6: true });
 

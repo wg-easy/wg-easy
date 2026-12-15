@@ -50,20 +50,6 @@ func OpenDevice(ctx context.Context, manager Controller, name string) (*Device, 
 	return control.Open(ctx, name)
 }
 
-// Open reads the device through its kernel interface or userspace socket.
-func (c Control) Open(ctx context.Context, name string) (*Device, error) {
-	if c.Userspace {
-		dump, err := c.socket().readDevice(ctx, c, true)
-		if err != nil {
-			return nil, err
-		}
-		return &Device{Device: &dump.device, userspaceHeaders: dump.headers, control: c, configure: func(cfg wgtypes.Config) error {
-			return c.socket().request(ctx, userspaceConfig(cfg), nil)
-		}}, nil
-	}
-	return c.openKernel(name)
-}
-
 func (d *Device) Close() error {
 	if d.client == nil {
 		return nil

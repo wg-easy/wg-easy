@@ -191,6 +191,39 @@ func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 	}
 }
 
+func TestPostUpChangesAutomaticGateway(t *testing.T) {
+	for _, change := range []struct{ kind, command string }{
+		{"mark", "wg set %i fwmark 606"},
+		{"priority", "ip -6 rule del pref 32765 && ip -6 rule add pref 32765 lookup 600"},
+	} {
+		t.Run(change.kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-post-gw"
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.RoutingTable = "auto"
+			s.Clients = testClients(testKey(t), "::/0")
+			s.Hooks.PostUp = change.command
+			if _, err := m.StartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), change.kind) {
+				t.Fatalf("changed gateway %s: %v", change.kind, err)
+			}
+			if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
+				t.Fatalf("incomplete gateway survived: %+v (%v)", link, err)
+			}
+			if change.kind == "priority" {
+				if got := runCommand(t, "ip", "-6", "rule"); !strings.Contains(got, "lookup 600") {
+					t.Fatal("lost operator rule:", got)
+				}
+				runCommand(t, "ip", "-6", "rule", "del", "pref", "32765", "lookup", "600")
+			}
+			s.Hooks = hooks.Commands{}
+			if err := replace(m, name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestAutomaticGatewayChecksTablesBeforeRestart(t *testing.T) {
 	t.Run("enable", func(t *testing.T) { testGatewayRestartTables(t, false) })
 	t.Run("withdraw", func(t *testing.T) { testGatewayRestartTables(t, true) })
@@ -649,6 +682,14 @@ func TestGatewayResourceHandoff(t *testing.T) {
 }
 
 func TestGatewayInstallAfterPreparation(t *testing.T) {
+	for _, fault := range []string{"insertion refused", "missing rule"} {
+		t.Run(fault, func(t *testing.T) {
+			testGatewayInstallAfterPreparation(t, fault)
+		})
+	}
+}
+
+func testGatewayInstallAfterPreparation(t *testing.T, fault string) {
 	enterNetworkNamespace(t)
 	const name = "wg-gw-late"
 	runCommand(t, "ip", "link", "set", "lo", "up")
@@ -662,16 +703,18 @@ func TestGatewayInstallAfterPreparation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The tables and every generated rule can be inspected. Refuse just
-	// the final insertion after the raw guard and mark save succeeded.
+	// Fail just the final insertion after the raw guard and mark save.
+	// A helper can also return success without leaving the rule in place.
 	tool, err := exec.LookPath("ip6tables")
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	t.Setenv("REAL_IP6TABLES", tool)
+	t.Setenv("INSERT_FAULT", fault)
 	const script = `#!/bin/sh
 if [ "$3 $4 $5 $6" = "-t mangle -I PREROUTING" ]; then
+	if [ "$INSERT_FAULT" = "missing rule" ]; then exit 0; fi
 	echo "insertion refused" >&2
 	exit 3
 fi
@@ -682,7 +725,7 @@ exec "$REAL_IP6TABLES" "$@"
 	}
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", dir+":"+path)
-	if _, err := m.Activate(name, "wireguard", ticket); err == nil || !strings.Contains(err.Error(), "insertion refused") {
+	if _, err := m.Activate(name, "wireguard", ticket); err == nil || !strings.Contains(err.Error(), fault) {
 		t.Fatalf("gateway activation: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
@@ -700,6 +743,48 @@ exec "$REAL_IP6TABLES" "$@"
 	}
 	if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8:20::1"); !strings.Contains(got, "dev "+name) {
 		t.Fatal("automatic default after correction:", got)
+	}
+}
+
+func TestGatewayWithdrawalChecksAmbiguousPriorityBeforeDeletion(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-ambiguous"
+	const other = "pref 32765 ipproto tcp lookup 600 protocol 242"
+	const release = "ip -6 rule del " + other
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Clients = testClients(testKey(t), "::/0")
+	log := filepath.Join(t.TempDir(), "runs")
+	s.Hooks.PreDown = fmt.Sprintf("ip -6 rule add %s && echo pre >> %q", other, log)
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Clients[0].ServerAllowedIPs = nil
+	s.Hooks = hooks.Commands{PreUp: release}
+	for range 2 {
+		err := replace(m, name, "wireguard", s)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous routing rule") {
+			t.Fatalf("withdrawing an ambiguous priority: %v", err)
+		}
+		if live, err := m.Status(name); err != nil || live == nil || live.Index != original.Index || !live.Up || m.Ready(t.Context(), name) {
+			t.Fatalf("previous generation after PreDown: %+v (%v)", live, err)
+		}
+		if got := runCommand(t, "ip", "-6", "rule"); !strings.Contains(got, "ipproto tcp") || !strings.Contains(got, "not from all fwmark") {
+			t.Fatal("operator or gateway rule was removed:", got)
+		}
+		if got := runCommand(t, "cat", log); got != "pre" {
+			t.Fatal("down hooks:", got)
+		}
+	}
+	runCommand(t, "bash", "-ec", release)
+	s.Hooks = hooks.Commands{}
+	if err := replace(m, name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
+		t.Fatal("replacement without gateway is not serving")
 	}
 }
 

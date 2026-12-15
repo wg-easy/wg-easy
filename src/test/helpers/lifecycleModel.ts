@@ -1,15 +1,24 @@
 import { isDeepStrictEqual } from 'node:util';
 
-const allActions = [
+const repeatable = [
   'save',
   'restage',
   'restart',
   'disable',
   'enable',
-  'release',
   'maintain',
+  'expire',
+  'rotate',
   'interrupt',
   'failSync',
+] as const;
+const allActions = [
+  ...repeatable,
+  'release',
+  'beforeWrite',
+  'lostAck',
+  'armCheckpoint',
+  'checkpoint',
 ] as const;
 type Action = (typeof allActions)[number];
 
@@ -54,25 +63,60 @@ export function sequence(seed: number, length: 'short' | 'long'): Action[] {
   }
   steps.push('enable');
   if (length === 'long') {
-    steps.splice(2, 0, 'maintain');
-    const choices = allActions.filter((action) => action !== 'release');
+    const rejection = steps.indexOf('restart');
+    steps.splice(rejection, 1, 'failSync', 'restart', 'maintain');
+    steps.push(
+      'rotate',
+      'beforeWrite',
+      'maintain',
+      'lostAck',
+      'maintain',
+      'expire',
+      'enable'
+    );
+    const checkpoint = roll(24);
     for (let i = 0; i < 24; i++) {
-      steps.push(choices[roll(choices.length)]!);
+      if (i === checkpoint) {
+        steps.push(
+          'armCheckpoint',
+          'restart',
+          'checkpoint',
+          seed % 2 ? 'restart' : 'maintain'
+        );
+      }
+      steps.push(repeatable[roll(repeatable.length)]!);
     }
     steps.push('restart');
   }
   return steps;
 }
 
-type Generation = { namespace: string; index: number; linkGroup: number };
+type Generation = {
+  namespace: string;
+  index: number;
+  linkGroup: number;
+  protocol: 'wireguard' | 'amneziawg';
+};
+
+export const earlyConflict = [
+  'save',
+  'restart',
+  'restart',
+  'release',
+  'restart',
+] as const;
 
 export type Driver = {
+  conflict?: 'early';
   original: Generation;
   key: string;
   ipv6: string;
   step(action: Action): Promise<{
     address: string;
+    profile: string[];
+    publications: number;
     peers: string[];
+    endpoint?: string;
     port: number;
     generation: Generation;
     ready: boolean;
@@ -82,6 +126,25 @@ export type Driver = {
     rejected: boolean;
   }>;
 };
+
+// Keep private keys out of replay diagnostics.
+export function profileAddresses(contents: string) {
+  return contents.split('\n').filter((line) => line.startsWith('Address'));
+}
+
+// Count committed writes even if the same assignment is published twice.
+// Each replay begins after setting up the manual address.
+export function watchPublications(clientId: number) {
+  if (!Number.isSafeInteger(clientId)) {
+    throw new Error('Invalid client ID');
+  }
+  return `CREATE TABLE IF NOT EXISTS publications (address TEXT);
+    DELETE FROM publications;
+    CREATE TRIGGER IF NOT EXISTS record_publication
+      AFTER UPDATE OF ipv4_address ON clients_table
+      WHEN NEW.id = ${clientId} AND NEW.ipv4_address <> '10.8.0.42'
+      BEGIN INSERT INTO publications VALUES (NEW.ipv4_address); END;`;
+}
 
 export function hookPhase(seed: number) {
   return seed % 2 === 0 ? 'preDown' : 'postDown';
@@ -96,8 +159,17 @@ async function replay(
 ) {
   let previous = driver.original;
   let enabled = true;
+  let key = driver.key;
+  let rotations = 0;
+  // Other scenarios may supply their own configured or learned endpoint.
+  const checkEndpoint = actions.includes('beforeWrite');
+  let endpoint: string | undefined;
+  let site = '';
+  let syncPending = false;
+  let checkpointRuns = 0;
   let ran = false;
   let released = false;
+  let publications = 0;
   const networks = {
     original: { address: '10.8.0.42', port: 51820 },
     save: { address: '10.91.0.2', port: 51901 },
@@ -106,37 +178,72 @@ async function replay(
   let saved = networks.original;
   let active = networks.original;
   for (const [index, action] of actions.entries()) {
-    const restart = action === 'restart' || action === 'interrupt';
+    const restart =
+      action === 'restart' ||
+      action === 'interrupt' ||
+      (action === 'maintain' && actions[index - 1] === 'checkpoint');
     if (action === 'save' || action === 'restage') {
       saved = networks[action];
     }
-    const restored = restart && !ran && hookPhase(seed) === 'postDown';
-    if (action === 'enable' || action === 'disable') {
+    const admitted = released || driver.conflict !== 'early';
+    const restored =
+      admitted && restart && !ran && hookPhase(seed) === 'postDown';
+    if (action === 'rotate') {
+      key = Buffer.alloc(32, 52 + rotations++).toString('base64');
+    }
+    if (action === 'maintain' && actions[index - 1] === 'beforeWrite') {
+      endpoint = '198.51.100.1:51820';
+    }
+    if (action === 'lostAck') {
+      site = '192.0.2.10/32 ';
+    }
+    if (action === 'checkpoint') {
+      checkpointRuns++;
+    }
+    const failed = ['failSync', 'beforeWrite', 'lostAck'].includes(action);
+    if (failed) {
+      syncPending = true;
+    } else if (action !== 'release' && !(restart && !released)) {
+      syncPending = false;
+    }
+    if (action === 'enable' || action === 'disable' || action === 'expire') {
       enabled = action === 'enable';
     }
     if (action === 'release') {
       released = true;
     }
-    if (restart) {
+    if (restart && admitted) {
       ran = true;
       if (released) {
+        if (active !== saved) {
+          publications++;
+        }
         active = saved;
       }
     }
     const { address, port } = active;
+    // This model runs an unfiltered kernel link. A suspended PreDown
+    // must retire the peers even while their saved grants remain enabled.
+    const hasPeer = enabled && action !== 'checkpoint';
     const expected = {
       address,
-      peers: enabled
-        ? [driver.key + ' ' + address + '/32 ' + driver.ipv6 + '/128']
+      profile: [`Address = ${address}/32, ${driver.ipv6}/128`],
+      publications,
+      ...(checkEndpoint ? { endpoint: hasPeer ? endpoint : undefined } : {}),
+      peers: hasPeer
+        ? [key + ' ' + address + '/32 ' + site + driver.ipv6 + '/128']
         : [],
       port,
       generation: restored || (restart && released) ? 'new' : 'same',
       ready:
-        !ran || active !== networks.original || hookPhase(seed) === 'postDown',
-      restartRequired: active !== saved,
-      syncPending: action === 'failSync',
-      hookRuns: Number(ran),
-      rejected: (restart && !released) || action === 'failSync',
+        action !== 'checkpoint' &&
+        (!ran ||
+          active !== networks.original ||
+          hookPhase(seed) === 'postDown'),
+      restartRequired: active !== saved || action === 'checkpoint',
+      syncPending,
+      hookRuns: Number(ran) + checkpointRuns,
+      rejected: (restart && !released) || failed || action === 'checkpoint',
     };
     let observation;
     try {
@@ -153,6 +260,7 @@ async function replay(
     const generation = isDeepStrictEqual(current, previous)
       ? 'same'
       : current.namespace === previous.namespace &&
+          current.protocol === previous.protocol &&
           current.linkGroup !== previous.linkGroup
         ? 'new'
         : 'mismatch';
@@ -175,10 +283,46 @@ async function replay(
 function valid(actions: readonly Action[]) {
   const release = actions.indexOf('release');
   const blocked = actions.slice(1, release < 0 ? actions.length : release);
+  // Keep a write paired with its retry and a checkpoint with the generation
+  // that armed it. A failure prefix may end before the next step.
+  const required: Partial<Record<Action, Action>> = {
+    armCheckpoint: 'restart',
+    beforeWrite: 'maintain',
+    lostAck: 'maintain',
+  };
+  let enabled = true;
+  for (const [i, action] of actions.entries()) {
+    if (action === 'disable' || action === 'expire') {
+      enabled = false;
+    }
+    if (action === 'enable') {
+      enabled = true;
+    }
+    if (['beforeWrite', 'lostAck'].includes(action) && !enabled) {
+      return false;
+    }
+    const next = required[action];
+    if (next && i + 1 < actions.length && actions[i + 1] !== next) {
+      return false;
+    }
+    if (
+      action === 'checkpoint' &&
+      (actions[i - 2] !== 'armCheckpoint' ||
+        (i + 1 < actions.length &&
+          !['restart', 'maintain'].includes(actions[i + 1]!)))
+    ) {
+      return false;
+    }
+    if (actions[i - 2] === 'armCheckpoint' && action !== 'checkpoint') {
+      return false;
+    }
+  }
   return (
     actions[0] === 'save' &&
+    actions.indexOf('beforeWrite') === actions.lastIndexOf('beforeWrite') &&
+    actions.indexOf('lostAck') === actions.lastIndexOf('lostAck') &&
     blocked.every((action) =>
-      ['restart', 'disable', 'enable', 'maintain'].includes(action)
+      ['restart', 'disable', 'enable', 'maintain', 'failSync'].includes(action)
     ) &&
     (release < 0 ||
       (blocked.includes('restart') &&

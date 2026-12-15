@@ -20,21 +20,24 @@ type Serving = {
 };
 
 export type TunnelState =
-  | { phase: 'starting' | 'repair' | 'held'; current?: never; next?: never }
+  | { phase: 'starting' | 'repair' | 'held'; current?: never }
   | {
       phase: 'serving';
       current: Serving;
-      next: LifecycleOutcome['next'];
+      ready: boolean;
       restartRequired: boolean;
     };
 
 export function serving(
   saved: Saved,
-  { next, restartRequired }: Pick<LifecycleOutcome, 'next' | 'restartRequired'>
+  {
+    ready,
+    restartRequired,
+  }: Pick<LifecycleOutcome, 'ready' | 'restartRequired'>
 ): TunnelState {
   return {
     phase: 'serving',
-    next,
+    ready,
     restartRequired,
     current: {
       network: stagedSettings(saved.network),
@@ -43,21 +46,11 @@ export function serving(
   };
 }
 
-export function requiresStart(state: TunnelState) {
-  return !state.current || state.next === 'recover';
-}
-
-// Saved-data repair and unfinished address publication are application gates.
-// Once a generation is managed, Go selects the work that may run against it.
-export function automaticWork(state: TunnelState) {
-  return state.next ?? (state.phase === 'starting' ? 'recover' : 'hold');
-}
-
 export function afterOutcome(
   state: TunnelState,
   outcome: LifecycleOutcome
 ): TunnelState {
-  if (outcome.next === 'hold') {
+  if (outcome.inspectionHold) {
     return { phase: 'held' };
   }
   if (!state.current) {
@@ -67,8 +60,9 @@ export function afterOutcome(
   // saved fields, even if they change again before another sync.
   return {
     ...state,
-    next: outcome.next,
-    restartRequired: outcome.restartRequired && !outcome.stagedOnly,
+    ready: outcome.ready,
+    restartRequired:
+      !outcome.ready || (outcome.restartRequired && !outcome.stagedOnly),
   };
 }
 

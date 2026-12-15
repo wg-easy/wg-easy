@@ -54,12 +54,14 @@ export function replacementAddresses(
 export async function renumberClients(
   tx: Repositories,
   clients: PeerAddress[],
-  changes: ReturnType<typeof replacementAddresses>
+  changes: ReturnType<typeof replacementAddresses>,
+  assertActive?: () => void
 ) {
   for (const client of clients) {
     const update = changes.get(client.id);
     if (update) {
       const { rowsAffected } = await tx.clients.update(client.id, update);
+      assertActive?.();
       if (rowsAffected !== 1) {
         throw new Error('Could not publish every replacement client address');
       }

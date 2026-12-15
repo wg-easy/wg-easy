@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net/netip"
 	"os"
 	"regexp"
@@ -80,6 +79,9 @@ type restartDriver struct {
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
+	// Keep the withdrawal settings with this exact managed generation across
+	// failed SQLite transactions and lost replies, including a new session.
+	unpublished      *verifiedActivation
 	pendingRoutes    bool // Startup published this generation with unfinished route work.
 	preDownCompleted bool // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process
@@ -117,10 +119,12 @@ type Manager struct {
 	writeMTU       func(*Status, int) error
 	sessionContext context.Context
 	cleanupContext context.Context
+	closeDeadline  time.Time
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
 	generations    map[string]*generation
 	controllers    map[string]*controller
+	pending        *continuation // Only the serialized lifecycle worker may suspend or resume an attempt.
 	crashes        chan error
 }
 
@@ -137,22 +141,35 @@ func NewManager(configDir string) *Manager {
 	return m
 }
 
-// BeginSession cancels lifecycle operations on disconnect. Allow short, shared
-// grace for journaled recovery, firewall containment and temporary probe cleanup
-// before Close gets its own eight seconds for the down hooks.
+const shutdownBudget = 8 * time.Second
+
+// BeginSession cancels lifecycle operations on disconnect. Final reads,
+// short cleanup grace and Close all spend the same shutdown budget.
 func (m *Manager) BeginSession(ctx context.Context) func() {
 	// A reused manager retains its journal checkpoints, but a new caller
 	// must prepare its own proposal from a fresh SQLite snapshot.
 	discardProposals := func() {
+		m.pending = nil
 		for _, g := range m.generations {
 			g.replacement.clear()
 		}
 	}
 	discardProposals()
+	// Record disconnect while the lifecycle worker may still be busy.
+	// A new session starts with a fresh budget, even on a reused manager.
+	m.closeDeadline = time.Time{}
+	disconnected := make(chan time.Time, 1)
+	stop := context.AfterFunc(ctx, func() { disconnected <- time.Now() })
 	parent, previousCleanup := m.sessionContext, m.cleanupContext
 	cleanup, cancel := shutdown.WithGrace(ctx, context.WithoutCancel(ctx), shutdown.CleanupGrace)
 	m.sessionContext, m.cleanupContext = ctx, cleanup
 	return func() {
+		if !stop() {
+			m.closeDeadline = (<-disconnected).Add(shutdownBudget)
+			if deadline, ok := ctx.Deadline(); ok && deadline.Before(m.closeDeadline) {
+				m.closeDeadline = deadline
+			}
+		}
 		cancel()
 		discardProposals()
 		m.sessionContext, m.cleanupContext = parent, previousCleanup
@@ -390,7 +407,7 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 	}
 	// Linux sets the group during kernel link creation. A fresh group also
 	// distinguishes a replacement when its VPN kind, name and index match.
-	group := max(1, rand.Uint32())
+	group := newLinkGroup()
 	namespace, err := networkNamespace()
 	if err != nil {
 		return err
@@ -478,7 +495,12 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	parent, previousCleanup := m.sessionContext, m.cleanupContext
-	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+	deadline := m.closeDeadline
+	m.closeDeadline = time.Time{}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(shutdownBudget)
+	}
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 	m.sessionContext, m.cleanupContext = ctx, ctx
 	defer func() { m.sessionContext, m.cleanupContext = parent, previousCleanup }()

@@ -18,3 +18,4 @@ func (*Gateway) Install(context.Context, string, int, uint16, []RoutingRule, []n
 	return errLinux
 }
 func (*Gateway) Remove(context.Context, string, func() error) error { return errLinux }
+func (*Gateway) Verify(context.Context, string, uint32) error       { return errLinux }

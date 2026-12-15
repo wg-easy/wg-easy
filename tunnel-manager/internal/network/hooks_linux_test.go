@@ -367,6 +367,23 @@ func TestInterruptedServerHook(t *testing.T) {
 				t.Fatalf("expected SIGKILL, got %v: %s", err, output)
 			}
 			m := testManager(t, dir)
+			// The parent-death signal also kills the userspace daemon.
+			// Wait for its TUN descriptor to close before recovering the
+			// journal. A kernel interface must be recovered by the manager.
+			deadline := time.Now().Add(time.Second)
+			for {
+				link, err := m.Status("wg-hook")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if link == nil || link.Kind != "tuntap" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("userspace daemon retained its TUN after manager death")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			// The saved name can also change between processes.
 			for range 2 {
 				if err := m.Recover("wg-new", false); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), tc.phase+" outcome unknown") {
@@ -583,6 +600,13 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 	}
 }
 
+type slowPollReply struct{ bytes.Buffer }
+
+func (w *slowPollReply) Write(p []byte) (int, error) {
+	time.Sleep(2 * time.Second)
+	return w.Buffer.Write(p)
+}
+
 func TestCloseBoundsShutdownHooks(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
@@ -593,8 +617,19 @@ func TestCloseBoundsShutdownHooks(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
+	// Deliver a responsive final poll together with EOF. The time spent
+	// draining its reply must come out of the same eight seconds as PostDown.
+	input := io.NopCloser(strings.NewReader(`{"id":1,"method":"tunnel.ready","params":{"name":"wg-deadline"}}`))
+	var reply slowPollReply
 	start := time.Now()
-	if err := m.Close(); !errors.Is(err, network.ErrHookHold) || time.Since(start) > 20*time.Second {
+	if err := api.Serve(input, &reply, m); err != nil {
+		t.Fatal(err)
+	}
+	var poll struct{ Result bool }
+	if err := json.Unmarshal(reply.Bytes(), &poll); err != nil || !poll.Result {
+		t.Fatalf("final readiness poll: %s (%v)", reply.Bytes(), err)
+	}
+	if err := m.Close(); !errors.Is(err, network.ErrHookHold) || time.Since(start) > 9*time.Second {
 		t.Fatalf("shutdown took %v; inspection hold: %v", time.Since(start), err)
 	}
 	data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
@@ -638,7 +673,7 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			pidFile := filepath.Join(dir, name+".conf.pid")
 			sent := make(chan error, 1)
 			go func() {
-				if _, err := fmt.Fprintln(sender, `{"id":1,"method":"tunnel.recover","params":{"name":"wg-session"}}`); err != nil {
+				if _, err := fmt.Fprintln(sender, `{"id":1,"method":"tunnel.reconcile","params":{"name":"wg-session","intent":"boot"}}`); err != nil {
 					sent <- err
 					return
 				}
@@ -660,7 +695,7 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 				} else {
 					// Queue a manual acknowledgement behind the active command.
 					// Disconnecting must not let it clear the resulting hold.
-					_, err := fmt.Fprintln(sender, `{"id":2,"method":"tunnel.recover","params":{"name":"wg-session","manualRestart":true}}`)
+					_, err := fmt.Fprintln(sender, `{"id":2,"method":"tunnel.reconcile","params":{"name":"wg-session","intent":"restart"}}`)
 					sent <- errors.Join(err, sender.Close())
 				}
 			}()
@@ -695,7 +730,7 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 						Outcome *network.Outcome
 					}
 					if err := decoder.Decode(&reply); err != nil || reply.ID != id || reply.Status != 503 ||
-						reply.Outcome == nil || reply.Outcome.Operation != "recover" {
+						reply.Outcome == nil || (id == 1 && reply.Outcome.Operation != "recover") || (id == 2 && reply.Outcome.Intent != "restart") {
 						t.Fatalf("unexpected shutdown reply: %+v, %v", reply, err)
 					}
 					o := reply.Outcome

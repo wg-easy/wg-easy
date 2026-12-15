@@ -1,13 +1,8 @@
-//go:build !linux
+//go:build !linux && !simhost
 
 package firewall
 
-import (
-	"context"
-	"errors"
-)
-
-var errLinuxRequired = errors.New("per-client filtering requires Linux")
+import "context"
 
 func Check(context.Context, string, bool, uint64) error        { return errLinuxRequired }
 func CheckRemoval(context.Context, string, bool, uint64) error { return errLinuxRequired }
@@ -21,10 +16,3 @@ func Apply(context.Context, string, bool, uint64, *Config) error        { return
 func ApplyGuarded(context.Context, string, bool, uint64, *Config) error { return errLinuxRequired }
 func Remove(context.Context, string, bool, uint64) error                { return errLinuxRequired }
 func CheckReply(context.Context, context.Context, string) error         { return errLinuxRequired }
-func CheckPostUpGuard(context.Context, bool) error                      { return errLinuxRequired }
-func CheckGatewayTables(context.Context, bool, bool) error              { return errLinuxRequired }
-func (*GatewayFilter) CheckRemoval(context.Context, string) error       { return errLinuxRequired }
-func InstallPostUpGuard(context.Context, string, bool, uint64, func() error) error {
-	return errLinuxRequired
-}
-func RemovePostUpGuard(context.Context, string, bool, uint64) error { return errLinuxRequired }

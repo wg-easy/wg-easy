@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -9,12 +11,10 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
@@ -24,32 +24,6 @@ type socketRoute struct {
 	table, metric          uint32
 	prefixBits             int
 	unicast, localDelivery bool
-}
-
-func (paths routeEndpoints) socketAddress(addr netip.Addr) netip.Addr {
-	zone := addr.Zone()
-	// A numeric scope ID of zero leaves the egress interface unspecified.
-	// Linux UDP ignores a destination zone on a global address.
-	if zone != "" && (strings.TrimLeft(zone, "0") == "" || paths.userspace && !iputil.RequiresIPv6Scope(addr)) {
-		return addr.WithZone("")
-	}
-	return addr
-}
-
-// Stock userspace senders omit the destination zone. Replies may still use
-// the incoming interface via IPV6_PKTINFO, which the control dump omits.
-// Check both paths for a scoped link-local peer.
-func (paths routeEndpoints) socketEndpoints(endpoints []netip.AddrPort) []netip.AddrPort {
-	if !paths.userspace {
-		return endpoints
-	}
-	result := slices.Clip(endpoints)
-	for _, ep := range endpoints {
-		if addr := paths.socketAddress(ep.Addr()); addr.Zone() != "" {
-			result = append(result, netip.AddrPortFrom(addr.WithZone(""), ep.Port()))
-		}
-	}
-	return result
 }
 
 // A regular UDP lookup selects a single ECMP nexthop. Local and anycast
@@ -215,76 +189,4 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		})
 	}
 	return s.checkPadding(name, paths, peerCount, m.generation(name).base.autoMTU)
-}
-
-// A replacement link starts without learned endpoints. Resolve and check the
-// saved addresses before teardown, using the proposed socket mark and port.
-func (m *Manager) checkRestartEndpoints(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
-	name := r.Name
-	ctx, cancel := m.operationContext(m.lifetime(name))
-	defer cancel()
-	control := vpn.Control{Kind: s.driver.kind, Userspace: paths.userspace}
-	endpoints, err := control.ProposedEndpoints(ctx, s.peers, nil, nil)
-	if err != nil {
-		return err
-	}
-	paths.endpoints = endpoints
-	if err := s.checkReplacementPools(r, paths, m.generation(name).link.hookRoutes); err != nil {
-		return err
-	}
-	return m.checkRestartMTU(r, s, paths)
-}
-
-func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
-	padding := s.transportPadding()
-	if s.MTU != 0 || padding == 0 && (!s.DisableIPv6 || r.HasDownHooks() || s.Hooks.PreUp != "") {
-		// An unpadded dual-stack device clamps to 1280. Down hooks and
-		// PreUp can still repair the IPv4 path before MTU selection.
-		return nil
-	}
-	name := r.Name
-	inputs := paths.mtuInputs(len(s.peers), padding)
-	inputs.departingIndex = r.Index
-	inputs.poolsMayDefer = len(paths.replacementRoutes.passive) != 0
-	if padding != 0 && s.hasRestartHooks(r) {
-		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.generation(name).base.preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
-			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
-		}
-		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.generation(name).base.postUp {
-			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PostUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
-		}
-		// Down hooks can withdraw host routes. Up hooks can choose a mark,
-		// and teardown can change which automatic mark is available.
-		after := *inputs
-		after.routesMayDisappear = r.HasDownHooks()
-		if after.routesMayDisappear {
-			after.firewallMark = 0
-			if s.Hooks.PostUp != "" {
-				after.listenPort = 0
-			}
-		}
-		after.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
-		if err := s.checkInitialMTU(name, &after); err != nil {
-			return err
-		}
-	}
-	return s.checkInitialMTU(name, inputs)
-}
-
-func (s tunnelConfig) checkReplacementPools(r *state.HookRecord, paths routeEndpoints, history hookRouteChanges) error {
-	hooks := s.hasRestartHooks(r)
-	if !hooks {
-		history = hookRouteChanges{}
-	}
-	return checkPoolRoutes(r.Index, s.addresses, paths.beforeRestart(hooks), hooks, history)
-}
-
-func (paths routeEndpoints) beforeRestart(hasHooks bool) routeEndpoints {
-	if hasHooks {
-		// Hooks can remove policy rules or change the socket mark. Only an
-		// independent uplink route can protect an endpoint across teardown.
-		paths.listenPort = 0
-		paths.firewallMark = 0
-	}
-	return paths
 }

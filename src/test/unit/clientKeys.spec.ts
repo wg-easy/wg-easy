@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { mockTunnelManager } from '../helpers/tunnelManager';
+import { recordManager } from '../helpers/tunnelManager';
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
 import {
@@ -40,7 +40,7 @@ vi.mock('#server/utils/config', () => ({
   OLD_ENV: {},
   WG_ENV: { WG_KIND: 'wireguard', WG_INTERFACE: 'wg0', PORT: '51821' },
 }));
-let manager: ReturnType<typeof mockTunnelManager>;
+let manager: Awaited<ReturnType<typeof recordManager>>;
 let keys: ReturnType<typeof mockWireGuardKeys>;
 
 let store: Awaited<ReturnType<typeof databaseFixture>>['store'];
@@ -65,11 +65,12 @@ function event(clientId = '1', body?: Record<string, unknown>) {
 
 beforeEach(async () => {
   vi.resetAllMocks();
-  manager = mockTunnelManager();
+
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
   keys = mockWireGuardKeys();
 
   ({ db, store } = await databaseFixture());
+  manager = await recordManager();
   await db.insert(schema.user).values({
     id: 1,
     username: 'admin',
@@ -105,8 +106,8 @@ async function configurations(clientId = 1) {
   const wgInterface = await store.interfaces.get();
   const userConfig = await store.userConfigs.get();
   return {
-    peer: (manager.applyTunnel.mock.lastCall ??
-      manager.startTunnel.mock.lastCall)?.[0].clients.find(
+    peer: (manager.serving.mock.lastCall ??
+      manager.cold.mock.lastCall)?.[0].clients.find(
       (peer) => peer.id === clientId
     ),
     client: generateClientConfig(wgInterface, userConfig, client),
@@ -172,7 +173,7 @@ describe('device-held private keys', () => {
         generate
       );
       expect(
-        manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+        manager.serving.mock.lastCall?.[0].clients.map((p) => p.publicKey)
       ).toContain(firstKey);
       const token = await issueLink(clientId);
       expect(await provisioning.redeemOneTimeLink(token)).toEqual(download);
@@ -195,14 +196,14 @@ describe('device-held private keys', () => {
     const { clientId } = await register(firstKey);
     const before = await clients.get(clientId);
     getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
-    manager.applyTunnel.mockClear();
+    manager.serving.mockClear();
     await replace(clientId, firstKey, ` ${nextKey} `);
     expect(await clients.get(clientId)).toEqual({
       ...before,
       publicKey: nextKey,
       updatedAt: expect.any(String),
     });
-    const config = manager.applyTunnel.mock.lastCall?.[0].clients.map(
+    const config = manager.serving.mock.lastCall?.[0].clients.map(
       (p) => p.publicKey
     );
     expect(config).toContain(nextKey);
@@ -211,7 +212,7 @@ describe('device-held private keys', () => {
     await expect(replace(clientId, firstKey, firstKey)).rejects.toMatchObject({
       status: 409,
     });
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
     await expect(rotateKeyPair(event(String(clientId)))).rejects.toMatchObject({
       status: 409,
     });
@@ -223,7 +224,7 @@ describe('device-held private keys', () => {
       status: 403,
     });
     expect((await clients.get(clientId))?.publicKey).toBe(nextKey);
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
   });
 
   test('creation and replacement reject invalid or conflicting keys before applying changes', async () => {
@@ -231,7 +232,7 @@ describe('device-held private keys', () => {
     const serverKey = Buffer.alloc(32, 3).toString('base64');
     await store.interfaces.update({ publicKey: serverKey });
     await clients.update(2, { publicKey: nextKey, enabled: false });
-    manager.applyTunnel.mockClear();
+    manager.serving.mockClear();
     for (const [key, status] of [
       ['bad', 400],
       [Buffer.alloc(32).toString('base64'), 400],
@@ -249,7 +250,7 @@ describe('device-held private keys', () => {
     });
     expect(await clients.getAll()).toHaveLength(3);
     expect((await clients.get(clientId))?.publicKey).toBe(firstKey);
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
   });
 });
 
@@ -315,7 +316,7 @@ describe('converting client keys', () => {
       keys.generateKeyPair.mockClear();
       await useManaged();
       expectNoKeyGeneration();
-      expect(manager.applyTunnel).toHaveBeenCalledTimes(2);
+      expect(manager.serving).toHaveBeenCalledTimes(2);
     }
   );
 
@@ -344,7 +345,7 @@ describe('converting client keys', () => {
     expect(await provisioning.redeemOneTimeLink(token)).toMatchObject({
       isTemplate: false,
     });
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
   });
 
   test('a failed key generation preserves the device key and its template link', async () => {
@@ -394,9 +395,7 @@ describe('client key actions', () => {
       await entered.promise;
       const disable = clientOperations.apply(owner, 2, 'disable');
       try {
-        await vi.waitFor(() =>
-          expect(manager.applyTunnel).toHaveBeenCalledOnce()
-        );
+        await vi.waitFor(() => expect(manager.serving).toHaveBeenCalledOnce());
         await disable;
         expect((await clients.get(2))?.enabled).toBe(false);
       } finally {
@@ -428,7 +427,7 @@ describe('client key actions', () => {
     expect(await provisioning.redeemOneTimeLink(link)).toMatchObject({
       isTemplate: true,
     });
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
   });
 
   test.each([true, false])(
@@ -485,7 +484,7 @@ describe('client key actions', () => {
     expect(await clients.getPublic(1)).toMatchObject({
       hasPreSharedKey: false,
     });
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
 
     const updated = await configurations();
     expect(updated.client).not.toMatch(/^PresharedKey\s*=/m);
@@ -506,14 +505,14 @@ describe('client key actions', () => {
       updatedAt: expect.any(String),
     });
     expect(await clients.get(2)).toEqual(other);
-    expect(manager.applyTunnel).toHaveBeenCalledOnce();
+    expect(manager.serving).toHaveBeenCalledOnce();
     expect(
-      manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+      manager.serving.mock.lastCall?.[0].clients.map((p) => p.publicKey)
     ).toContain(keyPair.publicKey);
     expect(
-      manager.applyTunnel.mock.lastCall?.[0].clients.map((p) => p.publicKey)
+      manager.serving.mock.lastCall?.[0].clients.map((p) => p.publicKey)
     ).not.toContain(testKey(31));
-    expect(manager.applyTunnel.mock.lastCall?.[0].name).toBe('wg0');
+    expect(manager.serving.mock.lastCall?.[0].name).toBe('wg0');
 
     const publicClient = await clients.getPublic(1);
     expect(publicClient).toMatchObject({
@@ -544,7 +543,7 @@ describe('client key actions', () => {
         updatedAt: expect.any(String),
       });
       expect(await clients.get(2)).toEqual(other);
-      expect(manager.applyTunnel).toHaveBeenCalledOnce();
+      expect(manager.serving).toHaveBeenCalledOnce();
 
       const publicClient = await clients.getPublic(1);
       expect(publicClient).toMatchObject({ hasPreSharedKey: true });
@@ -565,14 +564,14 @@ describe('client key actions', () => {
       'Key generation failed'
     );
     expect(await clients.get(1)).toEqual(before);
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
 
     keys.generatePreSharedKey.mockResolvedValueOnce('');
     await expect(rotatePreSharedKey(event())).rejects.toThrow(
       'Failed to generate preshared key'
     );
     expect(await clients.get(1)).toEqual(before);
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
   });
 
   test('preserves the current pair when key generation fails', async () => {
@@ -584,7 +583,7 @@ describe('client key actions', () => {
       'Key generation failed'
     );
     expect(await clients.get(1)).toEqual(before);
-    expect(manager.applyTunnel).not.toHaveBeenCalled();
+    expect(manager.serving).not.toHaveBeenCalled();
   });
 
   test('editing client details preserves the current keys', async () => {
@@ -611,7 +610,7 @@ describe('client key actions', () => {
     test('allows the client owner', async () => {
       getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
       expect(await action(event())).toEqual({ success: true });
-      expect(manager.applyTunnel).toHaveBeenCalledOnce();
+      expect(manager.serving).toHaveBeenCalledOnce();
     });
 
     test('rejects a different owner without modifying keys', async () => {
@@ -620,7 +619,7 @@ describe('client key actions', () => {
       await expect(action(event())).rejects.toMatchObject({ status: 403 });
       expect(await clients.get(1)).toEqual(before);
       expectNoKeyGeneration();
-      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expect(manager.serving).not.toHaveBeenCalled();
     });
 
     test('reports a missing client without generating keys or syncing', async () => {
@@ -628,7 +627,7 @@ describe('client key actions', () => {
         status: 404,
       });
       expectNoKeyGeneration();
-      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expect(manager.serving).not.toHaveBeenCalled();
     });
   });
 });

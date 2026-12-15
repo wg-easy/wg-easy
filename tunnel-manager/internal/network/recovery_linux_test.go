@@ -301,7 +301,7 @@ func TestHeldTunnelGone(t *testing.T) {
 }
 
 func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
-	for _, phase := range []state.HookPhase{state.HookReady, state.HookPreDown, state.HookDeleting, state.HookPostDown} {
+	for _, phase := range []state.HookPhase{state.HookPreUp, state.HookPostUp, state.HookReady, state.HookPreDown, state.HookDeleting, state.HookPostDown} {
 		t.Run(string(phase), func(t *testing.T) {
 			EnterNetworkNamespace(t)
 			const old, next = "wg-old", "wg-new"
@@ -345,6 +345,21 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			if err := m.Recover(next, false); !errors.Is(err, ErrForeignLink) {
 				t.Fatalf("recovered a foreign link: %v", err)
 			}
+			if o := m.Outcome(next); o.Generation != Unknown || o.Ready || o.AccessConfirmed {
+				t.Fatalf("a free replacement name cannot prove the old tunnel is gone: %+v", o)
+			}
+			interrupted := phase != state.HookReady && phase != state.HookDeleting
+			if o := m.Outcome(next); o.InspectionHold != interrupted || interrupted && o.Next != Hold {
+				t.Fatalf("collision masked interrupted hook: %+v", o)
+			}
+			// A save can still request revocation while cleanup is blocked.
+			revocation := Startup{RevokedKeys: []string{"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
+			if err := m.ReconcileAccess(next, revocation, nil); !errors.Is(err, ErrAccessPending) {
+				t.Fatalf("unverified removal: %v", err)
+			}
+			if o := m.Outcome(next); o.Generation != Unknown || o.AccessConfirmed || o.InspectionHold != interrupted {
+				t.Fatalf("save forgot the unresolved generation: %+v", o)
+			}
 			if got, err := j.ReadLearned(next, ns); err != nil || !maps.Equal(got, newHints) {
 				t.Fatalf("collision changed the replacement's hints: %v (%v)", got, err)
 			}
@@ -359,7 +374,7 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 				}
 			}
 			err = m.Recover(next, false)
-			if phase == state.HookPreDown || phase == state.HookPostDown {
+			if interrupted {
 				if !errors.Is(err, ErrHookHold) {
 					t.Fatalf("interrupted hook was not held: %v", err)
 				}
