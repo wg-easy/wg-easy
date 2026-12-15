@@ -32,25 +32,17 @@ type userspaceSocket struct {
 
 // UserspaceSocketPath is the private UAPI socket published by the supervisor.
 func UserspaceSocketPath(kind, controlName string) string {
-	return filepath.Join("/var/run", kind, controlName+".uapi")
+	return filepath.Join(socketDirectory(), kind, controlName+".uapi")
 }
 
 func (c Control) socket() userspaceSocket {
 	return userspaceSocket{UserspaceSocketPath(c.Kind, c.Name), controlTimeout, c.SocketInode}
 }
 
-// UserspaceReady waits for the daemon to acknowledge an empty UAPI update.
-// It changes no settings and its cost is independent of the number of peers.
-func (c Control) UserspaceReady(ctx context.Context) bool {
-	socket := c.socket()
-	socket.timeout = time.Second
-	return socket.request(ctx, "set=1\n\n", nil) == nil
-}
-
 // UserspaceKind recognizes an existing TUN through its public WireGuard control socket.
 func UserspaceKind(ctx context.Context, name string) (string, error) {
 	for _, kind := range []string{WireGuard, AmneziaWG} {
-		path := filepath.Join("/var/run", kind, name+".sock")
+		path := filepath.Join(socketDirectory(), kind, name+".sock")
 		if _, err := ProbeUserspace(ctx, path, nil); err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 				continue

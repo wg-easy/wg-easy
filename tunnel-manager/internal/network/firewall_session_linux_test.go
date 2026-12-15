@@ -16,6 +16,59 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
+// Keep the initial data request out of the final EOF diagnostics.
+type sessionOutput struct {
+	bytes.Buffer
+	token chan string
+}
+
+func (w *sessionOutput) Write(b []byte) (int, error) {
+	var response struct {
+		ID     int
+		Result struct{ Token string }
+	}
+	if json.Unmarshal(b, &response) == nil && response.ID == 2 {
+		w.token <- response.Result.Token
+		return len(b), nil
+	}
+	return w.Buffer.Write(b)
+}
+
+func (w *sessionOutput) send(input io.Writer, name, operation, kind string, s network.Startup) error {
+	intent := "boot"
+	var data any
+	switch operation {
+	case "recover":
+		return json.NewEncoder(input).Encode(map[string]any{"id": 1, "method": "tunnel.reconcile", "params": map[string]string{"name": name, "intent": intent}})
+	case "serving":
+		intent = "save"
+		data = struct {
+			network.Startup
+			Kind string `json:"kind"`
+		}{s, kind}
+	case "replacement", "cold":
+		if operation == "replacement" {
+			intent = "restart"
+		}
+		data = struct {
+			network.Startup
+			Kind        string `json:"kind"`
+			Fingerprint string `json:"fingerprint"`
+		}{s, kind, strings.Repeat("a", 64)}
+	}
+	params := map[string]any{"name": name, "intent": intent}
+	enc := json.NewEncoder(input)
+	if err := enc.Encode(map[string]any{"id": 2, "method": "tunnel.reconcile", "params": params}); err != nil {
+		return err
+	}
+	token := <-w.token
+	if token == "" {
+		return fmt.Errorf("no %s request", operation)
+	}
+	params["resume"] = map[string]any{"token": token, operation: data}
+	return enc.Encode(map[string]any{"id": 1, "method": "tunnel.reconcile", "params": params})
+}
+
 func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 	for _, step := range []string{"check", "start", "apply", "probe cleanup", "gateway teardown"} {
 		t.Run(step, func(t *testing.T) {
@@ -34,10 +87,10 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 			case "start":
 				s.Firewall.Enabled = new(true)
 				s.Hooks.PostUp = "true"
-				method, match = "tunnel.start", "-D" // Release the raw guard after PostUp.
+				method, match = "tunnel.reconcile", "-D" // Release the raw guard after PostUp.
 			case "apply":
 				s.Firewall.Enabled = new(true)
-				method = "tunnel.apply"
+				method = "tunnel.reconcile"
 			case "probe cleanup":
 				families = []string{"IPv4"}
 				match = "-F"
@@ -45,9 +98,11 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 				s.RoutingTable = "auto"
 				s.Clients = testClients(testKey(t), "::/0")
 				binary, match = "ip6tables", "-C"
-				method = "tunnel.recover"
+				method = "tunnel.reconcile"
 			}
-			if step != "start" {
+			if step == "apply" {
+				network.StartPublishedForTest(t, m, name, "wireguard", s)
+			} else if step != "start" {
 				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 					t.Fatal(err)
 				}
@@ -72,13 +127,14 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-			params := struct {
-				network.Startup
-				Name          string   `json:"name"`
-				Kind          string   `json:"kind"`
-				FilterTables  bool     `json:"filterTables"`
-				ReplyFamilies []string `json:"replyFamilies"`
-			}{s, name, "wireguard", step == "check", families}
+			params := map[string]any{"name": name}
+			if step == "check" {
+				params["filterTables"] = true
+				params["disableIpv6"] = s.DisableIPv6
+			} else if step == "probe cleanup" {
+				params["replyFamilies"] = families
+			}
+			output := sessionOutput{token: make(chan string, 1)}
 			data, err := json.Marshal(params)
 			if err != nil {
 				t.Fatal(err)
@@ -90,7 +146,13 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 					eof <- time.Now()
 					sender.Close()
 				}()
-				if _, err := fmt.Fprintf(sender, "{\"id\":1,\"method\":%q,\"params\":%s}\n", method, data); err != nil {
+				if method == "tunnel.reconcile" {
+					operation := map[string]string{"start": "cold", "apply": "serving", "gateway teardown": "recover"}[step]
+					if err := output.send(sender, name, operation, "wireguard", s); err != nil {
+						t.Error(err)
+						return
+					}
+				} else if _, err := fmt.Fprintf(sender, "{\"id\":1,\"method\":%q,\"params\":%s}\n", method, data); err != nil {
 					t.Error(err)
 					return
 				}
@@ -103,7 +165,7 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 				}
 				t.Error("firewall command did not start")
 			}()
-			var output bytes.Buffer
+
 			if err := api.Serve(input, &output, m); err != nil {
 				t.Fatal(err)
 			}

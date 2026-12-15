@@ -186,6 +186,87 @@ func TestFilteredRestartChecksRestoreTool(t *testing.T) {
 	}
 }
 
+func TestFilterPolicyAfterPreparation(t *testing.T) {
+	for _, fault := range []string{"outbound guard", "client jump"} {
+		t.Run(fault, func(t *testing.T) {
+			testFilterPolicyAfterPreparation(t, fault)
+		})
+	}
+}
+
+func testFilterPolicyAfterPreparation(t *testing.T, fault string) {
+	enterNetworkNamespace(t)
+	const name = "wg-filter-late"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	s.Clients = testClients(testKey(t))
+	dir := t.TempDir()
+	log := filepath.Join(dir, "hook")
+	command := fmt.Sprintf("echo ran >> %q", log)
+	if fault == "outbound guard" {
+		s.Hooks.PreUp = command
+	} else {
+		s.Hooks.PostUp = command
+	}
+	runCommand(t, "ip6tables", "-A", "FORWARD", "-i", "other0", "-j", "RETURN")
+	ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A host policy reload removes one IPv6 rule after the transaction.
+	// A successful command cannot authorize the next hook.
+	tool, err := exec.LookPath("ip6tables-restore")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_RESTORE", tool)
+	t.Setenv("REMOVE_RULE", fault)
+	const script = `#!/bin/sh
+set -e
+rules=$(cat)
+echo "$rules" | "$REAL_RESTORE" "$@"
+case "$REMOVE_RULE:$rules" in
+    "outbound guard:"*"-I OUTPUT -o wg-filter-late"*)
+        ip6tables -D OUTPUT -o wg-filter-late -m comment --comment "wg-easy rebuild wg-filter-late" -j DROP ;;
+    "client jump:"*"-I FORWARD -i wg-filter-late -j WG_CLIENTS_wg-filter-late"*)
+        ip6tables -D FORWARD -i wg-filter-late -j WG_CLIENTS_wg-filter-late ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables-restore"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", dir+":"+path)
+	if _, err := m.Activate(name, vpn.WireGuard, ticket); err == nil || !strings.Contains(err.Error(), "ip6tables") {
+		t.Fatalf("activation with missing IPv6 policy: %v", err)
+	}
+	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("hook ran with incomplete policy")
+	}
+	if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
+		t.Fatalf("failed activation left a serving link: %+v (%v)", link, err)
+	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if got := runCommand(t, tool, "-S"); strings.Contains(got, "WG_OWNER_") || strings.Contains(got, name) {
+			t.Fatalf("partial %s policy survived: %s", tool, got)
+		}
+	}
+	runCommand(t, "ip6tables", "-C", "FORWARD", "-i", "other0", "-j", "RETURN")
+	t.Setenv("PATH", path)
+	if err := replace(m, name, vpn.WireGuard, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "cat", log); got != "ran" {
+		t.Fatal("hook effects:", got)
+	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		for _, parent := range []string{"INPUT", "FORWARD"} {
+			runCommand(t, tool, "-C", parent, "-i", name, "-j", "WG_CLIENTS_"+name)
+		}
+	}
+}
+
 func TestFilterReferencesAfterPreDown(t *testing.T) {
 	for _, action := range []string{"add", "remove"} {
 		t.Run(action, func(t *testing.T) {
@@ -958,7 +1039,10 @@ func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	script := "#!/bin/sh\nif [ \"$3 $4\" = '-t raw' ]; then exit 3; fi\nexec \"$REAL_IP6TABLES\" \"$@\"\n"
+	script := `#!/bin/sh
+if [ "$3 $4" = "-t raw" ] && [ "$5" != "$WG_TEST_ALLOWED_RAW" ]; then exit 3; fi
+exec "$REAL_IP6TABLES" "$@"
+`
 	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -968,8 +1052,18 @@ func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
 	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t raw") {
 		t.Fatalf("preflight with missing IPv6 raw table: %v", err)
 	}
+	// A readable raw table still may not accept the generated DROP.
+	t.Setenv("WG_TEST_ALLOWED_RAW", "-S")
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t raw -C") {
+		t.Fatalf("preflight with unreadable IPv6 guard selector: %v", err)
+	}
 	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !serving.Up {
 		t.Fatalf("preflight no longer serves the previous generation: %+v (%v)", serving, err)
+	}
+	// Release the serving generation's journal before a cold userspace
+	// probe creates and removes its own temporary link on this volume.
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
 	}
 	// A cold filtered generation checks raw before PreUp. Auto MTU expands
 	// to an empty command, so the same raw guard is unnecessary in that case.

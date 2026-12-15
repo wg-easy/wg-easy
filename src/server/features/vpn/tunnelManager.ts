@@ -7,7 +7,8 @@ import { z } from 'zod';
 import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
 
 type Settings = ReturnType<typeof tunnelSettings>;
-type Revocations = { revokedKeys?: string[] };
+const intent = z.enum(['boot', 'save', 'revoke', 'restart', 'maintain']);
+export type Intent = z.infer<typeof intent>;
 export type Manager = ReturnType<typeof startTunnelManager>;
 
 // Bound each read method independently so polling cannot exhaust health probes.
@@ -25,6 +26,9 @@ export const lifecycleOutcome = z.object({
     'rebuild',
     'access',
     'recover',
+    'idle',
+    'routes',
+    'reconcile',
   ]),
   generation: z.enum(['retained', 'restored', 'started', 'absent', 'unknown']),
   ready: z.boolean(),
@@ -38,28 +42,66 @@ export const lifecycleOutcome = z.object({
   next: z.enum(['routes', 'sync', 'rebuild', 'recover', 'hold']),
 });
 export type LifecycleOutcome = z.infer<typeof lifecycleOutcome>;
-type Operation = LifecycleOutcome['operation'];
-
-const lifecycleMethods = {
-  prepare: 'tunnel.prepare',
-  activate: 'tunnel.start',
-  start: 'tunnel.start',
-  apply: 'tunnel.apply',
-  rebuild: 'tunnel.rebuild',
-  access: 'tunnel.reconcileAccess',
-  recover: 'tunnel.recover',
-} satisfies Record<Operation, string>;
-
+const intentOutcome = lifecycleOutcome.extend({ intent });
 const reply = z.union([
-  z.object({ id, result: z.json(), outcome: lifecycleOutcome.optional() }),
+  z.object({ id, result: z.json(), outcome: intentOutcome.optional() }),
   z.object({
     id,
     error: z.string(),
-    outcome: lifecycleOutcome.optional(),
+    outcome: intentOutcome.optional(),
     status: z.int().optional(),
   }),
 ]);
+const token = z.string().min(1);
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
+type Proposal = Omit<Settings, 'name'> & {
+  fingerprint: string;
+  addressPlan?: string;
+  publishedFingerprint?: string;
+  replyFamilies: string[];
+};
+// Live data has no authority to allocate addresses or spend a startup ticket.
+type LiveSettings = Omit<Settings, 'name'> & {
+  fingerprint?: never;
+  publishedFingerprint?: never;
+  addressPlan?: never;
+  replacementClients?: never;
+  ticket?: never;
+  token?: never;
+  publication?: never;
+};
+export type DataResponse = { token: string } & (
+  | { cold: Proposal }
+  | { replacement: Proposal & { replacementClients?: Settings['clients'] } }
+  | { serving: LiveSettings }
+  | {
+      grants: LiveSettings &
+        Pick<ReturnType<typeof peerAccessSettings>, 'exportFields'>;
+    }
+  | { operation: 'start' | 'activate'; snapshot: string }
+  | {
+      operation: 'start' | 'activate' | 'recover';
+      publication: { addressPlan: string; status: 'committed' | 'stale' };
+    }
+  | {
+      operation?: 'start' | 'activate' | 'recover';
+      failure: string;
+      invalid?: boolean;
+    }
+);
+export type Command = { intent: Intent } & (
+  { resume: DataResponse } | { revokedKeys?: string[]; unchanged?: boolean }
+);
+const publicationRequest = z.strictObject({
+  kind: z.literal('publish'),
+  token,
+  addressPlan: fingerprint,
+});
 const interfaceStatus = z.object({
+  request: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('confirm'), token }),
+    publicationRequest,
+  ]),
   name: z.string(),
   kind: z.string(),
   index: id,
@@ -69,6 +111,28 @@ const interfaceStatus = z.object({
   pendingRoutes: z.string().optional(),
   addressPlan: z.string().optional(),
 });
+const reconcileReply = z.object({
+  result: z.union([
+    z.literal(true),
+    z.strictObject({ restartReason: z.string() }),
+    z.strictObject({
+      kind: z.enum([
+        'cold',
+        'replacement',
+        'serving',
+        'grants',
+        'rebuild',
+        'held',
+        'snapshot',
+      ]),
+      token,
+    }),
+    publicationRequest.extend({ publishedFingerprint: fingerprint.optional() }),
+    interfaceStatus,
+  ]),
+  outcome: lifecycleOutcome,
+});
+export type ReconcileReply = z.infer<typeof reconcileReply>;
 
 const peerStats = z.array(
   z.object({
@@ -93,7 +157,7 @@ export function startTunnelManager(executable: string) {
   const pending = new Map<
     number,
     {
-      operation?: Operation;
+      intent?: Intent;
       resolve: (result: unknown, outcome?: LifecycleOutcome) => void;
       reject: (reason: Error) => void;
       timer: NodeJS.Timeout;
@@ -135,7 +199,7 @@ export function startTunnelManager(executable: string) {
       if (!request) {
         throw new Error('Unexpected reply ID');
       }
-      if (request.operation !== message.outcome?.operation) {
+      if (request.intent !== message.outcome?.intent) {
         throw new Error('Unexpected lifecycle outcome');
       }
       clearTimeout(request.timer);
@@ -177,15 +241,15 @@ export function startTunnelManager(executable: string) {
     method: string,
     params: Record<string, unknown>,
     schema: z.ZodType<T>,
-    operation?: Operation
+    intent?: Intent
   ) {
     ensureOpen();
     const id = ++lastId;
     const request = Promise.withResolvers<T>();
     pending.set(id, {
-      operation,
+      intent,
       resolve: (result, outcome) =>
-        request.resolve(schema.parse(operation ? { result, outcome } : result)),
+        request.resolve(schema.parse(intent ? { result, outcome } : result)),
       reject: request.reject,
       timer: setTimeout(
         () => fail(new Error(`Tunnel manager request timed out (${method})`)),
@@ -194,42 +258,6 @@ export function startTunnelManager(executable: string) {
     });
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
     return request.promise;
-  }
-
-  function changePeers<T>(
-    operation: Operation,
-    params: Record<string, unknown> & { name: string },
-    schema: z.ZodType<T>
-  ) {
-    const method = lifecycleMethods[operation];
-    return call(method, params, schema, operation).finally(() => {
-      // Failed operations can also change the peer set. Recovery may remove
-      // a previous generation under a different interface name.
-      if (operation === 'recover' || operation === 'prepare') {
-        observations.clear();
-      } else {
-        observations.delete(params.name);
-      }
-    });
-  }
-
-  function updateServing(operation: 'apply' | 'rebuild', settings: Settings) {
-    return changePeers(
-      operation,
-      settings,
-      z
-        .object({
-          result: z.union([
-            z.literal(true),
-            z.object({ restartReason: z.string() }),
-          ]),
-          outcome: lifecycleOutcome,
-        })
-        .transform(({ result, outcome }) => ({
-          ...(result === true ? {} : result),
-          outcome,
-        }))
-    );
   }
 
   return {
@@ -271,84 +299,16 @@ export function startTunnelManager(executable: string) {
       observations.set(name, read);
       return read;
     },
-    prepareReplacement(
-      settings: Settings & { addressPlan?: string },
-      replyFamilies: string[],
-      replacementClients: Settings['clients'] | undefined,
-      manualRestart: boolean
-    ) {
-      return changePeers(
-        'prepare',
-        {
-          ...settings,
-          warm: true,
-          replyFamilies,
-          replacementClients,
-          manualRestart,
-        },
-        z.object({ result: z.string() }).transform(({ result }) => result)
-      );
-    },
-    startedPlan(name: string) {
+    reconcile(name: string, command: Command) {
       return call(
-        'tunnel.startedPlan',
-        { name },
-        z.object({ addressPlan: z.string(), managed: z.boolean() }).nullable()
-      );
-    },
-    checkStart(
-      settings: Settings & { addressPlan?: string },
-      replyFamilies: string[]
-    ) {
-      return changePeers(
-        'prepare',
-        { ...settings, replyFamilies, resolveEndpoints: true },
-        z
-          .object({ result: z.string().min(1) })
-          .transform(({ result }) => result)
-      );
-    },
-    startTunnel(
-      settings: Settings & { addressPlan?: string; ticket?: string }
-    ) {
-      const { name, kind, ticket } = settings;
-      return changePeers(
-        ticket ? 'activate' : 'start',
-        ticket ? { name, kind, ticket } : settings,
-        z
-          .object({ result: interfaceStatus, outcome: lifecycleOutcome })
-          .transform(({ result, outcome }) => ({ ...result, outcome }))
-      );
-    },
-    applyTunnel(settings: Settings & Revocations) {
-      return updateServing('apply', settings);
-    },
-    recoverServing(settings: Settings) {
-      return updateServing('rebuild', settings);
-    },
-    maintainRoutes(name: string) {
-      return call('tunnel.maintainRoutes', { name }, z.literal(true));
-    },
-    reconcileAccess({
-      settings,
-      exportFields,
-      revokedKeys,
-    }: ReturnType<typeof peerAccessSettings> & Revocations) {
-      return changePeers(
-        'access',
-        { ...settings, exportFields, revokedKeys },
-        z.object({ result: z.literal(true), outcome: lifecycleOutcome })
-      );
-    },
-    saveHeldConfig(settings: Settings) {
-      return call('tunnel.saveHeldConfig', settings, z.literal(true));
-    },
-    recover(name: string, manualRestart = false, revokedKeys?: string[]) {
-      return changePeers(
-        'recover',
-        { name, manualRestart, revokedKeys },
-        z.object({ result: z.literal(true), outcome: lifecycleOutcome })
-      );
+        'tunnel.reconcile',
+        { name, ...command },
+        reconcileReply,
+        command.intent
+      ).finally(() => {
+        // Recovery can retire a link under an earlier interface name.
+        observations.clear();
+      });
     },
     check(
       name: string,

@@ -126,7 +126,6 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 			return nil, err
 		}
 		s.addresses = base.addresses
-		s.downHooks = hooks.Commands{PreUp: base.preUpFile.command, PostUp: base.postUp, PreDown: r.PreDown, PostDown: r.PostDown}
 	}
 	if err := m.filterServingRoutes(plan, r, verified); err != nil {
 		return nil, err
@@ -151,32 +150,38 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 	// Read the device settings from the same observation as the retained peers.
 	s.Device = new(live.Settings())
 	// Keep the table and MTU that the matching up hooks used for setup.
-	s.MTU, s.RoutingTable, s.Hooks = r.Env.MTU, r.Env.Table, s.downHooks
+	s.cleanupSettings(base, r)
 	s.downConfig = s.renderInterface() + peers.String()
 	return plan, nil
 }
 
-// ApplySettings accepts the application's complete snapshot. The running addresses
-// and port stay with this generation until an explicit restart.
-func (m *Manager) ApplySettings(name string, input Startup) (err error) {
-	defer m.beginApply(name, apply, input).finish(&err)
+// Keep the serving generation's listener and pools until an explicit restart.
+func (m *Manager) applyServing(name string, input servingUpdate) (err error) {
 	g := m.generation(name)
-	g.replacement.clear()
-	if g.base.kind == "" {
-		return errors.New("use tunnel.start before applying tunnel updates")
+	if !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
+		g.replacement.phase == awaitingActivation || g.replacement.restore != nil {
+		return ErrInvalidReconcile
 	}
+	// Recovery can resume a preflight interrupted before teardown. Its
+	// grant set predates this save, even if the device update later fails.
+	g.replacement.clear()
+	a := m.beginUpdate(name, apply, input.desiredConfig, input.RevokedKeys)
+	defer a.finish(&err)
 	if g.base.rebuild || g.runtime.record == nil {
 		return ErrRebuildRequired
 	}
-	u, err := m.planUpdate(name, input)
+	if err := a.checkGrants(); err != nil {
+		return err
+	}
+	u, err := m.planUpdate(name, input.desiredConfig)
 	if err != nil {
 		return err
 	}
 	return m.reconcileLive(g.runtime.record, u, nil)
 }
 
-func (m *Manager) planUpdate(name string, input Startup) (liveUpdate, error) {
-	saved, err := input.parseConfig()
+func (m *Manager) planUpdate(name string, input desiredConfig) (liveUpdate, error) {
+	saved, err := input.configWithExport(nil)
 	if err != nil {
 		return liveUpdate{}, err
 	}
@@ -200,6 +205,12 @@ func (m *Manager) RecoverServing(name string, input Startup) (err error) {
 	if restore := g.replacement.restore; restore != nil && !m.controller(name).last.InspectionHold {
 		g.replacement.clear()
 		a.restoring = true
+		// SQLite ran outside this worker. A free name alone cannot rule
+		// out the original link under another name in the same namespace.
+		a.before = m.controller(name).departed
+		if a.before == nil || a.observe() != Absent {
+			return ErrForeignLink
+		}
 		saved, err := input.parseConfig()
 		if err != nil {
 			return err
@@ -218,7 +229,7 @@ func (m *Manager) RecoverServing(name string, input Startup) (err error) {
 	if !base.rebuild || m.controller(name).last.InspectionHold {
 		return errors.New("no automatic serving recovery is available")
 	}
-	u, err := m.planUpdate(name, input)
+	u, err := m.planUpdate(name, input.desired())
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,209 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { expect, onTestFinished, test } from 'vitest';
+
+import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
+import { simulatedHost } from '../helpers/simulatedHost';
+
+import * as lifecycle from '#server/features/vpn/lifecycle';
+import { WG_ENV } from '#server/utils/config';
+
+function ipv4Only() {
+  const saved = WG_ENV.DISABLE_IPV6;
+  WG_ENV.DISABLE_IPV6 = true;
+  onTestFinished(() => {
+    WG_ENV.DISABLE_IPV6 = saved;
+  });
+}
+
+async function readLink(dir: string) {
+  return JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
+}
+
+test("checks a global endpoint's zone against the selected replacement driver", async () => {
+  await checkSequence(12, earlyConflict, async () => {
+    const { driver, control, store } = await simulatedHost('', {
+      backend: 'userspace',
+      rejectMessage: 'wg-absent09',
+    });
+    await control('driver', 'kernel');
+    return {
+      ...driver,
+      async step(action) {
+        if (action === 'release') {
+          await control('driver', 'userspace');
+        }
+        const result = await driver.step(action);
+        if (action === 'save') {
+          await store.clients.update(1, {
+            serverEndpoint: '[2001:db8::1%wg-absent09]:51821',
+          });
+        }
+        return result;
+      },
+    };
+  });
+});
+
+test.each([
+  { seed: 12, phase: 'preDown' },
+  { seed: 13, phase: 'postDown' },
+])(
+  'retains a silent peer hint after $phase removes its journal and host route',
+  async ({ phase, seed }) => {
+    await checkSequence(seed, earlyConflict, async () => {
+      const endpoint = '10.91.0.99:51821';
+      const route = JSON.stringify({ prefix: '10.91.0.99/32', mtu: 1500 });
+      const remove = 'cd "$WG_TEST_HOST" && rm .wg-easy/go-learned-wg0 uplink';
+      const { driver, dir, control } = await simulatedHost(
+        phase === 'preDown' ? remove : '',
+        {
+          postDown: phase === 'postDown' ? remove : '',
+          learned: endpoint,
+          rejectMessage: 'conflicting route',
+        }
+      );
+      await control('uplink', route);
+      return {
+        ...driver,
+        conflict: undefined,
+        async step(action) {
+          if (action === 'release') {
+            await control('uplink', route);
+          }
+          const result = await driver.step(action);
+          const link = await readLink(dir);
+          expect(link.Device.Peers[0].Endpoint).toBeNull();
+          if (result.publications) {
+            const hints = JSON.parse(
+              await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+            );
+            expect(hints.peers[driver.key]).toBe(endpoint);
+          }
+          return result;
+        },
+      };
+    });
+  }
+);
+
+test.each(['preDown', 'postDown'])(
+  'rechecks the IPv4 path selected by the staged port after %s',
+  async (phase) => {
+    ipv4Only();
+    const endpoint = '198.51.100.77:51821';
+    const uplink = (mtu: number) =>
+      JSON.stringify({
+        prefix: '198.51.100.77/32',
+        port: 51901,
+        peerPort: 51821,
+        mtu,
+      });
+    const narrow = `echo '${uplink(100)}' > "$WG_TEST_HOST/uplink"`;
+    const retained = phase === 'preDown';
+    const { dir, driver, control } = await simulatedHost(
+      retained ? narrow : '',
+      {
+        postDown: retained ? '' : narrow,
+        rejectMessage: 'automatic MTU',
+        automaticMTU: true,
+      }
+    );
+    await lifecycle.commit(
+      (tx) => tx.clients.update(1, { serverEndpoint: endpoint }),
+      'peer'
+    );
+    async function expectTransport(mtu: number) {
+      const link = await readLink(dir);
+      expect(link.Device.Peers[0].Endpoint).toMatchObject({
+        IP: '198.51.100.77',
+        Port: 51821,
+      });
+      expect(link.MTU).toBe(mtu);
+    }
+    const original = await driver.step('save');
+    await expectTransport(1440);
+    let generation: typeof driver.original | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const current = await driver.step('restart');
+      expect(current).toMatchObject({
+        rejected: true,
+        ready: !retained,
+        address: '10.8.0.42',
+        publications: 0,
+        profile: original.profile,
+        peers: original.peers,
+        port: 51820,
+        hookRuns: 1,
+        restartRequired: true,
+      });
+      generation ??= current.generation;
+      expect(current.generation).toEqual(generation);
+      expect(generation.index === driver.original.index).toBe(retained);
+      await expectTransport(1440);
+    }
+    await control('uplink', uplink(1450));
+    const result = await driver.step('restart');
+    expect(result).toMatchObject({
+      rejected: false,
+      ready: true,
+      port: 51901,
+      peers: [driver.key + ' 10.91.0.2/32'],
+      address: '10.91.0.2',
+      profile: ['Address = 10.91.0.2/32'],
+      publications: 1,
+      hookRuns: 1,
+      restartRequired: false,
+    });
+    expect(result.generation.index).not.toBe(generation!.index);
+    await expectTransport(1390);
+  }
+);
+
+test('exposes a narrow uplink when the serving IPv4 pool departs and permits PreUp repair', async () => {
+  ipv4Only();
+  const { dir, driver, control, store } = await simulatedHost('', {
+    rejectMessage: 'automatic MTU',
+  });
+  // Finish the only down hook so the hidden uplink is knowable before teardown.
+  await lifecycle.restart();
+  const original = await driver.step('save');
+  const route = (mtu: number) => JSON.stringify({ prefix: '10.8.0.0/16', mtu });
+  await control('uplink', route(100));
+  await store.clients.update(1, { serverEndpoint: '10.8.0.77:51821' });
+  await store.interfaces.update({ mtu: null });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await driver.step('restart')).toMatchObject({
+      rejected: true,
+      ready: true,
+      generation: original.generation,
+      port: 51820,
+      peers: original.peers,
+      address: '10.8.0.42',
+      profile: original.profile,
+      publications: 0,
+      hookRuns: 1,
+    });
+    const link = await readLink(dir);
+    expect(link.Addresses).toEqual(['10.8.0.1/24']);
+    expect(link.MTU).toBe(1420);
+  }
+  await store.hooks.update({
+    preUp: `echo '${route(1450)}' > "$WG_TEST_HOST/uplink"`,
+  });
+  const next = await driver.step('restart');
+  expect(next.generation.index).not.toBe(original.generation.index);
+  expect(next).toMatchObject({
+    rejected: false,
+    ready: true,
+    port: 51901,
+    address: '10.91.0.2',
+    publications: 1,
+    peers: [driver.key + ' 10.91.0.2/32'],
+    profile: ['Address = 10.91.0.2/32'],
+  });
+  const link = await readLink(dir);
+  expect(link.Addresses).toEqual(['10.91.0.1/24']);
+  expect(link.MTU).toBe(1390);
+});

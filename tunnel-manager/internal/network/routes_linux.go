@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -466,20 +468,6 @@ func (s routeSnapshot) numericTunnelPrefix(addr netip.Addr, wanted map[netip.Pre
 	return netip.Prefix{}
 }
 
-type liveRoute struct {
-	index           int    // Outgoing interface for a single-path route.
-	removedWithLink bool   // Linux removes this route when unregistering the old link.
-	nextHopID       uint32 // A compact nexthop-object route whose devices need a separate lookup.
-	metric          uint32
-	otherSocket     bool // Its TOS or source prefix excludes the initial UDP lookup.
-	sourceSpecific  bool
-	direct          bool // Unicast through this link without a gateway.
-	managed         bool // Matches every attribute of a route wg-easy installs.
-	offTunnel       bool // Unicast or local delivery on another interface.
-}
-
-type routeSnapshot map[netip.Prefix][]liveRoute
-
 // Only surviving main-table routes can protect an endpoint across restart.
 // Down hooks may withdraw uplink routes added by the departing up hooks.
 func (t routeTable) readAfterTeardown(index int, hookRoutes hookRouteChanges, inspectHops bool) (routeSnapshot, error) {
@@ -592,29 +580,7 @@ func (s routeSnapshot) endpointConflicts(index int, wanted map[netip.Prefix]bool
 			scope = -1 // An unavailable scope cannot protect this endpoint.
 		}
 		protected := sync.OnceValue(func() int { return protectedBits(endpoint, scope, vrf) })
-		for bits := addr.BitLen(); bits >= 0; bits-- {
-			prefix := netip.PrefixFrom(addr, bits).Masked()
-			entries := s[prefix]
-			_, metric := preferred(entries)
-			offTunnel := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool {
-				return r.metric == metric && (!r.offTunnel || scope != 0 && r.index != scope)
-			})
-			if offTunnel && metric < proposedMetric {
-				break // The existing route wins even for this exact prefix.
-			}
-			if wanted[prefix] {
-				if bits <= protected() {
-					break
-				}
-				// Device dumps can list overlapping peer endpoints in any order.
-				if previous := blocked[prefix]; !previous.IsValid() || addr.Less(previous) {
-					blocked[prefix] = addr
-				}
-			}
-			if offTunnel {
-				break
-			}
-		}
+		s.blockedPrefixes(addr, scope, wanted, proposedMetric, protected, blocked)
 	}
 	if watch != nil {
 		// Any rule or route notification (or lost notification) invalidates the proof,
@@ -660,35 +626,16 @@ func (s routeSnapshot) onlyOffTunnelRoutes(addr netip.Addr) bool {
 
 // A fresh device has no learned endpoints. Keep the serving link when losing
 // one would let a connected prefix or a main-table site capture its transport.
-func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, paths routeEndpoints, livePeers []vpn.PeerStat, hookRoutes hookRouteChanges) error {
-	for _, peer := range livePeers {
-		if peer.Endpoint != nil {
-			p.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
-		}
-	}
-	for _, endpoint := range p.learned {
-		paths.endpoints = append(paths.endpoints, endpoint)
-	}
-	if len(paths.endpoints) == 0 {
-		return nil
-	}
-	if err := s.checkReplacementPools(r, paths, hookRoutes); err != nil {
-		return err
-	}
-	hasHooks := s.hasRestartHooks(r)
-	paths = paths.beforeRestart(hasHooks)
-	if !hasHooks {
-		hookRoutes = hookRouteChanges{}
-	}
+func (p *routePlan) checkLearnedSites(index int, paths routeEndpoints, hookRoutes hookRouteChanges) error {
 	for _, table := range p.entries.sortedTables() {
 		if table.id != unix.RT_TABLE_MAIN {
 			continue
 		}
-		live, err := table.readAfterTeardown(r.Index, hookRoutes, false)
+		live, err := table.readAfterTeardown(index, hookRoutes, false)
 		if err != nil {
 			return err
 		}
-		blocked := live.siteEndpointConflicts(r.Index, p.entries[table], paths, table)
+		blocked := live.siteEndpointConflicts(index, p.entries[table], paths, table)
 		if len(blocked) != 0 {
 			prefix := sortedPrefixes(blocked)[0]
 			return fmt.Errorf("restart would forget learned peer endpoint %s and install a %w for %s. Set the peer's server endpoint or add a more-specific uplink route", blocked[prefix], ErrRouteConflict, prefix)
@@ -711,21 +658,4 @@ func (s routeSnapshot) match(prefix netip.Prefix, automatic bool) (netip.Prefix,
 		}
 	}
 	return netip.Prefix{}, nil
-}
-
-func preferred(entries []liveRoute) (direct bool, metric uint32) {
-	if len(entries) == 0 {
-		return false, 0
-	}
-	metric = entries[0].metric
-	direct = true
-	for _, entry := range entries {
-		switch {
-		case entry.metric < metric:
-			metric, direct = entry.metric, entry.direct
-		case entry.metric == metric:
-			direct = direct && entry.direct
-		}
-	}
-	return direct, metric
 }

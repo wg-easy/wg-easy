@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,28 @@ import (
 
 func TestRestartChecksNewLinkIPv6(t *testing.T) {
 	const name = "wg-v6-default"
+	t.Run("check the actual link before adding either gateway", func(t *testing.T) {
+		enterNetworkNamespace(t)
+		m := testManager(t, t.TempDir())
+		s := testStartup(t)
+		s.DisableIPv6 = true
+		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+		knob := "sys/net/ipv6/conf/" + name + "/disable_ipv6"
+		setNamespaceSysctl(t, knob, "1")
+		gateways := []netip.Prefix{netip.MustParsePrefix("10.91.0.1/24"), netip.MustParsePrefix("fd09::1/64")}
+		if err := m.EnsureAddresses(name, gateways); err == nil {
+			t.Fatal("accepted disabled IPv6")
+		}
+		if addrs := runCommand(t, "ip", "addr", "show", "dev", name); strings.Contains(addrs, "10.91.0.1/24") {
+			t.Fatalf("partial gateway assignment: %s", addrs)
+		}
+		setNamespaceSysctl(t, knob, "0")
+		if err := m.EnsureAddresses(name, gateways); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("cold renumber check", func(t *testing.T) {
 		enterNetworkNamespace(t)
 		setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
@@ -33,30 +56,34 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			{"", "", true, true},
 		} {
 			s.DisableIPv6, s.Hooks.PreUp, s.Hooks.PostUp = tc.ipv4Only, tc.preUp, tc.postUp
-			params, err := json.Marshal(struct {
-				network.Startup
-				Name string `json:"name"`
-				Kind string `json:"kind"`
-			}{s, name, "wireguard"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			request := fmt.Sprintf(`{"id":1,"method":"tunnel.prepare","params":%s}`, params)
+			// Require the prepared cold path even when no peers need renumbering.
+			s.AddressPlan = strings.Repeat("a", 64)
 			var reply struct {
 				Error  string
-				Result string
+				Result struct{ Kind, Token string }
 			}
-			// EOF cancels the userspace driver probe. Keep the session open
-			// until the manager has replied, as the real caller does.
 			server, client := net.Pipe()
 			result := make(chan error, 1)
 			go func() {
 				defer client.Close()
-				if _, err := fmt.Fprintln(client, request); err != nil {
+				enc, dec := json.NewEncoder(client), json.NewDecoder(client)
+				params := map[string]any{"name": name, "intent": "boot"}
+				send := func() error {
+					if err := enc.Encode(map[string]any{"id": 1, "method": "tunnel.reconcile", "params": params}); err != nil {
+						return err
+					}
+					return dec.Decode(&reply)
+				}
+				if err := send(); err != nil {
 					result <- err
 					return
 				}
-				result <- json.NewDecoder(client).Decode(&reply)
+				params["resume"] = map[string]any{"token": reply.Result.Token, "cold": struct {
+					network.Startup
+					Kind        string `json:"kind"`
+					Fingerprint string `json:"fingerprint"`
+				}{s, "wireguard", s.AddressPlan}}
+				result <- send()
 			}()
 			if err := api.Serve(server, server, m); err != nil {
 				t.Fatal(err)
@@ -64,7 +91,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			if err := <-result; err != nil {
 				t.Fatal(err)
 			}
-			if (reply.Result != "") != tc.allowed || (!tc.allowed && !strings.Contains(reply.Error, "disable_ipv6")) {
+			if (reply.Result.Kind == "snapshot" && reply.Result.Token != "") != tc.allowed || (!tc.allowed && !strings.Contains(reply.Error, "disable_ipv6")) {
 				t.Fatalf("cold check %+v: %+v", tc, reply)
 			}
 		}

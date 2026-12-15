@@ -1,5 +1,7 @@
 import type { APIRequestContext } from '@playwright/test';
 
+import { profileAddresses, watchPublications } from '../helpers/lifecycleModel';
+
 import { type App, type admin, expect } from './fixtures';
 
 const iface = '/api/admin/interface';
@@ -15,17 +17,21 @@ function readAddressQuery(id: number) {
     console.log(row.ipv4_address);`;
 }
 
-export async function generation(app: App) {
-  const [boot, net, index, group, flags] = (
+export async function generation(
+  app: App,
+  { up = true, record = '/etc/wireguard/.wg-easy/go-hooks-wg0' } = {}
+) {
+  const [boot, net, index, group, flags, ...link] = (
     await app.shell(`cat /proc/sys/kernel/random/boot_id
 readlink /proc/self/ns/net
-cat /sys/class/net/wg0/ifindex /sys/class/net/wg0/netdev_group /sys/class/net/wg0/flags`)
+cat /sys/class/net/wg0/ifindex /sys/class/net/wg0/netdev_group /sys/class/net/wg0/flags
+ip -details -json link show dev wg0`)
   ).split('\n');
   expect(boot, 'Linux boot ID').toMatch(/^[a-f0-9-]{36}$/);
   expect(net, 'network namespace').toMatch(/^net:\[\d+\]$/);
   expect(index, 'wg0 interface index').toMatch(/^[1-9]\d*$/);
   expect(group, 'wg0 generation marker').toMatch(/^-?\d+$/);
-  expect(Number(flags) & 1, 'wg0 must be up').toBe(1);
+  expect(Boolean(Number(flags) & 1), 'wg0 up flag').toBe(up);
   // sysfs can print a signed value for the 32-bit link group.
   const linkGroup = Number(group) >>> 0;
   expect(linkGroup, 'wg0 must have a generation marker').not.toBe(0);
@@ -34,14 +40,33 @@ cat /sys/class/net/wg0/ifindex /sys/class/net/wg0/netdev_group /sys/class/net/wg
     index: Number(index),
     linkGroup,
   };
-  const journal = JSON.parse(
-    await app.read('/etc/wireguard/.wg-easy/go-hooks-wg0')
-  );
+  const journal = JSON.parse(await app.read(record));
   expect(journal, 'journal must identify the live wg0').toMatchObject(identity);
-  return identity;
+  const kind = JSON.parse(link.join('\n'))[0].linkinfo.info_kind;
+  const protocol = journal.environment.amnezia ? 'amneziawg' : 'wireguard';
+  if (kind === 'tun') {
+    await app.execServer(['test', '-S', `/var/run/${protocol}/wg0.sock`]);
+  } else {
+    expect(kind, 'kernel VPN protocol').toBe(protocol);
+  }
+  return { ...identity, protocol } as const;
 }
 
 type Generation = Awaited<ReturnType<typeof generation>>;
+type Grants = string[] | 'disabled';
+
+export async function expectGateways(app: App, expected: string[]) {
+  // iproute2 can emit an empty object for a TUN link-local address when
+  // filtering by scope on the command line.
+  const [link] = JSON.parse(await app.shell('ip -json address show dev wg0'));
+  const addresses = link.addr_info
+    .filter(({ scope }: { scope: string }) => scope === 'global')
+    .map(
+      ({ local, prefixlen }: { local: string; prefixlen: number }) =>
+        `${local}/${prefixlen}`
+    );
+  expect(addresses.sort(), 'live gateway prefixes').toEqual(expected);
+}
 
 export async function restartScenario(
   app: App,
@@ -55,18 +80,32 @@ export async function restartScenario(
   await api.post(client, { ...peer, ipv4Address: manual });
   const readAddress = readAddressQuery(peer.id);
   const savedAddress = () => app.execServer(['node', '-e', readAddress]);
+  async function allocation() {
+    const output = await app.execServer([
+      'node',
+      '-e',
+      `${readAddress}
+      console.log(db.prepare("SELECT count(*) AS n FROM publications").get().n);`,
+    ]);
+    const [address, count] = output.split('\n');
+    return { address, publications: Number(count) };
+  }
   const addresses = (address: string) => [
     address + '/32',
     peer.ipv6Address + '/128',
   ];
 
-  async function expectLive(
-    address: string,
-    port: number,
-    sites: string[] = []
-  ) {
+  async function expectLive(address: string, port: number, sites: Grants = []) {
     const identity = await generation(app);
+    await expectGateways(app, [
+      address === manual ? '10.8.0.1/24' : '10.91.0.1/24',
+      'fdcc:ad94:bacf:61a4::cafe:1/112',
+    ]);
     expect(await app.show('listen-port')).toBe(String(port));
+    if (sites === 'disabled') {
+      expect(await app.peers()).toEqual([]);
+      return identity;
+    }
     expect(await app.peers()).toEqual([peer.publicKey]);
     const [key, ...allowed] = (await app.show('allowed-ips')).split(/[\s,]+/);
     expect(key, 'peer with allowed addresses').toBe(peer.publicKey);
@@ -77,16 +116,18 @@ export async function restartScenario(
   }
 
   async function expectPublished(address: string, ready: boolean) {
-    expect(await savedAddress(), 'SQLite client address').toBe(address);
-    const profile = await api.download(client);
-    expect(
-      profile.split('\n').filter((line) => line.startsWith('Address'))
-    ).toEqual(['Address = ' + addresses(address).join(', ')]);
+    expect(await allocation(), 'SQLite client allocation').toEqual({
+      address,
+      publications: address === manual ? 0 : 1,
+    });
+    expect(profileAddresses(await api.download(client))).toEqual([
+      'Address = ' + addresses(address).join(', '),
+    ]);
     expect((await request.get('/api/health')).status()).toBe(ready ? 204 : 503);
   }
 
-  const expectPreviousNetwork = () => expectLive(manual, saved.port);
-  const expectProposedNetwork = (sites?: string[]) =>
+  const expectPreviousNetwork = () => expectLive(manual, 51820);
+  const expectProposedNetwork = (sites?: Grants) =>
     expectLive(replacement, proposedPort, sites);
 
   async function expectRejected({
@@ -124,6 +165,7 @@ export async function restartScenario(
       expect(serving).toEqual(original);
     } else {
       expect(serving.namespace).toBe(original.namespace);
+      expect(serving.protocol).toBe(original.protocol);
       expect(serving.linkGroup).not.toBe(original.linkGroup);
     }
     expect(await reject()).toEqual(serving);
@@ -131,6 +173,11 @@ export async function restartScenario(
   }
 
   async function arm(phase: 'preDown' | 'postDown', command: string) {
+    await app.execServer([
+      'node',
+      '-e',
+      `new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec(${JSON.stringify(watchPublications(peer.id))})`,
+    ]);
     await app.shell(': > /tmp/runs');
     await api.post('/api/admin/hooks', {
       ...hooks,
@@ -160,18 +207,23 @@ export async function restartScenario(
     return original;
   }
 
-  async function expectActivated(previous: Generation, sites?: string[]) {
+  async function expectActivated(previous: Generation, sites?: Grants) {
     const current = await expectProposedNetwork(sites);
     expect(current.namespace).toBe(previous.namespace);
+    expect(current.protocol).toBe(previous.protocol);
     expect(current.linkGroup).not.toBe(previous.linkGroup);
     expect(await app.read('/tmp/runs')).toBe('ran');
     return current;
   }
 
-  async function expectReplacement(previous: Generation, sites?: string[]) {
+  async function expectReplacement(previous: Generation, sites?: Grants) {
     await expectPublished(replacement, true);
     await expectActivated(previous, sites);
-    expect((await api.json(iface)).restartRequired).toBe(false);
+    const status = await api.json(iface);
+    expect(status.restartRequired).toBe(false);
+    expect(status.pendingFields).toEqual([]);
+    expect(status.restartReason).toBeUndefined();
+    expect(status.syncReason).toBeUndefined();
   }
 
   return {
@@ -182,6 +234,7 @@ export async function restartScenario(
     stage,
     readAddress,
     savedAddress,
+    allocation,
     expectRejected,
     expectRejectedTwice,
     expectPreviousNetwork,

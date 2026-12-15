@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !simhost
 
 package network
 
@@ -41,7 +41,7 @@ func removeCheckedLink(string, func() (*Status, error)) error      { return errL
 
 func verifyGateways(int, []netip.Prefix) error            { return errLinuxRequired }
 func ensureAddress(int, netip.Prefix) error               { return errLinuxRequired }
-func checkIPv6Default() error                             { return errLinuxRequired }
+func readDisableIPv6(string) (string, error)              { return "", errLinuxRequired }
 func (*restartDriver) recheck(*vpn.AmneziaSettings) error { return errLinuxRequired }
 func newLinkDriver(string, *vpn.AmneziaSettings) (*restartDriver, error) {
 	return nil, errLinuxRequired
@@ -53,9 +53,10 @@ func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwn
 	return errLinuxRequired
 }
 func (*routePlan) checkNumericDefaults(int) error { return errLinuxRequired }
-func (*routePlan) checkLearnedRoutes(*state.HookRecord, tunnelConfig, routeEndpoints, []vpn.PeerStat, hookRouteChanges) error {
+func (*routePlan) checkLearnedSites(int, routeEndpoints, hookRouteChanges) error {
 	return errLinuxRequired
 }
+func (routeEndpoints) checkZones(int) error { return errLinuxRequired }
 func checkPoolRoutes(int, []netip.Prefix, routeEndpoints, bool, hookRouteChanges) error {
 	return errLinuxRequired
 }
@@ -71,13 +72,7 @@ func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) erro
 func (tunnelConfig) checkColdMTU(string, routeEndpoints, *routePlan) error {
 	return errLinuxRequired
 }
-func (tunnelConfig) checkReplacementPools(*state.HookRecord, routeEndpoints, hookRouteChanges) error {
-	return errLinuxRequired
-}
 func (m *Manager) checkRestartMTU(*state.HookRecord, tunnelConfig, routeEndpoints) error {
-	return errLinuxRequired
-}
-func (m *Manager) checkRestartEndpoints(*state.HookRecord, tunnelConfig, routeEndpoints) error {
 	return errLinuxRequired
 }
 func (m *Manager) configureMTU(string, int, bool, *mtuInputs) (*mtuInputs, error) {

@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -16,15 +18,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func checkIPv6Default() error {
-	value, err := os.ReadFile("/proc/sys/net/ipv6/conf/default/disable_ipv6")
-	if err != nil {
-		return err
-	}
-	if disabled := strings.TrimSpace(string(value)); disabled != "0" {
-		return fmt.Errorf("cannot assign IPv6 to a new interface with net.ipv6.conf.default.disable_ipv6=%s", disabled)
-	}
-	return nil
+func readDisableIPv6(name string) (string, error) {
+	value, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6")
+	return strings.TrimSpace(string(value)), err
 }
 
 func ensureAddress(index int, prefix netip.Prefix) error {
@@ -63,7 +59,7 @@ func verifyGateways(index int, gateways []netip.Prefix) error {
 		if !slices.ContainsFunc(addresses, func(address netlink.Addr) bool {
 			return address.Peer == nil && address.IPNet != nil && iputil.PrefixFromIPNet(*address.IPNet) == prefix
 		}) {
-			return fmt.Errorf("gateway address %s is missing from link %d", prefix, index)
+			return fmt.Errorf("%w address %s on link %d", errMissingGateway, prefix, index)
 		}
 	}
 	return nil
@@ -152,10 +148,7 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingM
 	return prefixes, nil
 }
 
-// Assigning a gateway also installs its connected prefix in the main table,
-// independently of the routing table configured for peer AllowedIPs.
-func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool, hookRoutes hookRouteChanges) error {
-	paths.endpoints = paths.socketEndpoints(paths.endpoints)
+func (paths routeEndpoints) checkZones(index int) error {
 	for _, ep := range paths.endpoints {
 		if zone := paths.socketAddress(ep.Addr()).Zone(); zone != "" && zone != paths.futureInterface {
 			link, err := endpointZoneLink(zone)
@@ -165,22 +158,6 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 			if link.Attrs().Index == index {
 				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
 			}
-		}
-	}
-	for _, gateway := range addresses {
-		pool := gateway.Masked()
-		covered := paths
-		covered.endpoints = nil
-		for _, ep := range paths.endpoints {
-			if pool.Contains(ep.Addr().WithZone("")) {
-				covered.endpoints = append(covered.endpoints, ep)
-			}
-		}
-		if len(covered.endpoints) == 0 {
-			continue
-		}
-		if err := checkCoveredPool(index, gateway, covered, forwardingMayChange, hookRoutes); err != nil {
-			return err
 		}
 	}
 	return nil

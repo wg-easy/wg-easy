@@ -1,3 +1,5 @@
+//go:build linux || simhost
+
 package firewall
 
 import (
@@ -6,12 +8,10 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
@@ -53,37 +53,6 @@ func (t table) jump() []string { return []string{"-i", t.name, "-j", t.chain()} 
 
 func (t table) run(ctx context.Context, args ...string) (string, error) {
 	return command(ctx, t.binary(), "", args...)
-}
-
-func command(ctx context.Context, binary, input string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, binary, append([]string{"-w", "2"}, args...)...)
-	if input != "" {
-		cmd.Stdin = strings.NewReader(input)
-	}
-	// A command waiting on the xtables lock must not outlive its generation.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	cmd.Cancel = func() error {
-		// Kill a waiting wrapper and its helper together. A surviving child
-		// can hold the output pipe or finish a stale firewall change.
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	// A helper can inherit the output pipe even after iptables exits.
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		commandErr := fmt.Errorf("%s %s: %w: %s", binary, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-		// CommandContext reports the signal as an ExitError when it kills a
-		// running command. Keep a completed xtables rejection distinguishable.
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == -1 && ctx.Err() != nil {
-			return string(out), errors.Join(commandErr, ctx.Err())
-		}
-		return string(out), commandErr
-	}
-	return string(out), nil
 }
 
 // Only compare rules in our fixed format. Foreign rules still occupy a
@@ -150,6 +119,13 @@ func Guard(ctx context.Context, name string, ipv6 bool) error {
 		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}
+		installed, err := t.list(ctx)
+		if err != nil {
+			return err
+		}
+		if err := t.checkGuards(installed); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -189,7 +165,7 @@ func (t table) checkOwnership(listing filterListing, id uint64) (bool, error) {
 func Check(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	for _, t := range tables(name, ipv6) {
 		for _, binary := range []string{t.binary(), t.binary() + "-restore"} {
-			if _, err := exec.LookPath(binary); err != nil {
+			if err := checkTool(binary); err != nil {
 				if errors.Is(err, exec.ErrNotFound) {
 					return fmt.Errorf("%w: install %s on the host system", ErrMissingTool, binary)
 				}
@@ -237,6 +213,9 @@ func CheckRemoval(ctx context.Context, name string, ipv6 bool, id uint64) error 
 				return fmt.Errorf("%s cannot verify removal of all references to %s", t.binary(), chain)
 			}
 		}
+		if err := t.removalBatch(listing, id).restore(ctx, t, "--test"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -267,27 +246,59 @@ func CheckRules(ctx context.Context, name string, ipv6 bool, cfg *Config) error 
 // Matches also detects out-of-band changes and guards left by a failed update.
 // Any unreadable or unrecognized rule set goes through the guarded path.
 func Matches(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) bool {
+	return checkPolicy(ctx, name, ipv6, id, cfg, false) == nil
+}
+
+// Inspect the committed chains before releasing either family or running
+// PostUp, and again after release before reporting a serving policy.
+func checkPolicy(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config, guarded bool) error {
 	for _, t := range tables(name, ipv6) {
 		want, err := cfg.rules(name, t.ipv6)
 		if err != nil {
-			return false
+			return err
 		}
 		listing, err := t.list(ctx)
-		if err != nil || !t.ownsChain(listing, id) || !slices.EqualFunc(listing.rules[t.chain()], want, matchesRule) {
-			return false
+		if err != nil {
+			return err
+		}
+		if !t.ownsChain(listing, id) || !slices.EqualFunc(listing.rules[t.chain()], want, matchesRule) {
+			return fmt.Errorf("%s cannot verify owned policy in %s", t.binary(), t.chain())
+		}
+		if guarded {
+			if err := t.checkGuards(listing); err != nil {
+				return err
+			}
 		}
 		for _, parent := range []string{"OUTPUT", "FORWARD"} {
 			if countRule(listing.rules[parent], t.outboundGuard()) != 0 {
-				return false
+				return fmt.Errorf("%s unexpected outbound guard in %s", t.binary(), parent)
 			}
 		}
 		for _, parent := range parents {
 			if !t.attached(listing.rules[parent]) {
-				return false
+				return fmt.Errorf("%s cannot verify %s jump to %s", t.binary(), parent, t.chain())
 			}
 		}
 	}
-	return true
+	return nil
+}
+
+// Consume each leading guard from the listing so the caller can inspect
+// the jumps that will be exposed on release.
+func (t table) checkGuards(listing filterListing) error {
+	take := func(chain string, rule []string) bool {
+		lines := listing.rules[chain]
+		if len(lines) == 0 || !matchesRule(lines[0], rule) {
+			return false
+		}
+		listing.rules[chain] = lines[1:]
+		return true
+	}
+	if !take("INPUT", t.guard()) || !take("FORWARD", t.guard()) ||
+		!take("FORWARD", t.outboundGuard()) || !take("OUTPUT", t.outboundGuard()) {
+		return fmt.Errorf("%s cannot verify traffic guards for %s", t.binary(), t.name)
+	}
+	return nil
 }
 
 func (t table) attached(lines []string) bool {
@@ -411,7 +422,10 @@ func Apply(ctx context.Context, name string, ipv6 bool, id uint64, cfg *Config) 
 	if err := ApplyGuarded(ctx, name, ipv6, id, cfg); err != nil {
 		return err
 	}
-	return removeGuards(ctx, tables(name, ipv6))
+	if err := removeGuards(ctx, tables(name, ipv6)); err != nil {
+		return err
+	}
+	return checkPolicy(ctx, name, ipv6, id, cfg, false)
 }
 
 // ApplyGuarded installs both chains and leaves their DROP guards at the head
@@ -451,7 +465,7 @@ func ApplyGuarded(ctx context.Context, name string, ipv6 bool, id uint64, cfg *C
 			return err
 		}
 	}
-	return nil
+	return checkPolicy(ctx, name, ipv6, id, cfg, true)
 }
 
 func (t table) placePolicy(batch *filterBatch, rules [][]string, listing filterListing) {
@@ -485,6 +499,20 @@ func removeGuards(ctx context.Context, families []table) error {
 	return nil
 }
 
+// Use the very same detachments in the pre-deletion dry run and cleanup.
+func (t table) removalBatch(listing filterListing, id uint64) *filterBatch {
+	batch := newFilterBatch()
+	chain, owner := t.chain(), anchor(id)
+	batch.removeJumps(t, listing)
+	// A foreign reference causes deletion to fail. Roll back the flush
+	// and detachments along with it so the referencing policy stays intact.
+	batch.rule("-D", owner, "-j", chain)
+	batch.rule("-X", owner)
+	batch.rule("-F", chain)
+	batch.rule("-X", chain)
+	return batch
+}
+
 func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	families := tables(name, ipv6)
 	for _, t := range families {
@@ -503,15 +531,7 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 			}
 			continue
 		}
-		batch := newFilterBatch()
-		chain, owner := t.chain(), anchor(id)
-		batch.removeJumps(t, listing)
-		// A foreign reference causes deletion to fail. Roll back the flush
-		// and detachments along with it so the referencing policy stays intact.
-		batch.rule("-D", owner, "-j", chain)
-		batch.rule("-X", owner)
-		batch.rule("-F", chain)
-		batch.rule("-X", chain)
+		batch := t.removalBatch(listing, id)
 		if err := batch.restore(ctx, t); err != nil {
 			return err
 		}

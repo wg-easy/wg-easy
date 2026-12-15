@@ -18,12 +18,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Change the target after real link deletion, with no pending PostDown.
-// Even without a command the admission result from the live link is stale.
 func TestDeletionInvalidatesExportCheck(t *testing.T) {
-	EnterNetworkNamespace(t)
 	const name = "wg-export"
 	dir := t.TempDir()
+	target := filepath.Join(dir, name+".conf")
+	block := func() error {
+		if err := os.Remove(target); err != nil {
+			return err
+		}
+		return os.Mkdir(target, 0700)
+	}
+	testDeletionBlocker(t, dir, name, unix.EISDIR, block, func() error { return os.Remove(target) })
+}
+
+// The serving link legitimately occupied this socket at admission. A
+// template that expands to nothing cannot reclaim it after link deletion.
+func TestDeletionInvalidatesPortCheck(t *testing.T) {
+	var holder *net.UDPConn
+	block := func() error {
+		var err error
+		holder, err = net.ListenUDP("udp4", &net.UDPAddr{Port: 51820})
+		return err
+	}
+	testDeletionBlocker(t, t.TempDir(), "wg-handoff", unix.EADDRINUSE, block, func() error { return holder.Close() })
+}
+
+// Even without a PostDown command, admission from the live link is stale.
+func testDeletionBlocker(t *testing.T, dir, name string, blocked error, block, correct func() error) {
+	t.Helper()
+	EnterNetworkNamespace(t)
 	m := NewManager(dir)
 	t.Cleanup(func() {
 		if err := m.Close(); err != nil {
@@ -33,34 +56,36 @@ func TestDeletionInvalidatesExportCheck(t *testing.T) {
 	input := Startup{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
-		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
+		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off",
+		Clients: []ClientSettings{{ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", IPv4Address: "10.8.0.42", IPv6Address: "fd08::2"}},
 	}
-	if _, err := m.StartTunnel(name, vpn.WireGuard, input); err != nil {
+	original, err := m.StartTunnel(name, vpn.WireGuard, input)
+	if err != nil {
 		t.Fatal(err)
 	}
+	input.Hooks.PreUp = "{{mtu}}"
 	input.AddressPlan = strings.Repeat("b", 64)
 	proposal, err := m.PrepareRestart(name, nil, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	steps := lifecycleSteps()
-	target := filepath.Join(dir, name+".conf")
 	for i, step := range steps {
 		if step.name == "delete" {
 			steps[i].down = func(x *teardown) error {
 				if err := step.down(x); err != nil {
 					return err
 				}
-				if err := os.Remove(target); err != nil {
-					return err
+				if err := block(); err != nil {
+					t.Fatalf("cannot install blocker: %v", err)
 				}
-				return os.Mkdir(target, 0700)
+				return nil
 			}
 		}
 	}
 	x := teardown{m: m, name: name, mode: manualTeardown, replacement: name, proposal: proposal}
-	if err := x.execute(steps); !errors.Is(err, unix.EISDIR) {
-		t.Fatalf("issued a startup ticket with a blocked export after deletion: %v", err)
+	if err := x.execute(steps); !errors.Is(err, blocked) {
+		t.Fatalf("expected %v after deletion, got %v", blocked, err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
 		t.Fatalf("serving after deletion: %+v (%v)", link, err)
@@ -68,16 +93,18 @@ func TestDeletionInvalidatesExportCheck(t *testing.T) {
 	if plan, err := m.StartedPlan(name); err != nil || plan != nil {
 		t.Fatalf("unexpected publication after deletion: %+v (%v)", plan, err)
 	}
-	if err := os.Remove(target); err != nil {
+	if err := correct(); err != nil {
 		t.Fatal(err)
 	}
 	ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Activate(name, vpn.WireGuard, ticket); err != nil {
-		t.Fatal(err)
+	current, err := m.Activate(name, vpn.WireGuard, ticket)
+	if err != nil || current == nil || current.group == original.group || current.AddressPlan != input.AddressPlan || !m.Ready(t.Context(), name) {
+		t.Fatalf("incorrect generation after retry: %+v (%v)", current, err)
 	}
+	assertTeardownPeer(t, name, input.Clients[0].PublicKey)
 }
 
 // Break either a warm teardown or recovery of an inherited generation at

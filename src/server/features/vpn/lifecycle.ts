@@ -9,12 +9,13 @@ import {
   startTunnelManager,
   type Manager,
   type LifecycleOutcome,
+  type Command,
+  type DataResponse,
+  type ReconcileReply,
 } from './tunnelManager';
 import {
   afterOutcome,
-  automaticWork,
   errorOutcome,
-  requiresStart,
   failedTransition,
   serving,
   stagedSettings,
@@ -55,12 +56,11 @@ import { hasPermissions } from '#shared/utils/permissions';
 type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
 type Host = {
   manager?: Manager;
-  // A managed but unpublished activation can outlive a failed transaction
-  // or lost reply. Keep only the input required to withdraw all its grants.
-  unpublished?: { id: string; settings: ReturnType<typeof tunnelSettings> };
   state: TunnelState;
   requestedKeys?: Map<number, string>;
   previousKeys?: Map<number, Set<string>>;
+  // Deleted clients can no longer be reconstructed from a later SQLite read.
+  pendingRemovals?: Map<number, PeerIdentity>;
   failure?: { kind: 'restart' | 'routing'; message: string };
   syncFailure?: string;
   pendingRestart?: string;
@@ -77,11 +77,27 @@ let pending: Promise<unknown> = Promise.resolve();
 
 function changedStagedFields(
   active: ReturnType<typeof stagedSettings>,
-  saved: InterfaceType
+  saved: ReturnType<typeof stagedSettings>
 ) {
   return (Object.keys(active) as (keyof typeof active)[]).filter(
     (field) => active[field] !== saved[field]
   );
+}
+
+// A committed edit withdraws the previous proposal even if an independent
+// live update fails. Re-entering the same fields starts with a fresh notice.
+function forgetReplacedProposal(
+  host: Host | undefined,
+  saved: Partial<ReturnType<typeof stagedSettings>>
+) {
+  const prior = host?.stagedFailure?.settings;
+  if (
+    host &&
+    prior &&
+    changedStagedFields(prior, { ...prior, ...saved }).length
+  ) {
+    delete host.stagedFailure;
+  }
 }
 
 export function runningSettings(saved: InterfaceType) {
@@ -97,16 +113,19 @@ export function isRepairingSavedSettings() {
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
   const database = getDatabase();
-  return enqueue(() =>
-    database.transaction(async (tx) => {
+  return enqueue(async () => {
+    await database.transaction(async (tx) => {
       interfaceCidrSchema(!WG_ENV.DISABLE_IPV6).parse(cidrs);
       assertSubnetCapacity(cidrs, await tx.clients.count());
       assertOpen(database);
       await tx.interfaces.update(cidrs);
       assertOpen(database);
-    })
-  );
+    });
+    forgetReplacedProposal(hosts.get(database), cidrs);
+  });
 }
+
+const pendingRemoval = 'Change saved. Live access removal is pending.';
 
 export function interfaceStatus(saved: InterfaceType) {
   const host = hosts.get(getDatabase());
@@ -124,14 +143,16 @@ export function interfaceStatus(saved: InterfaceType) {
     pendingFields,
     restartRequired:
       !!failure ||
-      (!!host &&
-        (requiresStart(host.state) ||
-          (host.state.current && host.state.restartRequired))) ||
+      (!!host && (!host.state.current || host.state.restartRequired)) ||
       pendingFields.length > 0,
     restartReason: failure?.message ?? stagedReason ?? host?.pendingRestart,
     routingRestartReason:
       failure?.kind === 'routing' ? failure.message : undefined,
-    syncReason: host?.syncFailure ?? host?.routeMaintenanceError,
+    syncReason:
+      host?.syncFailure ??
+      (host?.pendingRemovals?.size
+        ? pendingRemoval
+        : host?.routeMaintenanceError),
   };
 }
 
@@ -173,7 +194,6 @@ function connection(database: DatabaseStore) {
       return;
     }
     delete host.manager;
-    delete host.unpublished;
     host.failure = {
       kind: 'restart',
       message: failure?.message ?? 'Tunnel manager exited',
@@ -198,11 +218,7 @@ function connection(database: DatabaseStore) {
 export async function tunnelReady() {
   const database = getDatabaseIfReady();
   const host = database && hosts.get(database);
-  if (
-    !host?.state.current ||
-    host.state.next === 'recover' ||
-    host.state.next === 'rebuild'
-  ) {
+  if (!host?.state.current || !host.state.ready) {
     return false;
   }
   const manager = host.manager;
@@ -286,334 +302,94 @@ async function checkReplies(
   }
 }
 
-async function settingsForHost(
-  saved: Saved,
-  host: Host,
-  manager: Manager,
-  now?: number,
-  revocation?: Revocation
-) {
-  try {
-    return tunnelSettings(saved, options(), now);
-  } catch (error) {
-    if (host.state.current) {
-      let access;
-      try {
-        access = peerAccessSettings(
-          {
-            ...saved,
-            ...host.state.current.settings,
-            network: {
-              ...host.state.current.settings.network,
-              firewallEnabled: saved.network.firewallEnabled,
-            },
-          },
-          options()
-        );
-      } catch {
-        // Ambiguous keys or an unreadable access policy cannot grant traffic.
-        access = {
-          settings: tunnelSettings(
-            {
-              ...host.state.current.settings,
-              clients: [],
-              defaultAllowedIps: [],
-            },
-            options()
-          ),
-          exportFields: {},
-        };
-      }
-      await reconcilePeerAccess(host, manager, access, revocation);
-    }
-    throw error;
-  }
+function peerKeys(host: Host | undefined, { id, publicKey }: PeerIdentity) {
+  const requested = host?.requestedKeys?.get(id);
+  return [
+    canonicalPeerKey(publicKey),
+    ...(requested ? [requested] : []),
+    ...(host?.previousKeys?.get(id) ?? []),
+  ];
 }
 
-// A completed down hook can edit SQLite even when its host changes block
-// the proposal. Go decides whether the previous network can be restored.
-async function finishRejectedStart(
-  database: DatabaseStore,
-  host: Host,
-  manager: Manager,
-  error: unknown,
-  checkedAt: number
-): Promise<never> {
-  const rejection = errorOutcome(error);
-  if (
-    !(error instanceof Error) ||
-    rejection?.operation !== 'prepare' ||
-    (!rejection.restorePending &&
-      (rejection.generation !== 'retained' || rejection.ready))
-  ) {
-    throw error;
-  }
-  let outcome: LifecycleOutcome;
-  try {
-    const current = await database.transaction((tx) => readSettings(tx));
-    const settings = await settingsForHost(current, host, manager, checkedAt);
-    if (rejection.restorePending) {
-      const result = await trackPeerUpdate(
-        host,
-        settings.clients,
-        manager.recoverServing(settings)
-      );
-      outcome = result.outcome;
-      // The restoration's own up hooks can make a further access edit.
-      const latest = await database.transaction((tx) => readSettings(tx));
-      if (!isDeepStrictEqual(snapshotFields(current), snapshotFields(latest))) {
-        const fresh = await settingsForHost(latest, host, manager, checkedAt);
-        outcome = (
-          await reconcilePeerAccess(host, manager, {
-            settings: fresh,
-            exportFields: {},
-          })
-        ).outcome;
-      }
-    } else {
-      outcome = (
-        await reconcilePeerAccess(host, manager, { settings, exportFields: {} })
-      ).outcome;
-    }
-  } catch (cause) {
-    throw Object.assign(
-      new Error(
-        [
-          error.message,
-          cause instanceof Error ? cause.message : String(cause),
-        ].join('\n'),
-        { cause }
-      ),
-      { outcome: errorOutcome(cause) ?? rejection }
-    );
-  }
-  // Report the original rejection and the latest verified generation together.
-  throw Object.assign(error, {
-    outcome: {
-      ...outcome,
-      operation: rejection.operation,
-      restartCause: rejection.restartCause,
-    },
-  });
-}
-
-async function prepareWarmStart(
-  database: DatabaseStore,
-  host: Host,
-  manager: Manager,
-  manual: boolean
-) {
-  // Keep the membership snapshot even if a peer expires during teardown.
-  const checkedAt = Date.now();
-  // Go needs the committed peers even when a restart prerequisite fails.
-  const saved = await database.transaction((tx) => readSettings(tx));
-  const settings = await settingsForHost(saved, host, manager, checkedAt);
-  if (host.state.next === 'recover') {
-    // A retry can fail before Go reaches its restart preflight.
-    const { outcome } = await reconcilePeerAccess(host, manager, {
-      settings,
-      exportFields: {},
+// A failed transfer can leave an earlier key assigned to a different
+// client in SQLite. A rebuild must not silently activate that assignment.
+// An explicit re-enable of the same client is a new grant.
+function currentSettings(host: Host, saved: Saved, now?: number) {
+  const settings = tunnelSettings(saved, options(), now);
+  const conflict = pendingTransfer(host);
+  const peer = conflict && settings.clients.find(conflict);
+  if (peer) {
+    throw createError({
+      status: 409,
+      message: `Client ${peer.id} uses a key pending removal. Correct the key before retrying.`,
     });
-    // A fresh device read can verify a previously unknown generation.
-    // Only the administrator can still request its replacement.
-    if (!manual && outcome.next !== 'recover') {
-      return;
+  }
+  return settings;
+}
+
+function pendingTransfer(host: Host) {
+  if (!host.pendingRemovals?.size) {
+    return;
+  }
+  const keys = new Map<string, number>();
+  for (const peer of host.pendingRemovals.values()) {
+    for (const key of peerKeys(host, peer)) {
+      keys.set(key, peer.id);
     }
   }
-  const addresses = planStartupAddresses(saved);
-  const { changes, next } = addresses;
-  const clients = changes.size
-    ? tunnelSettings(next, options(), checkedAt).clients
-    : undefined;
-  const ticket = await trackPeerUpdate(
-    host,
-    settings.clients,
-    manager.prepareReplacement(
-      { ...settings, addressPlan: addresses.id },
-      [...savedReplyFamilies(next, checkedAt)],
-      clients,
-      manual
-    )
-  ).catch((error: unknown) =>
-    finishRejectedStart(database, host, manager, error, checkedAt)
-  );
-  return {
-    saved,
-    addresses,
-    ticket,
-    checkedAt: ticket ? checkedAt : undefined,
+  return ({ id, publicKey }: PeerIdentity) => {
+    const owner = keys.get(canonicalPeerKey(publicKey));
+    return owner !== undefined && owner !== id;
   };
 }
 
-async function discardStartup(
+function fallbackGrants(
   host: Host,
-  manager: Manager,
-  settings: ReturnType<typeof tunnelSettings>,
-  manual = false,
-  revocation?: Revocation
+  saved: Saved,
+  current: NonNullable<TunnelState['current']>
 ) {
-  // Remove grants before a slow or interrupted down hook can retain them.
   try {
-    await trackPeerUpdate(
-      host,
-      [],
-      manager.reconcileAccess({
-        settings: { ...settings, clients: [] },
-        exportFields: {},
-      })
+    const conflict = pendingTransfer(host);
+    return peerAccessSettings(
+      {
+        ...saved,
+        clients: conflict
+          ? saved.clients.filter((peer) => !conflict(peer))
+          : saved.clients,
+        ...current.settings,
+        network: {
+          ...current.settings.network,
+          firewallEnabled: saved.network.firewallEnabled,
+        },
+      },
+      options()
     );
-  } finally {
-    await verifyRevocation(
-      revocation,
-      'recover',
-      manager.recover(settings.name, manual, revocation?.revokedKeys)
-    );
+  } catch {
+    // Ambiguous keys or an unreadable access policy cannot grant traffic.
+    return {
+      settings: tunnelSettings(
+        {
+          ...current.settings,
+          clients: [],
+          defaultAllowedIps: [],
+        },
+        options()
+      ),
+      exportFields: {},
+    };
   }
 }
 
-async function startSavedTunnel(
-  database: DatabaseStore,
-  host: Host,
-  manager: Manager,
-  manual: boolean,
-  revocation?: Revocation
-) {
-  let warm;
-  if (host.state.current) {
-    warm = await prepareWarmStart(database, host, manager, manual);
-    if (!warm) {
-      return;
-    }
-  } else {
-    if (!revocation) {
-      host.state = { phase: 'starting' };
-    }
-    const { name } = await database.interfaces.get();
-    // Recovery can remove the only evidence that startup finished before
-    // the previous request lost its reply or its SQLite transaction.
-    const started = await manager.startedPlan(name);
-    if (started) {
-      const resumed = await publishStartedPlan(
-        database,
-        manager,
-        started.addressPlan
-      );
-      if (resumed && started.managed) {
-        setServing(host, resumed, { next: 'sync', restartRequired: false });
-        const settings = tunnelSettings(resumed, options());
-        await syncServing(host, manager, settings, revocation);
-        return { pendingRoutes: undefined };
-      }
-    }
-    if (started?.managed && host.unpublished?.id === started.addressPlan) {
-      await discardStartup(
-        host,
-        manager,
-        host.unpublished.settings,
-        manual,
-        revocation
-      );
-      if (revocation) {
-        return;
-      }
-    } else if (revocation) {
-      // A revocation cannot activate a staged network. Confirm teardown
-      // (including any held generation), leaving startup to recovery.
-      await verifyRevocation(
-        revocation,
-        'recover',
-        manager.recover(name, false, revocation.revokedKeys)
-      );
-      return;
-    } else {
-      await manager.recover(name, manual);
-    }
-  }
-  host.state = { phase: 'starting' };
-  const original =
-    warm?.saved ?? (await database.transaction((tx) => readSettings(tx)));
-  const { network } = original;
-  if (
-    !MtuSchema.safeParse(network.mtu).success ||
-    !RoutingTableSchema.safeParse(network.routingTable).success
-  ) {
-    host.state = { phase: 'repair' };
-    throw createError({
-      status: 422,
-      message: 'Correct the saved MTU or routing table in the admin panel.',
-    });
-  }
-  let addresses;
-  const now = warm?.checkedAt ?? Date.now();
-  let settings;
+async function currentGrants(database: DatabaseStore, host: Host) {
+  const saved = await database.transaction((tx) => readSettings(tx));
   try {
-    addresses = warm?.addresses ?? planStartupAddresses(original);
-    settings = tunnelSettings(addresses.next, options(), now);
+    return { settings: currentSettings(host, saved), exportFields: {} };
   } catch (error) {
-    host.state = { phase: 'repair' };
-    throw error;
+    if (!host.state.current) {
+      throw error;
+    }
+    return fallbackGrants(host, saved, host.state.current);
   }
-  const { changes, next, id: addressPlan } = addresses;
-  const families =
-    warm?.checkedAt === undefined
-      ? savedReplyFamilies(next, now)
-      : new Set<string>();
-  let ticket = warm?.ticket;
-  // Go expands the hooks and checks routed replies at their first use.
-  if (!ticket && (changes.size || families.size)) {
-    ticket = await manager.checkStart({ ...settings, addressPlan }, [
-      ...families,
-    ]);
-  }
-  if (warm || changes.size || families.size) {
-    await database.transaction(async (tx) => {
-      assertSameSnapshot(original, await readSettings(tx));
-    });
-  }
-  assertOpen(database);
-  host.unpublished = addressPlan
-    ? { id: addressPlan, settings: { ...settings, clients: [] } }
-    : undefined;
-  const link = await trackPeerUpdate(
-    host,
-    settings.clients,
-    manager.startTunnel({ ...settings, addressPlan, ticket })
-  );
-  if (
-    link.outcome.operation !== (ticket ? 'activate' : 'start') ||
-    link.outcome.generation !== 'started' ||
-    !link.outcome.ready ||
-    !link.outcome.accessConfirmed ||
-    link.addressPlan !== addressPlan ||
-    link.name !== settings.name ||
-    link.kind !== settings.kind ||
-    !link.owned ||
-    !link.up
-  ) {
-    // An inconclusive reply needs the same live check as a lost reply.
-    // Leave the journal and replacement intact until that check runs.
-    throw createError({
-      status: 409,
-      message: 'Could not verify the newly started tunnel.',
-    });
-  }
-  const current = addressPlan
-    ? await publishStartedPlan(database, manager, addressPlan)
-    : await database.transaction(async (tx) =>
-        isDeepStrictEqual(
-          snapshotFields(original),
-          snapshotFields(await readSettings(tx))
-        )
-      );
-  if (!current) {
-    await discardStartup(host, manager, settings);
-    throw createError({
-      status: 409,
-      message: 'Tunnel settings changed during startup. Retry the restart.',
-    });
-  }
-  setServing(host, next, link.outcome);
-  return { pendingRoutes: link.pendingRoutes };
 }
 
 function setServing(
@@ -622,7 +398,6 @@ function setServing(
   outcome: Parameters<typeof serving>[1]
 ) {
   delete host.pendingRestart;
-  delete host.unpublished;
   host.state = serving(saved, outcome);
 }
 
@@ -637,14 +412,32 @@ function planId(
     .digest('hex');
 }
 
+async function currentFingerprint(database: DatabaseStore) {
+  const saved = await database.transaction((tx) => readSettings(tx));
+  try {
+    return planStartupAddresses(saved).fingerprint;
+  } catch {
+    // Invalid settings also supersede the checked snapshot.
+    return planId(saved, new Map());
+  }
+}
+
 function publishStartedPlan(
   database: DatabaseStore,
   manager: Manager,
-  id: string
+  id: string,
+  publishedFingerprint?: string
 ) {
-  return database.transaction(async (tx) => {
+  function assertActive() {
     assertOpen(database);
+    if (hosts.get(database)?.manager !== manager) {
+      throw new Error('Tunnel manager exited during address assignment');
+    }
+  }
+  return database.transaction(async (tx) => {
+    assertActive();
     const saved = await readSettings(tx);
+    assertActive();
     let plan;
     try {
       plan = planStartupAddresses(saved);
@@ -654,175 +447,387 @@ function publishStartedPlan(
       return;
     }
     const { changes, next } = plan;
+    if (!changes.size && plan.fingerprint === publishedFingerprint) {
+      // The exact post-commit snapshot is already saved. Never replay UPDATEs.
+      return saved;
+    }
     if (plan.id !== id) {
       return;
     }
-    await renumberClients(tx, saved.clients, changes);
-    assertOpen(database);
-    if (hosts.get(database)?.manager !== manager) {
-      throw new Error('Tunnel manager exited during address assignment');
-    }
+    await renumberClients(tx, saved.clients, changes, assertActive);
+    // A trigger can rewrite another peer even if every UPDATE affected a row.
+    assertSameSnapshot(next, await readSettings(tx));
+    assertActive();
     return next;
   });
 }
 
-async function syncServing(
-  host: Host,
-  manager: Manager,
-  settings: ReturnType<typeof tunnelSettings>,
-  revocation?: Revocation
-) {
-  const result = await trackPeerUpdate(
-    host,
-    settings.clients,
-    host.state.next === 'rebuild'
-      ? manager.recoverServing(settings)
-      : verifyRevocation(
-          revocation,
-          'apply',
-          manager.applyTunnel({
-            ...settings,
-            revokedKeys: revocation?.revokedKeys,
-          })
-        ),
-    revocation
-  );
-  host.pendingRestart = result.restartReason;
-  host.state = afterOutcome(host.state, result.outcome);
-}
-
 // A known removal survives a later error applying unrelated settings.
 type Revocation = { kind: 'revoke'; revokedKeys: string[]; confirmed: boolean };
+type Intent =
+  | { kind: 'boot' | 'restart' | 'maintain' }
+  | { kind: 'save'; committed: Saved | undefined }
+  | Revocation;
 
-async function verifyRevocation<T extends { outcome: LifecycleOutcome }>(
-  revocation: Revocation | undefined,
-  operation: 'apply' | 'access' | 'recover',
-  request: Promise<T>
+type Request = Exclude<
+  ReconcileReply['result'],
+  true | { restartReason: string }
+>;
+type Snapshot = {
+  proposed?: Saved;
+  addressPlan?: string;
+  published?: Saved;
+  live?: Saved;
+  pendingRoutes?: string;
+  validation?: unknown;
+};
+
+function settingsFor(
+  name: string,
+  settings: ReturnType<typeof tunnelSettings>
 ) {
-  if (!revocation) {
-    return request;
-  }
-  const verified = (outcome?: LifecycleOutcome) =>
-    outcome?.operation === operation &&
-    outcome.generation !== 'unknown' &&
-    outcome.accessConfirmed;
-  const result = await request.catch((error: unknown) => {
-    revocation.confirmed = verified(errorOutcome(error));
-    throw error;
-  });
-  if (!verified(result.outcome)) {
-    throw Object.assign(new Error('Could not verify the live peer set.'), {
-      outcome: result.outcome,
+  const { name: savedName, ...data } = settings;
+  if (name !== savedName) {
+    throw createError({
+      status: 409,
+      message: 'Tunnel name changed during reconciliation.',
     });
   }
-  revocation.confirmed = true;
-  return result;
+  return data;
 }
 
-async function reconcilePeerAccess(
+// Keep SQLite transactions local to each answer. In particular neither an
+// address assignment nor a grant read spans the next host operation.
+async function answer(
+  database: DatabaseStore,
   host: Host,
   manager: Manager,
-  access: ReturnType<typeof peerAccessSettings>,
-  revocation?: Revocation
-) {
-  const result = await trackPeerUpdate(
-    host,
-    access.settings.clients,
-    verifyRevocation(
-      revocation,
-      'access',
-      manager.reconcileAccess({
-        ...access,
-        revokedKeys: revocation?.revokedKeys,
-      })
-    ),
-    revocation
-  );
-  host.state = afterOutcome(host.state, result.outcome);
-  return result;
+  name: string,
+  request: Request,
+  outcome: LifecycleOutcome,
+  snapshot: Snapshot,
+  committed?: Saved
+): Promise<DataResponse> {
+  if ('request' in request) {
+    const link = request;
+    const { operation } = outcome;
+    const { token } = link.request;
+    if (
+      (operation !== 'activate' && operation !== 'start') ||
+      outcome.generation !== 'started' ||
+      !outcome.ready ||
+      !outcome.accessConfirmed ||
+      !snapshot.proposed ||
+      link.addressPlan !== snapshot.addressPlan ||
+      (link.request.kind === 'publish'
+        ? link.request.addressPlan !== snapshot.addressPlan
+        : !!snapshot.addressPlan) ||
+      link.name !== name ||
+      link.kind !== WG_ENV.WG_KIND ||
+      !link.owned ||
+      !link.up
+    ) {
+      throw createError({
+        status: 409,
+        message: 'Could not verify the newly started tunnel.',
+      });
+    }
+    snapshot.pendingRoutes = link.pendingRoutes;
+    if (link.request.kind === 'confirm') {
+      return { token, operation, snapshot: await currentFingerprint(database) };
+    }
+    const { addressPlan } = link.request;
+    const saved = await publishStartedPlan(database, manager, addressPlan);
+    return {
+      token,
+      operation,
+      publication: { addressPlan, status: saved ? 'committed' : 'stale' },
+    };
+  }
+  const { token, kind } = request;
+  switch (kind) {
+    case 'publish': {
+      if (outcome.operation !== 'recover') {
+        throw createError({
+          status: 409,
+          message: 'Could not verify the recovered allocation.',
+        });
+      }
+      const { addressPlan, publishedFingerprint } = request;
+      snapshot.published = await publishStartedPlan(
+        database,
+        manager,
+        addressPlan,
+        publishedFingerprint
+      );
+      return {
+        token,
+        operation: 'recover',
+        publication: {
+          addressPlan,
+          status: snapshot.published ? 'committed' : 'stale',
+        },
+      };
+    }
+    case 'snapshot':
+      host.state = { phase: 'starting' };
+      return {
+        token,
+        operation: 'activate',
+        snapshot: await currentFingerprint(database),
+      };
+    case 'grants': {
+      const { settings, exportFields } = await currentGrants(database, host);
+      return {
+        token,
+        grants: { ...settingsFor(name, settings), exportFields },
+      };
+    }
+    case 'held': {
+      const saved = await database.transaction((tx) => readSettings(tx));
+      return {
+        token,
+        serving: settingsFor(name, tunnelSettings(saved, options())),
+      };
+    }
+    case 'serving':
+    case 'rebuild': {
+      if (snapshot.published) {
+        setServing(host, snapshot.published, outcome);
+      }
+      const saved =
+        snapshot.published ??
+        committed ??
+        (await database.transaction((tx) => readSettings(tx)));
+      forgetReplacedProposal(host, saved.network);
+      snapshot.live = saved;
+      try {
+        return {
+          token,
+          serving: settingsFor(name, currentSettings(host, saved)),
+        };
+      } catch (error) {
+        snapshot.validation = error;
+        throw error;
+      }
+    }
+    case 'cold':
+    case 'replacement': {
+      if (kind === 'cold') {
+        host.state = { phase: 'starting' };
+      }
+      const saved = await database.transaction((tx) => readSettings(tx));
+      const now = Date.now();
+      try {
+        const { network } = saved;
+        if (
+          !MtuSchema.safeParse(network.mtu).success ||
+          !RoutingTableSchema.safeParse(network.routingTable).success
+        ) {
+          throw createError({
+            status: 422,
+            message:
+              'Correct the saved MTU or routing table in the admin panel.',
+          });
+        }
+        const {
+          changes,
+          next,
+          id: addressPlan,
+          fingerprint,
+          publishedFingerprint,
+        } = planStartupAddresses(saved);
+        const proposed = currentSettings(host, next, now);
+        const proposal = {
+          fingerprint,
+          publishedFingerprint,
+          addressPlan,
+          replyFamilies: [...savedReplyFamilies(next, now)],
+        };
+        snapshot.proposed = next;
+        snapshot.addressPlan = addressPlan;
+        if (kind === 'cold') {
+          return {
+            token,
+            cold: { ...settingsFor(name, proposed), ...proposal },
+          };
+        }
+        return {
+          token,
+          replacement: {
+            ...settingsFor(name, currentSettings(host, saved, now)),
+            ...proposal,
+            replacementClients: changes.size ? proposed.clients : undefined,
+          },
+        };
+      } catch (error) {
+        snapshot.validation = error;
+        if (kind === 'cold') {
+          host.state = { phase: 'repair' };
+        }
+        throw error;
+      }
+    }
+  }
 }
 
-type Intent =
-  | { kind: 'restart'; manual: boolean }
-  | { kind: 'save'; committed: Saved | undefined }
-  | Revocation
-  | { kind: 'maintain' };
+function failedAnswer(
+  request: Request,
+  outcome: LifecycleOutcome,
+  invalid: boolean
+): DataResponse {
+  if ('request' in request) {
+    return {
+      token: request.request.token,
+      operation: outcome.operation === 'start' ? 'start' : 'activate',
+      failure: 'Could not confirm the saved client addresses.',
+    };
+  }
+  const { token, kind } = request;
+  if (kind === 'publish') {
+    return {
+      token,
+      operation: 'recover',
+      failure: 'Could not confirm the saved client addresses.',
+    };
+  }
+  if (kind === 'snapshot') {
+    return {
+      token,
+      operation: 'activate',
+      failure: 'Could not read the saved tunnel snapshot.',
+    };
+  }
+  if (kind === 'grants') {
+    return { token, failure: 'Could not read current tunnel grants.' };
+  }
+  return {
+    token,
+    invalid,
+    failure: invalid
+      ? 'Invalid saved tunnel settings.'
+      : 'Could not read the saved tunnel settings.',
+  };
+}
 
 async function reconcile(
   database: DatabaseStore,
   intent: Intent = { kind: 'maintain' }
 ) {
   const { host, manager } = connection(database);
+  const name = WG_ENV.WG_INTERFACE;
   const committed = intent.kind === 'save' ? intent.committed : undefined;
   const revocation = intent.kind === 'revoke' ? intent : undefined;
-  const manual = intent.kind === 'restart' && intent.manual;
-  // A save between a failed stop and maintenance must still restrict
-  // access, but it does not dispatch either kind of recovery.
-  const accessOnly =
-    (intent.kind === 'save' || intent.kind === 'revoke') &&
-    (host.state.next === 'recover' || host.state.next === 'rebuild');
-  const startup =
-    !accessOnly && (intent.kind === 'restart' || requiresStart(host.state));
-  let pendingRoutes: string | undefined;
+  const removals =
+    intent.kind === 'maintain' && host.pendingRemovals?.size
+      ? [...host.pendingRemovals.values()]
+      : [];
+  const revokedKeys =
+    revocation?.revokedKeys ??
+    (removals.length
+      ? [...new Set(removals.flatMap((peer) => peerKeys(host, peer)))]
+      : undefined);
+  const command: Command = {
+    intent: intent.kind,
+    revokedKeys,
+    unchanged: intent.kind === 'save' && !committed,
+  };
+  const snapshot: Snapshot = {};
+  let startup =
+    intent.kind === 'boot' || intent.kind === 'restart' || !host.state.current;
+  let received: ReconcileReply;
+  let localFailure: unknown;
   try {
-    if (startup) {
-      const started = await startSavedTunnel(
-        database,
-        host,
-        manager,
-        manual,
-        revocation
-      );
-      if (!started || revocation) {
-        return;
+    received = await manager.reconcile(name, command);
+    while (received.result !== true && !('restartReason' in received.result)) {
+      const { result: request, outcome } = received;
+      if (
+        'kind' in request &&
+        (request.kind === 'replacement' || request.kind === 'cold')
+      ) {
+        startup = true;
       }
-      pendingRoutes = started.pendingRoutes;
-    } else if (host.state.current) {
-      const saved =
-        committed ?? (await database.transaction((tx) => readSettings(tx)));
-      const settings = await settingsForHost(
-        saved,
-        host,
-        manager,
-        undefined,
-        revocation
-      );
-      if (accessOnly) {
-        await reconcilePeerAccess(
+      let resume: DataResponse;
+      try {
+        resume = await answer(
+          database,
           host,
           manager,
-          { settings, exportFields: {} },
-          revocation
+          name,
+          request,
+          outcome,
+          snapshot,
+          committed
         );
-        return;
+      } catch (error) {
+        assertOpen(database);
+        resume = failedAnswer(request, outcome, !!snapshot.validation);
+        if (
+          'request' in request ||
+          snapshot.validation ||
+          !['grants', 'held'].includes(request.kind)
+        ) {
+          localFailure = error;
+        }
       }
-      await syncServing(host, manager, settings, revocation);
-      if (
-        host.stagedFailure &&
-        changedStagedFields(host.stagedFailure.settings, saved.network).length
-      ) {
-        delete host.stagedFailure;
-      }
-      if (host.manager === manager) {
-        host.state.current.settings = {
-          network: saved.network,
-          hooks: saved.hooks,
-        };
+      assertOpen(database);
+      const data =
+        'serving' in resume
+          ? resume.serving
+          : 'grants' in resume
+            ? resume.grants
+            : 'replacement' in resume
+              ? resume.replacement
+              : 'cold' in resume
+                ? resume.cold
+                : undefined;
+      const call = manager.reconcile(name, { intent: intent.kind, resume });
+      received =
+        data && !('kind' in request && request.kind === 'held')
+          ? await trackPeerUpdate(host, data.clients, call, !!revokedKeys)
+          : await call;
+    }
+    const { outcome, result } = received;
+    if (localFailure) {
+      throw Object.assign(localFailure, { outcome });
+    }
+    confirmRemovals(host, outcome, revocation, removals);
+    if (outcome.operation === 'idle') {
+      return;
+    }
+    if (outcome.operation === 'routes') {
+      delete host.routeMaintenanceError;
+      return;
+    }
+    if (outcome.operation === 'access' || outcome.operation === 'recover') {
+      host.state = afterOutcome(host.state, outcome);
+      return;
+    }
+    if (snapshot.proposed) {
+      setServing(host, snapshot.proposed, outcome);
+    } else {
+      startup = false;
+      host.pendingRestart = result === true ? undefined : result.restartReason;
+      host.state = afterOutcome(host.state, outcome);
+      if (host.manager === manager && host.state.current && snapshot.live) {
+        const { network, hooks } = snapshot.live;
+        host.state.current.settings = { network, hooks };
       }
     }
-  } catch (error) {
+  } catch (cause) {
+    const observed = errorOutcome(cause);
+    confirmRemovals(host, observed, revocation, removals);
+    const error =
+      localFailure instanceof Error
+        ? Object.assign(localFailure, { outcome: observed })
+        : cause;
     const failure = failedTransition(host.state, error);
+    if (observed?.operation === 'routes') {
+      host.routeMaintenanceError = failure.message;
+      throw error;
+    }
     host.state = failure.state;
     const held = host.state.phase === 'held';
-    if (held) {
-      try {
-        const saved =
-          committed ?? (await database.transaction((tx) => readSettings(tx)));
-        await manager.saveHeldConfig(tunnelSettings(saved, options()));
-      } catch (cause) {
-        console.error('Could not export held VPN settings', cause);
-      }
-    }
     // A restart rejection and unfinished live work can coexist. Each
     // diagnostic lasts until its own operation succeeds or is withdrawn.
     if (startup || held || failure.routing) {
@@ -858,12 +863,15 @@ async function reconcile(
   if (startup) {
     delete host.stagedFailure;
   }
-  delete host.failure;
+  if (startup || !host.state.current || !host.state.restartRequired) {
+    delete host.failure;
+  }
+  const { pendingRoutes } = snapshot;
   if (pendingRoutes) {
     host.syncFailure = pendingRoutes;
     throw createError({ status: 409, message: pendingRoutes });
   }
-  if (host.state.next !== 'sync') {
+  if (!received.outcome.syncPending) {
     delete host.syncFailure;
   }
   delete host.routeMaintenanceError;
@@ -898,10 +906,14 @@ function withReplacementAddresses(
 function planStartupAddresses(saved: Saved) {
   assertSubnetCapacity(saved.network, saved.clients.length);
   const changes = replacementAddresses(saved.clients, saved.network);
+  const fingerprint = planId(saved, changes);
+  const next = withReplacementAddresses(saved, changes);
   return {
     changes,
-    next: withReplacementAddresses(saved, changes),
-    id: changes.size ? planId(saved, changes) : undefined,
+    next,
+    publishedFingerprint: changes.size ? planId(next, new Map()) : undefined,
+    fingerprint,
+    id: changes.size ? fingerprint : undefined,
   };
 }
 
@@ -966,6 +978,7 @@ export function commit<T>(
   actor?: Actor
 ) {
   let changed = false;
+  const allowQueuedRead = mode === undefined;
   let phase: 'validation' | 'change' | 'apply' = 'validation';
   return enqueue(async () => {
     const database = getDatabase();
@@ -980,6 +993,9 @@ export function commit<T>(
       const before = previous
         ? savedReplyFamilies(previous.preview, now)
         : await requiredReplyFamilies(tx, now);
+      if (!allowQueuedRead) {
+        assertOpen(database);
+      }
       phase = 'change';
       const value = await change(tx);
       phase = 'validation';
@@ -1007,24 +1023,15 @@ export function commit<T>(
       host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
       return result;
     }
-    const current = hosts.get(database)?.state;
-    if (
-      result !== unchanged ||
-      (current &&
-        (requiresStart(current) ||
-          current.next === 'sync' ||
-          current.next === 'rebuild'))
-    ) {
+    if (result !== unchanged || hosts.has(database)) {
       phase = 'apply';
       await reconcile(
         database,
-        mode === 'restart'
-          ? { kind: 'restart', manual: false }
-          : { kind: 'save', committed }
+        mode === 'restart' ? { kind: 'boot' } : { kind: 'save', committed }
       );
     }
     return result;
-  }, mode === undefined).catch((error: unknown) => {
+  }, allowQueuedRead).catch((error: unknown) => {
     if (changed && phase === 'apply' && closing.has(getDatabase())) {
       throw shutdownAfterCommit();
     }
@@ -1076,6 +1083,7 @@ export function commitClientAccess<T>(
   return enqueue(async () => {
     const database = getDatabase();
     const { result, peers } = await database.transaction(async (tx) => {
+      assertOpen(database);
       const changed = await change(tx);
       assertOpen(database);
       return changed;
@@ -1093,17 +1101,62 @@ function canonicalPeerKey(key: string) {
     : key;
 }
 
-async function trackPeerUpdate<
-  T extends string | { outcome: LifecycleOutcome },
->(
+function confirmRemovals(
+  host: Host,
+  outcome: LifecycleOutcome | undefined,
+  revocation: Revocation | undefined,
+  removals: PeerIdentity[]
+) {
+  if (
+    !outcome ||
+    !outcome.accessConfirmed ||
+    outcome.generation === 'unknown'
+  ) {
+    return;
+  }
+  if (
+    (outcome.operation === 'start' || outcome.operation === 'activate') &&
+    outcome.generation === 'started' &&
+    outcome.ready
+  ) {
+    // The final confirmation, unlike the preparation reply, proves the
+    // complete peer set on the published generation.
+    delete host.pendingRemovals;
+    delete host.previousKeys;
+    return;
+  }
+  if (
+    revocation &&
+    ['access', 'recover', 'apply'].includes(outcome.operation)
+  ) {
+    revocation.confirmed = true;
+  }
+  if (['apply', 'access', 'rebuild'].includes(outcome.operation)) {
+    for (const { id } of removals) {
+      host.pendingRemovals?.delete(id);
+      host.previousKeys?.delete(id);
+    }
+  }
+}
+
+async function trackPeerUpdate(
   host: Host,
   clients: PeerIdentity[],
-  request: Promise<T>,
-  revocation?: Revocation
+  request: Promise<ReconcileReply>,
+  targeted: boolean
 ) {
   const next = new Map(
     clients.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
   );
+  // An explicit re-enable supersedes a queued removal, including when
+  // this write fails. The rotation history still needs a verified reply.
+  if (host.pendingRemovals) {
+    for (const id of host.pendingRemovals.keys()) {
+      if (next.has(id)) {
+        host.pendingRemovals.delete(id);
+      }
+    }
+  }
   function rememberPartialUpdate() {
     // A failed update can leave either key live, even on a rejected preflight.
     for (const [id, key] of host.requestedKeys ?? []) {
@@ -1122,17 +1175,18 @@ async function trackPeerUpdate<
   });
   // A preparation ticket cannot confirm the replacement peer set. A
   // targeted proof says nothing about another client's pending rotation.
-  if (typeof result !== 'string') {
-    if (
-      revocation ||
-      !result.outcome.accessConfirmed ||
-      result.outcome.generation === 'unknown'
-    ) {
-      rememberPartialUpdate();
-    } else {
-      host.requestedKeys = next;
-      delete host.previousKeys;
-    }
+  if (
+    targeted ||
+    (result.result !== true && !('restartReason' in result.result)) ||
+    (host.pendingRemovals?.size && result.outcome.operation === 'access') ||
+    !result.outcome.accessConfirmed ||
+    result.outcome.generation === 'unknown'
+  ) {
+    rememberPartialUpdate();
+  } else {
+    host.requestedKeys = next;
+    delete host.previousKeys;
+    delete host.pendingRemovals;
   }
   return result;
 }
@@ -1144,35 +1198,33 @@ async function applyRevocation<T>(
   actor?: Actor
 ) {
   const host = hosts.get(database);
-  const keys = new Set<string>();
-  for (const { id, publicKey } of peers) {
-    keys.add(canonicalPeerKey(publicKey));
-    const requested = host?.requestedKeys?.get(id);
-    if (requested) {
-      keys.add(requested);
-    }
-    for (const key of host?.previousKeys?.get(id) ?? []) {
-      keys.add(key);
-    }
-  }
   const revocation: Revocation = {
     kind: 'revoke',
-    revokedKeys: [...keys],
+    revokedKeys: [...new Set(peers.flatMap((peer) => peerKeys(host, peer)))],
     confirmed: false,
   };
   try {
     await reconcile(database, revocation);
+    if (!revocation.confirmed) {
+      throw new Error('Could not verify the live peer set.');
+    }
   } catch (cause) {
     if (revocation.confirmed) {
       return;
     }
-    const pending = 'Change saved. Live access removal is pending.';
+    const current = hosts.get(database);
+    if (current) {
+      const pending = (current.pendingRemovals ??= new Map());
+      for (const { id, publicKey } of peers) {
+        pending.set(id, { id, publicKey });
+      }
+    }
     const detailed = mayReadTunnelErrors(actor);
     throw createError({
       status: 503,
       message: detailed
-        ? `${pending} ${cause instanceof Error ? cause.message : String(cause)}`
-        : pending,
+        ? `${pendingRemoval} ${cause instanceof Error ? cause.message : String(cause)}`
+        : pendingRemoval,
       data: { committed: true, result },
       cause: detailed ? cause : undefined,
     });
@@ -1180,6 +1232,7 @@ async function applyRevocation<T>(
     if (revocation.confirmed) {
       for (const { id } of peers) {
         host?.previousKeys?.delete(id);
+        host?.pendingRemovals?.delete(id);
       }
     }
   }
@@ -1303,6 +1356,7 @@ export function maintain() {
     const database = getDatabase();
     const expired = await database.transaction(async (tx) => {
       const clients = await tx.clients.getAll();
+      assertOpen(database);
       const timestamp = Date.now();
       const expired = clients.filter(
         (client) => client.enabled && isExpired(client.expiresAt, timestamp)
@@ -1312,6 +1366,7 @@ export function maintain() {
           expired.map((client) => client.id),
           false
         );
+        assertOpen(database);
       }
       for (const client of clients) {
         if (
@@ -1319,36 +1374,21 @@ export function maintain() {
           isExpired(client.oneTimeLink.expiresAt, timestamp)
         ) {
           await tx.oneTimeLinks.delete(client.id);
+          assertOpen(database);
         }
       }
-      assertOpen(database);
       return expired;
     });
-    const host = hosts.get(database);
-    const next = host && automaticWork(host.state);
     if (expired.length) {
       await applyRevocation(database, expired.length, expired);
-    } else if (next === 'sync' || next === 'rebuild' || next === 'recover') {
+    } else if (hosts.has(database)) {
       await reconcile(database);
-    } else if (next === 'routes' && host?.state.current && host.manager) {
-      try {
-        await host.manager.maintainRoutes(
-          host.state.current.settings.network.name
-        );
-        delete host.routeMaintenanceError;
-      } catch (error) {
-        host.routeMaintenanceError =
-          error instanceof Error ? error.message : String(error);
-        throw error;
-      }
     }
   });
 }
 
 export function restart() {
-  return enqueue(() =>
-    reconcile(getDatabase(), { kind: 'restart', manual: true })
-  );
+  return enqueue(() => reconcile(getDatabase(), { kind: 'restart' }));
 }
 
 export function start() {
@@ -1381,7 +1421,7 @@ export function start() {
       });
     }
     try {
-      await reconcile(database, { kind: 'restart', manual: false });
+      await reconcile(database, { kind: 'boot' });
     } catch (error) {
       // Keep the admin panel available for a saved configuration or hook repair.
       console.error('Could not start the VPN from saved settings', error);

@@ -107,19 +107,20 @@ func (s tunnelConfig) useEndpoints(endpoints map[string]vpn.CheckedEndpoint) err
 // cleanup reopens it, including on an error after a hook has run.
 type startup struct {
 	startPlan
-	m             *Manager
-	name, kind    string
-	ctx           context.Context
-	cancel        context.CancelFunc
-	journal       *state.HookJournal
-	record        *state.HookRecord
-	configDir     string
-	preUpMark     uint32
-	deferred      []netip.Prefix
-	pendingRoutes error
-	autoMTU       *mtuInputs
-	mtuBeforeHook int
-	link          *Status
+	m               *Manager
+	name, kind      string
+	ctx             context.Context
+	cancel          context.CancelFunc
+	journal         *state.HookJournal
+	record          *state.HookRecord
+	configDir       string
+	preUpMark       uint32
+	deferred        []netip.Prefix
+	finishBroadcast func()
+	pendingRoutes   error
+	autoMTU         *mtuInputs
+	mtuBeforeHook   int
+	link            *Status
 }
 
 func (m *Manager) executeStart(name, kind string, plan startPlan) (*Status, error) {
@@ -129,6 +130,9 @@ func (m *Manager) executeStart(name, kind string, plan startPlan) (*Status, erro
 
 func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
 	defer func() {
+		if x.finishBroadcast != nil {
+			x.finishBroadcast()
+		}
 		if x.journal != nil {
 			x.journal.Release()
 		}
@@ -145,6 +149,13 @@ func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
 		}
 		if err := step.up(x); err != nil {
 			return nil, err
+		}
+		for _, req := range step.requires {
+			if req.verify != nil {
+				if err := req.verify(x); err != nil {
+					return nil, fmt.Errorf("%s: %w", step.name, err)
+				}
+			}
 		}
 	}
 	return x.link, nil
@@ -259,12 +270,17 @@ func (x *startup) addresses() error {
 			return err
 		}
 	}
-	finishObservation := m.observePoolBroadcast(name, addresses)
-	defer finishObservation()
-	if err := m.EnsureAddresses(name, addresses); err != nil {
-		return err
-	}
-	return x.bindError(m.raise(name))
+	// Linux may install the broadcast route only when the link comes up.
+	// Keep observing across raise, closing on either operation's failure.
+	x.finishBroadcast = m.observePoolBroadcast(name, addresses)
+	return m.EnsureAddresses(name, addresses)
+}
+
+func (x *startup) raise() error {
+	err := x.m.raise(x.name)
+	x.finishBroadcast()
+	x.finishBroadcast = nil
+	return x.bindError(err)
 }
 
 func (x *startup) installRoutes() error {
@@ -328,6 +344,12 @@ func (x *startup) verify() error {
 		device, err := x.m.routingStats(x.m.sessionContext, x.name)
 		if err != nil {
 			return err
+		}
+		if gateway := x.record.Gateway; gateway != nil && s.Hooks.PostUp != "" {
+			// Keep traffic guarded until the hook's changes are verified.
+			if err := gateway.Verify(x.ctx, x.name, uint32(device.FirewallMark)); err != nil {
+				return err
+			}
 		}
 		paths := x.m.deviceEndpoints(x.name, device)
 		hints := x.routes.durableHints(device.Peers)

@@ -27,8 +27,8 @@ describe('VPN operations', () => {
         new Date(deadline).toISOString()
       );
       await vpn.start();
-      manager.startTunnel.mockClear();
-      manager.applyTunnel.mockClear();
+      manager.cold.mockClear();
+      manager.serving.mockClear();
       const peer = await store.clients.get(1);
 
       await vpn.maintain();
@@ -40,8 +40,8 @@ describe('VPN operations', () => {
         expect(link).toBeUndefined();
       }
       expect(await store.clients.get(1)).toEqual(peer);
-      expect(manager.startTunnel).not.toHaveBeenCalled();
-      expect(manager.applyTunnel).not.toHaveBeenCalled();
+      expect(manager.cold).not.toHaveBeenCalled();
+      expect(manager.serving).not.toHaveBeenCalled();
     }
   );
 
@@ -65,11 +65,11 @@ describe('VPN operations', () => {
         const expired = offset >= 0;
 
         await vpn.start();
-        expect(manager.startTunnel.mock.lastCall?.[0].clients).toHaveLength(
+        expect(manager.cold.mock.lastCall?.[0].clients).toHaveLength(
           expired ? 0 : 1
         );
-        expect(manager.checkStart.mock.calls).toMatchObject(
-          expired ? [] : [[{ name: 'wg0' }, ['IPv4']]]
+        expect(manager.cold.mock.lastCall?.[0].replyFamilies).toEqual(
+          expired ? [] : ['IPv4']
         );
         expect(manager.check).not.toHaveBeenCalled();
 
@@ -111,7 +111,7 @@ describe('VPN operations', () => {
     ).rejects.toThrow();
     expect(await store.interfaces.get()).toEqual(network);
     expect(await store.clients.getAll()).toEqual(beforeClients);
-    expect(manager.startTunnel).not.toHaveBeenCalled();
+    expect(manager.cold).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -123,7 +123,7 @@ describe('VPN operations', () => {
     async (_name, operation) => {
       const { store, manager } = await vpnFixture();
       await vpn.start();
-      manager.startTunnel.mockClear();
+      manager.cold.mockClear();
       manager.peerStats.mockClear();
       const before = await store.clients.getAll();
       const actor = { id: 2, role: roles.CLIENT };
@@ -135,7 +135,7 @@ describe('VPN operations', () => {
       }
       expect(await store.clients.getAll()).toEqual(before);
       expect(manager.peerStats).not.toHaveBeenCalled();
-      expect(manager.startTunnel).not.toHaveBeenCalled();
+      expect(manager.cold).not.toHaveBeenCalled();
     }
   );
 
@@ -227,15 +227,13 @@ describe('VPN operations', () => {
       new Set([initialized.h1, initialized.h2, initialized.h3, initialized.h4])
         .size
     ).toBe(4);
-    expect(manager.startTunnel.mock.lastCall?.[0].device.amnezia).toMatchObject(
-      {
-        H1: initialized.h1,
-        H2: initialized.h2,
-        H3: initialized.h3,
-        H4: initialized.h4,
-      }
-    );
-    expect(manager.startTunnel.mock.lastCall?.[0].device.privateKey).toBe(
+    expect(manager.cold.mock.lastCall?.[0].device.amnezia).toMatchObject({
+      H1: initialized.h1,
+      H2: initialized.h2,
+      H3: initialized.h3,
+      H4: initialized.h4,
+    });
+    expect(manager.cold.mock.lastCall?.[0].device.privateKey).toBe(
       keyPair.privateKey
     );
     await vpn.stop();
@@ -250,9 +248,12 @@ describe('VPN operations', () => {
     for (let i = 0; i < 2; i++) {
       await vpn.start();
       expect(await store.interfaces.get()).toMatchObject(headers);
-      expect(
-        manager.startTunnel.mock.lastCall?.[0].device.amnezia
-      ).toMatchObject({ H1: '0', H2: '6', H3: '7', H4: '8' });
+      expect(manager.cold.mock.lastCall?.[0].device.amnezia).toMatchObject({
+        H1: '0',
+        H2: '6',
+        H3: '7',
+        H4: '8',
+      });
       await vpn.stop();
     }
   });

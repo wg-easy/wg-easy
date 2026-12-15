@@ -588,10 +588,10 @@ func (g *Gateway) selector(r RoutingRule) *netlink.Rule {
 	return n
 }
 
-func (g *Gateway) removeRule(want RoutingRule) error {
+func (g *Gateway) removableRule(want RoutingRule) (bool, error) {
 	rules, err := readRules(want.IPv6)
 	if err != nil {
-		return err
+		return false, err
 	}
 	count, owned := 0, false
 	for _, r := range rules {
@@ -600,11 +600,16 @@ func (g *Gateway) removeRule(want RoutingRule) error {
 			owned = owned || g.matches(r, want)
 		}
 	}
-	if !owned {
-		return nil
+	if owned && count > 1 {
+		return false, fmt.Errorf("ambiguous routing rule priority %d", want.Priority)
 	}
-	if count > 1 {
-		return fmt.Errorf("ambiguous routing rule priority %d", want.Priority)
+	return owned, nil
+}
+
+func (g *Gateway) removeRule(want RoutingRule) error {
+	owned, err := g.removableRule(want)
+	if err != nil || !owned {
+		return err
 	}
 	err = netlink.RuleDel(g.selector(want))
 	if errors.Is(err, unix.ENOENT) {

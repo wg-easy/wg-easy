@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"testing"
 	"testing/synctest"
@@ -15,7 +16,7 @@ func completion(req *request, result any) completedRequest {
 func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		input := make(chan readResult, 5)
-		for i, method := range []string{"tunnel.start", "tunnel.apply", peerStatsMethod, readyMethod} {
+		for i, method := range []string{reconcileMethod, reconcileMethod, peerStatsMethod, readyMethod} {
 			input <- readResult{req: &request{ID: uint64(i + 1), Method: method}}
 		}
 		commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
@@ -107,20 +108,22 @@ func testBusyReader(t *testing.T, busyMethod string) {
 }
 
 func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
-	requests := []struct{ method, ticket, operation string }{
-		{"tunnel.prepare", "", "prepare"},
-		{"tunnel.start", "", "start"},
-		{"tunnel.start", "prepared", "activate"},
-		{"tunnel.apply", "", "apply"},
-		{"tunnel.rebuild", "", "rebuild"},
-		{"tunnel.reconcileAccess", "", "access"},
-		{"tunnel.recover", "", "recover"},
+	requests := []struct{ method, params, intent string }{
+		{reconcileMethod, `{"intent":"save"}`, "save"},
+		{reconcileMethod, `{"intent":"maintain"}`, "maintain"},
+		{reconcileMethod, `{"intent":"revoke"}`, "revoke"},
+		{reconcileMethod, `{"intent":"boot"}`, "boot"},
+		{reconcileMethod, `{"intent":"restart"}`, "restart"},
+		{reconcileMethod, `{"intent":"restart","resume":{"operation":"activate"}}`, "restart"},
+		{reconcileMethod, `{"intent":"boot","resume":{"operation":"recover"}}`, "boot"},
 		{"tunnel.check", "", ""},
 	}
 	input := make(chan readResult, len(requests)+1)
 	for i, entry := range requests {
 		req := &request{ID: uint64(i + 1), Method: entry.method}
-		req.Params.Ticket = entry.ticket
+		if entry.params != "" {
+			req = decodeRequest([]byte(fmt.Sprintf(`{"id":%d,"method":%q,"params":%s}`, req.ID, entry.method, entry.params)))
+		}
 		input <- readResult{req: req}
 	}
 	input <- readResult{err: io.EOF}
@@ -136,15 +139,15 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 		if err := decoder.Decode(&got); err != nil || got.ID != uint64(i+1) || got.Status != 503 || got.Error == "" {
 			t.Fatalf("canceled %s: %+v (%v)", entry.method, got, err)
 		}
-		if entry.operation == "" {
+		if entry.intent == "" {
 			if got.Outcome != nil {
 				t.Fatal("check returned a lifecycle outcome")
 			}
 			continue
 		}
 		o := got.Outcome
-		if o == nil || string(o.Operation) != entry.operation || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || o.Next != "recover" {
-			t.Errorf("canceled %s must not confirm any effects: %+v", entry.operation, o)
+		if o == nil || o.Operation != "reconcile" || string(o.Intent) != entry.intent || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || o.Next != "recover" {
+			t.Errorf("canceled %s must not confirm any effects: %+v", entry.intent, o)
 		}
 	}
 }

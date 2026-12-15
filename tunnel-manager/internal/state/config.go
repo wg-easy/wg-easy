@@ -133,10 +133,6 @@ func (j *HookJournal) ClearDownConfig(name string) error {
 	return dir.Sync()
 }
 
-func fdPath(f *os.File) string {
-	return fmt.Sprintf("/proc/self/fd/%d", f.Fd())
-}
-
 // writeAtomic takes ownership of contents and closes it before publishing.
 func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error {
 	path := fdPath(dir)

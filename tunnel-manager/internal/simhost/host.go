@@ -1,0 +1,225 @@
+//go:build simhost
+
+// Package simhost implements a single-link network namespace for process
+// tests. It knows only OS resources, never lifecycle phases or outcomes.
+package simhost
+
+import (
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/Jipok/wgctrl-go/wgtypes"
+)
+
+var Dir = os.Getenv("WG_TEST_HOST")
+
+type Link struct {
+	Namespace string
+	Index     int
+	Group     uint32
+	Protocol  string
+	Up        bool
+	MTU       int
+	Addresses []netip.Prefix
+	Device    wgtypes.Device
+}
+
+func DisableIPv6(name string) (string, error) {
+	value, err := control(name + ".disable_ipv6")
+	if value == "" {
+		value = "0"
+	}
+	return value, err
+}
+
+func OnCreate(name string) error {
+	// Each interface inherits the namespace default only at creation.
+	value, err := DisableIPv6("default")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(Dir, name+".disable_ipv6"), []byte(value), 0600); err != nil {
+		return err
+	}
+	// Another process may occupy the export path as the link appears.
+	// The manager must still perform its actual atomic rename.
+	block, err := control("block-export-on-create")
+	if err != nil || block == "" {
+		return err
+	}
+	return os.Mkdir(filepath.Join(Dir, name+".conf"), 0700)
+}
+
+func Read() (*Link, error) {
+	data, err := os.ReadFile(filepath.Join(Dir, "link.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var link Link
+	if err := json.Unmarshal(data, &link); err != nil {
+		return nil, err
+	}
+	return &link, nil
+}
+
+func (l *Link) Write() error {
+	path := filepath.Join(Dir, "link.json")
+	data, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".tmp", data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+func Remove() error {
+	if err := os.Remove(filepath.Join(Dir, "link.json")); err != nil {
+		return err
+	}
+	// A competing listener can win the socket immediately on release,
+	// independent of whether a hook runs after deletion.
+	err := os.Rename(filepath.Join(Dir, "occupy-after-delete"), filepath.Join(Dir, "occupied"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func control(name string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(Dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(data)), err
+}
+
+// Selecting a backend and replacing a daemon binary are independent
+// host changes. A running process keeps the inode it started with.
+func Userspace() (bool, error) {
+	backend, err := control("driver")
+	return backend == "userspace", err
+}
+
+func Executable() (os.FileInfo, error) {
+	return os.Stat(filepath.Join(Dir, "executable"))
+}
+
+func ProbeExecutable() error {
+	daemon, err := control("executable")
+	if err == nil && daemon != "daemon" {
+		return errors.New("userspace executable did not respond")
+	}
+	return err
+}
+
+func (l *Link) Bind(operation string) error {
+	// Emulate a successful write to an unexpected socket, so tests
+	// can distinguish a verified listener from an acknowledgement.
+	if value, err := control("bound-port"); err != nil {
+		return err
+	} else if value != "" {
+		port, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		l.Device.ListenPort = port
+	}
+	return Effect("bind", operation+" "+strconv.Itoa(l.Device.ListenPort), func() error {
+		if err := Binding(l.Device.ListenPort); err != nil {
+			return err
+		}
+		return l.Write()
+	})
+}
+
+func Binding(port int) error {
+	occupied, err := control("occupied")
+	if err != nil {
+		return err
+	}
+	if occupied == strconv.Itoa(port) {
+		return syscall.EADDRINUSE
+	}
+	return nil
+}
+
+func Fault(name string) error {
+	fault, err := control("fault")
+	if err != nil {
+		return err
+	}
+	if fault == name {
+		return errors.New("simulated failure: " + name)
+	}
+	if name == "probe" && fault == "lookup-after-probe" {
+		return os.WriteFile(filepath.Join(Dir, "fault"), []byte("lookup"), 0600)
+	}
+	return nil
+}
+
+// A fresh test process can recover a generation on the same host. Keep
+// its identity sequence independent of the lifetime of the manager.
+func NextGroup() uint32 {
+	f, err := os.OpenFile(filepath.Join(Dir, "groups"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
+	_, err = f.WriteString(".")
+	info, statErr := f.Stat()
+	if err := errors.Join(err, statErr, f.Close()); err != nil {
+		panic(err)
+	}
+	return uint32(info.Size())
+}
+
+// Effect records the change before reporting a lost acknowledgement.
+func Effect(name, detail string, apply func() error) error {
+	if err := Fault("before:" + name); err != nil {
+		return err
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(Dir, "effects"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(name + " " + detail + "\n")
+	return errors.Join(err, f.Close(), Fault("after:"+name))
+}
+
+// A single operator route in addition to the namespace's default uplink.
+// Optional socket selectors model a policy rule for a specific tunnel.
+type Uplink struct {
+	Prefix   netip.Prefix
+	PeerPort int
+	Port     int
+	Mark     int
+	MTU      int
+}
+
+func ReadUplink() (Uplink, error) {
+	var route Uplink
+	value, err := control("uplink")
+	if err == nil && value != "" {
+		err = json.Unmarshal([]byte(value), &route)
+	}
+	return route, err
+}
+
+func (r Uplink) Matches(endpoint netip.AddrPort, port, mark int) bool {
+	return r.Prefix.Contains(endpoint.Addr().WithZone("")) &&
+		(r.PeerPort == 0 || r.PeerPort == int(endpoint.Port())) &&
+		(r.Port == 0 || r.Port == port) && (r.Mark == 0 || r.Mark == mark)
+}

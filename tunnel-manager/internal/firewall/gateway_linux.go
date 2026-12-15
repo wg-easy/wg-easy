@@ -32,8 +32,8 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, 
 	// Legacy xtables can also report a missing target on the first check.
 	// For cleanup, a hook may have removed the rule and its match extension.
 	// A parse failure alone cannot establish whether the rule still exists.
-	// Tagged rules sharing a chain have distinct targets, except the DROP
-	// rules for individual protected addresses. iptables may add /32 or /128.
+	// Tagged rules sharing a chain can have the same target. Match the
+	// protected address and distinguish the legacy UDP-wide restore.
 	listing, listErr := g.run(ctx, name, r, "-S")
 	if listErr != nil {
 		return false, errors.Join(err, listErr)
@@ -50,6 +50,10 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, 
 			return false, err
 		}
 		if fields[jump+1] != target {
+			continue
+		}
+		if r.Kind == "restore-mark" && slices.Contains(fields, "--dport") {
+			// A newer, port-scoped rule can still be awaiting withdrawal.
 			continue
 		}
 		if r.Kind == ProtectAddress {
@@ -98,6 +102,19 @@ func (g *GatewayFilter) Install(ctx context.Context, name string, filters []Gate
 			return err
 		}
 	}
+	return g.Verify(ctx, name)
+}
+
+func (g *GatewayFilter) Verify(ctx context.Context, name string) error {
+	for _, r := range g.Filters {
+		present, err := g.exists(ctx, name, r, false)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("%s missing rule %s for %s", (table{ipv6: r.IPv6}).binary(), r.Kind, name)
+		}
+	}
 	return nil
 }
 
@@ -119,6 +136,12 @@ func (g *GatewayFilter) remove(ctx context.Context, name string, apply bool) err
 			if _, err := g.run(ctx, name, r, "-D"); err != nil {
 				return err
 			}
+			// Keep the journal claim until this exact selector is absent.
+			if present, err := g.exists(ctx, name, r, true); err != nil {
+				return err
+			} else if present {
+				return fmt.Errorf("%s rule %s for %s survived withdrawal", (table{ipv6: r.IPv6}).binary(), r.Kind, name)
+			}
 		}
 	}
 	return nil
@@ -137,13 +160,14 @@ func postUpGuard(id uint64, ipv6 bool) *GatewayFilter {
 	return g
 }
 
-func CheckPostUpGuard(ctx context.Context, ipv6 bool) error {
+func CheckPostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	for _, t := range tables("", ipv6) {
 		if _, err := t.run(ctx, "-t", "raw", "-S", "PREROUTING"); err != nil {
 			return err
 		}
 	}
-	return nil
+	g := postUpGuard(id, ipv6)
+	return g.CheckInstall(ctx, name, g.Filters)
 }
 
 // Check the chains the automatic gateway needs before retiring the serving link.

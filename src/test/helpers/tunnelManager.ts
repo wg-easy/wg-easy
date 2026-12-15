@@ -1,109 +1,102 @@
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 
+import { simulatedManager } from './simulatedManager';
+
+import { getDatabase } from '#db';
 import * as ipc from '#server/features/vpn/tunnelManager';
 
-export function outcome(
-  overrides: Partial<ipc.LifecycleOutcome> = {}
-): ipc.LifecycleOutcome {
-  return {
-    operation: 'prepare',
-    generation: 'retained',
-    ready: true,
-    accessConfirmed: true,
-    syncPending: false,
-    restartRequired: true,
-    inspectionHold: false,
-    next: 'routes',
-    ...overrides,
-  };
-}
+type Answer<K extends string> = Extract<
+  ipc.DataResponse,
+  Record<K, unknown>
+>[K];
+type Begin = Exclude<ipc.Command, { resume: unknown }>;
 
-export const recovered = {
-  result: true,
-  outcome: outcome({
-    operation: 'recover',
-    generation: 'absent',
-    ready: false,
-    next: 'recover',
-  }),
-} as const;
-
-export function pendingSync(
-  confirmed: boolean,
-  message = 'Peer sync pending',
-  operation: 'apply' | 'access' = 'apply'
-) {
-  return Object.assign(new Error(message), {
-    outcome: outcome({
-      operation,
-      accessConfirmed: confirmed,
-      restartRequired: false,
-      syncPending: true,
-      next: 'sync',
-    }),
+// Observe the application's data at its actual IPC boundary. Only Go issues
+// requests, tracks pending attempts and chooses the next lifecycle operation.
+export async function recordManager() {
+  const host = await simulatedManager();
+  // The SQL fixture installs real iptables shell commands. These tests run
+  // on a simulated device and opt in to harmless hooks where needed.
+  await getDatabase().hooks.update({
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown: '',
   });
-}
-
-export function accessAfterTeardown(
-  next: 'recover' | 'rebuild',
-  syncPending = next === 'rebuild'
-) {
+  const sent = vi.fn<(command: ipc.Command) => void>();
+  const begin = vi.fn<(command: Begin) => void>();
+  const cold = vi.fn<(value: Answer<'cold'> & { name: string }) => void>();
+  const replacement =
+    vi.fn<(value: Answer<'replacement'> & { name: string }) => void>();
+  const serving =
+    vi.fn<(value: Answer<'serving'> & { name: string }) => void>();
+  const grants = vi.fn<(value: Answer<'grants'> & { name: string }) => void>();
+  const check = vi.fn<ipc.Manager['check']>().mockResolvedValue(true);
+  const peerStats = vi.fn<ipc.Manager['peerStats']>().mockResolvedValue([]);
+  const ready = vi.fn<ipc.Manager['ready']>();
+  const close = vi.fn<ipc.Manager['close']>();
+  // Boundary tests can delay or corrupt a real reply before the caller
+  // sees it, without scripting the worker's subsequent decisions.
+  const reply =
+    vi.fn<
+      (response: ipc.ReconcileReply, command: ipc.Command) => Promise<void>
+    >();
+  const servingReply = vi.fn<(response: ipc.ReconcileReply) => Promise<void>>();
+  const start = ipc.startTunnelManager;
+  const launch = vi
+    .spyOn(ipc, 'startTunnelManager')
+    .mockImplementation((executable) => {
+      const child = start(executable);
+      ready.mockImplementation(child.ready);
+      close.mockImplementation(child.close);
+      return {
+        ...child,
+        check,
+        peerStats,
+        ready,
+        close,
+        async reconcile(name, command) {
+          sent(command);
+          if ('resume' in command) {
+            const data = command.resume;
+            if ('cold' in data) {
+              cold({ name, ...data.cold });
+            }
+            if ('replacement' in data) {
+              replacement({ name, ...data.replacement });
+            }
+            if ('serving' in data) {
+              serving({ name, ...data.serving });
+            }
+            if ('grants' in data) {
+              grants({ name, ...data.grants });
+            }
+          } else {
+            begin(command);
+          }
+          const response = await child.reconcile(name, command);
+          if ('resume' in command && 'serving' in command.resume) {
+            await servingReply(response);
+          }
+          await reply(response, command);
+          return response;
+        },
+      };
+    });
+  onTestFinished(() => launch.mockRestore());
   return {
-    result: true,
-    outcome: outcome({
-      operation: 'access',
-      generation: 'absent',
-      ready: false,
-      syncPending,
-      next,
-    }),
-  } as const;
-}
-
-export function mockTunnelManager() {
-  type Manager = ReturnType<typeof ipc.startTunnelManager>;
-  const manager = {
-    exited: new Promise<Error | undefined>(() => {}),
-    ready: vi.fn<Manager['ready']>().mockResolvedValue(true),
-    peerStats: vi.fn<Manager['peerStats']>().mockResolvedValue([]),
-    ping: vi.fn<Manager['ping']>().mockResolvedValue('pong'),
-    reconcileAccess: vi.fn<Manager['reconcileAccess']>().mockResolvedValue({
-      result: true,
-      outcome: outcome({ operation: 'access' }),
-    }),
-    saveHeldConfig: vi.fn<Manager['saveHeldConfig']>().mockResolvedValue(true),
-    recover: vi.fn<Manager['recover']>().mockResolvedValue(recovered),
-    startedPlan: vi.fn<Manager['startedPlan']>().mockResolvedValue(null),
-    startTunnel: vi
-      .fn<Manager['startTunnel']>()
-      .mockImplementation(async (settings) => ({
-        outcome: outcome({
-          operation: settings.ticket ? 'activate' : 'start',
-          generation: 'started',
-          restartRequired: false,
-        }),
-        addressPlan: settings.addressPlan,
-        name: 'wg0',
-        kind: settings.kind,
-        owned: true,
-        up: true,
-        mtu: 1420,
-        index: 1,
-      })),
-    applyTunnel: vi.fn<Manager['applyTunnel']>().mockResolvedValue({
-      outcome: outcome({ operation: 'apply', restartRequired: false }),
-    }),
-    recoverServing: vi.fn<Manager['recoverServing']>().mockResolvedValue({
-      outcome: outcome({ operation: 'rebuild', generation: 'restored' }),
-    }),
-    maintainRoutes: vi.fn<Manager['maintainRoutes']>().mockResolvedValue(true),
-    prepareReplacement: vi
-      .fn<Manager['prepareReplacement']>()
-      .mockResolvedValue('warm'),
-    checkStart: vi.fn<Manager['checkStart']>().mockResolvedValue('cold'),
-    check: vi.fn<Manager['check']>().mockResolvedValue(true),
-    close: vi.fn<Manager['close']>().mockResolvedValue(undefined),
+    ...host,
+    sent,
+    begin,
+    cold,
+    replacement,
+    serving,
+    grants,
+    check,
+    peerStats,
+    ready,
+    close,
+    reply,
+    servingReply,
   };
-  vi.spyOn(ipc, 'startTunnelManager').mockReturnValue(manager);
-  return manager;
 }

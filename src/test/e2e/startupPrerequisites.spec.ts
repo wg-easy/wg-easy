@@ -1,5 +1,7 @@
+import { profileAddresses } from '../helpers/lifecycleModel';
+
 import { expect, test } from './fixtures';
-import { generation, restartScenario } from './restartScenario';
+import { expectGateways, generation, restartScenario } from './restartScenario';
 
 const iface = '/api/admin/interface';
 
@@ -79,7 +81,14 @@ test.describe('IPv6 disabled by default on new interfaces', () => {
     expect(current.linkGroup).not.toBe(original.linkGroup);
     expect(await app.read('/tmp/runs')).toBe('ran');
     expect(await app.read('/tmp/post-up')).toBe('ran');
-    expect(await scenario.savedAddress()).toBe('10.91.0.2');
+    await expectGateways(app, ['10.91.0.1/24']);
+    expect(await scenario.allocation()).toEqual({
+      address: '10.91.0.2',
+      publications: 1,
+    });
+    expect(profileAddresses(await api.download(scenario.client))).toEqual([
+      'Address = 10.91.0.2/32',
+    ]);
     expect(await app.peers()).toEqual([scenario.peer.publicKey]);
     expect((await app.show('allowed-ips')).split(/\s+/)).toEqual([
       scenario.peer.publicKey,

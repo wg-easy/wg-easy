@@ -1,0 +1,220 @@
+import { readFile, rmdir } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { expect, test } from 'vitest';
+
+import { simulatedHost } from '../helpers/simulatedHost';
+
+import * as lifecycle from '#server/features/vpn/lifecycle';
+import { roles } from '#shared/utils/permissions';
+
+const occupy = 'echo 51901 > "$WG_TEST_HOST/occupied"';
+const disable = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").exec("UPDATE clients_table SET enabled = 0 WHERE id=1")'`;
+const expire = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET expires_at = ? WHERE id=1").run(new Date().toISOString())'`;
+
+test.each(['keep', 'postDown', 'expiry', 'postUp'])(
+  'restores the original network with current grants after PostDown takes the staged port (%s)',
+  async (change) => {
+    const postDown = [
+      occupy,
+      change === 'postDown' ? disable : change === 'expiry' ? expire : '',
+    ]
+      .filter(Boolean)
+      .join(' && ');
+    const { driver, dir, live, observe, store } = await simulatedHost('', {
+      postDown,
+    });
+    const inspect = `node -e 'const link = require(process.env.WG_TEST_HOST + "/link.json"); console.log({{port}}, link.Device.Peers?.length ?? 0)' >> "$WG_TEST_HOST/up"`;
+    await lifecycle.commit(
+      (tx) =>
+        tx.hooks.update({
+          postUp: change === 'postUp' ? inspect + ' && ' + disable : inspect,
+        }),
+      'live'
+    );
+    const original = await driver.step('save');
+    const grants = (address: string) =>
+      change === 'keep'
+        ? [`${driver.key} ${address}/32 ${driver.ipv6}/128`]
+        : [];
+    const up = () => readFile(join(dir, 'up'), 'utf8');
+    const restored =
+      change === 'keep' || change === 'postUp' ? '51820 1\n' : '51820 0\n';
+    let previous;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(lifecycle.restart()).rejects.toMatchObject({
+        message: expect.stringContaining('listen port'),
+        outcome: {
+          operation: 'prepare',
+          generation: attempt === 0 ? 'restored' : 'retained',
+          ready: true,
+          accessConfirmed: true,
+          restartRequired: true,
+          next: 'routes',
+        },
+      });
+      const serving = await live();
+      expect(serving.generation.linkGroup).not.toBe(driver.original.linkGroup);
+      previous ??= serving.generation;
+      expect(serving).toEqual({
+        generation: previous,
+        peers: grants('10.8.0.42'),
+        port: 51820,
+      });
+      expect(previous).toMatchObject({
+        namespace: driver.original.namespace,
+        protocol: driver.original.protocol,
+      });
+      expect(await observe()).toMatchObject({
+        address: '10.8.0.42',
+        profile: original.profile,
+        ready: true,
+        hookRuns: 1,
+        publications: 0,
+        restartRequired: true,
+      });
+      expect(await up()).toBe(restored);
+      const { restartReason } = lifecycle.interfaceStatus(
+        await store.interfaces.get()
+      );
+      expect(restartReason).toContain('listen port');
+      expect(restartReason).toContain('51820');
+    }
+    await driver.step('release');
+    const next = await driver.step('restart');
+    expect(next.generation.linkGroup).not.toBe(previous!.linkGroup);
+    expect(next).toMatchObject({
+      address: '10.91.0.2',
+      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
+      port: 51901,
+      peers: grants('10.91.0.2'),
+      publications: 1,
+      ready: true,
+      hookRuns: 1,
+      restartRequired: false,
+    });
+    expect(await up()).toBe(
+      restored + (change === 'keep' ? '51901 1\n' : '51901 0\n')
+    );
+  }
+);
+
+test.each([
+  {
+    generation: 'absent',
+    postDown:
+      'mv "$WG_TEST_HOST/wg0.conf" "$WG_TEST_HOST/saved.conf" && mkdir "$WG_TEST_HOST/wg0.conf"',
+    reason: 'wg0.conf',
+  },
+  {
+    generation: 'unknown',
+    postDown: occupy + ' && echo lookup > "$WG_TEST_HOST/fault"',
+    reason: 'lookup',
+  },
+])(
+  'keeps the allocation unpublished when the original generation is $generation after PostDown',
+  async ({ generation, postDown, reason }) => {
+    const { driver, dir, observe, store, control } = await simulatedHost('', {
+      postDown,
+    });
+    const original = await driver.step('save');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(lifecycle.restart()).rejects.toMatchObject({
+        outcome: {
+          generation,
+          ready: false,
+          restartRequired: true,
+          next: 'recover',
+        },
+      });
+      await expect(readFile(join(dir, 'link.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(await observe()).toMatchObject({
+        address: '10.8.0.42',
+        profile: original.profile,
+        ready: false,
+        hookRuns: 1,
+        publications: 0,
+        restartRequired: true,
+      });
+      expect(
+        lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+      ).toContain(reason);
+    }
+    if (generation === 'absent') {
+      await rmdir(join(dir, 'wg0.conf'));
+    } else {
+      await control('fault');
+      await control('occupied');
+    }
+    const next = await driver.step('restart');
+    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
+    expect(next).toMatchObject({
+      address: '10.91.0.2',
+      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
+      port: 51901,
+      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
+      publications: 1,
+      ready: true,
+      hookRuns: 1,
+      restartRequired: false,
+    });
+  }
+);
+
+test('a disable after a failed grant read preserves the previous network for restoration', async () => {
+  const postDown =
+    occupy +
+    ` && node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET server_allowed_ips=? WHERE id=1").run("[")'`;
+  const { driver, store, observe, live, control } = await simulatedHost('', {
+    postDown,
+  });
+  const original = await driver.step('save');
+  await expect(lifecycle.restart()).rejects.toMatchObject({
+    outcome: {
+      generation: 'absent',
+      ready: false,
+      restorePending: true,
+      next: 'rebuild',
+    },
+  });
+  await store.clients.update(1, { serverAllowedIps: [] });
+  await lifecycle.commitClientAccess(
+    { id: 1, role: roles.ADMIN },
+    async (tx) => ({
+      result: await tx.clients.setEnabled([1], false),
+      peers: [{ id: 1, publicKey: driver.key }],
+    }),
+    'revoke'
+  );
+  expect(await observe()).toMatchObject({
+    address: '10.8.0.42',
+    profile: original.profile,
+    publications: 0,
+    hookRuns: 1,
+    ready: false,
+  });
+  await control('occupied');
+  await lifecycle.maintain();
+  const previous = await live();
+  expect(previous.generation.linkGroup).not.toBe(driver.original.linkGroup);
+  expect(previous).toMatchObject({ port: 51820, peers: [] });
+  expect(await observe()).toMatchObject({
+    address: '10.8.0.42',
+    profile: original.profile,
+    publications: 0,
+    hookRuns: 1,
+    ready: true,
+    restartRequired: true,
+  });
+  expect(await driver.step('restart')).toMatchObject({
+    port: 51901,
+    address: '10.91.0.2',
+    publications: 1,
+    hookRuns: 1,
+    ready: true,
+    restartRequired: false,
+    peers: [],
+  });
+});

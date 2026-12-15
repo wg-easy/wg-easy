@@ -1,0 +1,106 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import { afterAll, beforeAll, expect, onTestFinished, vi } from 'vitest';
+
+import type { Driver } from './lifecycleModel';
+
+import * as lifecycle from '#server/features/vpn/lifecycle';
+
+// Use the application's normal child process and JSON transport. Only the
+// test binary sees a simulated link, WireGuard device and UDP bindings.
+let bin: string;
+beforeAll(async () => {
+  bin = await mkdtemp(join(tmpdir(), 'wg-bin-'));
+  await promisify(execFile)(
+    'go',
+    [
+      'build',
+      '-tags=simhost',
+      '-o',
+      join(bin, 'tunnel-manager'),
+      './cmd/simhost',
+    ],
+    {
+      cwd: fileURLToPath(new URL('../../../tunnel-manager', import.meta.url)),
+    }
+  );
+}, 120_000);
+
+afterAll(async () => {
+  vi.unstubAllEnvs();
+  await rm(bin, { recursive: true, force: true });
+});
+
+export async function simulatedManager(backend = 'kernel') {
+  const dir = await mkdtemp(join(tmpdir(), 'wg-host-'));
+  if (!process.env.PATH?.startsWith(bin + ':')) {
+    vi.stubEnv('PATH', bin + ':' + process.env.PATH);
+  }
+  vi.stubEnv('WG_TEST_HOST', dir);
+  const control = (name: string, value = '') =>
+    writeFile(join(dir, name), value);
+  await control('driver', backend);
+  await control('executable', 'daemon');
+  onTestFinished(async () => {
+    try {
+      await lifecycle.stop();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const live = async (up = true, observeEndpoint = false) => {
+    const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
+    expect(link.Up).toBe(up);
+    const generation: Driver['original'] = {
+      namespace: link.Namespace,
+      index: link.Index,
+      linkGroup: link.Group,
+      protocol: link.Protocol,
+    };
+    const peers: string[] = [];
+    for (const peer of link.Device.Peers ?? []) {
+      const key = Buffer.from(peer.PublicKey).toString('base64');
+      const prefixes: string[] = [];
+      for (const { IP, Mask } of peer.AllowedIPs) {
+        const bits = Array.from(Buffer.from(Mask, 'base64'), (byte) =>
+          byte.toString(2).padStart(8, '0')
+        ).join('');
+        expect(bits).toMatch(/^1*0*$/);
+        prefixes.push(IP + '/' + bits.replace(/0+$/, '').length);
+      }
+      peers.push([key, ...prefixes.sort()].join(' '));
+    }
+    const endpoint = observeEndpoint && link.Device.Peers?.[0]?.Endpoint;
+    return {
+      generation,
+      peers,
+      port: Number(link.Device.ListenPort),
+      ...(endpoint ? { endpoint: endpoint.IP + ':' + endpoint.Port } : {}),
+    };
+  };
+  async function crashBeforeReply(
+    pattern: string,
+    trigger: () => Promise<unknown> = () =>
+      expect(lifecycle.restart()).rejects.toThrow('Tunnel manager')
+  ) {
+    await control('crash-before-reply', pattern);
+    const exited = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await trigger();
+      await vi.waitFor(() =>
+        expect(exited).toHaveBeenCalledWith(
+          expect.stringContaining('Tunnel manager exited'),
+          expect.any(Error)
+        )
+      );
+    } finally {
+      exited.mockRestore();
+    }
+  }
+  return { dir, control, live, crashBeforeReply };
+}

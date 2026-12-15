@@ -16,6 +16,11 @@ import (
 )
 
 func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
+	t.Run("disconnect grace", func(t *testing.T) { testColdRecoveryProbe(t, false) })
+	t.Run("earlier deadline", func(t *testing.T) { testColdRecoveryProbe(t, true) })
+}
+
+func testColdRecoveryProbe(t *testing.T, limited bool) {
 	EnterNetworkNamespace(t)
 	name := "wgc" + rand.Text()[:10]
 	link := &netlink.Tuntap{Name: name, Mode: netlink.TUNTAP_MODE_TUN}
@@ -55,7 +60,16 @@ func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, disconnect := context.WithCancel(t.Context())
+	parent := t.Context()
+	wantErr, limit := context.Canceled, 2*time.Second
+	if limited {
+		// EOF must not erase a deadline shorter than the disconnect grace.
+		var cancel context.CancelFunc
+		parent, cancel = context.WithTimeout(parent, 150*time.Millisecond)
+		defer cancel()
+		wantErr, limit = context.DeadlineExceeded, 400*time.Millisecond
+	}
+	session, disconnect := context.WithCancel(parent)
 	defer disconnect()
 	done := make(chan struct{})
 	go func() {
@@ -85,7 +99,7 @@ func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
 	start := time.Now()
 	err = m.Recover(name, false)
 	end()
-	if !errors.Is(err, context.Canceled) || time.Since(start) >= 2*time.Second {
+	if !errors.Is(err, wantErr) || time.Since(start) >= limit {
 		t.Errorf("stalled protocol probe took %s and returned %v", time.Since(start), err)
 	}
 	if r, err := j.Read(name); err != nil || r == nil || r.Phase != state.HookStarting {
@@ -97,7 +111,9 @@ func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
 
 	// A responsive public socket can still identify the generation so the
 	// accepted recovery can complete its journaled teardown after EOF.
-	defer m.BeginSession(session)()
+	retry, closeInput := context.WithCancel(t.Context())
+	closeInput()
+	defer m.BeginSession(retry)()
 	if err := m.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}

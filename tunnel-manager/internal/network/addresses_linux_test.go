@@ -91,7 +91,7 @@ func TestEnsureInterfaceAddresses(t *testing.T) {
 	}
 }
 
-func TestRestartRejectsUnassignableIPv6Gateway(t *testing.T) {
+func TestRestartRejectsUnassignableGateway(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
 	const name = "wg-gateway"
@@ -104,19 +104,25 @@ func TestRestartRejectsUnassignableIPv6Gateway(t *testing.T) {
 	}
 	next := *s.Network
 	s.Network = &next
-	for _, pool := range []string{"ff02::10/120", "::/120", "::1/128"} {
-		s.Network.IPv6CIDR = pool
-		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "IPv6 gateway") {
-			t.Errorf("restart preflight for %s: %v", pool, err)
+	for _, tc := range []struct{ ipv4, ipv6, family string }{
+		{"0.0.0.0/32", "fd08::/64", "IPv4"},
+		{"10.8.0.0/24", "ff02::10/120", "IPv6"},
+		{"10.8.0.0/24", "::/120", "IPv6"},
+		{"10.8.0.0/24", "::1/128", "IPv6"},
+	} {
+		s.Network.IPv4CIDR, s.Network.IPv6CIDR = tc.ipv4, tc.ipv6
+		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), tc.family+" gateway") {
+			t.Errorf("restart preflight for %+v: %v", tc, err)
 		}
 		if current, err := m.Status(name); err != nil || current == nil || current.Index != old.Index || !m.Ready(t.Context(), name) {
-			t.Fatalf("serving tunnel after rejected %s: %+v, %v", pool, current, err)
+			t.Fatalf("serving tunnel after rejected %+v: %+v, %v", tc, current, err)
 		}
 		if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey != key.PublicKey() {
-			t.Fatalf("serving peers after rejected %s: %+v, %v", pool, peers, err)
+			t.Fatalf("serving peers after rejected %+v: %+v, %v", tc, peers, err)
 		}
 	}
 	s.DisableIPv6 = true
+	s.Network.IPv4CIDR = "0.0.0.0/24" // The effective gateway is 0.0.0.1.
 	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("IPv4-only restart with unused pool %s: %v", s.Network.IPv6CIDR, err)
 	}
@@ -371,6 +377,11 @@ func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
 			s.MTU = 1400
 			s.Clients = testClients(testKey(t))
 			s.Hooks.PreDown = "ip link del uplink"
+			if numeric {
+				// Device configuration consumes the endpoint zone before
+				// gateway assignment consumes the namespace IPv6 default.
+				s.Hooks.PreDown += " && echo 1 > " + writableIPv6Conf(t) + "/default/disable_ipv6"
+			}
 			original, err := m.StartTunnel(name, "wireguard", s)
 			if err != nil {
 				t.Fatal(err)
@@ -379,7 +390,7 @@ func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
 			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !strings.Contains(err.Error(), "IPv6 zone") {
 				t.Errorf("restart after removal of the replacement endpoint zone: %v", err)
 			}
 			link, err := m.Status(name)
@@ -391,6 +402,12 @@ func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
 			}
 			s.Clients[0].ServerEndpoint = nil
 			s.Hooks.PreDown = ""
+			if numeric {
+				if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
+					t.Fatalf("missing IPv6 default after correcting the endpoint: %v", err)
+				}
+				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "0")
+			}
 			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatal(err)
 			}

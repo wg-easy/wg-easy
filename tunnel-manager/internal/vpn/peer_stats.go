@@ -1,7 +1,6 @@
 package vpn
 
 import (
-	"context"
 	"net/netip"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -35,26 +34,14 @@ func (d *DeviceStats) Endpoints() []netip.AddrPort {
 	return endpoints
 }
 
-func (c Control) Stats(ctx context.Context, name string) (*DeviceStats, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !c.Userspace {
-		return c.kernelStats(name)
-	}
-	dump, err := c.socket().readDevice(ctx, c, false)
-	if err != nil {
-		return nil, err
-	}
-	return publicStats(&dump.device), nil
-}
-
 func publicStats(device *wgtypes.Device) *DeviceStats {
 	stats := DeviceStats{ListenPort: device.ListenPort, FirewallMark: device.FirewallMark, TransportPadding: device.S4, Peers: make([]PeerStat, 0, len(device.Peers))}
 	for _, p := range device.Peers {
 		peer := PeerStat{PublicKey: p.PublicKey, TransferRx: uint64(p.ReceiveBytes), TransferTx: uint64(p.TransmitBytes)}
 		if p.Endpoint != nil {
-			peer.Endpoint = new(p.Endpoint.AddrPort())
+			// A net.IP read back as 16 bytes can still use the IPv4 socket.
+			ep := p.Endpoint.AddrPort()
+			peer.Endpoint = new(netip.AddrPortFrom(ep.Addr().Unmap(), ep.Port()))
 		}
 		if !p.LastHandshakeTime.IsZero() {
 			peer.LatestHandshakeAt = new(p.LastHandshakeTime.Unix())

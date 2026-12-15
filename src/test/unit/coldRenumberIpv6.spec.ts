@@ -9,15 +9,10 @@ test('a cold restart keeps saved client addresses while new interfaces have IPv6
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ ipv6Cidr: 'fd09::/64' });
   const original = (await store.clients.get(1))!.ipv6Address;
-  manager.checkStart.mockImplementation(async (settings) => {
-    if (!settings.disableIpv6) {
-      throw new Error('net.ipv6.conf.default.disable_ipv6=1');
-    }
-    return 'ticket';
-  });
+  await manager.control('default.disable_ipv6', '1');
   await expect(lifecycle.restart()).rejects.toThrow('disable_ipv6');
   expect((await store.clients.get(1))?.ipv6Address).toBe(original);
-  expect(manager.startTunnel).not.toHaveBeenCalled();
+  expect(await lifecycle.tunnelReady()).toBe(false);
 
   // An IPv4-only tunnel still probes its unbound UDP port.
   const previous = WG_ENV.DISABLE_IPV6;
@@ -26,9 +21,9 @@ test('a cold restart keeps saved client addresses while new interfaces have IPv6
     WG_ENV.DISABLE_IPV6 = previous;
   });
   await lifecycle.restart();
-  expect(manager.checkStart.mock.lastCall?.[0]).toMatchObject({
+  expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     device: { listenPort: 51820 },
     disableIpv6: true,
   });
-  expect(manager.startTunnel).toHaveBeenCalledOnce();
+  expect(await lifecycle.tunnelReady()).toBe(true);
 });

@@ -636,6 +636,65 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 	}
 }
 
+func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-probe-test"
+	kind, original := userspaceReplacement(t)
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Hooks.PreDown = "true"
+	serving := startPreparedDriver(t, m, name, kind, s)
+	control, err := m.WireGuardControl(name)
+	if err != nil || !control.Userspace {
+		t.Fatalf("serving driver: %+v (%v)", control, err)
+	}
+
+	// A different executable needs a real probe before PreDown can run.
+	candidate := filepath.Join(t.TempDir(), "candidate")
+	runCommand(t, "cp", original, candidate)
+	t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", candidate)
+	probe := "wgp" + strings.TrimPrefix(control.Name, ":gt")
+	private := vpn.UserspaceSocketPath(kind, ":"+probe[1:])
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: private, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	inode, err := os.Lstat(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.PrepareRestart(name, nil, s); err == nil {
+		t.Fatal("probed a candidate over a live socket")
+	}
+	if info, err := os.Lstat(private); err != nil || !os.SameFile(inode, info) {
+		t.Fatalf("lost foreign socket: %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != serving.Index || !m.Ready(t.Context(), name) {
+		t.Fatalf("serving generation after rejection: %+v (%v)", current, err)
+	}
+
+	// The same generated slot becomes recoverable when its listener exits.
+	closeTestResource(t, listener)
+	ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+	if err != nil {
+		t.Fatalf("replacement with a refused probe socket: %v", err)
+	}
+	if _, err := m.Activate(name, kind, ticket); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := m.Status(probe); err != nil || live != nil {
+		t.Fatalf("leaked probe interface: %+v (%v)", live, err)
+	}
+	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leaked probe control: %v", err)
+	}
+	if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
+		t.Fatalf("replacement peer: %v", err)
+	}
+}
+
 func TestRecoverInterruptedReplacementProbe(t *testing.T) {
 	const name = "wg-probe-test"
 	if dir := os.Getenv("WG_TEST_PROBE_DIR"); dir != "" {
@@ -804,14 +863,9 @@ func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
 	}
 }
 
-func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	name := "wgc" + rand.Text()[:10]
+func leaveUserspaceForRecovery(t *testing.T, dir, name string, s network.Startup) string {
+	t.Helper()
 	original := testManager(t, dir)
-	s := testStartup(t)
-	s.Hooks.PreDown = "true"
-	s.Clients = testClients(testKey(t))
 	if _, err := network.StartUserspaceForTest(original, name, vpn.WireGuard, s); err != nil {
 		t.Fatal(err)
 	}
@@ -829,17 +883,79 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	}
 	// The unfinished PreDown leaves the verified TUN and its daemon alive
 	// after Close released the volume lease. Retire it with its creator.
-	defer func() {
+	t.Cleanup(func() {
 		if err := original.Stop(name); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
+	return vpn.UserspaceSocketPath(control.Kind, control.Name)
+}
+
+func TestInterruptedPreDownChecksInheritedSocket(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	name := "wgc" + rand.Text()[:10]
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Hooks.PreDown = `ip link set "$INTERFACE" up
+echo pre >> "$CONFIG_FILE.log"
+mv "$WG_TEST_PRIVATE" "$WG_TEST_PRIVATE.original"
+kill -KILL "$PPID"`
+	s.Hooks.PostDown = `echo post >> "$CONFIG_FILE.log"`
+	private := leaveUserspaceForRecovery(t, dir, name, s)
+	t.Setenv("WG_TEST_PRIVATE", private)
+	before, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		fresh := network.NewManager(dir)
+		err := fresh.Recover(name, false)
+		outcome := fresh.Outcome(name)
+		closeTestResource(t, fresh)
+		if !errors.Is(err, hooks.ErrUnconfirmedGroup) || !errors.Is(err, network.ErrForeignLink) ||
+			!outcome.InspectionHold || outcome.Generation != network.Unknown || outcome.AccessConfirmed {
+			t.Errorf("recovery trusted the public socket after interruption: %+v (%v)", outcome, err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil || link.Attrs().Index != before.Attrs().Index || link.Attrs().Group != before.Attrs().Group || link.Attrs().Flags&net.FlagUp == 0 {
+			t.Errorf("changed an unverified userspace interface: %+v (%v)", link, err)
+		}
+		if peers := runCommand(t, "wg", "show", name, "peers"); peers != s.Clients[0].PublicKey {
+			t.Errorf("changed unverified peer set: %s", peers)
+		}
+	}
+	if err := os.Rename(private+".original", private); err != nil {
+		t.Fatal(err)
+	}
+	fresh := testManager(t, dir)
+	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("lost interrupted PreDown: %v", err)
+	}
+	if err := fresh.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "pre\npost" {
+		t.Fatalf("hook effects after socket repair: %q", got)
+	}
+}
+
+func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	name := "wgc" + rand.Text()[:10]
+	s := testStartup(t)
+	s.Hooks.PreDown = "true"
+	s.Clients = testClients(testKey(t))
+	private := leaveUserspaceForRecovery(t, dir, name, s)
 	const endpoint = "198.51.100.27:51821"
 	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
 	fresh := network.NewManager(dir)
 	defer closeTestResource(t, fresh)
-	end = fresh.BeginSession(session)
-	err = fresh.Recover(name, false)
+	session, disconnect := context.WithCancel(t.Context())
+	disconnect()
+	end := fresh.BeginSession(session)
+	err := fresh.Recover(name, false)
 	end()
 	if !errors.Is(err, hooks.ErrNotStarted) {
 		t.Fatalf("cold recovery before the pending PreDown: %v", err)
@@ -850,7 +966,6 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 
 	// A second socket at the private pathname does not authenticate the
 	// same generation, even while the public daemon still responds.
-	private := vpn.UserspaceSocketPath(control.Kind, control.Name)
 	if err := os.Rename(private, private+".original"); err != nil {
 		t.Fatal(err)
 	}
@@ -881,18 +996,26 @@ func TestUserspaceShutdownWithStalledReads(t *testing.T) {
 }
 
 func TestUserspaceShutdownWithStalledApply(t *testing.T) {
-	testUserspaceShutdown(t, "tunnel.apply")
+	testUserspaceShutdown(t, "serving")
 }
 
 func TestUserspaceShutdownWithStalledRestartCheck(t *testing.T) {
-	testUserspaceShutdown(t, "tunnel.prepare")
+	testUserspaceShutdown(t, "restart")
 }
 
 func TestUserspaceShutdownWithStalledRecovery(t *testing.T) {
-	testUserspaceShutdown(t, "tunnel.recover")
+	testUserspaceShutdown(t, "recover")
 }
 
 func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
+	for _, disconnected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disconnected=%t", disconnected), func(t *testing.T) {
+			testUserspaceStopDeadline(t, disconnected)
+		})
+	}
+}
+
+func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	m := testManager(t, dir)
@@ -915,8 +1038,15 @@ func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
 	defer cancel()
 	end := m.BeginSession(ctx)
 	start := time.Now()
+	if disconnected {
+		// Serve ends the session before the executable calls Close.
+		cancel()
+		end()
+	}
 	err = m.Close()
-	end()
+	if !disconnected {
+		end()
+	}
 	if !errors.Is(err, hooks.ErrNotStarted) {
 		t.Fatalf("Close with pending PostDown: %v", err)
 	}
@@ -933,6 +1063,22 @@ func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
 		}
 	}
 	fresh := testManager(t, dir)
+	if disconnected {
+		// A new link can take the name while PostDown is pending. Recovery
+		// must leave both the link and the command alone until it is free.
+		runCommand(t, "ip", "link", "add", name, "type", "dummy")
+		foreign := runCommand(t, "ip", "link", "show", name)
+		if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
+			t.Fatalf("recovery with reused name: %v", err)
+		}
+		if got := runCommand(t, "ip", "link", "show", name); got != foreign {
+			t.Errorf("foreign link changed: %s", got)
+		}
+		if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("PostDown ran with the reused name: %v", err)
+		}
+		runCommand(t, "ip", "link", "del", name)
+	}
 	if err := fresh.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}
@@ -952,7 +1098,9 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	hookLog := filepath.Join(dir, "down-hooks")
 	s.Hooks.PreDown = fmt.Sprintf("echo PreDown >> %q", hookLog)
 	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
-	if _, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s); err != nil {
+	if settingsMethod == "serving" || settingsMethod == "restart" {
+		network.StartPublishedForTest(t, m, name, vpn.AmneziaWG, s)
+	} else if _, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s); err != nil {
 		t.Fatal(err)
 	}
 	control, err := m.WireGuardControl(name)
@@ -977,16 +1125,12 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	methods := []string{"tunnel.peerStats", "tunnel.ready"}
 	if settingsMethod != "" {
 		methods = []string{settingsMethod}
-		if settingsMethod != "tunnel.recover" {
+		if settingsMethod != "recover" {
 			s.Clients = []network.ClientSettings{} // Revoke the peer on the unfiltered link.
 		}
 	}
-	params, err := json.Marshal(struct {
-		Name string `json:"name"`
-		Kind string `json:"kind"`
-		Warm bool   `json:"warm"`
-		network.Startup
-	}{name, control.Kind, true, s})
+	replies := sessionOutput{token: make(chan string, 1)}
+	params, err := json.Marshal(map[string]string{"name": name})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -996,7 +1140,16 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 			closeTestResource(t, sender)
 		}()
 		for i, method := range methods {
-			if _, err := fmt.Fprintf(sender, "{\"id\":%d,\"method\":%q,\"params\":%s}\n", i+1, method, params); err != nil {
+			if settingsMethod != "" {
+				operation := settingsMethod
+				if operation == "restart" {
+					operation = "replacement"
+				}
+				if err := replies.send(sender, name, operation, control.Kind, s); err != nil {
+					t.Error(err)
+					return
+				}
+			} else if _, err := fmt.Fprintf(sender, "{\"id\":%d,\"method\":%q,\"params\":%s}\n", i+1, method, params); err != nil {
 				t.Error(err)
 				return
 			}
@@ -1021,7 +1174,6 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 		}
 		t.Error("requests did not reach the stopped daemon")
 	}()
-	var replies bytes.Buffer
 	if err := api.Serve(input, &replies, m); err != nil {
 		t.Error(err)
 	}
@@ -1035,7 +1187,7 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 			Outcome *network.Outcome
 		}
 		if err := json.Unmarshal(replies.Bytes(), &reply); err != nil || reply.ID != 1 || reply.Outcome == nil ||
-			reply.Outcome.SyncPending != (settingsMethod != "tunnel.recover") || !strings.Contains(reply.Error, "context canceled") {
+			reply.Outcome.SyncPending != (settingsMethod != "recover") || !strings.Contains(reply.Error, "context canceled") {
 			t.Errorf("stalled %s reply = %s, %v", settingsMethod, &replies, err)
 		}
 		if link, err := m.Status(name); err != nil || (link != nil && link.Up) {

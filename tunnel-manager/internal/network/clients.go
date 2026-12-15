@@ -21,7 +21,7 @@ type ClientSettings struct {
 // Parse the network settings once, keeping the saved spellings for the export.
 // Invalid prefixes remain in their peer until validation can report its client ID.
 func (s Startup) parseConfig() (tunnelConfig, error) {
-	return s.configWithExport(nil)
+	return s.desired().configWithExport(nil)
 }
 
 // Rejected peer fields are rendered only in the saved file during access reconciliation.
@@ -30,7 +30,7 @@ type PeerExport struct {
 	InvalidSites []string `json:"invalidSites"`
 }
 
-func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, error) {
+func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConfig, error) {
 	if s.Network == nil || s.Device == nil || s.Clients == nil || s.Firewall == nil {
 		return tunnelConfig{}, errors.New("tunnel settings require network, device, clients and firewall")
 	}
@@ -85,7 +85,7 @@ func (s Startup) configWithExport(rejected map[int]PeerExport) (tunnelConfig, er
 		writePeer(&export, c, values)
 	}
 	s.Firewall = &cfg
-	return tunnelConfig{desiredConfig: s.desired(), peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
+	return tunnelConfig{desiredConfig: s, peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
 }
 
 func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {

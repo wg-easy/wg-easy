@@ -16,9 +16,7 @@ import (
 
 func TestWarmRestartOutcomeInFailureReply(t *testing.T) {
 	m := network.NewManager(t.TempDir())
-	req := &request{ID: 8, Method: "tunnel.prepare"}
-	req.Params.Warm = true
-	req.Params.Name = ".."
+	req := decodeRequest([]byte(`{"id":8,"method":"tunnel.reconcile","params":{"name":"..","intent":"restart"}}`))
 	reply, err := json.Marshal(handle(t.Context(), req, m))
 	if err != nil {
 		t.Fatal(err)
@@ -26,11 +24,11 @@ func TestWarmRestartOutcomeInFailureReply(t *testing.T) {
 	var result struct {
 		Error   string
 		Outcome struct {
-			Operation, Generation, Next string
-			RestartRequired             bool
+			Intent, Operation, Generation, Next string
+			RestartRequired                     bool
 		}
 	}
-	if err := json.Unmarshal(reply, &result); err != nil || result.Error == "" || result.Outcome.Operation != "prepare" ||
+	if err := json.Unmarshal(reply, &result); err != nil || result.Error == "" || result.Outcome.Operation != "reconcile" || result.Outcome.Intent != "restart" ||
 		result.Outcome.Generation != "unknown" || result.Outcome.Next != "recover" || !result.Outcome.RestartRequired {
 		t.Fatalf("failed preparation lost its diagnostic or outcome: %s (%v)", reply, err)
 	}
