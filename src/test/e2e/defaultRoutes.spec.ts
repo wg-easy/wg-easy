@@ -361,6 +361,14 @@ test('keeps host routing precedence when automatic policy has no free priorities
   await goto(page, '/admin/interface');
   const notice = page.getByText('Restart required', { exact: true });
   await expect(notice).toBeHidden();
+  // With no remaining handoff the conflict must be detected while the
+  // original generation and its tagged IPv4 policy can still serve.
+  await api.post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown: '',
+    postDown: '',
+  });
   const peer = await api.peer('Default gateway');
   await peer.routes(['0.0.0.0/0']);
   await api.restart();

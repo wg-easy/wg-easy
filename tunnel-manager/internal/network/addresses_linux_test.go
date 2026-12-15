@@ -338,11 +338,14 @@ func TestColdEndpointZonesMatchStartup(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
-				if err := m.CheckStart(name, kind, nil, s); err == nil {
-					t.Fatal("accepted an executable that cannot start the userspace driver")
-				}
-				if got, err := m.Status(name); err != nil || got != nil {
-					t.Fatalf("driver probe left an interface: %+v (%v)", got, err)
+				for _, preUp := range []string{"true", ""} {
+					s.Hooks.PreUp = preUp
+					if err := m.CheckStart(name, kind, nil, s); err == nil {
+						t.Fatalf("accepted a broken userspace driver with PreUp=%q", preUp)
+					}
+					if got, err := m.Status(name); err != nil || got != nil {
+						t.Fatalf("driver probe left an interface: %+v (%v)", got, err)
+					}
 				}
 			}
 		})

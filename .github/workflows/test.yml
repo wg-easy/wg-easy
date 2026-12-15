@@ -72,7 +72,7 @@ jobs:
           trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT
           echo 'install wireguard /bin/false' | sudo tee "$config" >/dev/null
           sudo modprobe -r wireguard
-          userspace_tests='^(TestDaemonReadiness|TestColdEndpointZonesMatchStartup|TestRecoverInterruptedReplacementProbe|TestRestartRechecksUserspaceExecutable|TestAutomaticMTUUsesScopedEndpointUplink|TestRestartChecksScopedEndpointInterface|TestPoolUsesTransportEndpointScope|TestAutomaticSiteWithScopedEndpointPolicy)$'
+          userspace_tests='^(TestDaemonReadiness|TestColdEndpointZonesMatchStartup|TestRecoverInterruptedReplacementProbe|TestRestartRechecksUserspaceExecutable|TestRestartRequiresTUNCreation|TestActivationReleasesPartiallyCreatedTUN|TestAutomaticMTUUsesScopedEndpointUplink|TestRestartChecksScopedEndpointInterface|TestPoolUsesTransportEndpointScope|TestAutomaticSiteWithScopedEndpointPolicy)$'
           docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
             -e E2E_WG_DRIVER \
             --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \

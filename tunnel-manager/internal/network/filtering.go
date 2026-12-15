@@ -113,12 +113,16 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 
 // ReconcileAccess enforces revocations when the application rejects saved
 // settings. It never applies a device configuration or starts a new generation.
-func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) error {
-	if m.generation(name).runtime.record == nil {
+func (m *Manager) ReconcileAccess(name string, input Startup, rejected map[int]PeerExport) (err error) {
+	defer m.beginApply(name, access, input).finish(&err)
+	g := m.generation(name)
+	// Even with no serving link, a prepared start can still grant the old keys.
+	g.replacement.clear()
+	if g.runtime.record == nil {
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
 		// or the remaining, verified link is suspended.
-		if m.generation(name).link.index != 0 {
+		if g.link.index != 0 {
 			return m.suspendPendingAccess(name)
 		}
 		link, err := m.Status(name)

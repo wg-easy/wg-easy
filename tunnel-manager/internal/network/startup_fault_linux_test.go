@@ -15,7 +15,10 @@ import (
 func TestStartupStepFailures(t *testing.T) {
 	const name = "wg-fault"
 	injected := errors.New("injected failure")
-	for index, step := range startSteps() {
+	for index, step := range lifecycleSteps() {
+		if step.up == nil {
+			continue
+		}
 		for _, when := range []string{"before", "after"} {
 			t.Run(step.name+"/"+when, func(t *testing.T) {
 				EnterNetworkNamespace(t)
@@ -40,12 +43,12 @@ func TestStartupStepFailures(t *testing.T) {
 					t.Fatal(err)
 				}
 				x := startup{m: m, name: name, kind: vpn.WireGuard, startPlan: startPlan{next: s, routes: routes, addressPlan: input.AddressPlan}}
-				steps := startSteps()
+				steps := lifecycleSteps()
 				lostReply := when == "after" && index == len(steps)-1
 				if !lostReply {
-					steps[index].run = func(x *startup) error {
+					steps[index].up = func(x *startup) error {
 						if when == "after" {
-							if err := step.run(x); err != nil {
+							if err := step.up(x); err != nil {
 								return err
 							}
 						}
@@ -70,7 +73,11 @@ func TestStartupStepFailures(t *testing.T) {
 					if err := m.Recover(name, false); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := m.StartTunnel(name, vpn.WireGuard, input); err != nil {
+					ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := m.Activate(name, vpn.WireGuard, ticket); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -528,6 +528,19 @@ func TestDaemonReadiness(t *testing.T) {
 	}
 }
 
+func startPreparedDriver(t *testing.T, m *network.Manager, name, kind string, s network.Startup) *network.Status {
+	t.Helper()
+	ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := m.Activate(name, kind, ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
 func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
 		t.Run(kind, func(t *testing.T) {
@@ -552,10 +565,7 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			link, err := m.StartTunnel(name, kind, s)
-			if err != nil {
-				t.Fatal(err)
-			}
+			link := startPreparedDriver(t, m, name, kind, s)
 			control, err := m.WireGuardControl(name)
 			if err != nil {
 				t.Fatal(err)
@@ -597,6 +607,31 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			if !m.Ready(t.Context(), name) {
 				t.Fatal("serving daemon lost readiness after the replacement executable changed")
 			}
+			// Even a working executable at a different inode needs a fresh
+			// preparation. Recovery must not silently change a selected driver.
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				t.Fatal(err)
+			}
+			copyPath := filepath.Join(t.TempDir(), "replacement")
+			runCommand(t, "cp", original, copyPath)
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", copyPath)
+			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+				t.Fatalf("recovery switched to a different executable: %v", err)
+			}
+			if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
+				t.Fatalf("original daemon after rejected switch: %+v (%v)", current, err)
+			}
+			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Activate(name, kind, ticket); err != nil {
+				t.Fatal(err)
+			}
+			if control, err := m.WireGuardControl(name); err != nil || !control.Userspace || !m.Ready(t.Context(), name) {
+				t.Fatalf("new userspace driver: %+v (%v)", control, err)
+			}
 		})
 	}
 }
@@ -606,9 +641,7 @@ func TestRecoverInterruptedReplacementProbe(t *testing.T) {
 	if dir := os.Getenv("WG_TEST_PROBE_DIR"); dir != "" {
 		m := network.NewManager(dir)
 		s := testStartup(t)
-		if _, err := m.StartTunnel(name, os.Getenv("WG_TEST_PROBE_KIND"), s); err != nil {
-			t.Fatal(err)
-		}
+		startPreparedDriver(t, m, name, os.Getenv("WG_TEST_PROBE_KIND"), s)
 		// The candidate inherits the probe TUN and the published listener.
 		// Kill the manager before it can read the candidate's capabilities.
 		candidate := filepath.Join(dir, "replacement")
@@ -673,6 +706,9 @@ func checkRecoveredProbe(t *testing.T, kind string, replacePublic bool) {
 	m := testManager(t, dir)
 	if err := m.Recover("wg-renamed", false); err != nil {
 		t.Fatal(err)
+	}
+	if link, err := m.Status(probe); err != nil || link != nil {
+		t.Fatalf("probe interface survived recovery: %+v (%v)", link, err)
 	}
 	if _, err := os.Lstat(private); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("private probe socket survived recovery: %v", err)
@@ -818,18 +854,25 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	if err := os.Rename(private, private+".original"); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if err := os.Rename(private+".original", private); err != nil {
-			t.Error(err)
-		}
-	}()
+	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("manual recovery trusted only the public socket: %v", err)
+	}
 	replacement, err := net.Listen("unix", private)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestResource(t, replacement)
 	if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("recovery read a different private control: %v", err)
+	}
+	closeTestResource(t, replacement)
+	if err := os.Rename(private+".original", private); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover(name, true); err != nil {
+		t.Fatalf("recovery of the original daemon: %v", err)
+	}
+	if current, err := fresh.Status(name); err != nil || current != nil {
+		t.Fatalf("inherited daemon survived recovery: %+v (%v)", current, err)
 	}
 }
 
@@ -987,11 +1030,12 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	}
 	if settingsMethod != "" {
 		var reply struct {
-			ID           uint64
-			Error        string
-			SyncRequired bool
+			ID      uint64
+			Error   string
+			Outcome *network.Outcome
 		}
-		if err := json.Unmarshal(replies.Bytes(), &reply); err != nil || reply.ID != 1 || reply.SyncRequired != (settingsMethod != "tunnel.recover") || !strings.Contains(reply.Error, "context canceled") {
+		if err := json.Unmarshal(replies.Bytes(), &reply); err != nil || reply.ID != 1 || reply.Outcome == nil ||
+			reply.Outcome.SyncPending != (settingsMethod != "tunnel.recover") || !strings.Contains(reply.Error, "context canceled") {
 			t.Errorf("stalled %s reply = %s, %v", settingsMethod, &replies, err)
 		}
 		if link, err := m.Status(name); err != nil || (link != nil && link.Up) {
@@ -1107,4 +1151,72 @@ func tunnelPing(t *testing.T, deadline time.Time) error {
 		return fmt.Errorf("unexpected ICMP reply from %s", src)
 	}
 	return nil
+}
+
+func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := testManager(t, dir)
+	name := "wgd" + rand.Text()[:10]
+	log := filepath.Join(dir, "hooks")
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Hooks.PreDown = fmt.Sprintf("echo pre >> %q && ip link set dev \"$INTERFACE\" group 0", log)
+	s.Hooks.PostDown = fmt.Sprintf("echo post >> %q", log)
+	original, err := network.StartUserspaceForTest(m, name, vpn.WireGuard, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := netlink.LinkByIndex(original.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("stop after marker changed: %v", err)
+	}
+	current, err := netlink.LinkByName(name)
+	if err != nil || current.Attrs().Index != original.Index || current.Attrs().Group != 0 {
+		t.Fatalf("changed link after failed stop: %+v (%v)", current, err)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+		t.Fatalf("unexpected peers after failed stop: %s", got)
+	}
+	if got, err := os.ReadFile(log); err != nil || string(got) != "pre\n" {
+		t.Fatalf("down hooks at rejection: %q (%v)", got, err)
+	}
+	if err := netlink.LinkSetGroup(current, int(link.Attrs().Group)); err != nil {
+		t.Fatal(err)
+	}
+	// The link marker is repaired, but the control name now belongs to
+	// another process. Keep the supervised daemon until both match again.
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	if err := os.Rename(private, private+".owned"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(private, []byte("operator"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("stop after control replacement: %v", err)
+	}
+	if got, err := os.ReadFile(private); err != nil || string(got) != "operator" {
+		t.Fatalf("replaced control was modified: %q (%v)", got, err)
+	}
+	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
+		t.Fatalf("unexpected peers after control replacement: %s", got)
+	}
+	if err := os.Rename(private+".owned", private); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop(name); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(log); err != nil || string(got) != "pre\npost\n" {
+		t.Fatalf("down hooks after correction: %q (%v)", got, err)
+	}
 }

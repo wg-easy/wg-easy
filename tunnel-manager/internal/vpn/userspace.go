@@ -132,6 +132,9 @@ func readUserspaceReply(input io.Reader, field func(key, value string) error) er
 			if err != nil {
 				return errors.New("invalid userspace result code")
 			}
+			if code == -int(syscall.EADDRINUSE) || code == int(syscall.EADDRINUSE) {
+				return fmt.Errorf("%w (errno %d): %w", errUserspaceRejected, code, syscall.EADDRINUSE)
+			}
 			if code != 0 {
 				return fmt.Errorf("%w (errno %d)", errUserspaceRejected, code)
 			}

@@ -46,17 +46,27 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 	}
 
 	// EEXIST can also mean the address has a different prefix length.
-	link := &netlink.Device{Index: index}
-	addresses, err := netlink.AddrList(link, family)
+	if err := verifyGateways(index, []netip.Prefix{prefix}); err != nil {
+		return errors.Join(unix.EEXIST, err)
+	}
+	return nil
+}
+
+// Hooks may add other addresses. Only the exact gateway prefixes assigned
+// to this link can confirm a startup or an interrupted address publication.
+func verifyGateways(index int, gateways []netip.Prefix) error {
+	addresses, err := netlink.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_ALL)
 	if err != nil {
 		return err
 	}
-	for _, address := range addresses {
-		if address.Peer == nil && address.IPNet != nil && iputil.PrefixFromIPNet(*address.IPNet) == prefix {
-			return nil
+	for _, prefix := range gateways {
+		if !slices.ContainsFunc(addresses, func(address netlink.Addr) bool {
+			return address.Peer == nil && address.IPNet != nil && iputil.PrefixFromIPNet(*address.IPNet) == prefix
+		}) {
+			return fmt.Errorf("gateway address %s is missing from link %d", prefix, index)
 		}
 	}
-	return unix.EEXIST
+	return nil
 }
 
 // Observe the kernel's own route notifications when we assign a fresh pool.

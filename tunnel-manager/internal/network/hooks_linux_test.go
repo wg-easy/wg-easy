@@ -1,6 +1,7 @@
 package network_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,47 @@ import (
 func TestMain(m *testing.M) {
 	hooks.MaybeRunSupervisor()
 	os.Exit(m.Run())
+}
+
+func TestRestoreWaitsForCurrentGrants(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-grants"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Hooks.PostDown = "wg set wg-owner listen-port 51901"
+	holder := testManager(t, t.TempDir())
+	other := testStartup(t)
+	other.Device.ListenPort = 51900
+	other.Network.IPv4CIDR = "192.0.2.0/24"
+	other.Network.IPv6CIDR = "fd90::/64"
+	if _, err := holder.StartTunnel("wg-owner", "wireguard", other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort = 51901
+	s.Hooks.PostDown = ""
+	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("PostDown did not block the replacement: %v", err)
+	}
+	if live, err := m.Status(name); err != nil || live != nil || m.Outcome(name).Next != network.Rebuild {
+		t.Fatalf("restored stale grants before SQLite refresh: %+v (%v)", live, err)
+	}
+	s.Clients = []network.ClientSettings{}
+	if err := m.RecoverServing(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if o := m.Outcome(name); o.Generation != network.Restored || !o.Ready || !o.AccessConfirmed || !o.RestartRequired {
+		t.Fatalf("restoration with fresh grants = %+v", o)
+	}
+	if peers := runCommand(t, "wg", "show", name, "peers"); peers != "" {
+		t.Fatalf("restored stale key: %s", peers)
+	}
+	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
+		t.Fatalf("restored wrong port: %s", port)
+	}
 }
 
 func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
@@ -70,18 +112,29 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			s.Device.ListenPort = tc.port
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
 			_, err = m.PrepareStart(name, "wireguard", true, true, nil, s)
-			want := "retained"
+			generation, next := network.Retained, network.Maintain
 			if tc.phase == "PostDown" {
-				want = "restored"
+				generation = network.Restored
 				if port == tc.port {
-					want = "recovery"
+					generation, next = network.Absent, network.Recover
 				}
-			}
-			if failure, ok := errors.AsType[*network.ReplacementError](err); !ok || failure.Outcome != want {
-				t.Fatalf("want %s after rejection, got %+v", want, failure)
 			}
 			if !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatalf("port acquired during %s: %v", tc.phase, err)
+			}
+			operation := network.Operation("prepare")
+			if generation == network.Restored {
+				if o := m.Outcome(name); !o.RestorePending || o.Generation != network.Absent || o.Next != network.Rebuild {
+					t.Fatalf("unexpected recovery request: %+v", o)
+				}
+				if err := m.RecoverServing(name, s); err != nil {
+					t.Fatal(err)
+				}
+				operation = "rebuild"
+			}
+			if o := m.Outcome(name); o.Operation != operation || o.Generation != generation ||
+				o.Ready != (generation == network.Restored) || !o.AccessConfirmed || o.SyncPending || !o.RestartRequired || o.InspectionHold || o.Next != next {
+				t.Fatalf("outcome after %s acquired %d = %+v", tc.phase, tc.port, o)
 			}
 			if plan, planErr := m.StartedPlan(name); planErr != nil || plan != nil {
 				t.Fatalf("rejected restart confirmed proposed addresses: %+v (%v)", plan, planErr)
@@ -95,8 +148,8 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, network.ErrRestartRejected) {
-				t.Fatalf("did not restore the previous settings: %v", err)
+			if generation == network.Retained && !errors.Is(err, network.ErrRestartRejected) {
+				t.Fatalf("did not retain the previous settings: %v", err)
 			}
 			current, err := m.Status(name)
 			if err != nil || current == nil || !current.Up || !current.Owned || (tc.phase == "PreDown") != (current.Index == original.Index) || m.Ready(t.Context(), name) != (tc.phase == "PostDown") {
@@ -114,9 +167,19 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("completed hook = %q (%v)", data, err)
 			}
+			if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatal("second rejection:", err)
+			}
+			if o := m.Outcome(name); o.Generation != network.Retained || o.Ready != (tc.phase == "PostDown") || o.Next != network.Maintain {
+				t.Fatalf("second rejection = %+v", o)
+			}
 			runCommand(t, "wg", "set", "wg-port-owner", "listen-port", "0")
 			if err := replace(m, name, "wireguard", s); err != nil {
 				t.Fatal(err)
+			}
+			if o := m.Outcome(name); o.Operation != "activate" || o.Generation != network.Started ||
+				!o.Ready || o.RestartRequired || o.SyncPending || o.Next != network.Maintain {
+				t.Fatalf("corrected retry = %+v", o)
 			}
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("retry replayed %s: %q (%v)", tc.phase, data, err)
@@ -306,7 +369,7 @@ func TestInterruptedServerHook(t *testing.T) {
 			m := testManager(t, dir)
 			// The saved name can also change between processes.
 			for range 2 {
-				if err := m.Recover("wg-new", false); err == nil || !strings.Contains(err.Error(), tc.phase) {
+				if err := m.Recover("wg-new", false); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), tc.phase+" outcome unknown") {
 					t.Fatalf("expected inspection hold for %s: %v", tc.phase, err)
 				}
 				if s, err := m.Status("wg-hook"); err != nil || s != nil {
@@ -564,7 +627,8 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			}
 			input, sender := io.Pipe()
 			defer sender.Close()
-			var output io.Writer = io.Discard
+			var replies bytes.Buffer
+			var output io.Writer = &replies
 			if brokenOutput {
 				reader, writer := io.Pipe()
 				reader.Close()
@@ -594,7 +658,10 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 					_, err := fmt.Fprintln(sender, `{"id":2,"method":"tunnel.peerStats","params":{"name":"wg-session"}}`)
 					sent <- err
 				} else {
-					sent <- sender.Close()
+					// Queue a manual acknowledgement behind the active command.
+					// Disconnecting must not let it clear the resulting hold.
+					_, err := fmt.Fprintln(sender, `{"id":2,"method":"tunnel.recover","params":{"name":"wg-session","manualRestart":true}}`)
+					sent <- errors.Join(err, sender.Close())
 				}
 			}()
 			start := time.Now()
@@ -618,6 +685,37 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			}
 			if got, err := m.Status(name); err != nil || got != nil {
 				t.Fatalf("tunnel survived session: %+v, %v", got, err)
+			}
+			if !brokenOutput {
+				decoder := json.NewDecoder(&replies)
+				for _, id := range []int{2, 1} {
+					var reply struct {
+						ID      int
+						Status  int
+						Outcome *network.Outcome
+					}
+					if err := decoder.Decode(&reply); err != nil || reply.ID != id || reply.Status != 503 ||
+						reply.Outcome == nil || reply.Outcome.Operation != "recover" {
+						t.Fatalf("unexpected shutdown reply: %+v, %v", reply, err)
+					}
+					o := reply.Outcome
+					if id == 2 && (o.Generation != network.Unknown || o.AccessConfirmed || o.Ready || o.Next != network.Recover) {
+						t.Fatalf("queued recovery claimed effects: %+v", o)
+					}
+					if id == 1 && (!o.InspectionHold || o.Next != network.Hold) {
+						t.Fatalf("interrupted recovery lost the inspection hold: %+v", o)
+					}
+				}
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fresh := testManager(t, dir)
+			if err := fresh.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+				t.Fatalf("automatic recovery lost the interrupted command: %v", err)
+			}
+			if err := fresh.Recover(name, true); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -832,8 +930,8 @@ func TestFailedPreUpRequiresInspection(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
 		t.Fatalf("failed PreUp did not hold startup: %v", err)
 	}
-	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
-		t.Fatalf("automatic recovery bypassed inspection: %v", err)
+	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreUp failed") {
+		t.Fatalf("automatic recovery lost the known PreUp failure: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "partial\n" {
 		t.Fatalf("PreUp effects: %q (%v)", got, err)
@@ -911,8 +1009,11 @@ func TestInvalidSavedHookRecovery(t *testing.T) {
 	if err := m.Stop(name); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown and PostDown") {
 		t.Fatalf("invalid recorded down hooks should require inspection: %v", err)
 	}
-	if !m.HeldTunnelGone(name) {
-		t.Fatal("completed teardown did not confirm access removal")
+	if err := m.Recover(name, false, testKey(t).PublicKey().String()); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("revocation acknowledged the hold: %v", err)
+	}
+	if o := m.Outcome(name); !o.AccessConfirmed || o.Generation != network.Absent || o.Next != network.Hold {
+		t.Fatalf("completed teardown did not confirm access removal: %+v", o)
 	}
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
@@ -1013,8 +1114,11 @@ func TestLegacyHookHold(t *testing.T) {
 	m := testManager(t, dir)
 	const name = "wg-new"
 	s := testStartup(t)
-	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) {
+	if err := m.Recover(name, false, testKey(t).PublicKey().String()); !errors.Is(err, network.ErrHookHold) || !errors.Is(err, network.ErrAccessPending) {
 		t.Fatalf("automatic recovery bypassed a legacy hold: %v", err)
+	}
+	if o := m.Outcome(name); !o.InspectionHold || !o.SyncPending || o.Next != network.Hold || o.AccessConfirmed {
+		t.Fatalf("automatic recovery must wait for inspection: %+v", o)
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
 		t.Fatalf("direct startup bypassed a legacy hold: %v", err)
@@ -1042,7 +1146,7 @@ func TestLegacyHookHold(t *testing.T) {
 }
 
 func TestSuccessfulHookCheckpointRetry(t *testing.T) {
-	for _, phase := range []string{"PostUp", "PreDown", "PostDown"} {
+	for _, phase := range []string{"PreUp", "PostUp", "PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			dir := t.TempDir()
@@ -1055,7 +1159,11 @@ record="${CONFIG_FILE%/*}/.wg-easy/go-hooks-$INTERFACE"
 mv "$record" "$record.previous"
 mkdir "$record"`
 			want := "done"
-			if phase == "PostUp" {
+			if phase == "PreUp" {
+				s.Hooks.PreUp = hook
+				s.Hooks.PreDown = `echo unexpected >> "$CONFIG_FILE.log"`
+				s.Hooks.PostDown = s.Hooks.PreDown
+			} else if phase == "PostUp" {
 				s.Hooks.PostUp = hook
 				s.Hooks.PreDown = `echo before >> "$CONFIG_FILE.log"`
 				s.Hooks.PostDown = `echo after >> "$CONFIG_FILE.log"`
@@ -1066,7 +1174,7 @@ mkdir "$record"`
 				s.Hooks.PostDown = hook
 			}
 			_, err := m.StartTunnel(name, "wireguard", s)
-			if phase != "PostUp" {
+			if strings.HasSuffix(phase, "Down") {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1082,7 +1190,15 @@ mkdir "$record"`
 			if err := os.Rename(record+".previous", record); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.Recover(name, false); err != nil {
+			err = m.Recover(name, false)
+			if phase == "PreUp" {
+				// PreUp completed, but PostUp never armed shutdown hooks.
+				if !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "startup after PreUp") {
+					t.Fatalf("lost completed PreUp: %v", err)
+				}
+				err = m.Recover(name, true)
+			}
+			if err != nil {
 				t.Fatalf("retrying hook checkpoint: %v", err)
 			}
 			if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != want {

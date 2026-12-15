@@ -3,8 +3,10 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"syscall"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -43,17 +45,30 @@ func (routes *routePlan) restoreLearned(journal *state.HookJournal, name, namesp
 	}
 	for key := range routes.passive {
 		if addr, ok := remembered[key.String()]; ok {
-			if routes.learned == nil {
-				routes.learned = make(map[wgtypes.Key]netip.AddrPort)
-			}
-			routes.learned[key] = addr
+			routes.rememberEndpoint(key, addr)
 		}
 	}
 	return nil
 }
 
-func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {
+// Learned addresses are routing hints only for peers without a saved endpoint.
+func (routes *routePlan) rememberEndpoint(key wgtypes.Key, addr netip.AddrPort) {
+	if !routes.passive[key] {
+		return
+	}
+	if routes.learned == nil {
+		routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+	}
+	// An IPv4-mapped address uses the IPv4 socket and routing policy.
+	routes.learned[key] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+}
+
+func (m *Manager) StartTunnel(name, kind string, input Startup) (link *Status, err error) {
+	defer m.begin(name, start, input.Clients).finish(&err)
 	m.generation(name).replacement.clear()
+	if input.AddressPlan != "" {
+		return nil, errors.New("an address plan requires a prepared startup ticket")
+	}
 	s, err := input.startConfig(name)
 	if err != nil {
 		return nil, err
@@ -62,7 +77,7 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 	if err != nil {
 		return nil, err
 	}
-	return m.executeStart(name, kind, startPlan{next: s, routes: routes, addressPlan: input.AddressPlan})
+	return m.executeStart(name, kind, startPlan{next: s, routes: routes})
 }
 
 // A cold preflight only resolves configured peers. Learned addresses stay
@@ -109,10 +124,10 @@ type startup struct {
 
 func (m *Manager) executeStart(name, kind string, plan startPlan) (*Status, error) {
 	x := startup{m: m, name: name, kind: kind, startPlan: plan}
-	return x.execute(startSteps())
+	return x.execute(lifecycleSteps())
 }
 
-func (x *startup) execute(steps []startStep) (_ *Status, err error) {
+func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
 	defer func() {
 		if x.journal != nil {
 			x.journal.Release()
@@ -125,7 +140,10 @@ func (x *startup) execute(steps []startStep) (_ *Status, err error) {
 		}
 	}()
 	for _, step := range steps {
-		if err := step.run(x); err != nil {
+		if step.up == nil {
+			continue
+		}
+		if err := step.up(x); err != nil {
 			return nil, err
 		}
 	}
@@ -206,9 +224,47 @@ func (x *startup) preUp() error {
 }
 
 func (x *startup) configure() error {
-	var err error
-	x.deferred, err = x.m.configureNewLink(x.name, x.next)
+	restart, err := vpn.ApplySaved(x.ctx, x.m, x.name, *x.next.Device, x.next.peers, nil, nil)
+	if err != nil {
+		return x.bindError(err)
+	}
+	if restart {
+		return errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
+	}
+	return nil
+}
+
+// A probe reserves no socket. Userspace can bind when the device is
+// configured, while the kernel binds when the link is brought up.
+func (x *startup) bindError(err error) error {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return fmt.Errorf("bind UDP listen port %d for %s: %w", x.next.Device.ListenPort, x.name, err)
+	}
 	return err
+}
+
+// Only the new link, after PreUp, tells us which addresses Linux accepts.
+// A learned peer may also defer a pool until PostUp supplies a host route.
+func (x *startup) addresses() error {
+	m, name, s := x.m, x.name, x.next
+	addresses := s.addresses
+	link := m.generation(name).link
+	if len(link.learned) > 0 {
+		device, err := m.routingStats(x.ctx, name)
+		if err != nil {
+			return err
+		}
+		addresses, x.deferred, err = s.initialAddresses(link.index, m.deviceEndpoints(name, device))
+		if err != nil {
+			return err
+		}
+	}
+	finishObservation := m.observePoolBroadcast(name, addresses)
+	defer finishObservation()
+	if err := m.EnsureAddresses(name, addresses); err != nil {
+		return err
+	}
+	return x.bindError(m.raise(name))
 }
 
 func (x *startup) installRoutes() error {
@@ -232,6 +288,11 @@ func (x *startup) installRoutes() error {
 func (x *startup) postUp() error {
 	s := x.next
 	if x.record.Filtering {
+		// PreUp can change the available extensions. The generated policy
+		// alone cannot verify sites masked until another peer expires.
+		if err := x.m.checkReplyFamilies(x.ctx, s.replyFamilies); err != nil {
+			return err
+		}
 		apply := firewall.Apply
 		if s.Hooks.PostUp != "" {
 			// A hook can prepend ACCEPT rules ahead of INPUT and FORWARD.
@@ -296,12 +357,9 @@ func (x *startup) verify() error {
 	if s.Hooks.PostUp != "" {
 		if x.mtuBeforeHook != 0 {
 			x.autoMTU, err = x.m.refreshPostUpMTU(x.name, s.DisableIPv6, x.mtuBeforeHook)
-			if x.replacing && errors.Is(err, ErrAutomaticMTU) {
-				// A previously successful hook can change an external route on
-				// this run. Keep the link serving and retry MTU on the next apply.
-				x.pendingRoutes = errors.Join(x.pendingRoutes, err)
-				x.autoMTU = nil
-			} else if err != nil {
+			// A route conflict can be retried on a serving link. An unusable
+			// transport path must fail activation before address publication.
+			if err != nil {
 				return err
 			}
 		}
@@ -346,49 +404,17 @@ func (x *startup) publish() error {
 	if err := releasePostUpGuard(x.ctx, x.journal, x.record); err != nil {
 		return err
 	}
-	if x.addressPlan != "" {
-		// This is the last fallible step before reporting success. A crash
-		// after this checkpoint can be reconciled against the live generation.
-		if err := x.m.confirmAddressPlan(x.journal, x.record, x.addressPlan); err != nil {
-			return err
-		}
-		link.AddressPlan = x.record.AddressPlan
+	// Verify every start, including restoration. Only a renumber needs
+	// a durable checkpoint for publication after a lost reply.
+	if err := x.confirmActivation(); err != nil {
+		return err
 	}
+	link.AddressPlan = x.record.AddressPlan
 	g.base = base
+	g.runtime.pendingRoutes = x.pendingRoutes != nil
 	x.m.setReady(x.name, true)
 	x.link = link
 	return nil
-}
-
-func (m *Manager) configureNewLink(name string, s tunnelConfig) ([]netip.Prefix, error) {
-	ctx, cancel := m.operationContext(m.lifetime(name))
-	defer cancel()
-	restart, err := vpn.ApplySaved(ctx, m, name, *s.Device, s.peers, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	if restart {
-		return nil, errors.New("PreUp set AmneziaWG parameters that require a fresh interface to reset")
-	}
-	addresses := s.addresses
-	var deferred []netip.Prefix
-	link := m.generation(name).link
-	if len(link.learned) > 0 {
-		device, err := m.routingStats(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		addresses, deferred, err = s.initialAddresses(link.index, m.deviceEndpoints(name, device))
-		if err != nil {
-			return nil, err
-		}
-	}
-	finishObservation := m.observePoolBroadcast(name, addresses)
-	defer finishObservation()
-	if err := m.EnsureAddresses(name, addresses); err != nil {
-		return nil, err
-	}
-	return deferred, m.raise(name)
 }
 
 // A peer may have roamed during PreDown. Let PostUp establish an uplink

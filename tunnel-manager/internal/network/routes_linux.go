@@ -661,23 +661,9 @@ func (s routeSnapshot) onlyOffTunnelRoutes(addr netip.Addr) bool {
 // A fresh device has no learned endpoints. Keep the serving link when losing
 // one would let a connected prefix or a main-table site capture its transport.
 func (p *routePlan) checkLearnedRoutes(r *state.HookRecord, s tunnelConfig, paths routeEndpoints, livePeers []vpn.PeerStat, hookRoutes hookRouteChanges) error {
-	keys := make(map[wgtypes.Key]bool)
-	for _, peer := range s.peers {
-		if peer.Endpoint == nil || *peer.Endpoint == "" {
-			if key, err := wgtypes.ParseKey(peer.PublicKey); err == nil {
-				keys[key] = true
-			}
-		}
-	}
-	if len(keys) == 0 {
-		return nil
-	}
 	for _, peer := range livePeers {
-		if peer.Endpoint != nil && keys[peer.PublicKey] {
-			if p.learned == nil {
-				p.learned = make(map[wgtypes.Key]netip.AddrPort)
-			}
-			p.learned[peer.PublicKey] = *peer.Endpoint
+		if peer.Endpoint != nil {
+			p.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
 		}
 	}
 	for _, endpoint := range p.learned {

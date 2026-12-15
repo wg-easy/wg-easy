@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -80,10 +82,24 @@ func TestStartedPlanAfterManagerCrash(t *testing.T) {
 		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:       &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall:     &firewall.Config{Enabled: new(false)},
-		RoutingTable: "off", Clients: []ClientSettings{},
+		RoutingTable: "off",
+		Clients: []ClientSettings{{
+			ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
+		}},
 		AddressPlan: strings.Repeat("a", 64),
 	}
-	link, err := first.StartTunnel(name, "wireguard", input)
+	if _, err := first.StartTunnel(name, "wireguard", input); err == nil {
+		t.Fatal("an unprepared start accepted an address plan")
+	}
+	ticket, err := first.PrepareStart(name, "wireguard", false, false, nil, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan, err := first.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("preparation alone confirmed a plan: %+v (%v)", plan, err)
+	}
+	link, err := first.Activate(name, "wireguard", ticket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +124,28 @@ func TestStartedPlanAfterManagerCrash(t *testing.T) {
 	if err != nil || plan == nil || plan.Managed || plan.AddressPlan != input.AddressPlan {
 		t.Fatalf("inherited plan = %+v (%v)", plan, err)
 	}
+	setPeer := func(field, value string) {
+		t.Helper()
+		if out, err := exec.Command("wg", "set", name, "peer", input.Clients[0].PublicKey, field, value).CombinedOutput(); err != nil {
+			t.Fatalf("change peer %s: %s (%v)", field, out, err)
+		}
+	}
+	// The kernel can retain the generation while peer ownership has changed.
+	setPeer("allowed-ips", "10.8.0.42/32,fd08::2/128")
+	if plan, err := next.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("stale inherited plan = %+v (%v)", plan, err)
+	}
+	setPeer("allowed-ips", "fd08::2/128,10.8.0.2/32")
+	setPeer("endpoint", "192.0.2.1:51820")
+	if plan, err := next.StartedPlan(name); err != nil || plan == nil || plan.Managed || plan.AddressPlan != input.AddressPlan {
+		t.Fatalf("roaming endpoint invalidated the allocation: %+v (%v)", plan, err)
+	}
+	if out, err := exec.Command("ip", "-6", "addr", "flush", "dev", name).CombinedOutput(); err != nil {
+		t.Fatalf("remove gateway: %s (%v)", out, err)
+	}
+	if plan, err := next.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("inherited plan without the IPv6 gateway: %+v (%v)", plan, err)
+	}
 	// An unrelated link with the same name must never confirm the plan.
 	device, err := netlink.LinkByIndex(link.Index)
 	if err != nil {
@@ -115,6 +153,9 @@ func TestStartedPlanAfterManagerCrash(t *testing.T) {
 	}
 	if err := netlink.LinkDel(device); err != nil {
 		t.Fatal(err)
+	}
+	if plan, err := next.StartedPlan(name); err != nil || plan != nil {
+		t.Fatalf("missing link confirmed plan = %+v (%v)", plan, err)
 	}
 	if err := netlink.LinkAdd(&netlink.Dummy{Name: name, Flags: net.FlagUp}); err != nil {
 		t.Fatal(err)
@@ -462,7 +503,7 @@ func TestRecoverMismatchedRecordedKind(t *testing.T) {
 			if err := m.Recover(link.Name, manual); !errors.Is(err, ErrForeignLink) {
 				t.Fatalf("%s recovery (manual %t) accepted a different VPN kind: %v", phase, manual, err)
 			}
-			if saved, err := j.Read(link.Name); err != nil || saved == nil || *saved != *record {
+			if saved, err := j.Read(link.Name); err != nil || !reflect.DeepEqual(saved, record) {
 				t.Fatalf("%s recovery changed the journal: %+v (%v)", phase, saved, err)
 			}
 		}

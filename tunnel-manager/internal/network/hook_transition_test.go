@@ -14,6 +14,7 @@ import (
 // from the in-memory copy held by the running manager.
 func TestHookTransitionFaults(t *testing.T) {
 	failure := errors.New("interrupted journal write")
+	exitFailure := errors.New("exit status 1")
 	for _, step := range []struct {
 		from, hook, done state.HookPhase
 	}{
@@ -34,6 +35,8 @@ func TestHookTransitionFaults(t *testing.T) {
 			{"not launched", 0, false, hooks.ErrNotStarted},
 			{"failed rollback", 2, false, hooks.ErrNotStarted},
 			{"unknown", 0, false, hooks.ErrUnconfirmedGroup},
+			{"failure before outcome", 2, false, exitFailure},
+			{"failure after outcome", 2, true, exitFailure},
 			{"before outcome", 2, false, nil},
 			{"after outcome", 2, true, nil},
 			{"ok", 0, false, nil},
@@ -41,6 +44,9 @@ func TestHookTransitionFaults(t *testing.T) {
 			t.Run(string(step.from)+"/"+string(step.hook)+"/"+fault.name, func(t *testing.T) {
 				var g generation
 				initial := state.HookRecord{Name: "wg0", Index: 1, LinkGroup: 3, Namespace: "test", Phase: step.from, PreDown: "pre", PostDown: "post"}
+				if step.from == state.HookDeleting {
+					initial.PreDown = ""
+				}
 				disk, r := initial, initial
 				saves, ran := 0, 0
 				save := func(r *state.HookRecord, p state.HookPhase) error {
@@ -66,15 +72,34 @@ func TestHookTransitionFaults(t *testing.T) {
 					return fault.launchErr
 				}
 				err := g.transitionHook(&r, step.hook, save, launch)
-				if (fault.failAt != 0) != errors.Is(err, failure) || (fault.launchErr != nil && !errors.Is(err, fault.launchErr)) || (err != nil && fault.name == "ok") {
+				// A failed down hook continues teardown and reports the hold at release.
+				down := step.done == state.HookDeleting
+				wantLaunchErr := fault.launchErr != nil && !(down && fault.launchErr == exitFailure)
+				if (fault.failAt != 0) != errors.Is(err, failure) || (wantLaunchErr && !errors.Is(err, fault.launchErr)) || (err != nil && fault.name == "ok") {
 					t.Fatalf("unexpected result: %v", err)
 				}
-				if err := g.resumeCheckpoint(&disk, save); err != nil {
+				// Seeing the rename does not establish durability. If the
+				// directory still cannot sync, recovery must remain pending.
+				if fault.renamed {
+					err := g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return failure }, func() error { return failure })
+					if !errors.Is(err, failure) {
+						t.Fatalf("advanced after failed directory sync: %v", err)
+					}
+				}
+				if err := g.resumeCheckpoint(&disk, save, func() error { return nil }); err != nil {
 					t.Fatal(err)
 				}
 				if fault.launchErr == hooks.ErrUnconfirmedGroup {
 					if disk.Phase != step.hook || ran != 1 {
 						t.Fatal("lost unknown outcome")
+					}
+					return
+				}
+				if fault.launchErr == exitFailure {
+					pendingPost := step.hook == state.HookPreDown
+					if ran != 1 || disk.Phase != state.HookDeleting || disk.Failed != string(step.hook) ||
+						disk.PreDown != "" || (disk.PostDown != "") != pendingPost {
+						t.Fatalf("lost known failure or armed the wrong cleanup: %+v", disk)
 					}
 					return
 				}
@@ -127,6 +152,8 @@ func TestCheckpointBelongsToGeneration(t *testing.T) {
 		{"index", func(r *state.HookRecord) { r.Index++ }},
 		{"namespace", func(r *state.HookRecord) { r.Namespace = "other" }},
 		{"group", func(r *state.HookRecord) { r.LinkGroup++ }},
+		{"owner", func(r *state.HookRecord) { r.Owner = "other" }},
+		{"protocol", func(r *state.HookRecord) { r.Env.Amnezia = true }},
 		{"phase", func(r *state.HookRecord) { r.Phase = state.HookHeld }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,7 +165,7 @@ func TestCheckpointBelongsToGeneration(t *testing.T) {
 				t.Fatal("checkpoint overwrote a different generation or phase")
 				return nil
 			}
-			if err := g.resumeCheckpoint(&disk, save); err != nil || g.checkpoint != nil || !reflect.DeepEqual(disk, want) {
+			if err := g.resumeCheckpoint(&disk, save, nil); err != nil || g.checkpoint != nil || !reflect.DeepEqual(disk, want) {
 				t.Fatalf("stale checkpoint was not discarded: %+v (%v)", disk, err)
 			}
 		})
@@ -146,11 +173,11 @@ func TestCheckpointBelongsToGeneration(t *testing.T) {
 	g := generation{checkpoint: &hookCheckpoint{from: initial.Phase, next: next}}
 	disk := initial
 	failure := errors.New("still unable to save")
-	err := g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return failure })
+	err := g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return failure }, nil)
 	if !errors.Is(err, failure) || g.checkpoint == nil || !reflect.DeepEqual(disk, initial) {
 		t.Fatal("failed retry lost its checkpoint or changed the record")
 	}
-	err = g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return nil })
+	err = g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return nil }, nil)
 	if err != nil || g.checkpoint != nil || !reflect.DeepEqual(disk, next) {
 		t.Fatal("retry did not complete the original transition")
 	}

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -25,7 +26,7 @@ import (
 type mtuInputs struct {
 	routeEndpoints
 	projectedTunnel    map[netip.AddrPort]bool // True selects the replacement tunnel, false leaves the route uncertain.
-	hookOverride       bool
+	hookOverride       int
 	unknownEndpoint    bool
 	markMayChange      bool
 	poolsMayDefer      bool
@@ -220,39 +221,65 @@ func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous 
 
 // A failed MTU write can follow successful changes to both the device and
 // its peers. Check the serving MTU against the endpoints the device kept.
-func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.AmneziaSettings) error {
+func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.AmneziaSettings) (*mtuInputs, error) {
 	d, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer d.Release()
-	if d.S4 != *previous.S4 {
+	// The link write can succeed before its acknowledgement is lost. If
+	// reverting to a smaller MTU, lower it before restoring larger padding.
+	base := m.generation(name).base
+	target, inputs := base.mtu, base.autoMTU
+	if inputs != nil && inputs.hookOverride != 0 {
+		target = inputs.hookOverride
+	}
+	if target == 0 {
+		inputs, err = m.liveMTUInputs(name)
+		if err != nil {
+			return nil, err
+		}
+		inputs.transportPadding = *previous.S4
+		target, err = inputs.detect(name, s.DisableIPv6)
+		if err != nil {
+			return nil, err
+		}
+	}
+	link, err := m.activeLink(name)
+	if err != nil {
+		return nil, err
+	}
+	if target < link.MTU {
+		if err := m.SetMTU(name, target); err != nil {
+			return nil, err
+		}
+	}
+	if !reflect.DeepEqual(d.PaddingSettings(), previous) {
 		var settings vpn.AmneziaSettings
 		if s.Device.Amnezia != nil {
 			settings = *s.Device.Amnezia
 		}
 		if err := d.RestorePadding(settings, previous); err != nil {
-			return err
+			return nil, err
+		}
+		verified, err := vpn.OpenDevice(m.sessionContext, m, name)
+		if err != nil {
+			return nil, err
+		}
+		verified.Release()
+		if !reflect.DeepEqual(verified.PaddingSettings(), previous) {
+			return nil, errors.New("restored transport padding differs from the serving settings")
 		}
 	}
-	inputs, err := m.liveMTUInputs(name)
-	if err != nil {
-		return err
+	if target > link.MTU {
+		return inputs, m.SetMTU(name, target)
 	}
-	limit, err := inputs.detect(name, s.DisableIPv6)
-	if err != nil {
-		return err
-	}
-	link, err := m.activeLink(name)
-	if err == nil && link.MTU > limit {
-		return m.SetMTU(name, limit)
-	}
-	return err
+	return inputs, nil
 }
 
 func (m *Manager) applyAutomaticMTU(name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
 	// Unrelated saves preserve the MTU selected for these paths and padding.
-	if previous != nil && previous.hookOverride || inputs.samePaths(previous) {
+	if previous != nil && previous.hookOverride != 0 || inputs.samePaths(previous) {
 		return previous, nil
 	}
 	mtu, err := inputs.detect(name, disableIPv6)
@@ -274,7 +301,7 @@ func (m *Manager) refreshPostUpMTU(name string, disableIPv6 bool, before int) (*
 		// Keep the hook's MTU even if it also changed the socket mark or peers.
 		inputs, err := m.liveMTUInputs(name)
 		if err == nil {
-			inputs.hookOverride = true
+			inputs.hookOverride = link.MTU
 		}
 		return inputs, err
 	}
@@ -288,7 +315,7 @@ func (m *Manager) MaintainRoutes(name string) error {
 	link := m.generation(name).link
 	r := m.generation(name).runtime.record
 	previous := m.generation(name).base.autoMTU
-	watchMTU := previous != nil && !previous.hookOverride && (previous.unknownEndpoint || len(previous.endpoints) > 0)
+	watchMTU := previous != nil && previous.hookOverride == 0 && (previous.unknownEndpoint || len(previous.endpoints) > 0)
 	watchPeers := link.routePlan != nil && len(link.routePlan.passive) > 0
 	if r == nil || (!link.watchSites && !watchMTU && !watchPeers) {
 		return nil

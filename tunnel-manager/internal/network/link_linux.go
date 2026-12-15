@@ -95,8 +95,7 @@ func recoverSockets(name, control string) error {
 	return visitSocketNames(name, control, supervisor.Recover)
 }
 
-func (m *Manager) checkSocketCleanup(name, owner string) error {
-	serving := m.generation(name).runtime.daemon
+func checkSocketSlots(name, owner string, serving vpn.Control) error {
 	return visitSocketNames(name, socketID(owner, name), func(name, kind, control string) error {
 		return supervisor.CheckRecovery(name, kind, control, serving)
 	})
@@ -160,29 +159,44 @@ func userspaceExecutable(kind string) (os.FileInfo, error) {
 	return os.Stat(path)
 }
 
+// Keep ownership of the one nonpersistent queue from the first ioctl. A
+// failure setting its owner or group leaves a real, still unmarked link until
+// the descriptor is closed. Recovery cannot infer ownership from its name.
+func openTUN(name string) (*os.File, error) {
+	req, err := unix.NewIfreq(name)
+	if err != nil {
+		return nil, err
+	}
+	const path = "/dev/net/tun"
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	req.SetUint16(unix.IFF_TUN | unix.IFF_TUN_EXCL | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
+	err = unix.IoctlIfreq(fd, unix.TUNSETIFF, req)
+	if err == nil {
+		err = unix.IoctlSetInt(fd, unix.TUNSETOWNER, 0)
+	}
+	if err == nil {
+		err = unix.IoctlSetInt(fd, unix.TUNSETGROUP, 0)
+	}
+	if err == nil {
+		err = unix.SetNonblock(fd, true)
+	}
+	if err != nil {
+		return nil, errors.Join(&os.PathError{Op: "create TUN", Path: path, Err: err}, unix.Close(fd))
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
 func checkTUNAccess() error {
-	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	// A runtime can allow TUNGETFEATURES but deny creation, or vice versa.
+	// An unnamed exclusive TUN stays down and disappears on close.
+	tun, err := openTUN("")
 	if err != nil {
 		return err
 	}
-	// TUNGETFEATURES identifies a usable clone device without creating a link.
-	// TUN_EXCL controls creation and is not an advertised feature.
-	const required = unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_VNET_HDR
-	fd := int(tun.Fd())
-	features, err := unix.IoctlGetUint32(fd, unix.TUNGETFEATURES)
-	if err != nil {
-		// Some runtimes allow TUN creation but restrict the optional query.
-		// An unnamed, exclusive TUN stays down and disappears on close.
-		req := new(unix.Ifreq)
-		req.SetUint16(required | unix.IFF_TUN_EXCL)
-		err = unix.IoctlIfreq(fd, unix.TUNSETIFF, req)
-	} else if features&required != required {
-		err = fmt.Errorf("required TUN flags %#x unavailable in %#x", required, features)
-	}
-	if err != nil {
-		err = &os.PathError{Op: "check TUN features", Path: tun.Name(), Err: err}
-	}
-	return errors.Join(err, tun.Close())
+	return tun.Close()
 }
 
 func checkUserspaceDriver(kind string) (os.FileInfo, error) {
@@ -234,7 +248,7 @@ func (d *restartDriver) checkExecutable() error {
 	return nil
 }
 
-func (d *restartDriver) checkAfterDown(settings *vpn.AmneziaSettings) error {
+func (d *restartDriver) recheck(settings *vpn.AmneziaSettings) error {
 	if d.executable != nil {
 		if err := d.checkExecutable(); err != nil {
 			return err
@@ -319,24 +333,24 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 }
 
 func createUserspace(ctx context.Context, name, kind, control string, group uint32, crashes chan<- error) (*supervisor.Process, error) {
-	tun := &netlink.Tuntap{
-		Name: name, Mode: netlink.TUNTAP_MODE_TUN,
-		Flags:  netlink.TUNTAP_TUN_EXCL | netlink.TUNTAP_NO_PI | netlink.TUNTAP_VNET_HDR,
-		Queues: 1, NonPersist: true,
-	}
-	if err := netlink.LinkAdd(tun); err != nil {
+	tun, err := openTUN(name)
+	if err != nil {
 		return nil, err
 	}
 	// The daemon inherits its own descriptor. Closing the last one removes the TUN.
 	defer func() {
-		if err := tun.Fds[0].Close(); err != nil {
+		if err := tun.Close(); err != nil {
 			slog.Warn("close manager TUN descriptor", "interface", name, "error", err)
 		}
 	}()
-	if err := netlink.LinkSetGroup(tun, int(group)); err != nil {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
 		return nil, err
 	}
-	return supervisor.Start(ctx, name, kind, control, tun.Fds[0], crashes)
+	if err := netlink.LinkSetGroup(link, int(group)); err != nil {
+		return nil, err
+	}
+	return supervisor.Start(ctx, name, kind, control, tun, crashes)
 }
 
 func (m *Manager) setMTU(link *Status, mtu int) error {

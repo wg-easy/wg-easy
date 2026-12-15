@@ -66,7 +66,11 @@ func (g *generation) transitionHook(r *state.HookRecord, phase state.HookPhase, 
 	}
 	if err != nil {
 		if !down {
-			return err
+			// A confirmed failure aborts startup without arming either
+			// down hook. An in-flight marker alone cannot prove this result.
+			r.Failed = string(phase)
+			r.PreDown, r.PostDown = "", ""
+			return errors.Join(err, g.checkpointOutcome(r, state.HookDeleting, save))
 		}
 		// Continue cleanup after a failed shutdown command. The failure
 		// survives in the journal until an explicit restart clears the hold.
@@ -98,17 +102,27 @@ func (g *generation) checkpointOutcome(r *state.HookRecord, phase state.HookPhas
 	return nil
 }
 
-func (g *generation) resumeCheckpoint(r *state.HookRecord, save saveHook) error {
+func (g *generation) resumeCheckpoint(r *state.HookRecord, save saveHook, syncDir func() error) error {
 	c := g.checkpoint
 	if c == nil {
 		return nil
 	}
 	next := c.next
-	if r != nil && r.Name == next.Name && r.Index == next.Index && r.Namespace == next.Namespace && r.LinkGroup == next.LinkGroup && r.Phase == c.from {
-		if err := save(&next, next.Phase); err != nil {
-			return err
+	if r != nil && r.Name == next.Name && r.Owner == next.Owner && r.Namespace == next.Namespace &&
+		r.Index == next.Index && r.LinkGroup == next.LinkGroup && recordedKind(r) == recordedKind(&next) {
+		switch r.Phase {
+		case c.from:
+			if err := save(&next, next.Phase); err != nil {
+				return err
+			}
+			*r = next
+		case next.Phase:
+			// A rename can be visible even when the directory sync failed.
+			// Finish that write before another command consumes its result.
+			if err := syncDir(); err != nil {
+				return err
+			}
 		}
-		*r = next
 	}
 	g.checkpoint = nil
 	return nil

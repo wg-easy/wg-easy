@@ -18,6 +18,7 @@ import (
 
 // Startup contains the settings supplied by the application.
 type Startup struct {
+	RevokedKeys        []string            `json:"revokedKeys,omitempty"` // Keys to verify independently of the remaining grants.
 	AddressPlan        string              `json:"addressPlan,omitempty"`
 	ReplacementClients []ClientSettings    `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
 	Clients            []ClientSettings    `json:"clients"`

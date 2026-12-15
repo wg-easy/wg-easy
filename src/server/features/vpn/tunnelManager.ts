@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
 
 type Settings = ReturnType<typeof tunnelSettings>;
+type Revocations = { revokedKeys?: string[] };
 export type Manager = ReturnType<typeof startTunnelManager>;
 
 // Bound each read method independently so polling cannot exhaust health probes.
@@ -15,16 +16,47 @@ const maxPendingReads = 8;
 const requestTimeoutMs = 5 * 60 * 1000;
 
 const id = z.int().positive();
+export const lifecycleOutcome = z.object({
+  operation: z.enum([
+    'prepare',
+    'activate',
+    'start',
+    'apply',
+    'rebuild',
+    'access',
+    'recover',
+  ]),
+  generation: z.enum(['retained', 'restored', 'started', 'absent', 'unknown']),
+  ready: z.boolean(),
+  accessConfirmed: z.boolean(),
+  syncPending: z.boolean(),
+  restartRequired: z.boolean(),
+  restartCause: z.enum(['routing', 'transport']).optional(),
+  stagedOnly: z.boolean().optional(),
+  restorePending: z.boolean().optional(),
+  inspectionHold: z.boolean(),
+  next: z.enum(['routes', 'sync', 'rebuild', 'recover', 'hold']),
+});
+export type LifecycleOutcome = z.infer<typeof lifecycleOutcome>;
+type Operation = LifecycleOutcome['operation'];
+
+const lifecycleMethods = {
+  prepare: 'tunnel.prepare',
+  activate: 'tunnel.start',
+  start: 'tunnel.start',
+  apply: 'tunnel.apply',
+  rebuild: 'tunnel.rebuild',
+  access: 'tunnel.reconcileAccess',
+  recover: 'tunnel.recover',
+} satisfies Record<Operation, string>;
+
 const reply = z.union([
-  z.object({ id, result: z.json() }),
+  z.object({ id, result: z.json(), outcome: lifecycleOutcome.optional() }),
   z.object({
     id,
     error: z.string(),
+    outcome: lifecycleOutcome.optional(),
     status: z.int().optional(),
-    routingRestart: z.boolean().optional(),
-    syncRequired: z.boolean().optional(),
-    restartOutcome: z.enum(['retained', 'restored', 'recovery']).optional(),
-    tunnelGone: z.boolean().optional(),
   }),
 ]);
 const interfaceStatus = z.object({
@@ -61,7 +93,8 @@ export function startTunnelManager(executable: string) {
   const pending = new Map<
     number,
     {
-      resolve: (result: unknown) => void;
+      operation?: Operation;
+      resolve: (result: unknown, outcome?: LifecycleOutcome) => void;
       reject: (reason: Error) => void;
       timer: NodeJS.Timeout;
     }
@@ -102,6 +135,9 @@ export function startTunnelManager(executable: string) {
       if (!request) {
         throw new Error('Unexpected reply ID');
       }
+      if (request.operation !== message.outcome?.operation) {
+        throw new Error('Unexpected lifecycle outcome');
+      }
       clearTimeout(request.timer);
       if ('error' in message) {
         request.reject(
@@ -109,16 +145,11 @@ export function startTunnelManager(executable: string) {
             message.status
               ? createError({ status: message.status, message: message.error })
               : new Error(message.error),
-            {
-              routingRestart: message.routingRestart,
-              syncRequired: message.syncRequired,
-              restartOutcome: message.restartOutcome,
-              tunnelGone: message.tunnelGone,
-            }
+            { outcome: message.outcome }
           )
         );
       } else {
-        request.resolve(message.result);
+        request.resolve(message.result, message.outcome);
       }
       pending.delete(message.id);
     } catch {
@@ -145,13 +176,16 @@ export function startTunnelManager(executable: string) {
   async function call<T>(
     method: string,
     params: Record<string, unknown>,
-    schema: z.ZodType<T>
+    schema: z.ZodType<T>,
+    operation?: Operation
   ) {
     ensureOpen();
     const id = ++lastId;
     const request = Promise.withResolvers<T>();
     pending.set(id, {
-      resolve: (result) => request.resolve(schema.parse(result)),
+      operation,
+      resolve: (result, outcome) =>
+        request.resolve(schema.parse(operation ? { result, outcome } : result)),
       reject: request.reject,
       timer: setTimeout(
         () => fail(new Error(`Tunnel manager request timed out (${method})`)),
@@ -163,19 +197,39 @@ export function startTunnelManager(executable: string) {
   }
 
   function changePeers<T>(
-    method: string,
+    operation: Operation,
     params: Record<string, unknown> & { name: string },
     schema: z.ZodType<T>
   ) {
-    return call(method, params, schema).finally(() => {
+    const method = lifecycleMethods[operation];
+    return call(method, params, schema, operation).finally(() => {
       // Failed operations can also change the peer set. Recovery may remove
       // a previous generation under a different interface name.
-      if (method === 'tunnel.recover' || method === 'tunnel.prepare') {
+      if (operation === 'recover' || operation === 'prepare') {
         observations.clear();
       } else {
         observations.delete(params.name);
       }
     });
+  }
+
+  function updateServing(operation: 'apply' | 'rebuild', settings: Settings) {
+    return changePeers(
+      operation,
+      settings,
+      z
+        .object({
+          result: z.union([
+            z.literal(true),
+            z.object({ restartReason: z.string() }),
+          ]),
+          outcome: lifecycleOutcome,
+        })
+        .transform(({ result, outcome }) => ({
+          ...(result === true ? {} : result),
+          outcome,
+        }))
+    );
   }
 
   return {
@@ -198,10 +252,10 @@ export function startTunnelManager(executable: string) {
       pendingProbes.set(name, probe);
       return probe;
     },
-    async peerStats(name: string, mode: 'observe' | 'fresh' = 'observe') {
+    async peerStats(name: string) {
       ensureOpen();
       const active = observations.get(name);
-      if (mode === 'observe' && active) {
+      if (active) {
         return active;
       }
       if (pendingStats >= maxPendingReads) {
@@ -224,7 +278,7 @@ export function startTunnelManager(executable: string) {
       manualRestart: boolean
     ) {
       return changePeers(
-        'tunnel.prepare',
+        'prepare',
         {
           ...settings,
           warm: true,
@@ -232,7 +286,7 @@ export function startTunnelManager(executable: string) {
           replacementClients,
           manualRestart,
         },
-        z.string()
+        z.object({ result: z.string() }).transform(({ result }) => result)
       );
     },
     startedPlan(name: string) {
@@ -246,10 +300,12 @@ export function startTunnelManager(executable: string) {
       settings: Settings & { addressPlan?: string },
       replyFamilies: string[]
     ) {
-      return call(
-        'tunnel.prepare',
+      return changePeers(
+        'prepare',
         { ...settings, replyFamilies, resolveEndpoints: true },
-        z.string().min(1)
+        z
+          .object({ result: z.string().min(1) })
+          .transform(({ result }) => result)
       );
     },
     startTunnel(
@@ -257,17 +313,18 @@ export function startTunnelManager(executable: string) {
     ) {
       const { name, kind, ticket } = settings;
       return changePeers(
-        'tunnel.start',
+        ticket ? 'activate' : 'start',
         ticket ? { name, kind, ticket } : settings,
-        interfaceStatus
+        z
+          .object({ result: interfaceStatus, outcome: lifecycleOutcome })
+          .transform(({ result, outcome }) => ({ ...result, outcome }))
       );
     },
-    applyTunnel(settings: Settings) {
-      return changePeers(
-        'tunnel.apply',
-        settings,
-        z.union([z.literal(true), z.object({ restartReason: z.string() })])
-      );
+    applyTunnel(settings: Settings & Revocations) {
+      return updateServing('apply', settings);
+    },
+    recoverServing(settings: Settings) {
+      return updateServing('rebuild', settings);
     },
     maintainRoutes(name: string) {
       return call('tunnel.maintainRoutes', { name }, z.literal(true));
@@ -275,21 +332,22 @@ export function startTunnelManager(executable: string) {
     reconcileAccess({
       settings,
       exportFields,
-    }: ReturnType<typeof peerAccessSettings>) {
+      revokedKeys,
+    }: ReturnType<typeof peerAccessSettings> & Revocations) {
       return changePeers(
-        'tunnel.reconcileAccess',
-        { ...settings, exportFields },
-        z.literal(true)
+        'access',
+        { ...settings, exportFields, revokedKeys },
+        z.object({ result: z.literal(true), outcome: lifecycleOutcome })
       );
     },
     saveHeldConfig(settings: Settings) {
       return call('tunnel.saveHeldConfig', settings, z.literal(true));
     },
-    recover(name: string, manualRestart = false) {
+    recover(name: string, manualRestart = false, revokedKeys?: string[]) {
       return changePeers(
-        'tunnel.recover',
-        { name, manualRestart },
-        z.literal(true)
+        'recover',
+        { name, manualRestart, revokedKeys },
+        z.object({ result: z.literal(true), outcome: lifecycleOutcome })
       );
     },
     check(

@@ -60,7 +60,15 @@ const (
 
 // Recover also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
-func (m *Manager) Recover(name string, manual bool) error {
+func (m *Manager) Recover(name string, manual bool, revokedKeys ...string) (err error) {
+	a := m.begin(name, recoverOperation, nil)
+	a.revoked = revokedKeys
+	if len(revokedKeys) > 0 {
+		// A prepared replacement predates this access change. In particular,
+		// its restoration path could still include the retired key.
+		m.generation(name).replacement.clear()
+	}
+	defer a.finish(&err)
 	return m.recover(name, manual, nil)
 }
 
@@ -167,8 +175,11 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 			prepared = proposal
 		}
 		err := m.teardown(old, mode, name, proposal)
-		if !errors.Is(err, ErrRestartRejected) {
-			m.generation(old).base = configuredTunnel{}
+		g := m.generation(old)
+		// An interrupted fail-closed stop still needs its previous network
+		// if a later explicit restart cannot finish the same teardown.
+		if err == nil || (!errors.Is(err, ErrRestartRejected) && !g.base.rebuild && g.replacement.restore == nil) {
+			g.base = configuredTunnel{}
 		}
 		teardownErr = errors.Join(teardownErr, err)
 	}
@@ -203,6 +214,15 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 		}
 		return m.readDeviceStats(ctx, r.Name)
 	}
+	return readInherited(m, r, func(control vpn.Control) (*vpn.DeviceStats, error) {
+		return control.Stats(ctx, r.Name)
+	})
+}
+
+// Use the same link and socket ownership checks for an inherited device's
+// routing observations and for a full read of its peer address grants.
+func readInherited[T any](m *Manager, r *state.HookRecord, read func(vpn.Control) (*T, error)) (*T, error) {
+	kind := recordedKind(r)
 	raw, err := lookupIndex(r.Index)
 	if err != nil {
 		return nil, err
@@ -222,16 +242,13 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 		} else {
 			control, verifySocket, err = supervisor.RecoveryControl(r.Name, kind, socketID(r.Owner, r.Name))
 			if err != nil {
-				return nil, err
-			}
-			if err := verifySocket(); err != nil {
 				return nil, errors.Join(ErrForeignLink, err)
 			}
 		}
 	} else if raw.Kind != kind {
 		return nil, ErrForeignLink
 	}
-	stats, err := control.Stats(ctx, r.Name)
+	snapshot, err := read(control)
 	if err != nil {
 		return nil, err
 	}
@@ -247,12 +264,14 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 	if link == nil {
 		return nil, ErrForeignLink
 	}
-	return stats, nil
+	return snapshot, nil
 }
 
 // Keep durable hints through every phase of teardown, including a retry that
 // starts with the link already gone and a different replacement name.
-func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookRecord, link *Status, replacement string, mode teardownMode, proposal *preparedRestart) error {
+func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestart) error {
+	m, j, r := x.m, x.journal, x.record
+	replacement, mode := x.replacement, x.mode
 	var peers []vpn.PeerStat
 	var servingPort int
 	if link != nil && (r.Phase == state.HookReady || r.Phase == state.HookDeleting) {
@@ -285,14 +304,16 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 	}
 	var hints map[string]netip.AddrPort
 	var err error
-	if proposal != nil && r.PostDown == "" {
-		// PreDown has finished. Startup will also read eligible snapshots
-		// under former interface names.
+	if proposal != nil {
+		// PreDown can leave a newer snapshot under a former name. Check
+		// it while the old link is still available. A pending PostDown
+		// can still repair an unreadable snapshot before startup.
 		hints, err = j.RestoreLearned(r.Name, r.Namespace)
-		if err != nil {
-			return errors.Join(ErrRestartRejected, err)
+		if err != nil && r.PostDown == "" {
+			return prerequisiteFailure{cause: err, shared: true}
 		}
-	} else {
+	}
+	if proposal == nil || err != nil {
 		hints, err = j.ReadLearned(r.Name, r.Namespace)
 	}
 	if err != nil {
@@ -316,10 +337,7 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 		}
 	}
 	if proposal != nil {
-		hints = proposal.startupHints(hints)
-		if err := m.checkAfterPreDown(r, proposal, replacement, hints, servingPort); err != nil {
-			return err
-		}
+		x.hints, x.servingPort = hints, servingPort
 	}
 	if r.Name == replacement || len(hints) == 0 {
 		return nil
@@ -337,14 +355,14 @@ func (m *Manager) saveRecoveredEndpoints(j *state.HookJournal, r *state.HookReco
 
 // The serving device supplies passive hints. Configured peers use the exact
 // address that passed preflight, including when DNS changes during a hook.
-func (s tunnelConfig) checkedPoolEndpoints(hints map[string]netip.AddrPort) []netip.AddrPort {
+func (s tunnelConfig) checkedPoolEndpoints(hints map[wgtypes.Key]netip.AddrPort) []netip.AddrPort {
 	var endpoints []netip.AddrPort
 	for _, peer := range s.peers {
 		if checked, ok := peer.CheckedEndpoint(); ok {
 			endpoints = append(endpoints, checked.Address)
 		} else if peer.Endpoint == nil && len(hints) != 0 {
 			key, _ := wgtypes.ParseKey(peer.PublicKey)
-			if addr, ok := hints[key.String()]; ok {
+			if addr, ok := hints[key]; ok {
 				endpoints = append(endpoints, addr)
 			}
 		}
@@ -371,7 +389,34 @@ func (m *Manager) stop(name string, mode teardownMode) error {
 	return m.teardown(name, mode, "", nil)
 }
 
-func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *preparedRestart) (err error) {
+type teardown struct {
+	m             *Manager
+	name          string
+	mode          teardownMode
+	replacement   string
+	proposal      *preparedRestart
+	owner         string
+	journal       *state.HookJournal
+	record        *state.HookRecord
+	link          *Status
+	inherited     vpn.Control
+	verifySocket  func() error
+	sameNamespace bool
+	alreadyHeld   bool
+	hadPreDown    bool
+	configDir     string
+	hints         map[string]netip.AddrPort
+	servingPort   int
+	postDownPaths routeEndpoints
+}
+
+func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *preparedRestart) error {
+	x := teardown{m: m, name: name, mode: mode, replacement: replacement, proposal: proposal}
+	return x.execute(lifecycleSteps())
+}
+
+func (x *teardown) execute(steps []lifecycleStep) (err error) {
+	m, name, mode, replacement, proposal := x.m, x.name, x.mode, x.replacement, x.proposal
 	if !validStoredName(name) {
 		return errInvalidName
 	}
@@ -403,7 +448,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 	if err != nil {
 		return m.journalFailure(name, err)
 	}
-	if err := m.generation(name).resumeCheckpoint(record, journal.Save); err != nil {
+	if err := m.generation(name).resumeCheckpoint(record, journal.Save, journal.Sync); err != nil {
 		return err
 	}
 	if old := m.generation(name).cleanup; old != nil {
@@ -462,14 +507,26 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 			return err
 		}
 	}
+	x.owner, x.journal, x.record = owner, journal, record
+	x.link, x.sameNamespace = link, sameNamespace
+	if link != nil && link.inheritedTUN {
+		// A public listener can belong to a different namespace. Bind
+		// teardown to its private alias across guard installation and hooks.
+		x.inherited, x.verifySocket, err = supervisor.RecoveryControl(name, link.Kind, socketID(owner, name))
+		// Interrupted creation can predate publication of the private alias.
+		creating := record.Phase == state.HookCreating || record.Phase == state.HookStarting
+		if err != nil && !(creating && errors.Is(err, os.ErrNotExist)) {
+			return errors.Join(ErrForeignLink, err)
+		}
+	}
 	if sameNamespace && replacement != "" {
 		snapshotLink := link
 		// Restart preflight and shutdown already captured the live endpoints.
 		if proposal != nil || mode == shutdownTeardown {
 			snapshotLink = nil
 		}
-		if err := m.saveRecoveredEndpoints(journal, record, snapshotLink, replacement, mode, nil); err != nil {
-			if link != nil && record.Index > 0 {
+		if err := x.saveRecoveredEndpoints(snapshotLink, nil); err != nil {
+			if link != nil && record.Index > 0 && !errors.Is(err, ErrForeignLink) {
 				return errors.Join(err, m.suspendGeneration(name, record))
 			}
 			return err
@@ -481,23 +538,38 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 		}
 		return journal.Remove(name)
 	}
+	for _, step := range steps {
+		if step.down == nil {
+			continue
+		}
+		if err := step.down(x); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (x *teardown) guard() error {
+	m, name, record, journal := x.m, x.name, x.record, x.journal
+	link, sameNamespace, proposal := x.link, x.sameNamespace, x.proposal
 	if link != nil && record.Filtering && record.Phase == state.HookReady {
 		if err := m.guardBeforeTeardown(record); err != nil {
 			return err
 		}
 	}
-	alreadyHeld := record.Phase == state.HookHeld
-	configDir := m.owner.Dir
+	x.alreadyHeld = record.Phase == state.HookHeld
+	x.configDir = m.owner.Dir
 	if sameNamespace && record.HasDownHooks() {
-		configDir, err = journal.DownConfigDir(name)
+		configDir, err := journal.DownConfigDir(name)
 		if err != nil {
 			return errors.Join(err, m.suspendGeneration(name, record))
 		}
+		x.configDir = configDir
 	}
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
 	startupHookEffects := record.Phase == state.HookPreUp || record.Phase == state.HookPreUpDone || record.Phase == state.HookPostUp
-	if !alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
+	if !x.alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
 		if err := journal.MarkLegacyHook(record); err != nil {
 			if link != nil {
 				return errors.Join(err, m.suspendGeneration(name, record))
@@ -505,60 +577,94 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 			return err
 		}
 	}
-	checkPostDown := sameNamespace && proposal != nil && record.PostDown != ""
-	postDownPaths := routeEndpoints{noLowerBroadcast: m.generation(name).link.noLowerBroadcast}
-	if checkPostDown {
-		postDownPaths.userspace = proposal.next.driver.executable != nil
+	x.hadPreDown = record.PreDown != "" || record.Phase == state.HookDeleting
+	if sameNamespace && proposal != nil {
+		x.postDownPaths.noLowerBroadcast = m.generation(name).link.noLowerBroadcast
+		x.postDownPaths.userspace = proposal.next.driver.executable != nil
 		// The replacement can select a different kernel backend or executable.
 		// Rollback must recreate the driver that served the previous settings.
 		previous := &restartDriver{kind: recordedKind(record)}
 		if daemon := m.generation(name).runtime.daemon; daemon != nil {
-			previous.executable, err = daemon.RunningExecutable()
+			executable, err := daemon.RunningExecutable()
 			if err != nil {
 				previous = nil
+			} else {
+				previous.executable = executable
 			}
 		}
 		proposal.running.driver = previous
 	}
-	hadPreDown := record.PreDown != "" || record.Phase == state.HookDeleting
-	if err := m.beforeDelete(journal, record, sameNamespace, configDir); err != nil {
+	return nil
+}
+
+func (x *teardown) preDown() error {
+	if err := x.m.beforeDelete(x.journal, x.record, x.sameNamespace, x.configDir); err != nil {
 		// The command was never launched without its marker. Keep the journal
 		// for retry, but suspend the verified link while teardown is incomplete.
-		if link != nil {
-			return errors.Join(err, m.suspendGeneration(name, record))
+		if x.link != nil {
+			return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
 		}
 		return err
 	}
-	if sameNamespace {
-		// A peer can roam during PreDown. Merge its final observation before
-		// removal so startup checks the new address as well as silent peers.
-		if replacement != "" && link != nil && record.Phase == state.HookDeleting && hadPreDown {
-			if err := m.saveRecoveredEndpoints(journal, record, link, replacement, mode, proposal); err != nil {
-				if proposal != nil && record.Failed == "" && (errors.Is(err, ErrRouteConflict) || errors.Is(err, ErrRestartRejected)) {
-					// PreDown completed. Keep its effects and never run it twice.
-					// Restore management of this link so a corrected save can retry.
-					if saveErr := journal.Save(record, state.HookReady); saveErr != nil {
-						return errors.Join(err, saveErr, m.suspendGeneration(name, record))
-					}
-					tunnel := &m.generation(name).runtime
-					tunnel.record, tunnel.stoppingFilter = record, nil
-					tunnel.preDownCompleted = true
-					return m.rejectSettings(name, proposal.running, errors.Join(err, ErrRestartRejected))
-				}
-				return errors.Join(err, m.suspendGeneration(name, record))
+	return nil
+}
+
+// A peer can roam during PreDown. Merge its final observation before
+// removal so startup checks the new address as well as silent peers.
+func (x *teardown) snapshot() error {
+	if !x.sameNamespace || x.replacement == "" || x.link == nil || x.record.Phase != state.HookDeleting || !x.hadPreDown {
+		return nil
+	}
+	err := x.saveRecoveredEndpoints(x.link, x.proposal)
+	if err == nil && x.proposal != nil {
+		err = x.m.checkAfterPreDown(x.record, x.proposal, x.replacement, x.hints, x.servingPort)
+	}
+	if err != nil {
+		return x.rejected(afterPreDown, err)
+	}
+	return nil
+}
+
+func (x *teardown) delete() error {
+	if !x.sameNamespace {
+		return nil
+	}
+	link, same, err := x.m.linkForTeardown(x.record)
+	if err != nil {
+		return err
+	}
+	if !same || (link != nil && (x.link == nil || link.inheritedTUN != x.link.inheritedTUN)) {
+		return ErrForeignLink
+	}
+	if link != nil {
+		if x.verifySocket != nil {
+			if err := x.verifySocket(); err != nil {
+				return errors.Join(ErrForeignLink, err)
 			}
 		}
-		if link != nil {
-			m.trackLink(name, link)
-		}
-		if err := m.stopLink(name, owner, record); err != nil {
-			return err
-		}
-		m.generation(name).cleanup = record
-		if err := m.afterDelete(journal, record, configDir); err != nil {
-			return err
+		x.m.trackLink(x.name, link)
+		// A recovery without a proposal has no restart admission. Check the
+		// same resources after PreDown, before deleting a surviving link.
+		// Shutdown and fail-closed stops still have to retire the device.
+		if x.proposal == nil && x.replacement != "" && x.mode != shutdownTeardown && x.record.Failed == "" {
+			if err := x.m.checkRemoval(x.m.cleanupContext, x.record, x.inherited); err != nil {
+				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
+			}
+			if err := checkWithdrawal(x.m.cleanupContext, x.record); err != nil {
+				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
+			}
 		}
 	}
+	if err := x.m.stopLink(x.name, x.owner, x.record); err != nil {
+		return err
+	}
+	x.m.generation(x.name).cleanup = x.record
+	return nil
+}
+
+func (x *teardown) release() error {
+	m, name, journal, record := x.m, x.name, x.journal, x.record
+	manual, alreadyHeld := x.mode == manualTeardown || x.mode == manualOtherNameTeardown, x.alreadyHeld
 	if record.Failed == "" || (manual && alreadyHeld) {
 		if ours, err := journal.OwnsLegacyHook(record); err != nil {
 			return err
@@ -571,8 +677,10 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 			return err
 		}
 		m.generation(name).cleanup = nil
-		if checkPostDown {
-			return m.checkAfterPostDown(journal, record, proposal, postDownPaths)
+		if x.sameNamespace && x.proposal != nil {
+			if err := m.checkAfterPostDown(journal, record, x.proposal, x.postDownPaths); err != nil {
+				return x.rejected(afterPostDown, err)
+			}
 		}
 		return nil
 	}
@@ -593,39 +701,83 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 	return hookHold(record)
 }
 
-// Keep passive endpoints across teardown. A newer journal or live
-// observation takes priority over admission's snapshot.
-func (p *startPlan) startupHints(hints map[string]netip.AddrPort) map[string]netip.AddrPort {
-	if hints == nil {
-		hints = make(map[string]netip.AddrPort, len(p.routes.learned))
-	}
-	for key, addr := range p.routes.learned {
-		if _, ok := hints[key.String()]; !ok {
-			hints[key.String()] = addr
+// A blocked proposal can retain the original link before deletion, or
+// restore the serving settings after release. Reobserve ownership first:
+// a completed hook can also have changed the link itself.
+func (x *teardown) rejected(phase transitionPhase, cause error) error {
+	m, name, record := x.m, x.name, x.record
+	failure, blocked := errors.AsType[prerequisiteFailure](cause)
+	if phase == afterPostDown {
+		if !blocked || failure.shared {
+			return cause
 		}
+		link, same, err := m.linkForTeardown(record)
+		if err != nil || !same || link != nil {
+			return errors.Join(cause, err, ErrForeignLink)
+		}
+		restore := &restoration{driver: x.proposal.running.driver, env: record.Env, learned: x.proposal.routes.learned}
+		if x.proposal.refreshGrants {
+			m.generation(name).replacement.restore = restore
+			return cause
+		}
+		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running)
+		if err != nil {
+			return errors.Join(cause, err)
+		}
+		return errors.Join(cause, ErrRestartRejected, link.PendingRoutes)
 	}
-	return hints
+	if x.proposal == nil || record.Failed != "" || !(blocked || errors.Is(cause, ErrRouteConflict)) {
+		return errors.Join(cause, m.suspendGeneration(name, record))
+	}
+	link, same, err := m.linkForTeardown(record)
+	if err != nil || !same || link == nil || !link.Up {
+		return errors.Join(cause, err, m.suspendGeneration(name, record))
+	}
+	// PreDown completed. Keep its effects and never run it twice.
+	if err := x.journal.Save(record, state.HookReady); err != nil {
+		return errors.Join(cause, err, m.suspendGeneration(name, record))
+	}
+	tunnel := &m.generation(name).runtime
+	tunnel.record, tunnel.stoppingFilter = record, nil
+	tunnel.preDownCompleted = true
+	cause = errors.Join(cause, ErrRestartRejected)
+	if x.proposal.refreshGrants {
+		// PreDown may have removed the guard along with other filter rules.
+		// Keep traffic blocked until the caller supplies current grants.
+		if record.Filtering {
+			return errors.Join(cause, m.guardBeforeTeardown(record))
+		}
+		return cause
+	}
+	return m.rejectSettings(name, x.proposal.running, cause)
 }
 
-func (m *Manager) restoreAfterPostDown(r *state.HookRecord, proposal *preparedRestart, cause error) error {
-	base := m.generation(r.Name).base
-	s, routes, err := proposal.running.forServingStart(r.Name, base, r.Env)
+func (m *Manager) restoreAfterPostDown(name string, restore *restoration, current tunnelConfig) (*Status, error) {
+	base := m.generation(name).base
+	s, routes, err := current.forServingStart(name, base, restore.env)
 	if err != nil {
-		return errors.Join(cause, err)
+		return nil, err
 	}
 	// Check the hooks expanded for the serving settings before an unavailable
 	// interpreter can leave a newly journaled startup hook incomplete.
 	if err := s.checkHookCommands(nil); err != nil {
-		return errors.Join(cause, fmt.Errorf("restore serving tunnel: %w", err))
+		return nil, fmt.Errorf("restore serving tunnel: %w", err)
 	}
+	s.driver = restore.driver
 	if s.driver == nil {
-		return errors.Join(cause, errors.New("cannot verify the executable of the previous serving tunnel"))
+		return nil, errors.New("cannot verify the executable of the previous serving tunnel")
 	}
-	link, startErr := m.executeStart(r.Name, base.kind, servingPlan(s, routes))
+	// PostDown can remove the snapshot along with the uplink. Keep the
+	// last observation for restoration and the next retry. A fresher
+	// journal, if present, still takes precedence during startup.
+	for key, addr := range restore.learned {
+		routes.rememberEndpoint(key, addr)
+	}
+	link, startErr := m.executeStart(name, base.kind, servingPlan(s, routes))
 	if startErr != nil {
-		return errors.Join(cause, fmt.Errorf("restore serving tunnel: %w", startErr))
+		return nil, fmt.Errorf("restore serving tunnel: %w", startErr)
 	}
-	return errors.Join(cause, ErrRestartRejected, link.PendingRoutes)
+	return link, nil
 }
 
 func hookHold(record *state.HookRecord) error {
@@ -742,7 +894,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 		// PreUp effects may outlive the link, and the down hooks only run after PostUp.
 		record.Failed, record.PostDown = "startup after PreUp", ""
 	case state.HookPreUp, state.HookPostUp:
-		record.Failed, record.PostDown = string(record.Phase), ""
+		record.Failed, record.PostDown = string(record.Phase)+" outcome unknown", ""
 	case state.HookPreDown:
 		record.Failed = "PreDown outcome unknown"
 	case state.HookPostDown:
@@ -762,7 +914,11 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 	return journal.Save(record, state.HookDeleting)
 }
 
-func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookRecord, configDir string) error {
+func (x *teardown) withdraw() error {
+	if !x.sameNamespace {
+		return nil
+	}
+	m, journal, record := x.m, x.journal, x.record
 	name := record.Name
 	if record.Gateway != nil {
 		if err := record.Gateway.Remove(m.sessionContext, name, func() error { return journal.Save(record, record.Phase) }); err != nil {
@@ -788,13 +944,17 @@ func (m *Manager) afterDelete(journal *state.HookJournal, record *state.HookReco
 			return err
 		}
 	}
-	if record.PostDown == "" {
+	return nil
+}
+
+func (x *teardown) postDown() error {
+	if !x.sameNamespace || x.record.PostDown == "" {
 		return nil
 	}
-	if err := m.checkLinkGone(name, "PostDown"); err != nil {
+	if err := x.m.checkLinkGone(x.name, "PostDown"); err != nil {
 		return err
 	}
-	return m.journalHook(context.Background(), journal, record, state.HookPostDown, record.PostDown, configDir)
+	return x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown, x.configDir)
 }
 
 func releasePostUpGuard(ctx context.Context, journal *state.HookJournal, record *state.HookRecord) error {

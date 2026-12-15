@@ -1,7 +1,8 @@
 import type { APIRequestContext } from '@playwright/test';
 
-import { admin, expect, test } from './fixtures';
+import { type App, admin, expect, test } from './fixtures';
 import { clientCard, goto, login } from './helpers';
+import { generation, restartScenario } from './restartScenario';
 
 const iface = '/api/admin/interface';
 const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
@@ -90,6 +91,30 @@ test('preserves the manual address when PostDown assigns the interface name to a
   expect(await app.peers()).toEqual([peer.publicKey]);
 });
 
+test('kernel WireGuard replaces the link without userspace resources', async ({
+  app,
+  api,
+  request,
+}) => {
+  const kernelLink = () => app.shell('ip -details link show wg0');
+  test.skip(
+    (await kernelLink()).includes('tun type tun'),
+    'Requires kernel WireGuard'
+  );
+  const scenario = await restartScenario(app, api, request);
+  const socket = '/var/run/wireguard/wg0.sock';
+  const original = await scenario.stage(
+    'preDown',
+    `mv /dev/net/tun /dev/net/tun-off && mkdir -p /var/run/wireguard && echo operator > ${socket}`
+  );
+  await app.shell('mv "$(command -v wireguard-go)" /tmp/wireguard-go');
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+  expect(await kernelLink()).toContain('wireguard');
+  expect(await app.read(socket)).toBe('operator');
+  await app.execServer(['test', '!', '-e', '/dev/net/tun']);
+});
+
 test.describe('AmneziaWG socket recovery', () => {
   test.use({ backend: 'awg' });
 
@@ -104,78 +129,141 @@ test.describe('AmneziaWG socket recovery', () => {
     test.skip(!link.includes('tun type tun'), 'Requires userspace AmneziaWG');
   });
 
+  async function servingStagingPath(app: App) {
+    // The inherited listener retains its original bound address after unlink.
+    const servingStage = await app.shell(
+      "awk '$NF ~ /amneziawg\\/\\.wg-easy\\/wgt/ { print $NF; exit }' /proc/net/unix"
+    );
+    expect(servingStage).toMatch(
+      /^\/var\/run\/amneziawg\/\.wg-easy\/wgt[0-9a-f]+$/
+    );
+    return servingStage;
+  }
+
   for (const kind of ['amneziawg', 'wireguard'] as const) {
     test(`retains the serving daemon when PreDown occupies a freed ${kind} staging name`, async ({
       app,
-      api: { post, json, create },
+      api,
+      request,
     }) => {
-      const client = await create('Peer with a staged subnet');
-      const peer = await json(client);
-      await post(client, { ...peer, ipv4Address: '10.8.0.42' });
-      // The inherited listener retains its original bound address after unlink.
-      const servingStage = await app.shell(
-        "awk '$NF ~ /amneziawg\\/\\.wg-easy\\/wgt/ { print $NF; exit }' /proc/net/unix"
-      );
-      expect(servingStage).toMatch(
-        /^\/var\/run\/amneziawg\/\.wg-easy\/wgt[0-9a-f]+$/
-      );
+      const scenario = await restartScenario(app, api, request);
+      const servingStage = await servingStagingPath(app);
       const staging = servingStage.replace('/amneziawg/', '/' + kind + '/');
-      await post('/api/admin/hooks', {
-        preUp: '',
-        postUp: '',
-        preDown: `if test -f /tmp/take-stage; then rm /tmp/take-stage && mkdir -p /var/run/${kind}/.wg-easy && printf 'operator' > ${staging}; fi`,
-        postDown: 'true',
-      });
-      await post(iface + '/restart');
-      const index = await app.read('/sys/class/net/wg0/ifindex');
-      await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
-      await app.execServer(['touch', '/tmp/take-stage']);
-      await expect(post(iface + '/restart')).rejects.toThrow();
-      expect(await app.read(staging)).toBe('operator');
-      expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-      expect(await app.peers()).toEqual([peer.publicKey]);
-      expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+      const original = await scenario.stage(
+        'preDown',
+        `mkdir -p /var/run/${kind}/.wg-easy && printf 'operator' > ${staging}`
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await scenario.expectRejected({ ready: false });
+        expect(await scenario.expectPreviousNetwork()).toEqual(original);
+        expect(await app.read(staging)).toBe('operator');
+      }
       await app.execServer(['rm', staging]);
-      await post(iface + '/restart');
-      expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-      expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(original);
     });
   }
+
+  test('lets PreDown release the generated staging slot before deletion', async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const staging = await servingStagingPath(app);
+    const original = await scenario.stage('preDown', `rm ${staging}`);
+    await app.shell(`printf 'operator' > ${staging}`);
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(original);
+    await app.execServer(['test', '!', '-e', staging]);
+  });
+
+  async function expectTunnels(app: App, serving: boolean) {
+    const tunnels = await app.shell(
+      'for file in /sys/class/net/*/tun_flags; do if test -f "$file"; then echo "$file"; fi; done'
+    );
+    expect(tunnels).toBe(serving ? '/sys/class/net/wg0/tun_flags' : '');
+  }
+
+  const publicSocket = '/var/run/amneziawg/wg0.sock';
+  const socketIdentity = (app: App) =>
+    app.execServer(['stat', '-c', '%d:%i', publicSocket]);
 
   for (const phase of ['preDown', 'postDown'] as const) {
     test(`preserves a manual address when ${phase} moves socket staging across filesystems`, async ({
       app,
-      api: { post, json, create },
+      api,
+      request,
     }) => {
-      const client = await create('Peer with cross-mount socket staging');
-      const peer = await json(client);
-      await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+      const scenario = await restartScenario(app, api, request);
       const stage = '/var/run/amneziawg/.wg-easy';
-      await post('/api/admin/hooks', {
-        preUp: 'true',
+      const original = await scenario.stage(
+        phase,
+        `mkdir /dev/shm/wg-stage && rmdir ${stage} && ln -s /dev/shm/wg-stage ${stage}`
+      );
+      const socket = await socketIdentity(app);
+      await api.post('/api/admin/hooks', {
+        preUp: 'echo ran >> /tmp/pre-up',
         postUp: '',
         preDown: '',
         postDown: '',
-        [phase]: `if test -f /tmp/move-stage; then rm /tmp/move-stage && rmdir ${stage} && ln -s /dev/shm/wg-stage ${stage}; fi`,
       });
-      await post(iface + '/restart');
-      const index = await app.read('/sys/class/net/wg0/ifindex');
-      await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
-      await app.shell('mkdir /dev/shm/wg-stage && touch /tmp/move-stage');
-      await expect(post(iface + '/restart')).rejects.toThrow();
-      expect((await json(client)).ipv4Address).toBe('10.8.0.42');
-      if (phase === 'preDown') {
-        expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-        expect(await app.peers()).toEqual([peer.publicKey]);
-      } else {
-        await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await scenario.expectRejected({ ready: false });
+        await app.execServer(['test', '!', '-e', '/tmp/pre-up']);
+        await expectTunnels(app, phase === 'preDown');
+        if (phase === 'preDown') {
+          expect(await scenario.expectPreviousNetwork()).toEqual(original);
+          expect(await socketIdentity(app)).toBe(socket);
+        } else {
+          await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+          await app.execServer(['test', '!', '-e', publicSocket]);
+        }
       }
-      await app.execServer(['unlink', stage]);
-      await post(iface + '/restart');
-      expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-      expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+      await app.shell(
+        `unlink ${stage} && mkdir /var/run/amneziawg/stage && ln -s /var/run/amneziawg/stage ${stage}`
+      );
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(original);
+      await expectTunnels(app, true);
+      expect(await app.read('/tmp/pre-up')).toBe('ran');
     });
   }
+
+  test('retries a daemon that passes its probe but fails during real link creation', async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const original = await scenario.stage('preDown', 'true');
+    const socket = await socketIdentity(app);
+    // The executable stays the same between the probe and startup. It
+    // refuses new launches once the serving generation has run PreDown.
+    await app.shell(`driver=$(command -v amneziawg-go)
+mv "$driver" /tmp/original-go
+cat > "$driver" <<'DRIVER'
+#!/bin/sh
+if test -s /tmp/runs; then
+  echo "$2" >> /tmp/refused
+  exit 1
+fi
+stat -c '%d:%i' ${publicSocket} > /tmp/serving-alias
+exec /tmp/original-go "$@"
+DRIVER
+chmod +x "$driver"`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await scenario.expectRejected({ ready: false });
+      expect(await app.read('/tmp/serving-alias')).toBe(socket);
+      expect((await app.read('/tmp/refused')).split('\n')[0]).toBe('wg0');
+      await expectTunnels(app, false);
+      await app.execServer(['test', '!', '-e', publicSocket]);
+    }
+    await app.shell('mv /tmp/original-go "$(command -v amneziawg-go)"');
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(original);
+    await expectTunnels(app, true);
+  });
 
   test('preserves a manual address when PostDown occupies the public userspace socket', async ({
     app,
@@ -205,100 +293,112 @@ test.describe('AmneziaWG socket recovery', () => {
   });
 });
 
-test('preserves the serving peer when PreDown removes the route to a cached passive endpoint', async ({
-  app,
-  api: { post, json, create },
-}) => {
-  const saved = await json(iface);
-  const client = await create('Silent roaming peer');
-  const peer = await json(client);
-  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
-  await post(iface, { ...saved, mtu: 1400 });
-  const endpoint = '10.91.0.99';
-  const route = endpoint + '/32 dev eth0';
-  const journal = '/etc/wireguard/.wg-easy/go-learned-wg0';
-  await app.shell('ip route add ' + route);
-  await post('/api/admin/hooks', {
-    preUp: '',
-    postUp: '',
-    preDown: `if test -f /tmp/remove-route; then rm ${journal} /tmp/remove-route && ip route del ${route}; fi`,
-    postDown: '',
-  });
-  await app.execServer([
-    'wg',
-    'set',
-    'wg0',
-    'peer',
-    peer.publicKey,
-    'endpoint',
-    endpoint + ':51821',
-  ]);
-  await app.stopProcess('TERM');
-  await app.startProcess();
-  await expect(async () => {
-    expect(await app.peers()).toEqual([peer.publicKey]);
-  }).toPass({ timeout: 10_000 });
-  expect(await app.show('endpoints')).toContain('(none)');
-  expect(await app.read(journal)).toContain(endpoint);
-  const index = await app.read('/sys/class/net/wg0/ifindex');
-  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-  await app.execServer(['touch', '/tmp/remove-route']);
-  await expect(post(iface + '/restart')).rejects.toThrow();
-  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
-  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-  expect(await app.peers()).toEqual([peer.publicKey]);
-  await app.shell('ip route add ' + route);
-  await post(iface + '/restart');
-  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
-});
+for (const phase of ['preDown', 'postDown'] as const) {
+  test(`keeps a silent peer's route hint when ${phase} removes the snapshot and uplink`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const endpoint = '10.91.0.99';
+    const route = endpoint + '/32 dev eth0';
+    const journal = '/etc/wireguard/.wg-easy/go-learned-wg0';
+    const key = scenario.peer.publicKey;
+    await app.shell('ip route add ' + route);
+    await app.execServer([
+      'wg',
+      'set',
+      'wg0',
+      'peer',
+      key,
+      'endpoint',
+      endpoint + ':51821',
+    ]);
+    // A cold start remembers the peer's last address without configuring it.
+    const expectSilent = async () =>
+      expect((await app.show('endpoints')).split(/\s+/)).toEqual([
+        key,
+        '(none)',
+      ]);
+    await app.stopProcess('TERM');
+    await app.startProcess();
+    await expect(expectSilent).toPass({ timeout: 10_000 });
+    const original = await scenario.stage(
+      phase,
+      `rm ${journal} && ip route del ${route}`
+    );
+    await expectSilent();
+    expect(await app.read(journal)).toContain(endpoint);
 
-test('preserves the serving peer and manual address while a host chain references its filter', async ({
-  app,
-  api: { post, json, create },
-}) => {
-  const saved = await json(iface);
-  const client = await create('Peer with an operator filter');
-  const peer = await json(client);
-  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
-  await post(iface, { ...saved, firewallEnabled: true });
-  await post('/api/admin/hooks', {
-    preUp: '',
-    postUp: '',
-    preDown: '',
-    postDown: 'true',
+    const observe = async () => {
+      await expectSilent();
+      return scenario.expectPreviousNetwork();
+    };
+    const serving = await scenario.expectRejectedTwice(
+      phase,
+      original,
+      observe
+    );
+
+    await app.shell('ip route add ' + route);
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(serving);
+    await expectSilent();
+    expect(await app.read(journal)).toContain(endpoint);
+    expect(
+      await app.shell(
+        `ip route get ${endpoint} ipproto udp sport 51901 dport 51821`
+      )
+    ).toContain('dev eth0');
   });
-  await post(iface + '/restart');
-  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-  const index = await app.read('/sys/class/net/wg0/ifindex');
-  await app.shell(
-    'ip6tables -N host_filter && ip6tables -A host_filter -g WG_CLIENTS_wg0'
-  );
-  await expect(post(iface + '/restart')).rejects.toThrow();
-  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
-  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-  expect(await app.peers()).toEqual([peer.publicKey]);
-  await app.execServer([
-    'ip6tables',
-    '-D',
-    'host_filter',
-    '-g',
-    'WG_CLIENTS_wg0',
-  ]);
-  await post(iface + '/restart');
-  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
-});
+}
+
+for (const phase of ['preDown', 'postDown'] as const) {
+  const reason =
+    phase === 'preDown'
+      ? 'PreDown adds a host reference'
+      : 'PostDown would remove a host reference too late';
+  test(`retains the serving filter when ${reason}`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    await api.post(iface, {
+      ...(await api.json(iface)),
+      firewallEnabled: true,
+    });
+    const scenario = await restartScenario(app, api, request);
+    const add = 'ip6tables -A host_filter -g WG_CLIENTS_wg0';
+    const late = phase === 'postDown';
+    await app.shell('ip6tables -N host_filter');
+    const original = await scenario.stage(
+      phase,
+      late ? 'ip6tables -F host_filter' : add
+    );
+    if (late) {
+      await app.shell(add);
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await scenario.expectRejected({ ready: late, hookRan: !late });
+      expect(await scenario.expectPreviousNetwork()).toEqual(original);
+      await app.shell('ip6tables -C host_filter -g WG_CLIENTS_wg0');
+    }
+    await app.shell('ip6tables -D host_filter -g WG_CLIENTS_wg0');
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(original);
+  });
+}
 
 for (const start of ['warm', 'cold'] as const) {
   test(`preserves a manual address when ${start} startup cannot read the learned endpoints`, async ({
     app,
-    api: { post, json, create },
+    api,
+    request,
   }) => {
+    const { json, post } = api;
     const saved = await json(iface);
-    const client = await create('Peer with a remembered endpoint');
-    const peer = await json(client);
-    await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+    const scenario = await restartScenario(app, api, request);
     await post('/api/admin/hooks', {
       preUp: 'true',
       postUp: '',
@@ -307,7 +407,7 @@ for (const start of ['warm', 'cold'] as const) {
     });
     await post(iface + '/restart');
     await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-    const index = await app.read('/sys/class/net/wg0/ifindex');
+    const original = await scenario.expectPreviousNetwork();
     if (start === 'cold') {
       await app.stopProcess('TERM');
     }
@@ -322,13 +422,13 @@ for (const start of ['warm', 'cold'] as const) {
       }).toPass({ timeout: 10_000 });
     } else {
       await expect(post(iface + '/restart')).rejects.toThrow();
-      expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-      expect(await app.peers()).toEqual([peer.publicKey]);
+      expect(await scenario.expectPreviousNetwork()).toEqual(original);
     }
-    expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+    expect(await scenario.savedAddress()).toBe('10.8.0.42');
     await app.execServer(['rm', snapshot]);
     await post(iface + '/restart');
-    expect((await json(client)).ipv4Address).toBe('10.91.0.2');
+    expect(await scenario.savedAddress()).toBe('10.91.0.2');
+    expect(await app.peers()).toEqual([scenario.peer.publicKey]);
     expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
   });
 }
@@ -422,27 +522,21 @@ for (const [feature, match] of [
 
 test('requires a free staged port on warm restart and allows PreUp handoff on cold start', async ({
   app,
-  api: { post, json, create },
+  api,
+  request,
 }) => {
-  const client = await create('Peer with a staged port and subnet');
-  const peer = await json(client);
-  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
   await app.execServer(['wireguard-go', 'wg-port-owner']);
   await app.execServer(['wg', 'set', 'wg-port-owner', 'listen-port', '51901']);
-  await post('/api/admin/hooks', {
+  await api.post('/api/admin/hooks', {
     preUp: 'wg set wg-port-owner listen-port 51902',
     postUp: '',
     preDown: '',
     postDown: '',
   });
-  const saved = await json(iface);
-  await post(iface, { ...saved, port: 51901 });
-  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-  const index = await app.read('/sys/class/net/wg0/ifindex');
-  await expect(post(iface + '/restart')).rejects.toThrow();
-  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
-  expect(await app.peers()).toEqual([peer.publicKey]);
-  expect((await json(client)).ipv4Address).toBe('10.8.0.42');
+  await scenario.expectRejected({ ready: true, hookRan: false });
+  expect(await scenario.expectPreviousNetwork()).toEqual(original);
   await app.stopProcess('TERM');
   await app.startProcess();
   await expect(async () => {
@@ -451,126 +545,304 @@ test('requires a free staged port on warm restart and allows PreUp handoff on co
   expect(
     await app.execServer(['wg', 'show', 'wg-port-owner', 'listen-port'])
   ).toBe('51902');
-  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-  expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+  await scenario.expectReplacement(original);
 });
 
-function readAddressQuery(id: number) {
-  return `const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { readOnly: true });
-    console.log(db.prepare("SELECT ipv4_address FROM clients_table WHERE id = ?").get(${id}).ipv4_address);`;
-}
+test('maintenance retries a live site after a rejected restart without activating the staged network', async ({
+  app,
+  api,
+  request,
+}) => {
+  test.slow();
+  const scenario = await restartScenario(app, api, request);
+  const saved = await api.json(iface);
+  const original = await scenario.stage('preDown', 'true');
+  const client = await api.json(scenario.client);
+  const site = '192.0.2.0/24';
+  await app.shell(
+    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && wg set wg-holder listen-port 51901'
+  );
+  await app.execServer(['ip', 'route', 'add', site, 'dev', 'lo']);
+  const failed = await request.post(scenario.client, {
+    headers: api.headers,
+    data: { ...client, serverAllowedIps: [site] },
+  });
+  expect(failed.status()).toBe(409);
+  const checkServing = async () => {
+    expect(await generation(app)).toEqual(original);
+    expect(await app.show('listen-port')).toBe(String(saved.port));
+    const [key, ...allowed] = (await app.show('allowed-ips')).split(/[\s,]+/);
+    expect(key).toBe(client.publicKey);
+    expect(allowed.sort()).toEqual(
+      ['10.8.0.42/32', client.ipv6Address + '/128', site].sort()
+    );
+    expect(await scenario.savedAddress()).toBe('10.8.0.42');
+    expect(await api.download(scenario.client)).toContain(
+      'Address = 10.8.0.42/32'
+    );
+    expect(await app.read('/tmp/runs')).toBe('');
+  };
+  await checkServing();
+  await scenario.expectRejected({ ready: true, hookRan: false });
+  const status = await api.json(iface);
+  expect(status.syncReason).toContain(site);
+  expect(status.restartReason).toContain('51901');
+  await checkServing();
+  await app.execServer(['ip', 'route', 'del', site, 'dev', 'lo']);
+  await expect
+    .poll(() => app.execServer(['ip', 'route', 'show', 'exact', site]), {
+      timeout: 75000,
+      intervals: [1000],
+    })
+    .toContain('dev wg0');
+  await checkServing();
+  const synced = await api.json(iface);
+  expect(synced.syncReason).toBeUndefined();
+  expect(synced.restartReason).toBe(status.restartReason);
+  await api.post(iface, saved);
+  await api.post(iface + '/cidr', {
+    ipv4Cidr: saved.ipv4Cidr,
+    ipv6Cidr: saved.ipv6Cidr,
+  });
+  expect((await api.json(iface)).restartRequired).toBe(false);
+  await checkServing();
+  await api.post(scenario.client, client);
+  await scenario.stageNetwork();
+  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+});
+
+test('rejects an occupied port before PreDown and activates the corrected proposal', async ({
+  app,
+  api,
+  request,
+}) => {
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
+  await app.shell(
+    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && wg set wg-holder listen-port 51901'
+  );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await scenario.expectRejected({ ready: true, hookRan: false });
+    expect(await scenario.expectPreviousNetwork()).toEqual(original);
+  }
+  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+});
+
+test('publishes the new subnet and port when the down hook leaves the port free', async ({
+  app,
+  api,
+  request,
+}) => {
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+});
 
 for (const phase of ['preDown', 'postDown'] as const) {
-  test(`rejects a port taken during ${phase} and retries without replaying the hook`, async ({
+  test(`removes a grant revoked by ${phase} when it also blocks the port`, async ({
     app,
+    api,
     request,
-    api: { post, json, create },
   }) => {
-    const saved = await json(iface);
-    const client = await create('Peer with a manual address');
-    const peer = await json(client);
-    const address = () =>
-      app.execServer(['node', '-e', readAddressQuery(peer.id)]);
-    await post(client, { ...peer, ipv4Address: '10.8.0.42' });
+    const scenario = await restartScenario(app, api, request);
     await app.shell(
       '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
     );
-    const hooks = { preUp: '', postUp: '', preDown: '', postDown: '' };
-    await post('/api/admin/hooks', {
-      ...hooks,
-      [phase]: 'wg set wg-holder listen-port 51901 && echo ran >> /tmp/runs',
-    });
-    await post(iface + '/restart');
-    const generation = async () => {
-      const journal = JSON.parse(await app.read(record));
-      expect(String(journal.index)).toBe(
-        await app.read('/sys/class/net/wg0/ifindex')
-      );
-      const group =
-        Number(await app.read('/sys/class/net/wg0/netdev_group')) >>> 0;
-      expect(group).toBe(journal.linkGroup);
-      return group;
-    };
-    const before = await generation();
-    await post('/api/admin/hooks', hooks);
-    await post(iface, { ...saved, port: 51901 });
-    await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-    await expect(post(iface + '/restart')).rejects.toThrow();
-    expect(await address()).toBe('10.8.0.42');
-    const serving = await generation();
-    expect(serving === before).toBe(phase === 'preDown');
-    expect((await request.get('/api/health')).status()).toBe(
-      phase === 'preDown' ? 503 : 204
+    const original = await scenario.stage(
+      phase,
+      `node -e 'new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec("UPDATE clients_table SET enabled = 0")' && wg set wg-holder listen-port 51901`
     );
-    // The listener still owns the port. A rejected retry must neither
-    // replace the surviving generation nor replay a completed down hook.
-    await expect(post(iface + '/restart')).rejects.toThrow();
-    expect(await generation()).toBe(serving);
-    expect(await address()).toBe('10.8.0.42');
-    expect(await app.read('/tmp/runs')).toBe('ran');
-    expect(JSON.parse(await app.read(record)).addressPlan).toBeUndefined();
-    expect(await app.show('listen-port')).toBe(String(saved.port));
-    expect(await app.peers()).toEqual([peer.publicKey]);
-    expect(await app.show('allowed-ips')).toContain('10.8.0.42/32');
-    expect(
-      await app.execServer(['wg', 'show', 'wg-holder', 'listen-port'])
-    ).toBe('51901');
-    await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
-    await post(iface + '/restart');
-    expect(await generation()).not.toBe(serving);
-    expect((await request.get('/api/health')).status()).toBe(204);
-    expect(await app.peers()).toEqual([peer.publicKey]);
-    expect(await address()).toBe('10.91.0.2');
-    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+    await api.post('/api/admin/hooks', {
+      preUp: '',
+      postUp: 'wg show %i peers > /tmp/restored-grants',
+      preDown: '',
+      postDown: '',
+    });
+    const observe = async () => {
+      expect((await api.json(scenario.client)).enabled).toBe(false);
+      expect(await app.peers()).toEqual([]);
+      expect(await app.show('listen-port')).toBe('51820');
+      if (phase === 'postDown') {
+        expect(await app.read('/tmp/restored-grants')).toBe('');
+      }
+      return generation(app);
+    };
+    const previous = await scenario.expectRejectedTwice(
+      phase,
+      original,
+      observe
+    );
+    await app.shell('wg set wg-holder listen-port 51902');
+    await api.post(iface + '/restart');
+    expect((await generation(app)).linkGroup).not.toBe(previous.linkGroup);
+    expect(await scenario.savedAddress()).toBe('10.91.0.2');
     expect(await app.show('listen-port')).toBe('51901');
+    expect(await app.peers()).toEqual([]);
     expect(await app.read('/tmp/runs')).toBe('ran');
+    expect((await request.get('/api/health')).status()).toBe(204);
+  });
+
+  test(`rejects a port taken during ${phase} and retries without replaying the hook`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    await app.shell(
+      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
+    );
+    const original = await scenario.stage(
+      phase,
+      'wg set wg-holder listen-port 51901'
+    );
+    // PreUp could free the proposed port. A changed warm port has to
+    // pass the check first, even if the previous network is restored.
+    await api.post('/api/admin/hooks', {
+      preUp:
+        'if test {{port}} = 51901; then wg set wg-holder listen-port 51902; fi',
+      postUp: '',
+      preDown: '',
+      postDown: '',
+    });
+    const observe = async () => {
+      expect(
+        await app.execServer(['wg', 'show', 'wg-holder', 'listen-port'])
+      ).toBe('51901');
+      expect(JSON.parse(await app.read(record)).addressPlan).toBeUndefined();
+      return scenario.expectPreviousNetwork();
+    };
+
+    const serving = await scenario.expectRejectedTwice(
+      phase,
+      original,
+      observe
+    );
+
+    await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(serving);
   });
 }
 
-test('keeps client addresses while the previous listen port is occupied after PostDown', async ({
+test('preserves the manual address if another listener wins the bind after preparation', async ({
   app,
-  api: { post, json, create },
+  api,
+  request,
 }) => {
-  const saved = await json(iface);
-  const client = await create('Staged client');
-  const original = (await json(client)).ipv4Address;
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
   await app.shell(
-    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
+    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && touch /tmp/take-port'
   );
-  await post('/api/admin/hooks', {
-    preUp: '',
+  // The changed warm port has passed its last check before PreUp runs.
+  await api.post('/api/admin/hooks', {
+    preUp:
+      'if test -f /tmp/take-port; then wg set wg-holder listen-port {{port}}; fi',
     postUp: '',
     preDown: '',
-    postDown: 'wg set wg-holder listen-port {{port}}',
+    postDown: '',
   });
-  await post(iface + '/restart');
-  await post(iface + '/cidr', stagedSubnet(saved.ipv6Cidr));
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await expect(post(iface + '/restart')).rejects.toThrow();
-    expect(
-      await app.execServer(['wg', 'show', 'wg-holder', 'listen-port'])
-    ).toBe(String(saved.port));
-    expect((await json(client)).ipv4Address).toBe(original);
-  }
-  await app.stopProcess('TERM');
-  await app.startProcess();
-  await expect(async () => {
-    expect((await json(client)).ipv4Address).toBe(original);
-  }).toPass({ timeout: 10_000 });
-  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
-  await post(iface + '/restart');
-  expect((await json(client)).ipv4Address).toBe('10.91.0.2');
-  expect(await app.show('listen-port')).toBe(String(saved.port));
-  // The replacement PreUp can deliberately reclaim the same port from PostDown.
-  await post('/api/admin/hooks', {
-    preUp: 'wg set wg-holder listen-port 0',
-    postUp: '',
-    preDown: '',
-    postDown: 'wg set wg-holder listen-port {{port}}',
+  await scenario.expectRejected({ ready: false });
+  expect((await api.json(iface)).restartReason).toContain('51901');
+  expect(await app.execServer(['wg', 'show', 'wg-holder', 'listen-port'])).toBe(
+    '51901'
+  );
+  await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+  const failed = JSON.parse(await app.read(record));
+  expect(failed).toMatchObject({
+    phase: 'held',
+    namespace: original.namespace,
+    linkGroup: expect.any(Number),
   });
-  await post(iface + '/restart');
-  expect(await app.show('listen-port')).toBe(String(saved.port));
+  expect(failed.addressPlan).toBeUndefined();
+  expect(failed.linkGroup).not.toBe(original.linkGroup);
+
+  await app.shell('rm /tmp/take-port && wg set wg-holder listen-port 51902');
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
 });
+
+for (const phase of ['preDown', 'postDown'] as const) {
+  const hook = phase === 'preDown' ? 'PreDown' : 'PostDown';
+  test(`stays unready when ${hook} blocks the export needed by both networks`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const target = '/etc/wireguard/wg0.conf';
+    const original = await scenario.stage(
+      phase,
+      `mv ${target} /etc/wireguard/saved.conf && mkdir ${target}`
+    );
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await scenario.expectRejected({ ready: false });
+      await app.execServer(['test', '-d', target]);
+      if (phase === 'preDown') {
+        expect(await scenario.expectPreviousNetwork()).toEqual(original);
+      } else {
+        await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+      }
+    }
+
+    await app.execServer(['rmdir', target]);
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(original);
+  });
+}
+
+for (const handoff of ['PreUp', 'manual release'] as const) {
+  test(`reclaims the previous listen port after PostDown by ${handoff}`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const port = (await api.json(iface)).port;
+    const scenario = await restartScenario(app, api, request, port);
+    await app.shell(
+      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
+    );
+    const original = await scenario.stage(
+      'postDown',
+      'wg set wg-holder listen-port {{port}}'
+    );
+    const ownerPort = () =>
+      app.execServer(['wg', 'show', 'wg-holder', 'listen-port']);
+    const release = 'wg set wg-holder listen-port 51902';
+    if (handoff === 'PreUp') {
+      await api.post('/api/admin/hooks', {
+        preUp: release,
+        postUp: '',
+        preDown: '',
+        postDown: '',
+      });
+    } else {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await scenario.expectRejected({ ready: false });
+        expect(await ownerPort()).toBe(String(port));
+        await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+      }
+      await app.stopProcess('TERM');
+      await app.startProcess();
+      await expect(async () => {
+        expect((await api.json(iface)).restartReason).toContain(String(port));
+      }).toPass({ timeout: 10_000 });
+      expect(await scenario.savedAddress()).toBe('10.8.0.42');
+      expect((await request.get('/api/health')).status()).toBe(503);
+      expect(await ownerPort()).toBe(String(port));
+      await app.shell(release);
+    }
+    await api.post(iface + '/restart');
+    await scenario.expectReplacement(original);
+    expect(await ownerPort()).toBe('51902');
+  });
+}
 
 test('keeps client addresses across a cold restart after PostDown removes a peer endpoint zone', async ({
   app,
@@ -656,38 +928,202 @@ test('preserves a manual address until a cold subnet change can resolve and rout
   expect(await app.show('endpoints')).toContain('10.91.0.99:51821');
 });
 
+test('retries both client addresses on the same generation after SQLite aborts the second update', async ({
+  app,
+  api,
+  request,
+}) => {
+  const peers: {
+    url: string;
+    publicKey: string;
+    ipv6Address: string;
+    manual: string;
+    next: string;
+  }[] = [];
+  for (const [manual, next] of [
+    ['10.8.0.42', '10.91.0.2'],
+    ['10.8.0.43', '10.91.0.3'],
+  ] as const) {
+    const url = await api.create('Client at ' + manual);
+    const peer = await api.json(url);
+    await api.post(url, { ...peer, ipv4Address: manual });
+    peers.push({ url, ...peer, manual, next });
+  }
+  const sqlite = (command: string) =>
+    app.execServer([
+      'node',
+      '-e',
+      'const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db");' +
+        command,
+    ]);
+  const checkAllocation = async (version: 'manual' | 'next') => {
+    const rows = await sqlite(
+      'console.log(JSON.stringify(db.prepare("SELECT ipv4_address FROM clients_table ORDER BY id").all()))'
+    );
+    expect(JSON.parse(rows)).toEqual(
+      peers.map((peer) => ({ ipv4_address: peer[version] }))
+    );
+    for (const peer of peers) {
+      const profile = await api.download(peer.url);
+      expect(profile.match(/^Address = .+$/gm)).toEqual([
+        `Address = ${peer[version]}/32, ${peer.ipv6Address}/128`,
+      ]);
+    }
+    const live = (await app.show('allowed-ips')).split('\n').map((line) => {
+      const [key, ...prefixes] = line.split(/[\s,]+/);
+      return [key, ...prefixes.sort()];
+    });
+    expect(live.sort()).toEqual(
+      peers
+        .map((peer) => [
+          peer.publicKey,
+          peer.next + '/32',
+          peer.ipv6Address + '/128',
+        ])
+        .sort()
+    );
+    expect((await request.get('/api/health')).status()).toBe(
+      version === 'manual' ? 503 : 204
+    );
+  };
+  await api.post(
+    iface + '/cidr',
+    stagedSubnet((await api.json(iface)).ipv6Cidr)
+  );
+  const original = await generation(app);
+  const fault = `CREATE TRIGGER reject_second BEFORE UPDATE OF ipv4_address ON clients_table
+    WHEN OLD.ipv4_address = '10.8.0.43' AND EXISTS (SELECT 1 FROM clients_table WHERE ipv4_address = '10.91.0.2')
+    BEGIN SELECT RAISE(ABORT, 'second update blocked'); END`;
+  await sqlite(`db.exec(${JSON.stringify(fault)})`);
+  await expect(api.post(iface + '/restart')).rejects.toThrow();
+  const replacement = await generation(app);
+  expect(replacement.linkGroup).not.toBe(original.linkGroup);
+  await checkAllocation('manual');
+  await sqlite('db.exec("DROP TRIGGER reject_second")');
+  await api.post(iface + '/restart');
+  expect(await generation(app)).toEqual(replacement);
+  await checkAllocation('next');
+});
+
+for (const disable of ['API', 'SQLite']) {
+  test(`withdraws a stale allocation before PreDown after a disable via ${disable}`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const original = await scenario.stage('preDown', 'true');
+    await api.post('/api/admin/hooks', {
+      preUp: '',
+      postUp: '',
+      preDown: 'wg show %i peers > /tmp/remaining-grants',
+      postDown: '',
+    });
+    const sql = (statement: string) =>
+      app.execServer([
+        'node',
+        '-e',
+        `new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec(${JSON.stringify(statement)})`,
+      ]);
+    await sql(
+      "CREATE TRIGGER reject_address BEFORE UPDATE OF ipv4_address ON clients_table BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+    );
+    await scenario.expectRejected({ ready: false });
+    const pending = await scenario.expectActivated(original);
+    await sql('DROP TRIGGER reject_address');
+    if (disable === 'API') {
+      await api.post(scenario.client + '/disable');
+      expect(await scenario.savedAddress()).toBe('10.8.0.42');
+      await api.post(iface + '/restart');
+    } else {
+      await sql('UPDATE clients_table SET enabled=0');
+      await api.post(iface + '/restart');
+    }
+    expect(await app.read('/tmp/remaining-grants')).toBe('');
+    expect((await generation(app)).linkGroup).not.toBe(pending.linkGroup);
+    expect(await app.peers()).toEqual([]);
+    expect(await scenario.savedAddress()).toBe('10.91.0.2');
+    expect((await request.get('/api/health')).status()).toBe(204);
+  });
+}
+
+for (const renumber of [false, true]) {
+  test(`revokes a peer disabled by PostUp ${renumber ? 'with' : 'without'} renumbering`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const original = await scenario.arm('preDown', 'true');
+    if (renumber) {
+      await scenario.stageNetwork();
+    }
+    await api.post('/api/admin/hooks', {
+      preUp: '',
+      postUp: `node -e 'new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec("UPDATE clients_table SET enabled = 0")'`,
+      preDown: 'wg show %i peers > /tmp/remaining-grants',
+      postDown: '',
+    });
+    await scenario.expectRejected({ ready: false });
+    await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+    expect(await app.read('/tmp/remaining-grants')).toBe('');
+    await api.post(iface + '/restart');
+    expect((await generation(app)).linkGroup).not.toBe(original.linkGroup);
+    expect(await scenario.savedAddress()).toBe(
+      renumber ? '10.91.0.2' : '10.8.0.42'
+    );
+    expect(await app.peers()).toEqual([]);
+    expect((await request.get('/api/health')).status()).toBe(204);
+  });
+}
+
+test('withholds addresses if PostUp removes the gateway', async ({
+  app,
+  api,
+  request,
+}) => {
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
+  const hooks = { preUp: '', postUp: '', preDown: '', postDown: '' };
+  await api.post('/api/admin/hooks', {
+    ...hooks,
+    postUp: 'ip -4 addr flush dev %i',
+  });
+  await scenario.expectRejected({ ready: false });
+  await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+  await api.post('/api/admin/hooks', hooks);
+  await api.post(iface + '/restart');
+  await scenario.expectReplacement(original);
+  expect(await app.shell('ip -4 addr show dev wg0')).toContain('10.91.0.1/24');
+});
+
 test('recovers the serving subnet after a crash between PostUp and the SQLite commit', async ({
   app,
-  api: { create, json, post },
+  api,
+  request,
 }) => {
   const link = await app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
   test.skip(link.includes('tun type tun'), 'Requires a surviving kernel link');
-  const client = await create('Peer with a pending renumber');
-  const peer = await json(client);
-  await post(client, { ...peer, ipv4Address: '10.8.0.42' });
-  const readAddress = readAddressQuery(peer.id);
-  const savedAddress = () => app.execServer(['node', '-e', readAddress]);
+  const scenario = await restartScenario(app, api, request);
+  const original = await scenario.stage('preDown', 'true');
   // Stop the caller while Go finishes startup and writes its reply.
-  await post('/api/admin/hooks', {
+  await api.post('/api/admin/hooks', {
     preUp: '',
     postUp:
       'if test -f /tmp/freeze; then rm /tmp/freeze && kill -STOP "$(cat /tmp/e2e-node.pid)"; fi',
-    preDown: `node -e '${readAddress}' >> /tmp/addresses-at-teardown`,
+    preDown: `node -e '${scenario.readAddress}' >> /tmp/addresses-at-teardown`,
     postDown: '',
   });
-  await post(iface + '/cidr', stagedSubnet((await json(iface)).ipv6Cidr));
   await app.execServer(['touch', '/tmp/freeze']);
-  const restarting = post(iface + '/restart').catch(() => {});
+  const restarting = api.post(iface + '/restart').catch(() => {});
+  let interrupted: typeof original;
   try {
     await expect(async () => {
       const journal = JSON.parse(await app.read(record));
       expect(journal.addressPlan).toMatch(/^[a-f0-9]{64}$/);
-      expect(String(journal.index)).toBe(
-        await app.read('/sys/class/net/wg0/ifindex')
-      );
     }).toPass({ timeout: 10_000 });
-    expect(await savedAddress()).toBe('10.8.0.42');
-    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+    expect(await scenario.savedAddress()).toBe('10.8.0.42');
+    interrupted = await scenario.expectActivated(original);
   } finally {
     await app.stopProcess('KILL');
     await restarting;
@@ -695,9 +1131,7 @@ test('recovers the serving subnet after a crash between PostUp and the SQLite co
   await app.startProcess();
   await expect(async () => {
     expect(await app.read('/tmp/addresses-at-teardown')).toBe('10.91.0.2');
-    expect(await savedAddress()).toBe('10.91.0.2');
-    expect(await app.peers()).toEqual([peer.publicKey]);
-    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
+    await scenario.expectReplacement(interrupted);
   }).toPass({ timeout: 10_000 });
 });
 
@@ -842,12 +1276,63 @@ test('an administrator can repair a saved endpoint from the client editor after 
   await expect(card).toContainText('Offline', { ignoreCase: true });
 });
 
+for (const phase of ['preDown', 'postDown'] as const) {
+  const renumber = phase === 'postDown';
+  test(`rejects a peer disabled by ${phase} ${renumber ? 'with' : 'without'} renumbering`, async ({
+    app,
+    api,
+    request,
+  }) => {
+    const scenario = await restartScenario(app, api, request);
+    const disable = `node -e 'const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db");
+      db.prepare("UPDATE clients_table SET enabled = 0 WHERE id = ?").run(${scenario.peer.id});'`;
+    const original = await scenario.arm(phase, disable);
+    const other = await api.create('Remaining peer');
+    const enabled = await api.json(other);
+    if (renumber) {
+      await scenario.stageNetwork();
+    }
+    expect(await generation(app)).toEqual(original);
+    expect((await app.peers()).sort()).toEqual(
+      [scenario.peer.publicKey, enabled.publicKey].sort()
+    );
+    await scenario.expectRejected({ ready: false });
+    expect((await api.json(scenario.client)).enabled).toBe(false);
+    await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
+
+    await api.post(iface + '/restart');
+    const current = await generation(app);
+    expect(current.namespace).toBe(original.namespace);
+    expect(current.linkGroup).not.toBe(original.linkGroup);
+    expect(await app.peers()).toEqual([enabled.publicKey]);
+    const address = renumber ? '10.91.0.3' : enabled.ipv4Address;
+    expect((await api.json(other)).ipv4Address).toBe(address);
+    expect(await app.show('allowed-ips')).toContain(address + '/32');
+    expect(await scenario.savedAddress()).toBe(
+      renumber ? '10.91.0.2' : '10.8.0.42'
+    );
+    expect((await request.get('/api/health')).status()).toBe(204);
+    expect(await app.read('/tmp/runs')).toBe('ran');
+  });
+}
+
 test('repairs two malformed saved endpoints across separate client saves', async ({
   app,
+  request,
   api: { create, json, post },
 }) => {
   const first = await create('First site');
   const second = await create('Second site');
+  const savedEndpoints = async () =>
+    JSON.parse(
+      await app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db', { readOnly: true });
+         const rows = db.prepare('SELECT server_endpoint FROM clients_table ORDER BY id').all();
+         console.log(JSON.stringify(rows.map(row => row.server_endpoint)));`,
+      ])
+    );
   await app.stopProcess('TERM');
   await app.execServer([
     'node',
@@ -857,16 +1342,22 @@ test('repairs two malformed saved endpoints across separate client saves', async
   ]);
   await app.startProcess();
   await expectRestartRequired(json, true);
-  await post(first, { ...(await json(first)), serverEndpoint: null });
-  expect((await json(first)).serverEndpoint).toBeNull();
+  const repaired = await json(first);
+  await post(first, { ...repaired, serverEndpoint: null });
+  expect(await savedEndpoints()).toEqual([null, 'missing-port']);
   const remaining = await json(second);
   expect((await json(iface)).restartReason).toContain(
     `client ${remaining.id} has an invalid endpoint`
   );
   expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+  expect((await request.get('/api/health')).status()).toBe(503);
   await post(second, { ...remaining, serverEndpoint: null });
+  expect(await savedEndpoints()).toEqual([null, null]);
   await expectRestartRequired(json, false);
-  expect(await app.peers()).toHaveLength(2);
+  expect((await request.get('/api/health')).status()).toBe(204);
+  expect((await app.peers()).sort()).toEqual(
+    [repaired.publicKey, remaining.publicKey].sort()
+  );
 });
 
 function expectRestartRequired(
@@ -1062,9 +1553,23 @@ test('recovers down hooks with the running file after a deferred table change', 
   const hostRule = 'pref 32765 lookup 600';
   await app.shell('ip -4 rule add ' + hostRule);
   await post(iface, { ...settings, routingTable: 'auto' });
+  const original = await generation(app);
   const deferred = await request.post(iface + '/restart', { headers });
   expect(deferred.status()).toBe(409);
   expect((await deferred.json()).message).toContain('routing rule priorities');
+
+  const reason = (await json(iface)).routingRestartReason;
+  expect(reason).toContain('routing rule priorities');
+  expect(reason).not.toContain('tunnel is down');
+  // PostDown could have freed the priority. Its failure to do so
+  // restores table 100 and arms a fresh generation's shutdown hooks.
+  const restored = await generation(app);
+  expect(restored.namespace).toBe(original.namespace);
+  expect(restored.linkGroup).not.toBe(original.linkGroup);
+  expect(await app.shell('ip -4 route show table 100 default')).toContain(
+    'default dev wg0'
+  );
+  expect((await request.get('/api/health')).status()).toBe(204);
 
   await app.stopProcess('KILL');
   await app.startProcess();
@@ -1085,6 +1590,9 @@ test('recovers down hooks with the running file after a deferred table change', 
     .toBe(
       [
         'PostUp 100 100 100',
+        'PreDown 100 100 auto',
+        'PostDown 100 100 auto',
+        'PostUp 100 100 auto',
         'PreDown 100 100 auto',
         'PostDown 100 100 auto',
         'PostUp auto auto auto',
@@ -1354,61 +1862,91 @@ for (const [evidence, reason] of [
   });
 }
 
-for (const phase of ['PostUp', 'PreDown', 'PostDown'] as const) {
+for (const phase of ['PreUp', 'PostUp', 'PreDown', 'PostDown'] as const) {
   test(`resumes after a kill during ${phase} without replaying down hooks`, async ({
     app,
     request,
-    api: { post },
+    api,
   }) => {
+    const scenario = await restartScenario(app, api, request);
+    const effects = '/etc/wireguard/hook-effects';
     const pause =
       "if test -e /tmp/pause; then rm /tmp/pause; sh -c 'echo $$ >/tmp/paused-hook; exec sleep 60'; :; fi";
-    await post('/api/admin/hooks', {
-      preUp: '',
-      postUp: phase === 'PostUp' ? pause : '',
-      preDown:
-        'echo pre >> /tmp/teardown; ' + (phase === 'PreDown' ? pause : ''),
-      postDown:
-        'echo post >> /tmp/teardown; ' + (phase === 'PostDown' ? pause : ''),
+    const command = (name: string) =>
+      `echo ${name} >> ${effects}; ${name === phase ? pause : ''}`;
+    await api.post('/api/admin/hooks', {
+      preUp: command('PreUp'),
+      postUp: command('PostUp'),
+      preDown: command('PreDown'),
+      postDown: command('PostDown'),
     });
-    if (phase !== 'PostUp') {
-      await post(iface + '/restart');
+    if (phase.endsWith('Down')) {
+      await api.post(iface + '/restart');
     }
+    const original = await scenario.expectPreviousNetwork();
+    await scenario.stageNetwork();
     await app.execServer(['touch', '/tmp/pause']);
-    const cutover = post(iface + '/restart').catch(() => {});
-    await expect
-      .poll(() =>
-        app.execServer([
-          'sh',
-          '-c',
-          'test -e /tmp/paused-hook && echo paused || true',
-        ])
-      )
-      .toBe('paused');
+    const cutover = api.post(iface + '/restart').catch(() => {});
+    await liveHookPid(app, '/tmp/paused-hook');
     expect((await request.get('/api/health', { timeout: 5000 })).status()).toBe(
       503
     );
-    await app.stopProcess('KILL');
-    await cutover;
-    await app.startProcess();
-    await expect
-      .poll(async () =>
-        (await request.get('/api/information').catch(() => undefined))?.status()
-      )
-      .toBe(200);
-    const teardowns = () =>
-      app.execServer([
-        'sh',
-        '-c',
-        'if test -e /tmp/teardown; then cat /tmp/teardown; fi',
-      ]);
+    expect(await scenario.savedAddress()).toBe('10.8.0.42');
+    const interrupted = JSON.parse(await app.read(record));
+    expect(interrupted.phase).toBe(phase);
+    if (phase === 'PreDown') {
+      expect(await scenario.expectPreviousNetwork()).toEqual(original);
+    } else if (phase === 'PostDown') {
+      expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+    } else if (phase === 'PostUp') {
+      expect((await scenario.expectProposedNetwork()).linkGroup).not.toBe(
+        original.linkGroup
+      );
+    } else {
+      expect(await app.peers()).toEqual([]);
+    }
+
+    const complete = 'PreUp\nPostUp\nPreDown\nPostDown';
+    const expected =
+      phase === 'PreUp'
+        ? 'PreUp'
+        : phase === 'PostUp'
+          ? 'PreUp\nPostUp'
+          : complete;
+    // The first recovery finishes pending cleanup. A second process must
+    // preserve that inspection hold and leave the manual allocation intact.
+    for (const signal of ['KILL', 'TERM'] as const) {
+      await app.stopProcess(signal);
+      if (signal === 'KILL') {
+        await cutover;
+      }
+      await app.startProcess();
+      await expect(async () => {
+        expect(await api.json(iface)).toMatchObject({
+          restartRequired: true,
+          restartReason: expect.stringContaining(phase),
+        });
+      }).toPass({ timeout: 10_000 });
+      expect(JSON.parse(await app.read(record))).toMatchObject({
+        phase: 'held',
+        linkGroup: interrupted.linkGroup,
+        index: interrupted.index,
+        namespace: interrupted.namespace,
+      });
+      expect((await request.get('/api/health')).status()).toBe(503);
+      expect(await scenario.savedAddress()).toBe('10.8.0.42');
+      expect(await app.read(effects)).toBe(expected);
+      expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
+    }
     await app.shell('! kill -0 "$(cat /tmp/paused-hook)" 2>/dev/null');
-    expect(await teardowns()).toBe(phase === 'PostUp' ? '' : 'pre\npost');
-    expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('');
-    await post(iface + '/restart');
+    await api.post(iface + '/restart');
+    expect((await request.get('/api/health')).status()).toBe(204);
+    expect(await scenario.savedAddress()).toBe('10.91.0.2');
+    const replacement = await scenario.expectProposedNetwork();
+    expect(replacement.linkGroup).not.toBe(interrupted.linkGroup);
+    expect(replacement.namespace).toBe(original.namespace);
     await app.stopProcess('TERM');
-    expect(await teardowns()).toBe(
-      phase === 'PostUp' ? 'pre\npost' : 'pre\npost\npre\npost'
-    );
+    expect(await app.read(effects)).toBe(expected + '\n' + complete);
   });
 }
 
