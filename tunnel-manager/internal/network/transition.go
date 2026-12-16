@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -16,7 +17,8 @@ import (
 type transitionPhase uint8
 
 const (
-	coldStart transitionPhase = iota
+	noRecheck transitionPhase = iota
+	coldStart
 	beforeDown
 	afterPreDown
 	afterPostDown
@@ -45,6 +47,9 @@ func (a *admission) remainingHooks() hookSet {
 			hooks |= postDownHook
 		}
 	}
+	if a.startPlan == nil {
+		return hooks
+	}
 	if a.next.Hooks.PreUp != "" {
 		hooks |= preUpHook
 	}
@@ -64,42 +69,46 @@ type prerequisite struct {
 	handoff     hookSet
 	check       func(*admission) error
 	deferred    func(*admission) error
+	atUse       func(*startup) error
 	verify      func(*startup) error
 	afterPostUp func(*startup, *vpn.DeviceStats) error
 }
 
 // Admission, journaled teardown and activation follow one order. A check
 // predicts a consumer's needs. Verification observes its actual effect.
+type lifecyclePlan []lifecycleStep
+
 type lifecycleStep struct {
 	name     string
 	hook     hookSet
 	requires []prerequisite
+	recheck  transitionPhase
 	down     func(*teardown) error
 	up       func(*startup) error
 }
 
-func lifecycleSteps() []lifecycleStep {
-	return []lifecycleStep{
+func lifecycleSteps() lifecyclePlan {
+	return lifecyclePlan{
 		{name: "guard", down: (*teardown).guard, requires: []prerequisite{{check: (*admission).servingGuards}}},
 		{name: "preDown", hook: preDownHook, down: (*teardown).preDown},
-		{name: "snapshot", down: (*teardown).snapshot},
+		{name: "snapshot", down: (*teardown).snapshot, recheck: afterPreDown},
 		{name: "delete", down: (*teardown).delete, requires: []prerequisite{
 			{check: (*admission).cleanup, handoff: preDownHook},
 			{check: (*admission).withdraw, handoff: preDownHook},
 		}},
 		{name: "withdraw", down: (*teardown).withdraw},
 		{name: "postDown", hook: postDownHook, down: (*teardown).postDown},
-		{name: "release", down: (*teardown).release},
+		{name: "release", down: (*teardown).release, recheck: afterPostDown},
 
 		{name: "create", up: (*startup).create, requires: []prerequisite{
-			{check: (*admission).selectDriver},
+			{check: (*admission).selectDriver, atUse: func(x *startup) error { return vpn.ValidatePeers(x.next.peers) }},
 			{check: (*admission).creationResources, handoff: downHooks},
 		}},
 		{name: "export", up: (*startup).export, requires: []prerequisite{{check: (*admission).export, handoff: downHooks}}},
 		{name: "endpoints", up: (*startup).restoreEndpoints, requires: []prerequisite{{check: (*admission).endpoints}}},
 		{name: "preUp", hook: preUpHook, up: (*startup).preUp, requires: []prerequisite{
 			{check: (*admission).commands},
-			{check: (*admission).guards, handoff: downHooks},
+			{check: (*admission).guards, handoff: downHooks, atUse: (*startup).guards},
 		}},
 		{name: "configure", up: (*startup).configure, requires: []prerequisite{
 			{check: (*admission).configuredEndpoints},
@@ -115,7 +124,9 @@ func lifecycleSteps() []lifecycleStep {
 			{check: (*admission).transportRoutes},
 			{check: (*admission).initialMTU},
 		}},
-		{name: "postUp", hook: postUpHook, up: (*startup).postUp, requires: []prerequisite{{check: (*admission).clientRules, handoff: throughPreUp}}},
+		{name: "postUp", hook: postUpHook, up: (*startup).postUp, requires: []prerequisite{
+			{check: (*admission).clientRules, handoff: throughPreUp, atUse: (*startup).clientRules},
+		}},
 		{name: "verify", up: (*startup).verify},
 		{name: "publish", up: (*startup).publish},
 	}
@@ -131,6 +142,7 @@ type admission struct {
 	name, kind       string
 	phase            transitionPhase
 	old              *state.HookRecord
+	inherited        vpn.Control
 	pending          hookSet // remaining commands before the current consumer
 	checkOnly        bool    // A standalone Check cannot run hooks to free host resources.
 	resolve          bool
@@ -152,24 +164,50 @@ func (m *Manager) checkRestart(old *state.HookRecord, plan *startPlan, prepare b
 	return a.validate()
 }
 
-func (m *Manager) checkAfterPreDown(r *state.HookRecord, p *preparedRestart, name string, hints map[string]netip.AddrPort, port int) error {
-	ctx, cancel := m.operationContext(m.lifetime(r.Name))
-	defer cancel()
-	a := admission{m: m, ctx: ctx, phase: afterPreDown, name: name, old: r, startPlan: &p.startPlan, previousPort: port}
-	for public, addr := range hints {
-		key, err := wgtypes.ParseKey(public)
-		if err != nil {
-			return err
-		}
-		a.peers = append(a.peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
+// Recheck only the consumers still ahead. A hook checkpoint is authoritative
+// even when a previous manager wrote it. After release the old interface is
+// no longer a valid selector, even when no PostDown command was armed.
+func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error {
+	if !x.sameNamespace {
+		return nil
 	}
-	return a.validate()
-}
-
-func (m *Manager) checkAfterPostDown(j *state.HookJournal, r *state.HookRecord, p *preparedRestart, noLowerBroadcast bool) error {
-	a := admission{m: m, ctx: m.sessionContext, phase: afterPostDown, name: r.Name, kind: p.next.driver.kind,
-		startPlan: &p.startPlan, departed: r, journal: j, previousPort: int(p.running.Device.ListenPort), noLowerBroadcast: noLowerBroadcast}
-	return a.validate()
+	if x.proposal == nil {
+		// A surviving inherited link needs the same removal checks. A
+		// shutdown or fail-closed stop must still retire the device.
+		if phase == afterPreDown && x.link != nil && x.replacement != "" && x.mode != shutdownTeardown && x.record.Failed == "" {
+			a := admission{m: x.m, ctx: x.m.cleanupContext, phase: phase, name: x.name, old: x.record, inherited: x.inherited}
+			if err := remaining.admit(&a); err != nil {
+				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
+			}
+		}
+		return nil
+	}
+	a := admission{m: x.m, ctx: x.m.sessionContext, phase: phase, name: x.replacement, startPlan: &x.proposal.startPlan}
+	switch phase {
+	case afterPreDown:
+		if !x.hadPreDown || x.link == nil || x.record.Phase != state.HookDeleting {
+			return nil
+		}
+		ctx, cancel := x.m.operationContext(x.m.lifetime(x.name))
+		defer cancel()
+		a.ctx, a.old, a.previousPort = ctx, x.record, x.servingPort
+		for public, addr := range x.hints {
+			key, err := wgtypes.ParseKey(public)
+			if err != nil {
+				return x.rejected(phase, err)
+			}
+			a.peers = append(a.peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
+		}
+	case afterPostDown:
+		a.name, a.kind = x.record.Name, x.proposal.next.driver.kind
+		a.departed, a.journal = x.record, x.journal
+		a.previousPort = int(x.proposal.running.Device.ListenPort)
+		a.noLowerBroadcast = x.noLowerBroadcast
+	}
+	if err := remaining.admit(&a); err != nil {
+		return x.rejected(phase, err)
+	}
+	return nil
 }
 
 // A replacement prerequisite can be specific to the proposal or shared
@@ -191,31 +229,98 @@ func proposalBlocker(err error) error {
 }
 
 func (a *admission) validate() error {
-	return a.checkSteps(lifecycleSteps())
+	return lifecycleSteps().admit(a)
 }
 
-func (a *admission) checkSteps(steps []lifecycleStep) error {
-	remaining := a.remainingHooks()
+// Exactly one pass is active. Only probes can look ahead, including
+// when a down hook has invalidated an earlier admission.
+type lifecycleRun struct {
+	probe *admission
+	down  *teardown
+	up    *startup
+}
+
+func (plan lifecyclePlan) admit(a *admission) error {
 	a.pending = 0
-	for _, step := range steps {
-		if step.down != nil && a.old == nil {
-			continue
-		}
-		for _, req := range step.requires {
-			if !req.backend.matches(a.next.driver, a.m, a.name) {
+	return plan.run(lifecycleRun{probe: a})
+}
+
+func (plan lifecyclePlan) run(run lifecycleRun) error {
+	for i, step := range plan {
+		switch {
+		case run.probe != nil:
+			a := run.probe
+			if step.down != nil && a.old == nil || step.up != nil && a.startPlan == nil {
 				continue
 			}
-			check := req.check
-			if !a.due(req.handoff) {
-				check = req.deferred
+			if err := step.probe(a); err != nil {
+				return err
 			}
-			if check != nil {
-				if err := check(a); err != nil {
-					return fmt.Errorf("%s: %w", step.name, err)
+			if step.hook != 0 {
+				a.pending |= step.hook & a.remainingHooks()
+			}
+		case run.down != nil && step.down != nil:
+			if err := step.down(run.down); err != nil {
+				return err
+			}
+			if step.recheck != noRecheck {
+				if err := plan[i+1:].recheck(run.down, step.recheck); err != nil {
+					return err
 				}
 			}
+		case run.up != nil && step.up != nil:
+			if err := step.start(run.up); err != nil {
+				return err
+			}
 		}
-		a.pending |= step.hook & remaining
+	}
+	return nil
+}
+
+func (step lifecycleStep) probe(a *admission) error {
+	for _, req := range step.requires {
+		if !req.backend.matches(a.startPlan, a.m, a.name) {
+			continue
+		}
+		check := req.check
+		if !a.due(req.handoff) {
+			check = req.deferred
+		}
+		if check != nil {
+			if err := check(a); err != nil {
+				return fmt.Errorf("%s: %w", step.name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// Some resources have a different live check. Others can only be checked
+// by the operation itself (for example binding the listener). Never repeat
+// a speculative probe in place of inspecting the result.
+func (step lifecycleStep) start(x *startup) error {
+	for _, req := range step.requires {
+		if req.atUse != nil && req.backend.matches(&x.startPlan, x.m, x.name) {
+			if err := req.atUse(x); err != nil {
+				return fmt.Errorf("%s: %w", step.name, err)
+			}
+		}
+	}
+	if err := step.up(x); err != nil {
+		return err
+	}
+	for _, req := range step.requires {
+		if !req.backend.matches(&x.startPlan, x.m, x.name) {
+			continue
+		}
+		if req.verify != nil {
+			if err := req.verify(x); err != nil {
+				return fmt.Errorf("%s: %w", step.name, err)
+			}
+		}
+		if req.afterPostUp != nil && x.next.Hooks.PostUp != "" {
+			x.afterPostUp = append(x.afterPostUp, req.afterPostUp)
+		}
 	}
 	return nil
 }
@@ -233,36 +338,30 @@ func (a *admission) servingGuards() error {
 }
 
 func (a *admission) cleanup() error {
-	return proposalBlocker(a.m.checkRemoval(a.ctx, a.old, vpn.Control{}))
-}
-
-func (m *Manager) checkRemoval(ctx context.Context, r *state.HookRecord, serving vpn.Control) error {
-	if daemon := m.generation(r.Name).runtime.daemon; daemon != nil {
+	r, serving := a.old, a.inherited
+	if daemon := a.m.generation(r.Name).runtime.daemon; daemon != nil {
 		serving = daemon.Control()
 	}
 	if err := checkSocketSlots(r.Name, r.Owner, serving); err != nil {
-		return err
+		return proposalBlocker(err)
 	}
 	if r.Filtering {
 		// PreDown can release operator references. PostDown runs too late.
-		return firewall.CheckRemoval(ctx, r.Name, !r.Env.DisableIPv6, r.FilterID)
+		return proposalBlocker(firewall.CheckRemoval(a.ctx, r.Name, !r.Env.DisableIPv6, r.FilterID))
 	}
 	return nil
 }
 
 func (a *admission) withdraw() error {
-	return proposalBlocker(checkWithdrawal(a.ctx, a.old))
-}
-
-func checkWithdrawal(ctx context.Context, r *state.HookRecord) error {
+	r := a.old
 	if r.Gateway != nil {
-		if err := r.Gateway.CheckRemoval(ctx, r.Name); err != nil {
-			return err
+		if err := r.Gateway.CheckRemoval(a.ctx, r.Name); err != nil {
+			return proposalBlocker(err)
 		}
 	}
 	// The guard already checked these tools unless PreDown has run.
 	if r.Filtering && r.Phase != state.HookReady {
-		return firewall.Check(ctx, r.Name, !r.Env.DisableIPv6, r.FilterID)
+		return proposalBlocker(firewall.Check(a.ctx, r.Name, !r.Env.DisableIPv6, r.FilterID))
 	}
 	return nil
 }
@@ -411,6 +510,10 @@ func (a *admission) guards() error {
 	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !s.DisableIPv6, nil))
 }
 
+func (x *startup) guards() error {
+	return x.next.checkStartFirewall(x.ctx, x.name, x.record.FilterID)
+}
+
 // The first client policy is installed after PreUp and before PostUp.
 func (a *admission) clientRules() error {
 	if err := a.m.checkReplyFamilies(a.ctx, a.next.replyFamilies); err != nil {
@@ -420,4 +523,13 @@ func (a *admission) clientRules() error {
 		return nil
 	}
 	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !a.next.DisableIPv6, a.next.Firewall))
+}
+
+// PreUp can change the available extensions. The generated policy alone
+// cannot verify sites masked until another peer expires.
+func (x *startup) clientRules() error {
+	if x.record.Filtering {
+		return x.m.checkReplyFamilies(x.ctx, x.next.replyFamilies)
+	}
+	return nil
 }

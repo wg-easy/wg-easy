@@ -1,4 +1,4 @@
-import { lifecycleOutcome, type LifecycleOutcome } from './tunnelManager';
+import type { TerminalOutcome } from './tunnelManager';
 import type { Saved } from './tunnelSettings';
 
 import type { InterfaceType } from '#db/repositories/interface/types';
@@ -28,46 +28,38 @@ export type TunnelState =
       restartRequired: boolean;
     };
 
-export function serving(
-  saved: Saved,
-  {
-    ready,
-    restartRequired,
-  }: Pick<LifecycleOutcome, 'ready' | 'restartRequired'>
+// A report names the snapshot the manager actually accepted. A staged live
+// save can refresh the template cache without changing the serving pools.
+export function afterOutcome(
+  previous: TunnelState,
+  { ready, restartRequired, stagedOnly, terminal }: TerminalOutcome,
+  candidate?: Saved
 ): TunnelState {
+  const { state, network } = terminal;
+  switch (state) {
+    case 'repair':
+    case 'held':
+    case 'starting':
+      return { phase: state };
+    case 'unpublished':
+      return { phase: 'starting' };
+  }
+  const settings =
+    state === 'previous' ? previous.current?.settings : candidate;
+  const active =
+    network ?? (state !== 'published' && previous.current?.network);
+  if (!active || !settings) {
+    // An interrupted session cannot substitute saved fields for a missing
+    // serving baseline or use a proposal as evidence of publication.
+    return { phase: 'starting' };
+  }
   return {
     phase: 'serving',
     ready,
-    restartRequired,
+    restartRequired: !ready || (restartRequired && !stagedOnly),
     current: {
-      network: stagedSettings(saved.network),
-      settings: { network: saved.network, hooks: saved.hooks },
+      network: active,
+      settings: { network: settings.network, hooks: settings.hooks },
     },
   };
-}
-
-export function afterOutcome(
-  state: TunnelState,
-  outcome: LifecycleOutcome
-): TunnelState {
-  if (outcome.inspectionHold) {
-    return { phase: 'held' };
-  }
-  if (!state.current) {
-    return state;
-  }
-  // Staging a CIDR is a SQLite-only edit. Keep its notice tied to the
-  // saved fields, even if they change again before another sync.
-  return {
-    ...state,
-    ready: outcome.ready,
-    restartRequired:
-      !outcome.ready || (outcome.restartRequired && !outcome.stagedOnly),
-  };
-}
-
-export function errorOutcome(error: unknown) {
-  return error instanceof Error && 'outcome' in error
-    ? lifecycleOutcome.safeParse(error.outcome).data
-    : undefined;
 }

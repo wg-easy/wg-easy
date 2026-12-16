@@ -21,6 +21,7 @@ const (
 	activatePrepared
 	confirmStart
 	update
+	withdraw
 	restrict
 	restrictInvalid
 	restore
@@ -40,7 +41,7 @@ func (step work) input() requestKind {
 		return requestCold
 	case replace:
 		return requestReplacement
-	case update:
+	case update, withdraw:
 		return requestServing
 	case restore:
 		return requestRebuild
@@ -104,6 +105,8 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 		return restrict
 	case r.Intent == restart || r.Intent == boot:
 		return replace
+	case r.Intent == revoke:
+		return withdraw
 	case r.Intent == maintain && o.Next == Maintain && len(r.RevokedKeys) == 0:
 		return routes
 	default:
@@ -139,6 +142,23 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 	switch e.step {
 	case beginIntent:
 		return r.first(*c, e.interrupted)
+	case withdraw:
+		// Removing access can change routes, but cannot resolve an earlier
+		// live failure or complete a pending restart.
+		if e.before.SyncPending {
+			o.SyncPending = true
+			if o.Next == Maintain {
+				o.Next = Sync
+			}
+		}
+		// The new grant set recomputes which defaults are still needed.
+		// Revoking the last proposed gateway withdraws that proposal.
+		if e.before.RestartRequired && !e.before.StagedOnly && e.before.RestartCause != Routing {
+			o.RestartRequired, o.StagedOnly = true, false
+			if o.RestartCause == "" {
+				o.RestartCause = e.before.RestartCause
+			}
+		}
 	case restoreRejected, refreshRejected, refresh:
 		// A grant refresh observes the restored link relative to itself.
 		// Report the generation and diagnostic relative to the whole intent.
@@ -176,7 +196,7 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 	}
 	if e.invalid && e.step != cold {
 		// Invalid saved settings cannot prevent an independent restriction.
-		if e.step == update {
+		if e.step == update || e.step == withdraw {
 			o.SyncPending = true
 			if o.Next == Maintain {
 				o.Next = Sync

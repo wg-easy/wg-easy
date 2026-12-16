@@ -26,19 +26,30 @@ func (m *Manager) setReady(name string, ready bool) {
 // Ready requires completed startup, released packet guards, a responsive daemon
 // for userspace tunnels, and an up link of the same generation.
 func (m *Manager) Ready(ctx context.Context, name string) bool {
+	return m.ready(ctx, name, false)
+}
+
+// ServingReady is the public health probe. The controller must also be able
+// to verify a new or recovered device before asking SQLite to publish it.
+func (m *Manager) ServingReady(ctx context.Context, name string) bool {
+	return m.ready(ctx, name, true)
+}
+
+func (m *Manager) ready(ctx context.Context, name string, published bool) bool {
 	generation, ok := m.peerDevices.Load(name)
 	if !ok {
 		return false
 	}
 	device := generation.(*peerDevice)
-	if !device.ready.Load() {
+	if !device.ready.Load() || (published && !device.published.Load()) {
 		return false
 	}
 	if device.daemon != nil && (device.daemon.Lifetime().Err() != nil || !device.control().UserspaceReady(ctx)) {
 		return false
 	}
 	link, err := device.currentLink()
-	return err == nil && link.Up && device.ready.Load()
+	current, ok := m.peerDevices.Load(name)
+	return ok && current == generation && err == nil && link.Up && device.ready.Load() && (!published || device.published.Load())
 }
 
 func (d *peerDevice) linkType() string {

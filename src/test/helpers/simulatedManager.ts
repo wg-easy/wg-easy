@@ -81,6 +81,7 @@ export async function simulatedManager(backend = 'kernel') {
       peers,
       gateways: (link.Addresses ?? []).sort() as string[],
       port: Number(link.Device.ListenPort),
+      mtu: Number(link.MTU),
       ...(endpoint ? { endpoint: endpoint.IP + ':' + endpoint.Port } : {}),
     };
   };

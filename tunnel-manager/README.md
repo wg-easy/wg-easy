@@ -19,7 +19,7 @@ The tagged API tests exercise reconciliation requests against a simulated host. 
 
 The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. The manager checks the running driver, routes, ports, and firewall capabilities on the host.
 
-To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/tunnelManager.ts) → [Go request handler](internal/api/server.go) → [Controller](internal/network/controller.go) → [Live tunnel update](internal/network/apply.go)
+To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/lifecycle.ts) → [Reconciliation adapter](../src/server/features/vpn/tunnelReconcile.ts) → [Go request handler](internal/api/server.go) → [Controller](internal/network/controller.go) → [Live tunnel update](internal/network/apply.go)
 
 ### Lifecycle and recovery
 
@@ -27,12 +27,13 @@ The [TypeScript lifecycle](../src/server/features/vpn/lifecycle.ts) serializes m
 
 | Operation | What happens to the serving interface |
 | --- | --- |
-| Save peers, firewall rules or ordinary site routes | Apply compatible changes live. Revocations still apply when another setting is pending. |
+| Save peers, firewall rules or ordinary site routes | Apply compatible changes live. |
+| Disable, delete or expire a peer | Withdraw its keys, recompute retained grants, filtering and site ownership, and preserve the serving transport. An unrelated live failure still needs its own retry. |
 | Change managed default families or their table, or request a driver reset that needs a fresh interface | Save the proposal and report that a restart is required. Maintenance does not restart a healthy tunnel to apply it. |
 | Restart | Check the proposal, run the old generation's shutdown hooks and request a fresh SQLite snapshot. |
 | Recover after interruption | Verify any completed address plan before cleaning up the previous generation. Resume from its recorded hook phase. |
 
-The application begins `tunnel.reconcile` with `boot`, `save`, `revoke`, `restart` or `maintain`. [The decision function](internal/network/decision.go) takes the controller state, intent and latest event and returns the new state and one command. [The executor](internal/network/controller.go) runs the command and reports what happened. When a command needs application data, the worker yields a single-use token. The application answers in a short transaction, then resumes the same intent with the token. Only an explicit `restart` can acknowledge an inspection hold. Readiness and peer statistics use separate read-only calls.
+The application calls [`reconcileTunnel`](../src/server/features/vpn/tunnelReconcile.ts) once with `boot`, `save`, `revoke`, `restart` or `maintain`. [The decision function](internal/network/decision.go) takes the controller state, intent and latest event and returns the new state and one command. [The executor](internal/network/controller.go) runs the command and reports what happened. When a command needs application data, the worker yields a single-use token. The adapter calls the matching SQLite reader and returns the token with the answer. Only a verified start or journal proof can request a publication transaction. A lost session leaves the operation unconfirmed. Only an explicit `restart` can acknowledge an inspection hold. Readiness and peer statistics use separate read-only calls.
 
 The [decision tests](internal/network/decision_test.go) exercise scheduling without a host. They cover the intent and maintenance action together, the precedence of holds and pending work, and the difference between preparing a ticket, verifying a generation and acknowledging publication. When adding an effect, keep the choice of the next command in `decide`. Host code supplies the observations, including failures.
 
@@ -48,6 +49,18 @@ If the saved snapshot or live grants have changed, Go withdraws the discarded ma
 
 ### Reading a lifecycle outcome
 
+The [terminal report](internal/network/report.go) appears once, on the last response to an accepted intent. Its `scope` identifies the work to which a diagnostic belongs. For example, a grant refresh after PreDown still reports the restart failure. Go reports the serving port, uplink and pools from the generation it controls. The application uses [the report state](../src/server/features/vpn/tunnelState.ts) to select its cached settings.
+
+| State | Application behavior |
+| --- | --- |
+| `previous` | Keep the prior templates. A rejected proposal can leave the original interface in place or restore the same network on a new interface. |
+| `updated` | Refresh the live settings cache. Continue using the serving port and pools even if SQLite has a staged change. |
+| `published` | Adopt the acknowledged snapshot, including after a managed publication retry. Report any pending route issue independently. |
+| `unpublished` | Withhold readiness. Check the activation proof and the exact database snapshot on recovery. |
+| `starting`, `repair`, `held` | No published baseline is available. Follow the controller's next action. |
+
+The intermediate verification response describes the physical device. Public health additionally checks a publication flag on that exact device. An active listener alone cannot make a replacement ready. The [publication tests](../src/test/unit/publication.spec.ts) cover failed writes, lost replies, changed settings and fresh observations.
+
 Both successful and failed lifecycle replies identify the operation and report the observed generation. `retained` means the same generation survived, `restored` means the previous network was recreated and `started` identifies a new start. `absent` requires a successful observation. `unknown` includes failed reads and identity mismatches. Neither the name nor a reused interface index establishes continuity.
 
 Readiness, access confirmation, pending live work, restart requirements and inspection holds are separate facts. A completed PreDown can leave a retained link unready. A verified start can still have a site route pending. The [controller](internal/network/controller.go) uses the [latest observation](internal/network/lifecycle.go) to decide what to do on the next intent, including after an access-only update. The [application](../src/server/features/vpn/tunnelState.ts) presents that result. HTTP status, error text and the routing or transport diagnostic only explain the result.
@@ -60,7 +73,9 @@ Readiness, access confirmation, pending live work, restart requirements and insp
 | `recover` | Reconcile incomplete work and start from saved settings if recovery is still needed. Invalid saved settings wait for repair. |
 | `hold` | Wait for explicit administrator acknowledgement. A process restart cannot clear the hold. |
 
-For revocations, [TypeScript](../src/server/features/vpn/peerAccess.ts) includes earlier keys from incomplete rotations. Go checks those keys against a fresh peer observation on the verified generation or confirms that the relevant tunnel is gone. A down link or failed observation cannot prove removal. An unrelated export or route error can coexist with confirmed removal.
+For an explicit revocation, [the withdrawal path](internal/network/apply.go) sends only retained peers and their recomputed grants to the device. It uses the serving routing table and retains the current endpoint policy. A removed host address can reveal a site prefix on another peer. [The simulator test](internal/api/serving_simhost_test.go) checks the resulting peer and firewall rules while an unrelated endpoint edit waits for maintenance. The full saved snapshot is still needed for exports and for recovery with current hook templates.
+
+[TypeScript](../src/server/features/vpn/peerAccess.ts) includes earlier keys from incomplete rotations. Go checks those keys against a fresh peer observation on the verified generation or confirms that the relevant tunnel is gone. A down link or failed observation cannot prove removal. An unrelated export or route error can coexist with confirmed removal.
 
 Only a terminal reply can carry an [access proof](internal/network/access_proof.go). The `removed` fingerprint covers the exact keys targeted for removal. The `peers` fingerprint covers the complete set of observed public keys. Both hash the scope and sorted canonical keys. The application compares the proof with the keys it sent before retiring pending work. Missing or mismatched evidence leaves that work pending. The startup check still uses `accessConfirmed`, and address publication separately verifies the journal, gateway prefixes and device configuration.
 
@@ -75,7 +90,10 @@ The [hook journal](internal/network/hook_transition.go) records a command in fli
 ### Adding a prerequisite
 
 1. Find the first [teardown](internal/network/hooks.go) or [startup](internal/network/startup.go) operation that uses the resource. Add its `prerequisite` to that step’s `requires` in [`lifecycleSteps`](internal/network/transition.go). See the [listener and gateway](internal/network/resources.go) for examples. Userspace binds during configuration and the kernel binds when the link comes up. Each driver runs only its own probe and verification.
-2. Put the probe in `check` and list the earlier hooks that may supply the resource in `handoff`. Admission repeats after down hooks and link deletion. If an expanded command can still help, `deferred` can check the requirements that already apply. For instance, PreUp may free a cold listener but a distinct warm port must already be available. Classify blockers as proposal-only or shared with restoration. Use `verify` to observe the effect and `afterPostUp` to recheck facts the hook can change.
+2. Put the probe in `check` and list the earlier hooks that may supply the resource in `handoff`. The same plan runner handles admission, teardown and startup. The checkpoints after the PreDown snapshot and PostDown cleanup inspect only the remaining steps. Recovery without a replacement plan checks the remaining teardown steps.
+   - If an expanded command can still help, `deferred` can check the requirements that already apply. For instance, PreUp may free a cold listener but a distinct warm port must already be available.
+   - Identify whether the blocker also prevents restoration of the previous network.
+   - Use `atUse` for a separate check that needs the live interface. Some operations, such as a bind, must acquire the resource themselves. Use `verify` to observe the effect and `afterPostUp` to recheck facts the hook can change.
 3. Extend the [phase tests](internal/network/transition_test.go) and run the [teardown](internal/network/teardown_fault_linux_test.go), [startup](internal/network/startup_fault_linux_test.go) and [checkpoint](internal/network/hook_transition_test.go) fault cases. Cover failure after a successful probe and recovery by a fresh manager.
 4. Run both the real controller and the [seeded model](../src/test/helpers/lifecycleModel.ts) against the [simulated host](../src/test/helpers/simulatedHost.ts). Add raw observations and effects behind the `simhost` build tag. Leave generation classification, restart admission and publication to the production controller. [Replay instructions](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures)
 5. Use [`restartScenario`](../src/test/e2e/restartScenario.ts) in the [packaged tests](../src/test/e2e/recovery.spec.ts). Include a passing control, an early blocker, changes by each relevant down hook, any supported repair by a later hook, two rejections and a corrected retry. Compare SQLite and downloads with the exact peer grants, port, namespace, index, group, health and hook count.
@@ -88,7 +106,26 @@ The [hook journal](internal/network/hook_transition.go) records a command in fli
 | Best effort | A probe cannot reserve a port or route. Check the actual effect and the reported generation when a later operation fails. Restoration needs fresh grants and a usable previous network. A shared blocker can leave the tunnel down. |
 | Outside the ownership contract | Independent writers can replace an interface between a check and a write. [Link batch tests](internal/network/link_batch_linux_test.go) check that a detected change stops further writes. The remaining index-reuse race is documented below. |
 
-For each finding, identify the first broken guarantee and keep the smallest reproducing sequence. The [lifecycle model](../src/test/helpers/lifecycleModel.ts) reports the seed, hook phase, resource and reduced replay. Finish the review when each affected guarantee has a passing control, a reproduced failure and a corrected retry. For an unsupported case, document the limit and test the closest supported behavior.
+Start with the invariant the change could break. Record the saved input, the running driver and the first operation that can consume the resource. Use the same evidence for the initial review and for each fix.
+
+| Change | Evidence needed to close the review |
+| --- | --- |
+| Prerequisite or hook timing | A passing control, an early blocker, a change by each applicable down hook, two rejected attempts and a corrected retry. Check the SQLite addresses and downloaded profile, namespace, index, group, peer set and hook count after each step. |
+| Activation or recovery | Pause before acknowledgement and probe public health. Interrupt before and after the SQLite commit. Check for zero committed address changes before publication, one per renumbered client on success and no replay after a lost reply. |
+| Peer access | Disable a rotated key with another live change pending. Check exact removal evidence, retained transport, masked site ownership and the subsequent live retry. |
+| Observation or host failure | Fail before the effect, after a partial effect and during verification. Check the reported generation and next action. An inconclusive read cannot prove absence. |
+
+Run these checks from the repository root. The [replay guide](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures) lists the simulated resources and supported Linux cases.
+
+```sh
+go -C tunnel-manager test ./...
+go -C tunnel-manager test -tags=simhost ./internal/api
+cd src
+pnpm test:unit test/unit/lifecycleModel.spec.ts test/unit/portAdmission.spec.ts test/unit/publication.spec.ts test/unit/tunnelManager.spec.ts test/unit/accessUpdate.spec.ts test/unit/clientMutations.spec.ts
+pnpm test:e2e test/e2e/lifecycleModel.spec.ts
+```
+
+Keep a minimal failing replay for each broken guarantee. If a probe succeeds and the resource changes afterwards, check the actual operation and the recovery outcome. A new preflight check is useful only when the failure was observable before the first consumer. Document interference outside the ownership contract and test the nearest supported case. Close the review once the affected guarantees pass and the remaining limits are explicit.
 
 ## Custom deployments
 

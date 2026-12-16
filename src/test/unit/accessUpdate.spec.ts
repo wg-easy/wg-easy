@@ -10,6 +10,68 @@ import { roles } from '#shared/utils/permissions';
 const admin = { id: 1, role: roles.ADMIN };
 const occupy = 'echo 51901 > "$WG_TEST_HOST/occupied"';
 
+test('revoking a failed gateway proposal clears only the routing notice', async () => {
+  const { store, driver, control, live } = await simulatedHost();
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  await control('fault', 'read-routes');
+  await expect(
+    lifecycle.commitClient(admin, (tx) =>
+      tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] })
+    )
+  ).rejects.toThrow('read-routes');
+  expect((await status()).routingRestartReason).toContain('default routes');
+  await control('fault');
+  await clients.apply(admin, 1, 'disable');
+  expect(await live()).toMatchObject({
+    generation: driver.original,
+    peers: [],
+  });
+  expect(await status()).toMatchObject({
+    restartRequired: false,
+    routingRestartReason: undefined,
+    syncReason: expect.stringContaining('read-routes'),
+  });
+  await lifecycle.maintain();
+  expect((await status()).syncReason).toBeUndefined();
+});
+
+test('disabling a proposed gateway cancels its notice, disabling the serving gateway needs a restart', async () => {
+  const { store, driver, live, observe } = await simulatedHost('', {
+    gateway: true,
+  });
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  const initial = await observe();
+  await lifecycle.commitClient(admin, (tx) =>
+    tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] })
+  );
+  expect((await status()).restartReason).toContain('default routes');
+  await lifecycle.maintain();
+  await clients.apply(admin, 1, 'disable');
+  expect(await live()).toMatchObject({
+    generation: driver.original,
+    peers: [],
+  });
+  expect(await observe()).toEqual(initial);
+  expect((await status()).restartReason).toBeUndefined();
+
+  await clients.apply(admin, 1, 'enable');
+  await lifecycle.restart();
+  const serving = await live();
+  expect(serving.generation.linkGroup).not.toBe(driver.original.linkGroup);
+  expect(serving.peers).toEqual([
+    `${driver.key} 0.0.0.0/0 10.8.0.42/32 ${driver.ipv6}/128`,
+  ]);
+  await clients.apply(admin, 1, 'disable');
+  expect(await live()).toEqual({ ...serving, peers: [] });
+  expect(await status()).toMatchObject({
+    restartRequired: true,
+    restartReason: expect.stringContaining('default routes'),
+    syncReason: undefined,
+  });
+});
+
 for (const backend of ['kernel', 'userspace']) {
   test(`${backend} keeps a rotated client disabled across PreDown rejection and retry`, async () => {
     const { driver, control, store, observe, live } = await simulatedHost(

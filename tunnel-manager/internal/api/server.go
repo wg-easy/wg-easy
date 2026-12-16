@@ -137,7 +137,7 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 	case peerStatsMethod:
 		return readPeerStats(ctx, manager, p.Name)
 	case readyMethod:
-		return manager.Ready(ctx, p.Name), nil
+		return manager.ServingReady(ctx, p.Name), nil
 
 	case "tunnel.check":
 		if req.rejected {

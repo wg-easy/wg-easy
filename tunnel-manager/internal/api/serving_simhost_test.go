@@ -139,6 +139,92 @@ func TestAccessProofScope(t *testing.T) {
 	expectProof(t, save(), "peers")
 }
 
+func TestRevocationReassignsMaskedSiteWithoutApplyingTransport(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	base := servingSettings()
+	retired := base["clients"].([]message)[0]
+	const endpoint = "198.51.100.1:51820"
+	const masked = "10.8.0.42/32"
+	remaining := message{
+		"id": 2, "publicKey": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"ipv4Address": "10.8.0.3", "ipv6Address": "fd08::3",
+		"serverAllowedIps": []string{masked}, "serverEndpoint": endpoint,
+	}
+	base["clients"] = []message{retired, remaining}
+	base["routingTable"], base["mtu"] = "100", 1400
+	base["firewall"] = message{"enabled": true}
+	startServing(t, call, base)
+	delete(base, "name")
+	original, err := simhost.Read()
+	if err != nil || original == nil || len(original.Device.Peers) != 2 || len(original.Device.Peers[1].AllowedIPs) != 2 {
+		t.Fatalf("expected the assigned host address to mask the site: %v", err)
+	}
+	// A site synchronization failed. An independent disable must leave
+	// that retry scheduled even when its own route cleanup succeeds.
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("read-routes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sync := func(intent string) reply {
+		token := begin(t, call, intent, "serving")
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": intent, "resume": message{"token": token, "serving": base}})
+	}
+	if r := sync("save"); !strings.Contains(r.Error, "read-routes") || !r.Outcome.SyncPending {
+		t.Fatalf("missing route failure: %+v", r)
+	}
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	deferred := message{
+		"id": 3, "publicKey": "AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"ipv4Address": "10.8.0.4", "ipv6Address": "fd08::4",
+		"serverEndpoint": "peer.test:51820", "firewallIps": []string{"192.0.2.0/24"},
+	}
+	base["clients"] = []message{remaining, deferred}
+	base["mtu"] = 1300
+	base["device"].(message)["privateKey"] = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	remaining["serverEndpoint"] = "198.51.100.2:51820"
+	key := retired["publicKey"].(string)
+	token := requestToken(t, call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "revokedKeys": []string{key}}), "serving")
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "resume": message{"token": token, "serving": base}})
+	if r.Error != "" || !r.Outcome.AccessConfirmed || r.Outcome.Generation != network.Retained || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
+		t.Fatalf("revocation: %+v", r)
+	}
+	expectProof(t, r, "removed", key)
+	live, err := simhost.Read()
+	if err != nil || live == nil || live.Group != original.Group || live.Index != original.Index || live.MTU != original.MTU ||
+		live.Device.PrivateKey != original.Device.PrivateKey || len(live.Device.Peers) != 1 {
+		t.Fatalf("revocation changed the serving transport or retained the retired peer: %v", err)
+	}
+	peer := live.Device.Peers[0]
+	var unmasked bool
+	for _, prefix := range peer.AllowedIPs {
+		if prefix.String() == masked {
+			unmasked = true
+		}
+	}
+	if peer.PublicKey.String() != remaining["publicKey"] || peer.Endpoint.String() != endpoint ||
+		len(peer.AllowedIPs) != 3 || !unmasked {
+		t.Fatal("revocation lost the retained endpoint or the newly unmasked site")
+	}
+	table, err := os.ReadFile(filepath.Join(simhost.Dir, "iptables"))
+	if err != nil || !strings.Contains(string(table), "-s "+masked+" -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT") ||
+		strings.Contains(string(table), "-s 10.8.0.4/32") {
+		t.Fatalf("firewall must follow verified source ownership: %s (%v)", table, err)
+	}
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "dns"), []byte("198.51.100.3"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := sync("maintain"); r.Error != "" || r.Outcome.SyncPending {
+		t.Fatalf("pending live sync: %+v", r)
+	}
+	live, err = simhost.Read()
+	if err != nil || live == nil || live.MTU != 1300 || len(live.Device.Peers) != 2 || live.Device.Peers[0].Endpoint.String() != remaining["serverEndpoint"] ||
+		live.Device.Peers[1].PublicKey.String() != deferred["publicKey"] || live.Device.Peers[1].Endpoint.String() != "198.51.100.3:51820" {
+		t.Fatalf("maintenance did not apply pending settings: %v", err)
+	}
+}
+
 func TestCheckCannotChangeServingPeers(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	base := servingSettings()

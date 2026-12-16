@@ -101,7 +101,7 @@ type hostAnswer struct {
 func (c Control) CheckStartEndpoints(ctx context.Context, peers []Peer, newInterface string, resolveNames bool) (map[string]CheckedEndpoint, error) {
 	var hosts endpointHosts
 	if resolveNames {
-		hosts = lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+		hosts = lookupEndpointHosts(ctx, peers, lookupEndpointIP)
 	}
 	checked := make(map[string]CheckedEndpoint)
 	for _, peer := range peers {
@@ -190,7 +190,7 @@ func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
 // ResolveEndpoints completes configured DNS lookups before sampling roaming
 // peers. Retain the answer (including errors) for the matching device write.
 func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
-	hosts := lookupEndpointHosts(ctx, peers, net.DefaultResolver.LookupNetIP)
+	hosts := lookupEndpointHosts(ctx, peers, lookupEndpointIP)
 	for i := range peers {
 		p := &peers[i]
 		if p.Endpoint == nil {

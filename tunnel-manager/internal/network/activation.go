@@ -136,8 +136,7 @@ func (m *Manager) resumeActivation(p *continuation, response *dataResponse) erro
 
 type verifiedLink struct {
 	*Status
-	Request       dataRequest `json:"request"`
-	PendingRoutes string      `json:"pendingRoutes,omitempty"`
+	Request dataRequest `json:"request"`
 }
 
 func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snapshot activationSnapshot) error {
@@ -174,11 +173,7 @@ func (a *verifiedActivation) requestPublication(m *Manager, p *continuation) any
 		request.PublishedFingerprint = a.publishedFingerprint
 		return m.requestData(p, request)
 	}
-	reply := verifiedLink{Status: a.link, Request: m.requestData(p, request)}
-	if a.link.PendingRoutes != nil {
-		reply.PendingRoutes = a.link.PendingRoutes.Error()
-	}
-	return reply
+	return verifiedLink{Status: a.link, Request: m.requestData(p, request)}
 }
 
 // Acknowledgement is the only way to promote the verified activation to a

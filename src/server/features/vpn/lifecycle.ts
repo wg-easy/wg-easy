@@ -6,21 +6,13 @@ import { createError } from 'nuxt/server';
 import { PeerAccess, type PeerIdentity, type Revocation } from './peerAccess';
 import { isExpired, type Actor } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
+import { startTunnelManager, type Manager } from './tunnelManager';
 import {
-  startTunnelManager,
-  type Manager,
-  type LifecycleOutcome,
-  type Command,
-  type DataResponse,
-  type ReconcileReply,
-} from './tunnelManager';
-import {
-  afterOutcome,
-  errorOutcome,
-  serving,
-  stagedSettings,
-  type TunnelState,
-} from './tunnelState';
+  InvalidSnapshot,
+  reconcileTunnel,
+  type Snapshots,
+} from './tunnelReconcile';
+import { afterOutcome, stagedSettings, type TunnelState } from './tunnelState';
 import {
   activeClients,
   readSettings,
@@ -366,15 +358,6 @@ async function currentGrants(database: DatabaseStore, host: Host) {
   }
 }
 
-function setServing(
-  host: Host,
-  saved: Saved,
-  outcome: Parameters<typeof serving>[1]
-) {
-  delete host.pendingRestart;
-  host.state = serving(saved, outcome);
-}
-
 // The journal needs only a fingerprint. The saved rows still contain the
 // source addresses, and the allocator visits clients in stable ID order.
 function planId(
@@ -397,19 +380,17 @@ async function currentFingerprint(database: DatabaseStore) {
 }
 
 async function publishStartedPlan(
-  run: Reconciliation,
-  operation: 'start' | 'activate' | 'recover',
-  request: Extract<Request, { kind: 'publish' }>
-): Promise<DataResponse> {
-  const { token, addressPlan, publishedFingerprint } = request;
-  const { database, manager } = run;
+  database: DatabaseStore,
+  manager: Manager,
+  { addressPlan, publishedFingerprint }: Parameters<Snapshots['publish']>[0]
+) {
   function assertActive() {
     assertOpen(database);
     if (hosts.get(database)?.manager !== manager) {
       throw new Error('Tunnel manager exited during address assignment');
     }
   }
-  const published = await database.transaction(async (tx) => {
+  return database.transaction(async (tx) => {
     assertActive();
     const saved = await readSettings(tx);
     assertActive();
@@ -435,37 +416,12 @@ async function publishStartedPlan(
     assertActive();
     return next;
   });
-  if (operation === 'recover') {
-    run.published = published;
-  }
-  return {
-    token,
-    operation,
-    publication: { addressPlan, status: published ? 'committed' : 'stale' },
-  };
 }
 
 type Intent =
   | { kind: 'boot' | 'restart' | 'maintain' }
   | { kind: 'save'; committed: Saved | undefined }
   | Revocation;
-
-type Request = Exclude<
-  ReconcileReply['result'],
-  true | { restartReason: string }
->;
-type Reconciliation = {
-  database: DatabaseStore;
-  host: Host;
-  manager: Manager;
-  name: string;
-  committed?: Saved;
-  proposal?: ReturnType<typeof planStartupAddresses>;
-  published?: Saved;
-  live?: Saved;
-  pendingRoutes?: string;
-  invalid?: boolean;
-};
 
 function settingsFor(
   name: string,
@@ -481,171 +437,101 @@ function settingsFor(
   return data;
 }
 
-// Keep SQLite transactions local to each answer. In particular neither an
-// address assignment nor a grant read spans the next host operation.
-async function answer(
-  run: Reconciliation,
-  request: Request,
-  outcome: LifecycleOutcome
-): Promise<DataResponse> {
-  const { database, host, name } = run;
-  if ('request' in request) {
-    const link = request;
-    const { operation } = outcome;
-    const { token } = link.request;
-    if (
-      (operation !== 'activate' && operation !== 'start') ||
-      outcome.generation !== 'started' ||
-      !outcome.ready ||
-      !outcome.accessConfirmed ||
-      !run.proposal ||
-      link.addressPlan !== run.proposal.addressPlan ||
-      (link.request.kind === 'publish'
-        ? link.request.addressPlan !== run.proposal.addressPlan
-        : !!run.proposal.addressPlan) ||
-      link.name !== name ||
-      link.kind !== WG_ENV.WG_KIND ||
-      !link.owned ||
-      !link.up
-    ) {
-      throw createError({
-        status: 409,
-        message: 'Could not verify the newly started tunnel.',
-      });
-    }
-    run.pendingRoutes = link.pendingRoutes;
-    if (link.request.kind === 'confirm') {
-      return { token, operation, snapshot: await currentFingerprint(database) };
-    }
-    return publishStartedPlan(run, operation, link.request);
-  }
-  const { token, kind } = request;
-  switch (kind) {
-    case 'publish': {
-      if (outcome.operation !== 'recover') {
+// The only mutable value here is the snapshot supplied to Go. The terminal
+// report decides whether it becomes the serving baseline, including after a
+// lost acknowledgement. Never promote it while a command is suspended.
+function snapshots(
+  database: DatabaseStore,
+  host: Host,
+  manager: Manager,
+  name: string,
+  committed?: Saved
+) {
+  let candidate: Saved | undefined;
+  async function proposal() {
+    const saved = await database.transaction(readSettings);
+    try {
+      const { network } = saved;
+      if (
+        !MtuSchema.safeParse(network.mtu).success ||
+        !RoutingTableSchema.safeParse(network.routingTable).success
+      ) {
         throw createError({
-          status: 409,
-          message: 'Could not verify the recovered allocation.',
+          status: 422,
+          message: 'Correct the saved MTU or routing table in the admin panel.',
         });
       }
-      return publishStartedPlan(run, 'recover', request);
-    }
-    case 'snapshot':
-      host.state = { phase: 'starting' };
+      const now = Date.now();
+      const { changes, next, ...fingerprints } = planStartupAddresses(saved);
+      const proposed = currentSettings(host, next, now);
+      candidate = next;
       return {
-        token,
-        operation: 'activate',
-        snapshot: await currentFingerprint(database),
+        saved,
+        now,
+        changes,
+        proposed,
+        plan: {
+          ...fingerprints,
+          replyFamilies: [...savedReplyFamilies(next, now)],
+        },
       };
-    case 'grants': {
+    } catch (error) {
+      throw new InvalidSnapshot(error);
+    }
+  }
+
+  const source: Snapshots = {
+    assertOpen: () => assertOpen(database),
+    fingerprint: () => currentFingerprint(database),
+    async publish(plan) {
+      const saved = await publishStartedPlan(database, manager, plan);
+      if (!saved) {
+        return 'stale';
+      }
+      candidate = saved;
+      return 'committed';
+    },
+    async grants() {
       const { settings, exportFields } = await currentGrants(database, host);
-      return {
-        token,
-        grants: { ...settingsFor(name, settings), exportFields },
-      };
-    }
-    case 'held': {
+      return { ...settingsFor(name, settings), exportFields };
+    },
+    async held() {
       const saved = await database.transaction(readSettings);
-      return {
-        token,
-        serving: settingsFor(name, tunnelSettings(saved, options())),
-      };
-    }
-  }
-
-  const live = kind === 'serving' || kind === 'rebuild';
-  if (live && run.published) {
-    setServing(host, run.published, outcome);
-  }
-  if (kind === 'cold') {
-    host.state = { phase: 'starting' };
-  }
-
-  // A startup proposal always needs a new read, even after a save. Only
-  // a live update can reuse the rows just committed by this operation.
-  const committed = live ? (run.published ?? run.committed) : undefined;
-  const saved = committed ?? (await database.transaction(readSettings));
-  try {
-    if (live) {
+      return settingsFor(name, tunnelSettings(saved, options()));
+    },
+    async serving() {
+      // Only a live update can reuse rows just committed by this operation.
+      const saved =
+        candidate ?? committed ?? (await database.transaction(readSettings));
       forgetReplacedProposal(host, saved.network);
-      run.live = saved;
-      return {
-        token,
-        serving: settingsFor(name, currentSettings(host, saved)),
-      };
-    }
-    const { network } = saved;
-    if (
-      !MtuSchema.safeParse(network.mtu).success ||
-      !RoutingTableSchema.safeParse(network.routingTable).success
-    ) {
-      throw createError({
-        status: 422,
-        message: 'Correct the saved MTU or routing table in the admin panel.',
-      });
-    }
-    const now = Date.now();
-    const plan = planStartupAddresses(saved);
-    const { changes, next, ...fingerprints } = plan;
-    const proposed = currentSettings(host, next, now);
-    const proposal = {
-      ...fingerprints,
-      replyFamilies: [...savedReplyFamilies(next, now)],
-    };
-    run.proposal = plan;
-    if (kind === 'cold') {
-      return { token, cold: { ...settingsFor(name, proposed), ...proposal } };
-    }
-    const current = changes.size ? currentSettings(host, saved, now) : proposed;
-    return {
-      token,
-      replacement: {
-        ...settingsFor(name, current),
-        ...proposal,
-        replacementClients: changes.size ? proposed.clients : undefined,
-      },
-    };
-  } catch (error) {
-    run.invalid = true;
-    if (kind === 'cold') {
-      host.state = { phase: 'repair' };
-    }
-    throw error;
-  }
-}
-
-function failedAnswer(
-  request: Request,
-  outcome: LifecycleOutcome,
-  invalid: boolean
-): DataResponse {
-  if ('request' in request || request.kind === 'publish') {
-    const started = 'request' in request;
-    const operation = outcome.operation === 'start' ? 'start' : 'activate';
-    return {
-      token: started ? request.request.token : request.token,
-      operation: started ? operation : 'recover',
-      failure: 'Could not confirm the saved client addresses.',
-    };
-  }
-  const { token, kind } = request;
-  if (kind === 'snapshot') {
-    return {
-      token,
-      operation: 'activate',
-      failure: 'Could not read the saved tunnel snapshot.',
-    };
-  }
-  if (kind === 'grants') {
-    return { token, failure: 'Could not read current tunnel grants.' };
-  }
-  return {
-    token,
-    invalid,
-    failure: invalid
-      ? 'Invalid saved tunnel settings.'
-      : 'Could not read the saved tunnel settings.',
+      candidate = saved;
+      try {
+        return settingsFor(name, currentSettings(host, saved));
+      } catch (error) {
+        throw new InvalidSnapshot(error);
+      }
+    },
+    async cold() {
+      const { proposed, plan } = await proposal();
+      return { ...settingsFor(name, proposed), ...plan };
+    },
+    async replacement() {
+      const { saved, now, changes, proposed, plan } = await proposal();
+      try {
+        const current = changes.size
+          ? currentSettings(host, saved, now)
+          : proposed;
+        return {
+          ...settingsFor(name, current),
+          ...plan,
+          replacementClients: changes.size ? proposed.clients : undefined,
+        };
+      } catch (error) {
+        throw new InvalidSnapshot(error);
+      }
+    },
   };
+  return { source, candidate: () => candidate };
 }
 
 async function reconcile(
@@ -656,121 +542,90 @@ async function reconcile(
   const name = WG_ENV.WG_INTERFACE;
   const committed = intent.kind === 'save' ? intent.committed : undefined;
   const access = host.access.begin(intent);
-  const command: Command = {
-    intent: intent.kind,
-    revokedKeys: access.revokedKeys,
-    unchanged: intent.kind === 'save' && !committed,
-  };
-  const run: Reconciliation = { database, host, manager, name, committed };
-  let startup =
-    intent.kind === 'boot' || intent.kind === 'restart' || !host.state.current;
-  let received: ReconcileReply;
-  let localFailure: unknown;
-  try {
-    received = await manager.reconcile(name, command);
-    while (received.result !== true && !('restartReason' in received.result)) {
-      const { result: request, outcome } = received;
-      if (
-        'kind' in request &&
-        (request.kind === 'replacement' || request.kind === 'cold')
-      ) {
-        startup = true;
+  const data = snapshots(database, host, manager, name, committed);
+  const { outcome, error } = await reconcileTunnel(
+    manager,
+    name,
+    {
+      intent: intent.kind,
+      revokedKeys: access.revokedKeys,
+      unchanged: intent.kind === 'save' && !committed,
+    },
+    data.source,
+    access
+  );
+
+  if (!outcome || host.manager !== manager) {
+    // A disconnected worker cannot confirm a commit or a serving identity.
+    if (host.manager === manager) {
+      if (host.state.current) {
+        host.state.ready = false;
       }
-      let resume: DataResponse;
-      try {
-        resume = await answer(run, request, outcome);
-      } catch (error) {
-        assertOpen(database);
-        resume = failedAnswer(request, outcome, !!run.invalid);
-        if (
-          'request' in request ||
-          run.invalid ||
-          !['grants', 'held'].includes(request.kind)
-        ) {
-          localFailure = error;
-        }
-      }
-      assertOpen(database);
-      if ('kind' in request && request.kind !== 'held') {
-        access.sent(resume);
-      }
-      received = await manager.reconcile(name, { intent: intent.kind, resume });
+      host.syncFailure = error?.message;
     }
-    const { outcome, result } = received;
-    if (localFailure) {
-      throw Object.assign(localFailure, { outcome });
-    }
-    access.finish(outcome, true);
-    if (outcome.operation === 'idle') {
-      return;
-    }
-    if (outcome.operation === 'routes') {
-      delete host.routeMaintenanceError;
-      return;
-    }
-    if (outcome.operation === 'access' || outcome.operation === 'recover') {
-      host.state = afterOutcome(host.state, outcome);
-      return;
-    }
-    if (run.proposal) {
-      setServing(host, run.proposal.next, outcome);
-    } else {
-      startup = false;
-      host.pendingRestart = result === true ? undefined : result.restartReason;
-      host.state = afterOutcome(host.state, outcome);
-      if (host.manager === manager && host.state.current && run.live) {
-        const { network, hooks } = run.live;
-        host.state.current.settings = { network, hooks };
-      }
-    }
-  } catch (cause) {
-    const observed = errorOutcome(cause);
-    access.finish(observed, false);
-    const error =
-      localFailure instanceof Error
-        ? Object.assign(localFailure, { outcome: observed })
-        : cause;
-    const message = error instanceof Error ? error.message : String(error);
-    if (observed?.operation === 'routes') {
-      host.routeMaintenanceError = message;
+    throw error ?? new Error('Tunnel manager exited during reconciliation');
+  }
+
+  host.state = afterOutcome(host.state, outcome, data.candidate());
+  const { scope, state, pendingRoutes, restartReason } = outcome.terminal;
+  if (scope === 'idle') {
+    return;
+  }
+  if (scope === 'routes') {
+    if (error) {
+      host.routeMaintenanceError = error.message;
       throw error;
     }
-    if (observed) {
-      host.state = afterOutcome(host.state, observed);
+    delete host.routeMaintenanceError;
+    return;
+  }
+  const startup = scope === 'startup' || state === 'published';
+  // Withdrawing the last proposed gateway can resolve a routing notice
+  // while a separate live change still needs maintenance.
+  const withdrawn =
+    (scope === 'live' || scope === 'access') &&
+    host.state.current &&
+    !host.state.restartRequired;
+  if (state === 'published' || withdrawn) {
+    delete host.pendingRestart;
+    if (host.failure?.kind === 'routing') {
+      delete host.failure;
     }
-    const held = host.state.phase === 'held';
-    const routing = observed?.restartCause === 'routing' && !held;
-    // A restart rejection and unfinished live work can coexist. Each
-    // diagnostic lasts until its own operation succeeds or is withdrawn.
+  }
+
+  if (error) {
+    const { message } = error;
+    const held = state === 'held';
+    const routing = outcome.restartCause === 'routing' && !held;
+    // Startup and live failures have independent lifetimes.
     if (startup || held || routing) {
-      host.failure = {
-        kind: routing ? 'routing' : 'restart',
-        message,
-      };
+      host.failure = { kind: routing ? 'routing' : 'restart', message };
     }
-    if (!startup && !held) {
+    if (scope !== 'startup' && !held) {
       host.syncFailure = message;
-      if (
-        observed?.operation === 'apply' &&
-        host.state.current &&
-        !host.state.restartRequired
-      ) {
-        delete host.pendingRestart;
-        if (host.failure?.kind === 'routing') {
-          delete host.failure;
-        }
-      }
     }
     if (startup && host.state.current && !routing) {
       host.stagedFailure = {
         settings: stagedSettings(await database.interfaces.get()),
         message,
       };
-      if (observed?.stagedOnly) {
+      if (outcome.stagedOnly) {
         delete host.failure;
       }
     }
     throw error;
+  }
+  if (scope === 'access') {
+    if (restartReason) {
+      host.pendingRestart = restartReason;
+    }
+    if (!outcome.syncPending) {
+      delete host.syncFailure;
+    }
+    return;
+  }
+  if (scope === 'live') {
+    host.pendingRestart = restartReason;
   }
   if (startup) {
     delete host.stagedFailure;
@@ -778,12 +633,11 @@ async function reconcile(
   if (startup || !host.state.current || !host.state.restartRequired) {
     delete host.failure;
   }
-  const { pendingRoutes } = run;
   if (pendingRoutes) {
     host.syncFailure = pendingRoutes;
     throw createError({ status: 409, message: pendingRoutes });
   }
-  if (!received.outcome.syncPending) {
+  if (!outcome.syncPending) {
     delete host.syncFailure;
   }
   delete host.routeMaintenanceError;

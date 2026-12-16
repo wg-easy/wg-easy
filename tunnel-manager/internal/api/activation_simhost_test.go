@@ -75,9 +75,16 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		t.Fatal("serving update consumed the prepared startup ticket")
 	}
 	verified := resume(token, id)
-	if verified.Outcome.AccessProof != nil {
+	if verified.Outcome.Terminal != nil || verified.Outcome.AccessProof != nil {
 		t.Fatalf("unpublished activation confirmed peer changes: %+v", verified.Outcome)
 	}
+	health := func(want string) {
+		t.Helper()
+		if got := call("tunnel.ready", message{"name": "wg0"}); string(got.Result) != want {
+			t.Fatalf("public readiness = %s, want %s (%s)", got.Result, want, got.Error)
+		}
+	}
+	health("false")
 	var link struct {
 		Request struct{ Kind, Token, AddressPlan string }
 	}
@@ -135,8 +142,9 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 			t.Fatal("accepted duplicate publication")
 		}
 		sync := requestToken(t, r, "serving")
+		health("false")
 		r = call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": sync, "serving": update}})
-		if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed {
+		if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || r.Outcome.Terminal == nil || r.Outcome.Terminal.State != "published" {
 			t.Fatalf("sync: %+v", r)
 		}
 		if after, err := simhost.Read(); err != nil || after == nil || after.Group != before.Group || after.Index != before.Index {
@@ -154,6 +162,7 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		}
 
 	}
+	health("true")
 	// A warm renumber needs both the serving and proposed grants, even
 	// when the proposed grant set is empty.
 	if r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": begin(t, call, "restart", "replacement"), "replacement": proposal}}); r.Error == "" {

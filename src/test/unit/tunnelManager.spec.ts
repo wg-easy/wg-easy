@@ -256,6 +256,7 @@ test('a staged gateway permits revocation without scheduling a restart', async (
 
 // A single frame for transport tests. The caller never resumes this request.
 const wireOutcome = {
+  terminal: { scope: 'idle', state: 'starting' },
   operation: 'idle',
   generation: 'absent',
   ready: false,
@@ -291,7 +292,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   vi.runAllTimers();
   await expect(manager.ping()).resolves.toBe('pong');
   const requests = Promise.allSettled([
-    manager.reconcile('wg0', { intent: 'boot' }),
+    manager.exchange('wg0', { intent: 'boot' }),
     manager.peerStats('wg0'),
   ]);
   vi.runAllTimers();
@@ -381,7 +382,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   expect((await otherReads).every((r) => r.status === 'fulfilled')).toBe(true);
 
   const before = manager.peerStats('wg0');
-  await manager.reconcile('wg0', { intent: 'boot' });
+  await manager.exchange('wg0', { intent: 'boot' });
   const after = manager.peerStats('wg0');
   await manager.check('wg0', {});
   await before;
@@ -529,6 +530,50 @@ test.each([false, true])(
   }
 );
 
+test('withholds public readiness and serving settings until publication completes', async () => {
+  const { store, manager, addresses } = await fileBackedVpn();
+  await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+  await lifecycle.start();
+  const original = await manager.live();
+  await store.interfaces.update({ port: 51901, ipv4Cidr: '10.9.0.0/24' });
+  const saved = await store.interfaces.get();
+  const verified = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  manager.reply.mockImplementation(async ({ result }) => {
+    if (result !== true && 'request' in result) {
+      verified.resolve(undefined);
+      await release.promise;
+    }
+  });
+  const restart = lifecycle.restart();
+  let replacement;
+  try {
+    await Promise.race([verified.promise, restart]);
+    replacement = await manager.live();
+    expect(replacement.generation.linkGroup).not.toBe(
+      original.generation.linkGroup
+    );
+    expect(replacement.port).toBe(51901);
+    expect(await addresses()).toEqual(['10.8.0.42']);
+    expect(await manager.ready('wg0')).toBe(false);
+    expect(await lifecycle.tunnelReady()).toBe(false);
+    expect(lifecycle.runningSettings(saved).port).toBe(original.port);
+    expect(manager.reply.mock.lastCall![0].outcome.terminal).toBeUndefined();
+  } finally {
+    release.resolve(undefined);
+    await restart;
+  }
+  expect(manager.reply.mock.lastCall![0].outcome.terminal).toMatchObject({
+    scope: 'startup',
+    state: 'published',
+    network: { port: 51901, ipv4Cidr: '10.9.0.0/24' },
+  });
+  expect(await manager.live()).toEqual(replacement);
+  expect(await addresses()).toEqual(['10.9.0.2']);
+  expect(lifecycle.runningSettings(saved).port).toBe(51901);
+  expect(await lifecycle.tunnelReady()).toBe(true);
+});
+
 test('publishes a verified allocation while route reconciliation remains pending', async () => {
   const { store, manager, addresses } = await fileBackedVpn();
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
@@ -624,6 +669,14 @@ test.each([
 
 test.each([
   { result: true, outcome: { ...wireOutcome, intent: 'save' } },
+  {
+    result: true,
+    outcome: { ...wireOutcome, intent: 'boot', terminal: undefined },
+  },
+  {
+    result: { kind: 'cold', token: 'unexpected' },
+    outcome: { ...wireOutcome, intent: 'boot' },
+  },
   { error: 'inspect hooks', status: 503 },
 ])(
   'treats a recovery reply without the matching outcome as a lost reply',
@@ -646,7 +699,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await manager.close().catch(() => {});
       await rm(dir, { recursive: true, force: true });
     });
-    await expect(manager.reconcile('wg0', { intent: 'boot' })).rejects.toThrow(
+    await expect(manager.exchange('wg0', { intent: 'boot' })).rejects.toThrow(
       'Invalid tunnel manager reply'
     );
     expect(await manager.exited).toMatchObject({
@@ -722,7 +775,7 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
       expect(command.resume.token).toBe(token);
     }
     token =
-      result === true || 'restartReason' in result
+      result === true
         ? undefined
         : 'request' in result
           ? result.request.token

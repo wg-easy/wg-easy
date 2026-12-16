@@ -55,7 +55,7 @@ export async function recordManager() {
         peerStats,
         ready,
         close,
-        async reconcile(name, command) {
+        async exchange(name, command) {
           sent(command);
           if ('resume' in command) {
             const data = command.resume;
@@ -74,7 +74,7 @@ export async function recordManager() {
           } else {
             begin(command);
           }
-          const response = await child.reconcile(name, command);
+          const response = await child.exchange(name, command);
           if ('resume' in command && 'serving' in command.resume) {
             await servingReply(response);
           }

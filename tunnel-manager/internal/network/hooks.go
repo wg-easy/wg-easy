@@ -391,7 +391,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 	return x.execute(lifecycleSteps())
 }
 
-func (x *teardown) execute(steps []lifecycleStep) (err error) {
+func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	m, name, mode, replacement, proposal := x.m, x.name, x.mode, x.replacement, x.proposal
 	if !validStoredName(name) {
 		return errInvalidName
@@ -524,15 +524,7 @@ func (x *teardown) execute(steps []lifecycleStep) (err error) {
 		}
 		return journal.Remove(name)
 	}
-	for _, step := range steps {
-		if step.down == nil {
-			continue
-		}
-		if err := step.down(x); err != nil {
-			return err
-		}
-	}
-	return nil
+	return steps.run(lifecycleRun{down: x})
 }
 
 func (x *teardown) guard() error {
@@ -603,23 +595,16 @@ func (x *teardown) preDown() error {
 // A peer can roam during PreDown. Merge its final observation before
 // removal so startup checks the new address as well as silent peers.
 func (x *teardown) snapshot() error {
-	if !x.sameNamespace || x.replacement == "" || x.link == nil || x.record.Phase != state.HookDeleting || !x.hadPreDown {
-		return nil
-	}
-	err := x.saveRecoveredEndpoints(x.link, x.proposal)
-	if err == nil && x.proposal != nil {
-		err = x.m.checkAfterPreDown(x.record, x.proposal, x.replacement, x.hints, x.servingPort)
-	}
-	if err != nil {
-		return x.rejected(afterPreDown, err)
-	}
-	return nil
-}
-
-func (x *teardown) delete() error {
 	if !x.sameNamespace {
 		return nil
 	}
+	if x.replacement != "" && x.link != nil && x.record.Phase == state.HookDeleting && x.hadPreDown {
+		if err := x.saveRecoveredEndpoints(x.link, x.proposal); err != nil {
+			return x.rejected(afterPreDown, err)
+		}
+	}
+	// A hook may have removed the link. Verify the survivor before probing
+	// its resources, including during recovery without a proposal.
 	link, same, err := x.m.linkForTeardown(x.record)
 	if err != nil {
 		return err
@@ -627,6 +612,7 @@ func (x *teardown) delete() error {
 	if !same || (link != nil && (x.link == nil || link.inheritedTUN != x.link.inheritedTUN)) {
 		return ErrForeignLink
 	}
+	x.link = link
 	if link != nil {
 		if x.verifySocket != nil {
 			if err := x.verifySocket(); err != nil {
@@ -634,17 +620,13 @@ func (x *teardown) delete() error {
 			}
 		}
 		x.m.trackLink(x.name, link)
-		// A recovery without a proposal has no restart admission. Check the
-		// same resources after PreDown, before deleting a surviving link.
-		// Shutdown and fail-closed stops still have to retire the device.
-		if x.proposal == nil && x.replacement != "" && x.mode != shutdownTeardown && x.record.Failed == "" {
-			if err := x.m.checkRemoval(x.m.cleanupContext, x.record, x.inherited); err != nil {
-				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
-			}
-			if err := checkWithdrawal(x.m.cleanupContext, x.record); err != nil {
-				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
-			}
-		}
+	}
+	return nil
+}
+
+func (x *teardown) delete() error {
+	if !x.sameNamespace {
+		return nil
 	}
 	if err := x.m.stopLink(x.name, x.owner, x.record); err != nil {
 		return err
@@ -668,11 +650,6 @@ func (x *teardown) release() error {
 			return err
 		}
 		m.generation(name).cleanup = nil
-		if x.sameNamespace && x.proposal != nil {
-			if err := m.checkAfterPostDown(journal, record, x.proposal, x.noLowerBroadcast); err != nil {
-				return x.rejected(afterPostDown, err)
-			}
-		}
 		return nil
 	}
 	if err := journal.MarkLegacyHook(record); err != nil {
