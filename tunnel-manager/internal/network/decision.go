@@ -1,6 +1,11 @@
 package network
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+)
 
 // Each command either needs one specific SQLite answer or runs immediately.
 // Only decide schedules the next command, including after a failed effect.
@@ -20,6 +25,7 @@ const (
 	replace
 	activatePrepared
 	confirmStart
+	discardStart
 	update
 	withdraw
 	restrict
@@ -54,15 +60,18 @@ func (step work) input() requestKind {
 // A command can produce a prepared ticket, a verified start, or a publication
 // receipt. Only the matching stage can advance activation.
 type event struct {
-	step                   work
-	before                 Outcome
-	err                    error
-	interrupted, cancelled bool
-	invalid, readFailed    bool
-	unpublished            bool
-	prepared               *preparedActivation
-	verified               *verifiedActivation
-	published              *publishedActivation
+	step                          work
+	name                          string
+	observations                  []observation
+	err                           error
+	interrupted, cancelled        bool
+	invalid, readFailed           bool
+	discardedProposal             bool // Journal recovery began with a pending allocation.
+	unpublished, preDownCompleted bool
+	network                       *servingNetwork
+	prepared                      *preparedActivation
+	verified                      *verifiedActivation
+	published                     *publishedActivation
 }
 
 func (r ReconcileRequest) first(c controller, interrupted bool) work {
@@ -117,8 +126,26 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 // decide is pure. c.last is the latest observation, which can describe a
 // successful effect even when this command also returned an error.
 func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
-	next := c.next(r, e)
+	if e.step == beginIntent {
+		c.report, c.failure, c.last.Terminal = Report{}, nil, nil
+	}
+	before := c.last
+	for _, f := range e.observations {
+		c.last = c.last.observed(f)
+	}
+	// The link and journal match the proposal. A fresh start also needs
+	// physical readiness and exact grants from this command's device read.
+	if a := e.verified; a != nil && e.step != inspectJournal && e.err == nil {
+		if len(e.observations) == 0 || c.last.Operation != a.operation || c.last.Generation != Started || !c.last.Ready || !c.last.AccessConfirmed {
+			e.err = errors.New("could not verify the newly started tunnel")
+		}
+	}
+	c.recordResult(e)
+	next := c.next(r, e, before)
+	c.report.follow(next)
 	switch next {
+	case done:
+		c.complete(e)
 	case skipIntent:
 		c.last.Operation = "idle"
 	case routes:
@@ -127,6 +154,7 @@ func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
 		// A failed journal read cannot prove that the old link is gone.
 		c.last = Outcome{Operation: recoverOperation, Generation: Unknown, RestartRequired: true, Next: Recover, SyncPending: c.last.SyncPending}
 	}
+	c.last.Intent = r.Intent
 	if kind := next.input(); e.step == beginIntent || (kind != "" && kind != requestHeld) {
 		// A new snapshot is required. Previous access evidence cannot
 		// authorize the work that follows this request.
@@ -137,15 +165,24 @@ func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
 }
 
 // Mutates only the local copy held by decide.
-func (c *controller) next(r ReconcileRequest, e event) work {
+func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 	o := &c.last
 	switch e.step {
 	case beginIntent:
 		return r.first(*c, e.interrupted)
+	case update:
+		if e.err == nil || OnlyPendingRestart(e.err) || errors.Is(e.err, ErrPendingTransport) {
+			c.transportPending = errors.Is(e.err, ErrPendingTransport)
+		}
 	case withdraw:
+		if c.transportPending && (e.err == nil || OnlyPendingRestart(e.err)) {
+			c.failure = withTransportReset(e.err)
+			o.RestartRequired, o.StagedOnly = true, false
+			o.RestartCause = RestartCauseFor(c.failure)
+		}
 		// Removing access can change routes, but cannot resolve an earlier
 		// live failure or complete a pending restart.
-		if e.before.SyncPending {
+		if before.SyncPending {
 			o.SyncPending = true
 			if o.Next == Maintain {
 				o.Next = Sync
@@ -153,27 +190,44 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 		}
 		// The new grant set recomputes which defaults are still needed.
 		// Revoking the last proposed gateway withdraws that proposal.
-		if e.before.RestartRequired && !e.before.StagedOnly && e.before.RestartCause != Routing {
+		if before.RestartRequired && !before.StagedOnly && before.RestartCause != Routing {
 			o.RestartRequired, o.StagedOnly = true, false
 			if o.RestartCause == "" {
-				o.RestartCause = e.before.RestartCause
+				o.RestartCause = before.RestartCause
 			}
 		}
 	case restoreRejected, refreshRejected, refresh:
 		// A grant refresh observes the restored link relative to itself.
 		// Report the generation and diagnostic relative to the whole intent.
-		o.Operation, o.RestartCause = e.before.Operation, e.before.RestartCause
-		if e.before.Generation == Restored && o.Generation == Retained {
+		o.Operation, o.RestartCause = before.Operation, before.RestartCause
+		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
 		}
-	case confirmStart:
-		if e.published != nil && e.published.managed && e.err == nil {
-			c.serving = true
-		} else if errors.Is(e.err, ErrStaleSnapshot) && o.Operation == recoverOperation {
-			o.Operation = e.before.Operation
-		} else {
-			o.Ready, o.RestartRequired, o.Next = false, true, Recover
+	case confirmStart, publishRecovered:
+		if e.err == nil && e.published != nil && e.published.managed && r.Intent != revoke {
+			c.serving, c.hold, c.transportPending = true, nil, false
+			c.report.State = "published"
+			if routes := e.published.pendingRoutes; routes != nil {
+				c.report.PendingRoutes = routes.Error()
+			}
+			if e.step == publishRecovered {
+				o.RestartRequired, o.SyncPending, o.Next = false, true, Sync
+				return update
+			}
+			return done
 		}
+		o.Ready, o.RestartRequired, o.Next = false, true, Recover
+		if e.err == nil {
+			if e.step == publishRecovered {
+				return recoverJournal
+			}
+			// A stale reply differs from a failed transaction. The grants
+			// must be withdrawn before cleanup of the discarded start.
+			c.failure = ErrStaleSnapshot
+			return discardStart
+		}
+	case discardStart:
+		o.Operation = before.Operation
 	case cold:
 		c.repair = e.invalid
 	}
@@ -181,7 +235,7 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 	if e.err != nil && o.InspectionHold && e.step != exportHeld {
 		c.serving = false
 		if e.step != verifyHeld {
-			c.hold = e.err
+			c.hold = c.failure
 		}
 		if !e.cancelled {
 			return exportHeld
@@ -235,18 +289,11 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 			return publishRecovered
 		}
 		return recoverJournal
-	case publishRecovered:
-		if e.published != nil && e.published.managed && r.Intent != revoke {
-			c.serving, c.hold = true, nil
-			o.RestartRequired, o.SyncPending, o.Next = false, true, Sync
-			return update
-		}
-		return recoverJournal
 	case recoverJournal:
 		c.serving, c.hold = false, nil
 		// A save can invalidate a pending allocation. Finish cleanup and
 		// leave a new start to a separate retry.
-		if r.Intent != revoke && !(r.Intent == save && e.unpublished) {
+		if r.Intent != revoke && !(r.Intent == save && e.discardedProposal) {
 			c.repair = false
 			return cold
 		}
@@ -264,4 +311,84 @@ func (c *controller) next(r ReconcileRequest, e event) work {
 		}
 	}
 	return done
+}
+
+func (c controller) heldError() error {
+	if c.hold != nil {
+		return c.hold
+	}
+	return ErrHookHold
+}
+
+// A follow-up can add a diagnostic without replacing the original failure.
+// Keep the original error classification when restoration or a grant read fails.
+func (c *controller) recordResult(e event) {
+	switch e.step {
+	case exportHeld:
+		if c.failure == nil {
+			c.failure = c.heldError()
+		}
+		if e.err != nil {
+			c.failure = fmt.Errorf("%w\nexport held settings: %v", c.failure, e.err)
+		}
+	case refreshRejected, restoreRejected:
+		if e.preDownCompleted && c.last.Generation == Retained {
+			c.failure = fmt.Errorf("%w\nPreDown completed. The retained tunnel is unready. Correct the problem and restart the interface.", c.failure)
+		}
+		if e.err != nil {
+			c.failure = fmt.Errorf("%w\n%v", c.failure, e.err)
+		}
+	case discardStart, restrictInvalid, refresh:
+		if e.err != nil {
+			c.failure = errors.Join(c.failure, e.err)
+		}
+	default:
+		c.failure = e.err
+	}
+}
+
+// Carry pending work across observations. A failed operation can leave a
+// verified generation or grant change, including during recovery.
+func (o Outcome) observed(f observation) Outcome {
+	o.Operation, o.Generation, o.Ready = f.operation, f.generation, f.ready
+	o.AccessConfirmed, o.AccessProof, o.RestorePending = f.confirmed, f.proof, f.restorePending
+	o.RestartCause = RestartCauseFor(f.err)
+	switch {
+	case o.Operation == start || o.Operation == activate:
+		o.StagedOnly = false
+		o.RestartRequired = o.Generation != Started
+		if o.Generation == Started && f.err == nil {
+			o.SyncPending = f.pendingRoutes
+		}
+	case o.Operation == prepare || o.Operation == recoverOperation || f.restoring:
+		o.StagedOnly = f.staged && (o.Generation.survived() || o.RestorePending) && !f.preDownCompleted && (!o.RestartRequired || o.StagedOnly)
+		o.RestartRequired = true
+		_, failedLive := errors.AsType[liveUpdateFailure](f.err)
+		o.SyncPending = o.SyncPending || failedLive || o.Generation == Restored && f.pendingRoutes
+	case o.Operation == apply || o.Operation == rebuild:
+		pending := o.RestartCause != ""
+		o.RestartRequired = f.staged || pending || f.preDownCompleted
+		o.StagedOnly = f.staged && !pending && !f.preDownCompleted
+		o.SyncPending = f.retryLive || !o.Generation.survived() || (f.err != nil && !OnlyPendingRestart(f.err))
+	case o.Operation == access:
+		o.SyncPending = o.SyncPending || f.err != nil
+	}
+	o.SyncPending = o.SyncPending || errors.Is(f.err, ErrAccessPending) || errors.Is(f.err, ErrRebuildRequired)
+	if f.err == nil && (o.Operation == recoverOperation || o.Operation == prepare) {
+		o.InspectionHold = false
+	}
+	o.InspectionHold = o.InspectionHold || errors.Is(f.err, ErrHookHold) || errors.Is(f.err, hooks.ErrUnconfirmedGroup)
+	switch {
+	case o.InspectionHold:
+		o.Next = Hold
+	case o.RestorePending || f.rebuild:
+		o.Next = Rebuild
+	case !o.Generation.survived():
+		o.Next = Recover
+	case o.SyncPending:
+		o.Next = Sync
+	default:
+		o.Next = Maintain
+	}
+	return o
 }

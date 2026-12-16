@@ -1,7 +1,7 @@
 services:
   wg-easy:
     image: ${E2E_IMAGE:-wg-easy-e2e:local}
-    environment:
+    environment: &server-environment
       INSECURE: "true"
       EXPERIMENTAL_AWG: "true"
       OVERRIDE_AUTO_AWG: ${E2E_BACKEND:-wg}
@@ -46,6 +46,23 @@ services:
       net.ipv6.conf.default.disable_ipv6: "${E2E_DISABLE_NEW_IPV6:-0}"
     # Keep the network namespace alive when the test kills the server process.
     command: ["dumb-init", "sleep", "infinity"]
+
+  # Each manager takes its turn on the same volume and Linux network.
+  wg-easy-native:
+    profiles: [upgrade]
+    image: ${E2E_NATIVE_IMAGE:-wg-easy-e2e:native}
+    environment: *server-environment
+    network_mode: service:wg-easy-recovery
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - wireguard:/etc/wireguard
+    healthcheck:
+      interval: 2s
+      timeout: 5s
+      retries: 33
 
   vpn-client:
     image: ${E2E_IMAGE:-wg-easy-e2e:local}

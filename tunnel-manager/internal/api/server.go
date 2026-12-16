@@ -96,15 +96,10 @@ func handle(ctx context.Context, req *request, manager *network.Manager) respons
 	if op != "" {
 		if errors.Is(err, network.ErrInvalidReconcile) {
 			reply.Outcome = unverified(op)
+			reply.Outcome.Intent = req.reconcile.Intent
 		} else {
 			reply.Outcome = new(manager.Outcome(req.reconcile.Name))
-			// A continuation may still reject or withdraw the observed peers.
-			// Only the terminal reply can retire the caller's pending work.
-			if manager.AwaitingResponse() || (reply.Outcome.Generation == network.Started && err != nil) {
-				reply.Outcome.AccessProof = nil
-			}
 		}
-		reply.Outcome.Intent = req.reconcile.Intent
 	}
 	return reply
 }

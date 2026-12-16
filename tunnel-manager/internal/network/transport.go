@@ -2,9 +2,105 @@ package network
 
 import (
 	"errors"
+	"net/netip"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+func (routes *routePlan) restoreLearned(journal *state.HookJournal, name, namespace string) error {
+	remembered, err := journal.RestoreLearned(name, namespace)
+	if err != nil {
+		return err
+	}
+	for key := range routes.passive {
+		if addr, ok := remembered[key.String()]; ok {
+			routes.rememberEndpoint(key, addr)
+		}
+	}
+	return nil
+}
+
+// Learned addresses are routing hints only for peers without a saved endpoint.
+func (routes *routePlan) rememberEndpoint(key wgtypes.Key, addr netip.AddrPort) {
+	if !routes.passive[key] {
+		return
+	}
+	if routes.learned == nil {
+		routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+	}
+	// An IPv4-mapped address uses the IPv4 socket and routing policy.
+	routes.learned[key] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+}
+
+func (a *admission) endpoints() error {
+	m, name, r := a.m, a.name, a.old
+	switch a.phase {
+	case coldStart:
+		ns, err := networkNamespace()
+		if err != nil {
+			return err
+		}
+		return m.restoreStartupEndpoints(a.routes, name, ns)
+	case beforeDown:
+		// Read eligible snapshots before persisting the admission result.
+		// Otherwise rewriting a cached hint makes it newer than a snapshot
+		// under a former name. A down hook may still repair a failed read.
+		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil && !r.HasDownHooks() {
+			return err
+		}
+		live, err := m.recoveredStats(m.sessionContext, r)
+		if err != nil {
+			return err
+		}
+		// A live observation wins over the journal, then the cached hint.
+		inheritEndpoints(live, a.routes.learned)
+		inheritEndpoints(live, m.generation(name).link.learned)
+		a.peers, a.previousPort = live.Peers, live.ListenPort
+	case afterPostDown:
+		// Carry the observation checked at release across the snapshot
+		// reread. A missing journal at activation cannot erase it.
+		return a.routes.restoreLearned(a.journal, name, a.departed.Namespace)
+	}
+	for _, peer := range a.peers {
+		if peer.Endpoint != nil {
+			a.routes.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
+		}
+	}
+	return nil
+}
+
+// A cold preflight only resolves configured peers. Learned addresses stay
+// in the routing journal and never become configured device endpoints.
+func (s tunnelConfig) useEndpoints(endpoints map[string]vpn.CheckedEndpoint) error {
+	if endpoints == nil {
+		return nil
+	}
+	for i := range s.peers {
+		peer := &s.peers[i]
+		if peer.Endpoint == nil {
+			continue
+		}
+		key, err := wgtypes.ParseKey(peer.PublicKey)
+		if err != nil {
+			return err
+		}
+		if err := peer.UseCheckedEndpoint(endpoints[key.String()]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
+	journal, err := m.owner.OpenHookJournal()
+	if err != nil {
+		return err
+	}
+	defer journal.Release()
+	return routes.restoreLearned(journal, name, namespace)
+}
 
 // Warm restarts resolve while the serving device is still available. Keep
 // each answer on its peer through the up hooks and the device write. A cold

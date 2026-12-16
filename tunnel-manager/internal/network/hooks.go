@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/netip"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 
@@ -17,6 +18,33 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
+	return r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
+}
+
+func (s tunnelConfig) samePreUp(base configuredTunnel, r *state.HookRecord) bool {
+	return r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
+		r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile()
+}
+
+func (s tunnelConfig) checkHookCommands(r *state.HookRecord) error {
+	for _, command := range []string{s.Hooks.PreUp, s.Hooks.PostUp, s.Hooks.PreDown, s.Hooks.PostDown} {
+		if err := hooks.ValidateCommand(command); err != nil {
+			return err
+		}
+	}
+	if s.hasRestartHooks(r) {
+		if _, err := exec.LookPath("bash"); err != nil {
+			return fmt.Errorf("check hook interpreter: %w", err)
+		}
+	}
+	return nil
+}
+
+func (a *admission) commands() error {
+	return proposalBlocker(a.next.checkHookCommands(a.old))
+}
 
 func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command, configDir string, journal *state.HookJournal) error {
 	ctx, cancel := m.operationContext(lifetime)
@@ -524,7 +552,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 		return journal.Remove(name)
 	}
-	return steps.run(lifecycleRun{down: x})
+	return steps.teardown(x)
 }
 
 func (x *teardown) guard() error {
@@ -897,33 +925,10 @@ func (x *teardown) withdraw() error {
 	if !x.sameNamespace {
 		return nil
 	}
-	m, journal, record := x.m, x.journal, x.record
-	name := record.Name
-	if record.Gateway != nil {
-		if err := record.Gateway.Remove(m.sessionContext, name, func() error { return journal.Save(record, record.Phase) }); err != nil {
-			return err
-		}
-		record.Gateway = nil
-		if err := journal.Save(record, record.Phase); err != nil {
-			return err
-		}
+	if err := x.removeGateway(); err != nil {
+		return err
 	}
-	if record.Filtering {
-		if err := m.checkLinkGone(name, "firewall cleanup"); err != nil {
-			return err
-		}
-		if err := releasePostUpGuard(m.sessionContext, journal, record); err != nil {
-			return err
-		}
-		if err := firewall.Remove(m.sessionContext, name, !record.Env.DisableIPv6, record.FilterID); err != nil {
-			return err
-		}
-		record.Filtering = false
-		if err := journal.Save(record, record.Phase); err != nil {
-			return err
-		}
-	}
-	return nil
+	return x.removeFilter()
 }
 
 func (x *teardown) postDown() error {
@@ -934,17 +939,6 @@ func (x *teardown) postDown() error {
 		return err
 	}
 	return x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown, x.configDir)
-}
-
-func releasePostUpGuard(ctx context.Context, journal *state.HookJournal, record *state.HookRecord) error {
-	if !record.PostUpGuard {
-		return nil
-	}
-	if err := firewall.RemovePostUpGuard(ctx, record.Name, !record.Env.DisableIPv6, record.FilterID); err != nil {
-		return err
-	}
-	record.PostUpGuard = false
-	return journal.Save(record, record.Phase)
 }
 
 // Another process can reuse the interface name between teardown steps.

@@ -2,7 +2,6 @@ package network
 
 import (
 	"errors"
-	"fmt"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -101,26 +100,24 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 			return nil, ErrInvalidReconcile
 		}
 		p = &continuation{ReconcileRequest: r, step: beginIntent, kind: m.generation(r.Name).base.kind}
-		m.controller(r.Name).last.Terminal = nil
 	}
 
 	c := m.controller(p.Name)
 	for {
-		e := event{step: p.step, before: c.last}
-		e.err = m.execute(p, answer, &e)
-		e.cancelled = m.sessionContext.Err() != nil
-		e.prepared, e.verified = p.prepared, p.verified
+		e := m.execute(p, answer)
 		answer = nil
 		var next work
 		*c, next = c.decide(p.ReconcileRequest, e)
 		if next == done {
-			return m.complete(p, e)
+			if device := m.generation(p.Name).link.device; device != nil {
+				device.published.Store(c.last.Ready)
+			}
+			if c.failure != nil {
+				return nil, c.failure
+			}
+			return true, nil
 		}
-		p.report.follow(next)
 		p.step = next
-		if e.err != nil {
-			p.rejection = e.err
-		}
 		if next == confirmStart || next == publishRecovered {
 			return p.verified.requestPublication(m, p), nil
 		}
@@ -130,7 +127,25 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 	}
 }
 
-func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
+// Include the effects of a failed command. The controller needs the actual
+// baseline after teardown or restoration, even if the command returned an error.
+func (m *Manager) execute(p *continuation, r *dataResponse) event {
+	e := event{step: p.step, name: p.Name}
+	m.executing = &e
+	e.err = m.run(p, r, &e)
+	m.executing = nil
+	e.cancelled = m.sessionContext.Err() != nil
+	e.prepared, e.verified = p.prepared, p.verified
+	g := m.generation(p.Name)
+	e.preDownCompleted = g.runtime.preDownCompleted
+	e.unpublished = g.runtime.unpublished != nil
+	if n := g.base.network; n != nil {
+		e.network = &servingNetwork{Port: g.base.port, Device: n.Uplink, IPv4CIDR: n.IPv4CIDR, IPv6CIDR: n.IPv6CIDR}
+	}
+	return e
+}
+
+func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 	name := p.Name
 	switch p.step {
 	case beginIntent:
@@ -145,19 +160,14 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		// Revocation can check a held generation without authorizing cleanup.
 		check := m.begin(name, recoverOperation, nil)
 		check.revoked = retiredKeys(p.RevokedKeys)
-		err := m.heldError(name)
+		err := m.controller(name).heldError()
 		check.finish(&err)
 		return err
 	case exportHeld:
-		if p.rejection == nil {
-			p.rejection = m.heldError(name)
-		}
 		if r.Serving != nil {
-			if err := m.SaveHeldConfig(name, r.Serving.startup()); err != nil {
-				return fmt.Errorf("%w\nexport held settings: %v", p.rejection, err)
-			}
+			return m.SaveHeldConfig(name, r.Serving.startup())
 		}
-		return p.rejection
+		return nil
 	case inspectJournal:
 		return m.recoverPublication(p)
 	case publishRecovered, confirmStart:
@@ -165,23 +175,22 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		p.verified = nil
 		var err error
 		e.published, err = m.acknowledge(name, a, r)
-		if e.published != nil && e.published.managed && p.Intent != revoke {
-			p.report.State = "published"
-			if a.link != nil && a.link.PendingRoutes != nil {
-				p.report.PendingRoutes = a.link.PendingRoutes.Error()
-			}
-		}
 		return err
+	case discardStart:
+		return m.Recover(name, false)
 	case recoverJournal:
-		e.unpublished = p.unpublished
+		e.discardedProposal = p.unpublished
 		p.kind = ""
 		return m.Recover(name, p.Intent == restart, p.RevokedKeys...)
 	case activatePrepared:
 		return m.resumeActivation(p, r)
-	case restrict, restrictInvalid, refresh:
+	case restoreRejected:
+		if r.Grants != nil {
+			return m.RecoverServing(name, r.Grants.startup())
+		}
+		fallthrough
+	case restrict, restrictInvalid, refresh, refreshRejected:
 		return m.reconcileGrants(p, r)
-	case restoreRejected, refreshRejected:
-		return m.reconcileRejected(p, r)
 	}
 
 	if r.Failure != "" {
@@ -197,34 +206,4 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		return m.prepareActivation(p, r)
 	}
 	return ErrInvalidReconcile
-}
-
-func (m *Manager) heldError(name string) error {
-	if err := m.controller(name).hold; err != nil {
-		return err
-	}
-	return ErrHookHold
-}
-
-// Report the original operation after any required follow-up observation.
-func (m *Manager) result(p *continuation, e event) error {
-	switch e.step {
-	case restrictInvalid:
-		return errors.Join(p.rejection, e.err)
-	case refresh:
-		if e.err != nil {
-			return errors.Join(p.rejection, e.err)
-		}
-		return p.rejection
-	case replace:
-		if e.err != nil && !e.readFailed {
-			p.rejection = e.err
-			return m.restartRejection(p)
-		}
-	case restoreRejected, refreshRejected:
-		if e.err == nil {
-			return m.restartRejection(p)
-		}
-	}
-	return e.err
 }

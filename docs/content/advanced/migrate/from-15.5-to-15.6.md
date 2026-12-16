@@ -18,10 +18,7 @@ title: Upgrade from 15.5 to 15.6
 - **Access to services on the VPN gateway.** With per-client filtering enabled, 15.5 filtered forwarded traffic. Version 15.6 also filters traffic from peers to the server itself. Before upgrading, check each affected client's **Firewall Allowed IPs** or inherited **Allowed IPs**. For a gateway at `10.8.0.1`, allow `10.8.0.1:51821/tcp` for peers that need the admin UI on its default port, and `10.8.0.1:53` for peers using its DNS service over TCP and UDP. Use the actual service addresses and ports. If you create a firewall override, include any inherited destinations the client still needs. Test access from those peers after upgrading. [Firewall rules and defaults](../../guides/clients.md#firewall-allowed-ips)
 - **Per-client filtering in a shared network namespace.** Version 15.5 leaves firewall rules behind when it stops. If the network namespace survives the update, remove the old rules while the tunnel is down. [Shared network namespace cleanup](#shared-network-namespace-cleanup)
 - **PostUp with per-client filtering.** Incoming tunnel traffic is blocked until PostUp finishes and wg-easy verifies the firewall policy. The temporary guard requires the iptables `raw` table for each enabled IP family. Move checks that need a response from a VPN peer out of PostUp and run them after the interface starts.
-- **Upgrading from a development image.** Stop the Node-based image cleanly. The new manager can replace an existing kernel WireGuard or AmneziaWG tunnel named by `WG_INTERFACE` (default `wg0`). If the old image used a userspace driver, confirm its tunnel stopped before upgrading. If wg-easy will share a network namespace, run `ip link show` there before starting 15.6 (on the host for `network_mode: host`). If another service uses that name, set `WG_INTERFACE` to an unused name.
-
-    If wg-easy reports unfinished Node teardown, run the previous image with the same volume and network namespace and let it shut down cleanly, even if the old tunnel interface is already gone. If only a hook inspection marker remains, inspect the interrupted hook and undo any partial changes it made before using **Restart Interface** in the admin panel to acknowledge it. This also applies when the interface name has changed.
-
+- **Upgrading from a development image.** The last shell-based build and the native TypeScript manager both came after 15.5. [Check which manager needs to finish cleanup](#upgrading-from-a-development-image) before starting 15.6.
 - **Custom server hooks.** Replace private `wg-quick` helpers such as `add_route` with Linux commands. Each hook now runs in its own shell. If you edit a shutdown hook while the VPN is running, the next shutdown still uses the old command. Before upgrading, review AmneziaWG hooks containing `#` inside a word or quotes. Bash can execute the rest of a line that `awg-quick` used to discard. Remove any commands that were meant to stay inactive, or start the comment with a space followed by an unquoted `#`. [Server hook guide](../../guides/admin.md#hooks)
 - **Multiline server hooks.** For both WireGuard and AmneziaWG, 15.5 replaced line breaks with spaces before running a hook. Version 15.6 preserves the line breaks in Bash. If one line ends with a shell comment, a command on the next line that was previously commented out can now run. Before deploying 15.6, review all four server hooks in the old admin panel. Remove or comment out each line you want to keep inactive, and put commands that rely on flattened arguments on a single line.
 - **Failed shutdown hooks.** If `PreDown` exited with an error, `wg-quick down` left the interface up. wg-easy records the error, removes the interface and runs any configured `PostDown`. Move any check that must prevent a planned shutdown into the script or service that requests it. [Hook failure recovery](../../guides/admin.md#if-a-hook-fails)
@@ -31,6 +28,40 @@ title: Upgrade from 15.5 to 15.6
 On the first startup after an AmneziaWG upgrade, Bash runs the saved hooks automatically. For example, `echo office#lan; touch /tmp/ready` previously printed `office` with `awg-quick`. With Bash it prints `office#lan` and also creates `/tmp/ready`. For an unattended update, edit affected hooks in the old image before deploying 15.6.
 
 For a standard installation, keep your existing volume and client profiles and follow the [usual update steps](../../examples/tutorials/basic-installation.md#update-wg-easy).
+
+## Upgrading from a development image
+
+Both development versions already supported explicit gateway addresses, private keys held on client devices and filtering traffic to the server. Keep those settings. The 15.5 instructions for changing the gateway and removing a single forwarding rule apply to the release image.
+
+Before deploying 15.6, review all four server hooks in the old admin panel. Disable automatic restarts, stop the old instance cleanly and back up the entire `/etc/wireguard` volume, including `.wg-easy`. Use one writer at a time. Confirm that any old userspace tunnel stopped. In a shared network namespace, run `ip link show` there (on the host for `network_mode: host`). The new manager can replace a kernel WireGuard or AmneziaWG interface named by `WG_INTERFACE` (default `wg0`). If another service owns that name, choose an unused name before starting wg-easy.
+
+### Shell-based development image
+
+The last `wg-quick` and `awg-quick` revision (`53d7a04d`) saved new client addresses immediately when you changed a CIDR. A stopped server can therefore have newer assignments in SQLite than in its exported configuration. Keep the saved database. If the namespace survives shutdown, follow the [two-jump cleanup instructions](#wg-quick-and-awg-quick-development-image-cleanup).
+
+With userspace AmneziaWG, the shell-based container can exit successfully without running `PreDown` or `PostDown`. Check the expected hook effects, the interface and the remaining rules after stopping that image, including after a rollback. In a shared network namespace, resolve any unfinished cleanup with the owner before starting the replacement.
+
+Check multiline commands and AmneziaWG comments before the first start. Bash preserves line breaks and can execute text that `awg-quick` discarded after a quoted or embedded `#`. Replace private shell helpers. A failing `PreDown` no longer prevents shutdown. Check that `PostDown` can handle partial cleanup. The manager now saves shutdown commands when the tunnel starts. Use [`$CONFIG_FILE` inside hooks](../../guides/admin.md#hooks) because the public export can already contain pending settings.
+
+### Native TypeScript development image
+
+The native manager (`0acec790`) staged a CIDR on save. A restart could write new addresses before startup finished. Check the client addresses in the stopped database. For either upgrade path, a first start blocked before verification keeps the incoming assignments. After a successful start, distribute updated profiles to clients whose addresses changed.
+
+A clean stop removes the native generation record and its filtering rules. If wg-easy reports **unfinished Node tunnel teardown**, stop the new instance and let the previous image finish cleanup with its original interface name, volume and network namespace. A record for a former name still blocks startup, even when the interface has disappeared. Keep the record until the previous manager clears it. An explicit restart cannot finish this cleanup.
+
+If only a nonempty `.wg-easy/failed-post-up` marker remains, [inspect the interrupted hook](../../guides/admin.md#if-a-hook-fails), undo partial changes and select **Restart Interface** to acknowledge it. An empty file means the native manager cleared the hold. Before rollback, finish cleanup and stop 15.6 cleanly. The native manager recognizes the rollback marker that 15.6 leaves during unfinished work. The shell-based manager predates this check.
+
+### Rolling back to a development image
+
+Finish any pending recovery or hook inspection in 15.6 first. Stop it cleanly and verify that the interface and its filtering rules are gone. Keep a separate copy of the stopped volume. To restore the original settings, use the complete pre-upgrade backup and the matching image. Check for access changes since the backup, including disabled clients and replaced keys, before reconnecting clients.
+
+If you reuse the upgraded database, review the saved CIDRs, port, gateway routes and hooks first. A pending change can take effect as the previous manager starts. Compare the active listener, peer addresses and a fresh client download after rollback. Test traffic before distributing profiles.
+
+### Verify activation after an upgrade
+
+Both older managers could restart automatically after a gateway change. On a healthy running tunnel, select **Restart Interface** when adding the first or removing the last managed default route in either family, or changing the table of a managed default. This also applies other pending settings. [Switching gateways within the same family and table](../../guides/admin.md#routing-through-a-client) still works live.
+
+For API automation, a successful save returns `{ "success": true }`. Read `GET /api/admin/interface` and check `restartRequired`, `pendingFields` and `restartReason`. A separate `syncReason` can report a pending live update. After `POST /api/admin/interface/restart`, read the status again and check for HTTP 204 from `GET /api/health`. A restored tunnel can be ready on the previous network while the proposed settings still require a restart.
 
 ## Rolling back to 15.5
 
@@ -71,6 +102,8 @@ ip link show dev wg0
 iptables -S | grep -F WG_CLIENTS_wg0
 ```
 
+If you see jumps from both `INPUT` and `FORWARD`, check the [development image instructions](#wg-quick-and-awg-quick-development-image-cleanup) below.
+
 Version 15.5 created one jump from `FORWARD` matching `-i wg0 -j WG_CLIENTS_wg0`. The chain contains any enabled clients' ACCEPT rules with `client <id>: <name>` comments, followed by a DROP. It can contain just the DROP if there were no grants. The old rules have no ownership marker. If the chain belongs to this stopped instance and the listed jump is its only reference, remove them together.
 
 ```sh
@@ -86,3 +119,22 @@ EOF
 If 15.5 stopped before attaching the jump, the chain may have no references. Once you have verified that the unreferenced chain belongs to the stopped instance, omit the `-D FORWARD` line and run the same transaction to flush and delete it.
 
 If IPv6 filtering was enabled, repeat the inspection and cleanup with `ip6tables` and `ip6tables-restore`. Skip families where the old chain is absent. If the ownership is uncertain or another firewall uses the chain, leave it in place and resolve the name conflict with its owner before starting 15.6.
+
+### wg-quick and awg-quick development image cleanup
+
+The shell-based development image can leave an unmarked chain with **two** references in each enabled family. Follow the namespace and backend checks above. Inspect both `iptables -S` and `ip6tables -S` if IPv6 filtering was enabled. Look for an `INPUT` jump and a `FORWARD` jump from the old interface, and client rules ending in `DROP`.
+
+A matching name or rule pattern alone cannot prove ownership. If another service references the chain, a `WG_OWNER_` jump is present or ownership is uncertain, leave the rules intact and resolve the conflict with the owner. Only after confirming that the stopped instance owns the chain and the two jumps below are its only references, remove them together.
+
+```sh
+iptables-restore --noflush <<'EOF'
+*filter
+-D INPUT -i wg0 -j WG_CLIENTS_wg0
+-D FORWARD -i wg0 -j WG_CLIENTS_wg0
+-F WG_CLIENTS_wg0
+-X WG_CLIENTS_wg0
+COMMIT
+EOF
+```
+
+Check ownership independently for IPv6 and use `ip6tables-restore` for that family. Skip any family without the old chain. Inspect each affected table again before starting 15.6 or retrying **Restart Interface**.

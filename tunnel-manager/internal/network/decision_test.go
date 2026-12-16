@@ -50,8 +50,9 @@ func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 	if step != withdraw || step.input() != requestServing {
 		t.Fatal("revocation needs the current snapshot without permission to apply the transport")
 	}
-	c.last = Outcome{Operation: apply, Generation: Retained, Ready: true, AccessConfirmed: true, Next: Maintain}
-	c, step = c.decide(r, event{step: step, before: before})
+	c, step = c.decide(r, event{step: step, observations: []observation{
+		{operation: apply, generation: Retained, ready: true, confirmed: true},
+	}})
 	if step != done || !c.last.AccessConfirmed || c.last.Next != Sync || !c.last.SyncPending || !c.last.RestartRequired || c.last.RestartCause != Transport {
 		t.Fatalf("withdrawal lost pending work: %+v", c.last)
 	}
@@ -69,8 +70,10 @@ func TestDecidePublication(t *testing.T) {
 	if next != activatePrepared || c.serving {
 		t.Fatal("prepared ticket bypassed snapshot confirmation")
 	}
-	c.last = Outcome{Generation: Started, Operation: activate, Ready: true, AccessConfirmed: true}
-	c, next = c.decide(r, event{step: activatePrepared, verified: &verifiedActivation{operation: activate}})
+	c, next = c.decide(r, event{
+		step: activatePrepared, verified: &verifiedActivation{operation: activate},
+		observations: []observation{{operation: activate, generation: Started, ready: true, confirmed: true}},
+	})
 	if next != confirmStart || c.serving || !c.last.AccessConfirmed {
 		t.Fatal("verified activation bypassed publication")
 	}
@@ -106,7 +109,7 @@ func TestDecidePublication(t *testing.T) {
 					t.Fatalf("%s managed=%t committed=%t: %+v, next %d", intent, managed, committed, c, next)
 				}
 				if !reuse {
-					_, next = c.decide(r, event{step: recoverJournal, unpublished: true})
+					_, next = c.decide(r, event{step: recoverJournal, discardedProposal: true})
 					if (next == cold) != (intent != revoke && intent != save) {
 						t.Fatalf("%s after discarded publication: next %d", intent, next)
 					}
@@ -164,18 +167,18 @@ func TestDecideRejectedRestart(t *testing.T) {
 				t.Fatalf("%+v: next %d", test, next)
 			}
 			if next == restoreRejected {
-				before := c.last
-				c.last.Operation, c.last.Generation = rebuild, Restored
-				c.last.RestorePending = false
-				c, next = c.decide(r, event{step: restoreRejected, before: before, err: ErrRouteConflict})
+				c, next = c.decide(r, event{step: restoreRejected, err: ErrRouteConflict, observations: []observation{
+					{operation: rebuild, generation: Restored, restoring: true, err: ErrRouteConflict},
+				}})
 				if next != refreshRejected {
 					t.Fatal("restoration hooks did not require a second grant read")
 				}
 			}
 			if next == refreshRejected {
 				before := c.last
-				c.last.Operation, c.last.Generation, c.last.RestartCause = access, Retained, ""
-				c, next = c.decide(r, event{step: refreshRejected, before: before})
+				c, next = c.decide(r, event{step: refreshRejected, observations: []observation{
+					{operation: access, generation: Retained},
+				}})
 				if c.last.Generation != before.Generation {
 					t.Fatalf("refresh lost generation: %+v", c.last)
 				}
@@ -191,11 +194,11 @@ func TestObservationPriorities(t *testing.T) {
 	for _, generation := range []Generation{Started, Retained, Restored, Unknown, Absent} {
 		for mask := range 16 {
 			held, restore, rebuild, pending := mask&1 != 0, mask&2 != 0, mask&4 != 0, mask&8 != 0
-			o := Outcome{
-				Operation: prepare, Generation: generation, InspectionHold: held,
-				RestorePending: restore, SyncPending: pending,
-			}
-			o = o.observed(observation{err: ErrRouteConflict, rebuild: rebuild})
+			o := Outcome{InspectionHold: held, SyncPending: pending}
+			o = o.observed(observation{
+				operation: prepare, generation: generation, restorePending: restore,
+				err: ErrRouteConflict, rebuild: rebuild,
+			})
 			want := Maintain
 			if pending {
 				want = Sync

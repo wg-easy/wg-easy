@@ -5,13 +5,8 @@ import { createClient } from '@libsql/client';
 import { expect, onTestFinished, vi } from 'vitest';
 
 import { simulatedManager } from './simulatedManager';
-import { vpnDatabaseFixture } from './database';
-import {
-  profileAddresses,
-  watchPublications,
-  type Action,
-  type Driver,
-} from './lifecycleModel';
+import { vpnDatabaseFixture, watchAssignments } from './database';
+import { profileAddresses, type Action, type Driver } from './lifecycleModel';
 import { testKey } from './wireguardKeys';
 import { requestEvent } from './request';
 
@@ -22,14 +17,13 @@ import { download } from '#server/features/vpn/provisioning';
 import { interfaceUpdateSchemas } from '#shared/contracts/interface';
 import { roles } from '#shared/utils/permissions';
 
-vi.mock('#server/utils/config', () => ({
-  WG_ENV: {
-    WG_INTERFACE: 'wg0',
-    WG_KIND: 'wireguard',
-    PORT: '51821',
-    DISABLE_IPV6: false,
-  },
+const config = vi.hoisted(() => ({
+  WG_INTERFACE: 'wg0',
+  WG_KIND: 'wireguard' as Driver['original']['protocol'],
+  PORT: '51821',
+  DISABLE_IPV6: false,
 }));
+vi.mock('#server/utils/config', () => ({ WG_ENV: config }));
 
 // These expectations apply to the fixture's single staged subnet change.
 // A restored network can still be ready while publication is pending.
@@ -74,6 +68,7 @@ export async function simulatedHost(
   {
     postDown = '',
     backend = 'kernel',
+    protocol = 'wireguard' as Driver['original']['protocol'],
     rejectMessage = 'listen port',
     filtering = false,
     learned = '',
@@ -89,18 +84,20 @@ export async function simulatedHost(
     await lifecycle.stop();
   }
   running = true;
-  const { dir, control, live, readDevice, crashBeforeReply } =
+  config.WG_KIND = protocol;
+  const { dir, control, live, readDevice, crashBeforeReply, interruptStats } =
     await simulatedManager(backend);
   const url = 'file:' + join(dir, 'wg-easy.db');
   const { store } = await vpnDatabaseFixture(url);
   const observer = createClient({ url });
   onTestFinished(() => {
     running = false;
+    config.WG_KIND = 'wireguard';
     observer.close();
   });
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   const peer = (await store.clients.get(1))!;
-  await observer.executeMultiple(watchPublications(peer.id));
+  const assignments = await watchAssignments(observer);
   if (serverEndpoint) {
     await store.clients.update(1, { serverEndpoint });
   }
@@ -116,8 +113,11 @@ export async function simulatedHost(
   if (gateway) {
     await store.interfaces.update({ routingTable: '600' });
   }
+  if (protocol === 'amneziawg') {
+    await store.interfaces.update({ h1: '5', h2: '6', h3: '7', h4: '8' });
+  }
   const network = await store.interfaces.get();
-  const settings = interfaceUpdateSchemas.wireguard.parse(network);
+  const settings = interfaceUpdateSchemas[protocol].parse(network);
   const count = (command: string) =>
     ['echo ran >> "$WG_TEST_HOST/runs"', command].filter(Boolean).join(' && ');
   const onlyPostDown = !preDown && !!postDown;
@@ -147,10 +147,10 @@ export async function simulatedHost(
     'live'
   );
   const admin = { id: 1, role: roles.ADMIN };
-  const observe = async () => {
+  const observe = async (includeGrant = false) => {
     const status = lifecycle.interfaceStatus(await store.interfaces.get());
     const saved = await observer.execute(
-      'SELECT ipv4_address, ipv6_address, (SELECT count(*) FROM publications) AS publications FROM clients_table WHERE id=1'
+      'SELECT ipv4_address, ipv6_address, enabled, public_key, (SELECT count(*) FROM publications WHERE client_id=1) AS publications FROM clients_table WHERE id=1'
     );
     expect(saved.rows[0]?.ipv6_address, 'SQLite IPv6 address').toBe(
       peer.ipv6Address
@@ -159,6 +159,12 @@ export async function simulatedHost(
     expect([204, 503]).toContain(response.status);
     return {
       address: String(saved.rows[0]?.ipv4_address),
+      ...(includeGrant
+        ? {
+            enabled: saved.rows[0]?.enabled === 1,
+            savedKey: String(saved.rows[0]?.public_key),
+          }
+        : {}),
       publications: Number(saved.rows[0]?.publications),
       profile: profileAddresses((await download(admin, 1)).contents),
       ready: response.status === 204,
@@ -171,6 +177,7 @@ export async function simulatedHost(
   };
   let rotations = 0;
   const driver = {
+    simulated: true,
     conflict: 'early' as const,
     original,
     key: peer.publicKey,
@@ -245,11 +252,7 @@ export async function simulatedHost(
           await lifecycle.maintain();
           break;
         case 'interrupt': {
-          // A retained generation may already be unready. Use an ordinary
-          // observation that always reaches the process, without EOF cleanup.
-          await crashBeforeReply('"id":', () =>
-            expect(lifecycle.peerStats('wg0')).rejects.toThrow('Tunnel manager')
-          );
+          await interruptStats();
           await lifecycle.maintain();
           break;
         }
@@ -295,7 +298,7 @@ export async function simulatedHost(
         default:
           throw new Error('Unsupported action ' + action);
       }
-      return { ...(await observe()), rejected };
+      return { ...(await observe(true)), rejected };
     },
     async step(action: Action) {
       return {
@@ -313,5 +316,7 @@ export async function simulatedHost(
     dir,
     store,
     crashBeforeReply,
+    interruptStats,
+    assignments,
   };
 }

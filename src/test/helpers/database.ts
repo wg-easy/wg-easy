@@ -24,7 +24,11 @@ export async function databaseFixture(url = ':memory:') {
   const db = drizzle({ client: connection, schema });
   await connection.migrate(migrations);
   await connection.execute('PRAGMA foreign_keys = ON');
-  const store = createStore(db, 'wg0');
+  const store = createStore(
+    db,
+    'wg0',
+    url.startsWith('file:') ? { url, client: connection } : undefined
+  );
   await store.interfaces.update(testKeyPair(90));
   setDatabase(store);
   return { db, connection, store };
@@ -54,4 +58,22 @@ export async function vpnDatabaseFixture(url?: string) {
     enabled: true,
   });
   return { db, store };
+}
+
+// Record every committed address update, including an identical assignment
+// replayed during recovery. Use a separate SQLite connection for observation.
+export async function watchAssignments(
+  observer: ReturnType<typeof createClient>
+) {
+  await observer.executeMultiple(`
+    CREATE TABLE publications (client_id INTEGER);
+    CREATE TRIGGER record_publication AFTER UPDATE OF ipv4_address, ipv6_address ON clients_table
+    BEGIN INSERT INTO publications VALUES (NEW.id); END;`);
+  return async () =>
+    (
+      await observer.execute(`
+        SELECT id, ipv4_address AS ipv4, ipv6_address AS ipv6, enabled,
+          (SELECT count(*) FROM publications WHERE client_id = clients_table.id) AS writes
+        FROM clients_table ORDER BY id`)
+    ).rows;
 }

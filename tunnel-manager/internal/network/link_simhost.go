@@ -198,11 +198,29 @@ func (*Manager) observePoolBroadcast(string, []netip.Prefix) func() { return fun
 func (*Manager) watchHookRoutes(string) func()                      { return func() {} }
 func recoverLegacyStagedLink(string, string) error                  { return nil }
 func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
-func (p *routePlan) syncRoutes(*linkBatch, routeState, routeState, routeEndpoints) (error, error) {
+func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState, _ routeEndpoints) (error, error) {
+	if err := simhost.Fault("read-routes"); err != nil {
+		return nil, err
+	}
 	if err := p.checkNumericDefaults(0); err != nil {
 		return nil, err
 	}
-	return simhost.Fault("pending-route"), simhost.Fault("read-routes")
+	// Defaults installed through the tunnel disappear with that link.
+	// An operator's default belongs to a different device and survives.
+	for _, table := range desired.sortedTables() {
+		prefix := table.defaultPrefix()
+		if !desired[table][prefix] {
+			continue
+		}
+		l, err := linkAt(link.index)
+		if err != nil {
+			return nil, err
+		}
+		if err := l.AddDefault(prefix, table.id); err != nil {
+			return nil, err
+		}
+	}
+	return simhost.Fault("pending-route"), nil
 }
 func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwners) error {
 	return simhost.Fault("read-routes")

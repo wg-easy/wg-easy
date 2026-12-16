@@ -7,13 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
-	"os/exec"
 	"slices"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -58,31 +55,6 @@ func (m *Manager) admitColdStart(name, kind string, plan *startPlan, resolve boo
 	return check.validate()
 }
 
-func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
-	journal, err := m.owner.OpenHookJournal()
-	if err != nil {
-		return err
-	}
-	defer journal.Release()
-	return routes.restoreLearned(journal, name, namespace)
-}
-
-func (m *Manager) probeColdDriver(ctx context.Context, name string, driver *restartDriver, settings *vpn.AmneziaSettings) (err error) {
-	if err := m.createDown(name, driver.kind, driver); err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, m.Stop(name)) }()
-	if settings == nil {
-		return nil
-	}
-	device, err := vpn.OpenDevice(ctx, m, name)
-	if err != nil {
-		return err
-	}
-	defer device.Release()
-	return device.ProbeAmnezia(*settings)
-}
-
 // PrepareRestart pins a proposal on the current generation. Its ticket
 // becomes valid only after Recover finishes teardown and all hook checks.
 func (m *Manager) PrepareRestart(name string, families []string, s Startup) (*preparedRestart, error) {
@@ -122,45 +94,16 @@ func (m *Manager) check(name string, filter bool, families []string, s Startup, 
 	return nil, m.checkDeviceSave(r, s)
 }
 
-func (m *Manager) checkReplyFamilies(ctx context.Context, families []string) error {
-	for _, family := range families {
-		if err := firewall.CheckReply(ctx, m.cleanupContext, family); err != nil {
-			return fmt.Errorf("%w: %w", ErrRoutedReply, err)
-		}
-	}
-	return nil
-}
-
-// A fail-closed rebuild installs the current filter. An explicit restart can
-// also check masked sites and future client addresses supplied by the caller.
-func (s tunnelConfig) activeReplyFamilies() []string {
-	if !*s.Firewall.Enabled {
-		return nil
-	}
-	var families []string
-	for _, client := range s.Firewall.Clients {
-		for _, site := range client.SitePrefixes {
-			family, source := "IPv4", client.IPv4Address
-			if site.Addr().Is6() {
-				family, source = "IPv6", client.IPv6Address
-			}
-			if site != iputil.HostPrefix(source, site.Addr().Is6()) && !slices.Contains(families, family) {
-				families = append(families, family)
-			}
-		}
-	}
-	return families
-}
-
 func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	s := tunnelConfig{desiredConfig: input.desired()}
 	if err := m.checkAmnezia(m.sessionContext, r.Name, s.Device.Amnezia); err != nil {
 		return err
 	}
 	// A save keeps the running port and address families until restart.
-	s.Device = &vpn.DeviceSettings{Amnezia: s.Device.Amnezia, ListenPort: m.generation(r.Name).base.port}
+	base := m.generation(r.Name).base
+	_, s.Device = s.deviceFor(base)
 	s.DisableIPv6 = r.Env.DisableIPv6
-	s.addresses = m.generation(r.Name).base.addresses
+	s.addresses = base.addresses
 	if s.Clients != nil {
 		s.peers = make([]vpn.Peer, len(s.Clients))
 		for i, client := range s.Clients {
@@ -178,10 +121,11 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	running, err := m.prepareUpdate(name, saved)
+	u, err := m.generation(name).planUpdate(name, saved)
 	if err != nil {
 		return nil, err
 	}
+	running := u.live
 	// A standalone check asks whether the host supports a save now.
 	// Only a prepared replacement can run hooks before installing policy.
 	if !prepare {
@@ -189,9 +133,8 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 			return nil, m.rejectSettings(name, running, err)
 		}
 	}
-	plan, err := running.routePlan()
-	if err != nil {
-		return nil, m.rejectSettings(name, running, err)
+	if u.routeErr != nil {
+		return nil, m.rejectSettings(name, running, u.routeErr)
 	}
 	// Explicit restart uses the saved port, addresses and hook expansion.
 	if input.ReplacementClients != nil {
@@ -201,7 +144,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 			return nil, m.rejectSettings(name, running, err)
 		}
 	}
-	next, err := saved.forGeneration(name, configuredTunnel{}, nil)
+	next, err := saved.forGeneration(name, configuredTunnel{})
 	if err != nil {
 		return nil, m.rejectSettings(name, running, err)
 	}
@@ -222,7 +165,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 			return nil, m.rejectSettings(name, running, err)
 		}
-		return nil, m.reconcileLive(r, liveUpdate{config: running, routes: plan}, err)
+		return nil, m.reconcileLive(r, u, err)
 	}
 	if !prepare {
 		return nil, nil
@@ -233,50 +176,6 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	proposal := &preparedRestart{Ticket: rand.Text(), running: running, startPlan: candidate}
 	m.generation(name).replacement.prepare(proposal)
 	return proposal, nil
-}
-
-// A running device exposes the backend capabilities for a save or restart.
-func (m *Manager) checkAmnezia(ctx context.Context, name string, s *vpn.AmneziaSettings) error {
-	if s == nil {
-		return nil
-	}
-	d, err := vpn.OpenDevice(ctx, m, name)
-	if err != nil {
-		return err
-	}
-	defer d.Release()
-	return d.CheckSavedAmnezia(*s)
-}
-
-func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
-	return r.HasDownHooks() || s.Hooks.PreUp != "" || s.Hooks.PostUp != ""
-}
-
-func (s tunnelConfig) checkHookCommands(r *state.HookRecord) error {
-	for _, command := range []string{s.Hooks.PreUp, s.Hooks.PostUp, s.Hooks.PreDown, s.Hooks.PostDown} {
-		if err := hooks.ValidateCommand(command); err != nil {
-			return err
-		}
-	}
-	if s.hasRestartHooks(r) {
-		if _, err := exec.LookPath("bash"); err != nil {
-			return fmt.Errorf("check hook interpreter: %w", err)
-		}
-	}
-	return nil
-}
-
-func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filterID uint64) error {
-	if !*s.Firewall.Enabled {
-		return nil
-	}
-	if err := firewall.Check(ctx, name, !s.DisableIPv6, filterID); err != nil {
-		return err
-	}
-	if s.Hooks.PostUp != "" {
-		return firewall.CheckPostUpGuard(ctx, name, !s.DisableIPv6, filterID)
-	}
-	return nil
 }
 
 func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {

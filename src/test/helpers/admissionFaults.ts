@@ -61,8 +61,9 @@ export async function admissionFault({
       WG_ENV.DISABLE_IPV6 = saved;
     });
   }
-  const { driver, dir, control, readDevice, store, observe } =
-    await simulatedHost(phase === 'preDown' ? command : '', {
+  const { driver, dir, control, readDevice, observe } = await simulatedHost(
+    phase === 'preDown' ? command : '',
+    {
       postDown: post ? command : '',
       noDownHook: phase === 'early',
       rejectMessage,
@@ -73,7 +74,8 @@ export async function admissionFault({
         : resource === 'mtu'
           ? { serverEndpoint: '198.51.100.77:51821' }
           : {}),
-    });
+    }
+  );
 
   const target = join(dir, 'wg0.conf');
   const slot = join(dir, 'amneziawg/.wg-easy');
@@ -108,13 +110,13 @@ export async function admissionFault({
       }
       const state =
         action === 'release'
-          ? { ...(await observe()), rejected: false }
+          ? { ...(await observe(true)), rejected: false }
           : await driver.act(action);
       if (action === 'save' && phase === 'early') {
         // Arm the fault after staging so save-time checks see a healthy host.
         await promisify(execFile)('bash', ['-ec', command]);
       }
-      if (state.rejected && resource === 'socket') {
+      if (resource === 'socket' && action === 'restart' && state.rejected) {
         expect(await readFile(slot, 'utf8')).toBe('operator\n');
         expect((await lstat(slot)).ino).toBe(
           (await lstat(join(dir, 'operator'))).ino
@@ -144,7 +146,6 @@ export async function admissionFault({
       return {
         ...state,
         ...device,
-        enabled: (await store.clients.get(1))?.enabled,
       };
     },
   };

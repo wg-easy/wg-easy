@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -63,7 +62,7 @@ func RestartCauseFor(err error) RestartCause {
 // OnlyPendingRestart is a successful live save. A joined failure also
 // needs an error response and another attempt at the live work.
 func OnlyPendingRestart(err error) bool {
-	return err == ErrPendingDefaultRoutes || err == ErrPendingTransport
+	return err == ErrPendingDefaultRoutes || err == ErrPendingTransport || err == errPendingBoth
 }
 
 // Outcome describes observed effects independently of the operation's error.
@@ -88,10 +87,15 @@ type Outcome struct {
 // Only the lifecycle worker accesses controllers. Pending work belongs to the
 // interface across stopLink, creation and restoration of a different generation.
 type controller struct {
-	serving bool  // A published generation, even while its teardown is interrupted.
-	repair  bool  // Saved validation failed before cold preparation.
-	hold    error // Preserve the original diagnostic until acknowledged.
+	transportPending bool  // Only a live transport check or publication can clear a driver reset.
+	serving          bool  // A published generation, even while its teardown is interrupted.
+	repair           bool  // Saved validation failed before cold preparation.
+	hold             error // Preserve the original diagnostic until acknowledged.
 
+	// A subsequent observation can change the generation and grants without
+	// resolving the original intent. Reset these only on the next intent.
+	report   Report
+	failure  error
 	last     Outcome
 	departed *state.HookRecord // Identity for a fresh absence check after teardown.
 }
@@ -105,7 +109,15 @@ func (m *Manager) controller(name string) *controller {
 	return c
 }
 
-func (m *Manager) Outcome(name string) Outcome { return m.controller(name).last }
+func (m *Manager) Outcome(name string) Outcome {
+	o := m.controller(name).last
+	if m.pending != nil && m.pending.Name == name {
+		// A continuation may still reject or withdraw the observed grants.
+		// Keep the proof private until the controller settles the intent.
+		o.AccessProof = nil
+	}
+	return o
+}
 
 type attempt struct {
 	m         *Manager
@@ -138,11 +150,7 @@ func (m *Manager) beginApply(name string, op Operation, input Startup) attempt {
 func (m *Manager) beginUpdate(name string, op Operation, input desiredConfig, revoked []string) attempt {
 	a := m.begin(name, op, input.Clients)
 	a.revoked = retiredKeys(revoked)
-	base := m.generation(name).base
-	if base.network != nil && input.Device != nil && input.Network != nil {
-		a.staged = input.Device.ListenPort != base.port || input.Network.Uplink != base.network.Uplink ||
-			input.Network.IPv4CIDR != base.network.IPv4CIDR || input.Network.IPv6CIDR != base.network.IPv6CIDR
-	}
+	a.staged = input.stagesNetwork(m.generation(name).base)
 	return a
 }
 
@@ -211,21 +219,6 @@ func retiredKeys(public []string) map[wgtypes.Key]bool {
 	return retired
 }
 
-var errRetiredGrant = errors.New("a saved client still requests a key pending removal")
-
-// A partial rotation may have left another client claiming an earlier key.
-// Reject before installing that grant, even briefly, on a serving generation.
-func (a attempt) checkGrants() error {
-	if a.revoked != nil {
-		for _, client := range a.clients {
-			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil && a.revoked[key] {
-				return errRetiredGrant
-			}
-		}
-	}
-	return nil
-}
-
 // A rejected restart can still reconcile access. Check the actual keys,
 // independently of readiness, routing and the replacement's return code.
 func (a attempt) confirmAccess(generation Generation, err error) bool {
@@ -279,18 +272,17 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 
 func (a attempt) finish(err *error) {
 	c := a.m.controller(a.name)
-	o := c.last
-	o.Operation, o.Generation = a.operation, a.observe()
-	o.AccessConfirmed, o.AccessProof = a.accessProof(o.Generation, *err)
+	generation := a.observe()
+	confirmed, proof := a.accessProof(generation, *err)
 	g := a.m.generation(a.name)
 	if g.runtime.record != nil {
 		c.departed = nil
-	} else if o.Generation == Absent && a.before != nil {
+	} else if generation == Absent && a.before != nil {
 		r := a.before
 		c.departed = &state.HookRecord{Name: r.Name, Namespace: r.Namespace, LinkGroup: r.LinkGroup, Index: r.Index}
 		c.departed.Env.Amnezia = r.Env.Amnezia
 	}
-	if a.revoked != nil && !o.AccessConfirmed {
+	if a.revoked != nil && !confirmed {
 		*err = errors.Join(*err, ErrAccessPending)
 		// A guard or a down link can contain access, but neither proves
 		// peer removal. Keep the journal for a retry on the serving network.
@@ -301,68 +293,37 @@ func (a attempt) finish(err *error) {
 			if suspendErr == nil && g.base.kind != "" {
 				g.base.rebuild = true
 			}
-			o.Generation = Unknown
+			generation = Unknown
 		}
 	}
-	o.Ready = o.survived() && a.m.Ready(a.m.sessionContext, a.name)
-	o.RestorePending = g.replacement.restore != nil
-	c.last = o.observed(observation{
-		err: *err, staged: a.staged, retryLive: a.retryLive, restoring: a.restoring,
+	f := observation{
+		operation: a.operation, generation: generation, confirmed: confirmed, proof: proof,
+		ready:          generation.survived() && a.m.Ready(a.m.sessionContext, a.name),
+		restorePending: g.replacement.restore != nil,
+		err:            *err, staged: a.staged, retryLive: a.retryLive, restoring: a.restoring,
 		preDownCompleted: g.runtime.preDownCompleted, pendingRoutes: g.runtime.pendingRoutes,
 		rebuild: g.base.rebuild,
-	})
+	}
+	if e := a.m.executing; e != nil && e.name == a.name {
+		// Journal recovery may itself withdraw grants. Report both attempts,
+		// including partial effects, before the next command is chosen.
+		e.observations = append(e.observations, f)
+		return
+	}
+	// Direct host operations have no enclosing reconciliation command.
+	c.last = c.last.observed(f)
 }
 
-// The host supplies facts about one attempt. Only the decision below carries
-// pending work across observations of different generations.
 type observation struct {
+	operation                                Operation
+	generation                               Generation
+	ready, confirmed, restorePending         bool
+	proof                                    *AccessProof
 	err                                      error
 	staged, retryLive, restoring             bool
 	preDownCompleted, pendingRoutes, rebuild bool
 }
 
-func (o Outcome) survived() bool {
-	return o.Generation == Retained || o.Generation == Restored || o.Generation == Started
-}
-
-func (o Outcome) observed(f observation) Outcome {
-	o.RestartCause = RestartCauseFor(f.err)
-	switch {
-	case o.Operation == start || o.Operation == activate:
-		o.StagedOnly = false
-		o.RestartRequired = o.Generation != Started
-		if o.Generation == Started && f.err == nil {
-			o.SyncPending = f.pendingRoutes
-		}
-	case o.Operation == prepare || o.Operation == recoverOperation || f.restoring:
-		o.StagedOnly = f.staged && (o.survived() || o.RestorePending) && !f.preDownCompleted && (!o.RestartRequired || o.StagedOnly)
-		o.RestartRequired = true
-		_, failedLive := errors.AsType[liveUpdateFailure](f.err)
-		o.SyncPending = o.SyncPending || failedLive || o.Generation == Restored && f.pendingRoutes
-	case o.Operation == apply || o.Operation == rebuild:
-		pending := o.RestartCause != ""
-		o.RestartRequired = f.staged || pending || f.preDownCompleted
-		o.StagedOnly = f.staged && !pending && !f.preDownCompleted
-		o.SyncPending = f.retryLive || !o.survived() || (f.err != nil && !OnlyPendingRestart(f.err))
-	case o.Operation == access:
-		o.SyncPending = o.SyncPending || f.err != nil
-	}
-	o.SyncPending = o.SyncPending || errors.Is(f.err, ErrAccessPending) || errors.Is(f.err, ErrRebuildRequired)
-	if f.err == nil && (o.Operation == recoverOperation || o.Operation == prepare) {
-		o.InspectionHold = false
-	}
-	o.InspectionHold = o.InspectionHold || errors.Is(f.err, ErrHookHold) || errors.Is(f.err, hooks.ErrUnconfirmedGroup)
-	switch {
-	case o.InspectionHold:
-		o.Next = Hold
-	case o.RestorePending || f.rebuild:
-		o.Next = Rebuild
-	case !o.survived():
-		o.Next = Recover
-	case o.SyncPending:
-		o.Next = Sync
-	default:
-		o.Next = Maintain
-	}
-	return o
+func (g Generation) survived() bool {
+	return g == Retained || g == Restored || g == Started
 }

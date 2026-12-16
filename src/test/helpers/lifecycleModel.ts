@@ -93,33 +93,66 @@ export function sequence(
     const actions = replay.split(',') as Action[];
     if (
       actions.some((action) => !allActions.includes(action)) ||
-      !valid(actions, resource)
+      !valid(actions, resource, length)
     ) {
       throw new Error('Invalid WG_LIFECYCLE_REPLAY');
     }
     return actions;
   }
-  if (
-    phase === 'early' ||
-    (resource !== 'listener' && resource !== 'gateway')
-  ) {
-    // Warm DNS answers are pinned before teardown. Losing DNS in a
-    // down hook blocks the *following* attempt, not this generation.
-    const pinned = resource === 'dns' && phase !== 'early';
-    const retry = seed % 2 ? 'interrupt' : 'restart';
-    return [
-      'save',
-      ...(pinned ? (['restart'] as const) : []),
-      'restart',
-      'restart',
-      'release',
-      retry,
-    ];
-  }
   let state = seed;
   function roll(count: number) {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return Math.floor((state / 2 ** 32) * count);
+  }
+
+  if (length === 'long' && (resource !== 'listener' || phase === 'early')) {
+    const steps: Action[] = ['save'];
+    const retry = seed % 2 ? 'interrupt' : 'restart';
+    const gateway = resource === 'gateway';
+    // Early faults are already present at save. For shared resources, wait
+    // until repair before attempting further writes on a missing device.
+    if (phase !== 'early' && !gateway) {
+      steps.push('rotate');
+      if (roll(3) === 0) {
+        steps.push('maintain');
+      }
+      if (resource === 'dns') {
+        // Warm answers are pinned. The hook blocks the next two attempts.
+        steps.push('restart');
+      }
+    }
+    if (gateway) {
+      steps.push('failSync');
+    }
+    steps.push('restart');
+    if (gateway) {
+      // The table conflict survives a new pool, port or owner key. Expiry
+      // would remove the last grant, so delay it until after correction.
+      steps.push('maintain', 'rotate', 'restage');
+    }
+    steps.push('restart', 'release', retry);
+    if (!gateway) {
+      steps.push('restage');
+    }
+    const edits: Action[] = ['expire', 'enable'];
+    edits.splice(roll(edits.length + 1), 0, 'rotate');
+    edits.splice(roll(edits.length + 1), 0, 'maintain');
+    steps.push(...edits);
+    if (!gateway && resource !== 'mtu' && resource !== 'dns') {
+      // Combine one partial live update with the pending second network.
+      steps.push(seed % 2 ? 'lostAck' : 'beforeWrite', 'maintain');
+    }
+    steps.push('restart', 'maintain');
+    return steps;
+  }
+  if (phase === 'early') {
+    return [
+      'save',
+      'restart',
+      'restart',
+      'release',
+      seed % 2 ? 'interrupt' : 'restart',
+    ];
   }
 
   // Force at least two rejections. Vary when the key is revoked and
@@ -191,15 +224,19 @@ export const earlyConflict = [
 export type Driver = {
   conflict: Scenario['phase'];
   resource?: Scenario['resource'];
+  simulated?: boolean;
   original: Generation;
   key: string;
   ipv6: string;
   step(action: Action): Promise<{
     address: string;
     enabled?: boolean;
+    savedKey?: string;
     profile: string[];
     publications: number;
     gateways: string[];
+    defaultTable?: number | null;
+    operatorTable?: number | null;
     peers: string[];
     endpoint?: string;
     port: number;
@@ -245,7 +282,7 @@ export function watchPublications(clientId: number) {
 }
 
 function compareGeneration(previous: Generation, current: Generation | null) {
-  if (!current) {
+  if (current === null) {
     return 'absent';
   }
   if (isDeepStrictEqual(current, previous)) {
@@ -256,6 +293,22 @@ function compareGeneration(previous: Generation, current: Generation | null) {
     current.linkGroup !== previous.linkGroup
     ? 'new'
     : 'mismatch';
+}
+
+// Vitest and Playwright failures can contain profiles or command output.
+// Identify the failed assertion by its test source location, never its text.
+function assertionSite(error: unknown) {
+  if (
+    !(error instanceof Error) ||
+    (error.name !== 'AssertionError' && !('matcherResult' in error))
+  ) {
+    return;
+  }
+  return (
+    error.stack?.match(
+      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:lifecycleModel\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
+    )?.[1] ?? null
+  );
 }
 
 // Only activation may publish the manual address's replacement. A resource
@@ -294,6 +347,8 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
   };
   let saved = networks.original;
   let active = networks.original;
+  let gatewayActive = false;
+  let mtu = 1440;
   for (const [index, action] of actions.entries()) {
     const restart =
       action === 'restart' ||
@@ -352,15 +407,25 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
           publications++;
         }
         active = saved;
+        gatewayActive = resource === 'gateway' && enabled;
       }
     }
     const { address, port, gateway } = active;
+    // An expiry withdraws access only. The next live edit or activation
+    // recalculates the path with the current grants. With no endpoint the
+    // fallback is 1420. Only 51901 selects the narrower IPv4 uplink.
+    if (
+      (restart && !blocked) ||
+      ['save', 'restage', 'rotate', 'enable'].includes(action)
+    ) {
+      mtu = !enabled ? 1420 : active === networks.save ? 1390 : 1440;
+    }
     const allowed = [address + '/32'];
     if (!ipv4Only) {
       allowed.push(driver.ipv6 + '/128');
     }
     const profile = ['Address = ' + allowed.join(', ')];
-    if (driver.resource === 'gateway' && active !== networks.original) {
+    if (gatewayActive) {
       allowed.push('0.0.0.0/0');
     }
     if (site) {
@@ -371,7 +436,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     const hasPeer = !absent && enabled && action !== 'checkpoint';
     const expected = {
       address,
-      ...(driver.revokeInHook ? { enabled } : {}),
+      ...(driver.simulated ? { enabled, savedKey: key } : {}),
       profile,
       publications,
       gateways: absent
@@ -379,7 +444,14 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
         : ipv4Only
           ? [gateway]
           : [gateway, 'fdcc:ad94:bacf:61a4::cafe:1/112'],
-      ...(ipv4Only ? { mtu: active === networks.original ? 1440 : 1390 } : {}),
+      ...(ipv4Only ? { mtu } : {}),
+      ...(driver.simulated && resource === 'gateway'
+        ? {
+            defaultTable: gatewayActive ? 600 : null,
+            operatorTable:
+              !released && (ran || conflict === 'early') ? 600 : null,
+          }
+        : {}),
       ...(checkEndpoint ? { endpoint: hasPeer ? endpoint : undefined } : {}),
       peers: hasPeer ? [[key, ...allowed.sort()].join(' ')] : [],
       port: absent ? null : port,
@@ -395,7 +467,10 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
           active !== networks.original ||
           driver.conflict === 'postDown'),
       restartRequired:
-        active !== saved || retryPending || action === 'checkpoint',
+        active !== saved ||
+        (resource === 'gateway' && gatewayActive !== enabled) ||
+        retryPending ||
+        action === 'checkpoint',
       syncPending,
       hookRuns: Number(ran && !earlyWithoutHook) + checkpointRuns,
       rejected: blocked || failed || action === 'checkpoint',
@@ -404,10 +479,23 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     try {
       observation = await driver.step(action);
     } catch (error) {
+      const site = assertionSite(error);
+      if (site !== undefined) {
+        return {
+          guarantee: 'assert ' + (site ?? action),
+          expected: 'passed',
+          actual: 'failed',
+          // Without a location a shorter run cannot prove it hit the same check.
+          unlabelled: site === null,
+          actions: actions.slice(0, index + 1),
+        };
+      }
+      // Failed reads cannot establish absence. Adapter errors may include a
+      // profile, command or raw device dump.
       return {
         guarantee: 'observe ' + action,
-        expected,
-        actual: String(error),
+        expected: expected.generation,
+        actual: 'unknown',
         actions: actions.slice(0, index + 1),
       };
     }
@@ -419,8 +507,8 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
       if (!isDeepStrictEqual(expected[guarantee], actual[guarantee])) {
         return {
           guarantee,
-          expected,
-          actual: { ...actual, previous, current },
+          expected: expected[guarantee],
+          actual: actual[guarantee],
           actions: actions.slice(0, index + 1),
         };
       }
@@ -431,16 +519,11 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
   }
 }
 
-function valid(actions: readonly Action[], resource?: Scenario['resource']) {
-  if (
-    resource &&
-    resource !== 'listener' &&
-    actions.some(
-      (action) => !['save', 'restart', 'release', 'interrupt'].includes(action)
-    )
-  ) {
-    return false;
-  }
+function valid(
+  actions: readonly Action[],
+  resource?: Scenario['resource'],
+  length: 'short' | 'long' = 'long'
+) {
   const release = actions.indexOf('release');
   const blocked = actions.slice(1, release < 0 ? actions.length : release);
   // Keep a write paired with its retry and a checkpoint with the generation
@@ -452,13 +535,32 @@ function valid(actions: readonly Action[], resource?: Scenario['resource']) {
   };
   let enabled = true;
   for (const [i, action] of actions.entries()) {
+    if (
+      length === 'short' &&
+      !['save', 'restart', 'release', 'interrupt'].includes(action) &&
+      !(resource === 'listener' && ['disable', 'enable'].includes(action))
+    ) {
+      return false;
+    }
+    if (
+      resource !== 'listener' &&
+      ['armCheckpoint', 'checkpoint'].includes(action)
+    ) {
+      return false;
+    }
     if (action === 'disable' || action === 'expire') {
       enabled = false;
     }
     if (action === 'enable') {
       enabled = true;
     }
-    if (['beforeWrite', 'lostAck'].includes(action) && !enabled) {
+    if (
+      ['beforeWrite', 'lostAck'].includes(action) &&
+      (!enabled ||
+        resource === 'gateway' ||
+        resource === 'dns' ||
+        resource === 'mtu')
+    ) {
       return false;
     }
     const next = required[action];
@@ -481,13 +583,39 @@ function valid(actions: readonly Action[], resource?: Scenario['resource']) {
     actions[0] === 'save' &&
     actions.indexOf('beforeWrite') === actions.lastIndexOf('beforeWrite') &&
     actions.indexOf('lostAck') === actions.lastIndexOf('lostAck') &&
-    blocked.every((action) =>
-      ['restart', 'disable', 'enable', 'maintain', 'failSync'].includes(action)
+    blocked.every(
+      (action) =>
+        action === 'restart' ||
+        action === 'rotate' ||
+        action === 'maintain' ||
+        (resource === 'gateway' && ['restage', 'failSync'].includes(action)) ||
+        (resource === 'listener' &&
+          ['disable', 'enable', 'failSync'].includes(action))
     ) &&
     (release < 0 ||
       (blocked.includes('restart') &&
-        actions.lastIndexOf('release') === release))
+        actions.lastIndexOf('release') === release &&
+        (release === actions.length - 1 ||
+          ['restart', 'interrupt'].includes(actions[release + 1]!))))
   );
+}
+
+// Keep raw keys, profiles and untrusted text out of replay output.
+function diagnostic(value: unknown) {
+  if (
+    value == null ||
+    typeof value === 'boolean' ||
+    typeof value === 'number' ||
+    (typeof value === 'string' &&
+      /^(?:same|new|mismatch|absent|unknown|passed|failed|10\.\d+\.\d+\.\d+)$/.test(
+        value
+      ))
+  ) {
+    return String(value);
+  }
+  return Array.isArray(value)
+    ? `${value.length} ${value.length === 1 ? 'entry' : 'entries'}`
+    : 'redacted';
 }
 
 export async function checkSequence(
@@ -500,6 +628,9 @@ export async function checkSequence(
   const first = await replay(actions, driver);
   if (!first) {
     return;
+  }
+  if (first.unlabelled) {
+    budget = 0;
   }
   let failure = first;
   // Drop the unexecuted suffix, then try removing chunks. Every candidate
@@ -529,6 +660,6 @@ export async function checkSequence(
   const { guarantee, expected, actual } = failure;
   const resource = driver.resource ? ` resource=${driver.resource}` : '';
   throw new Error(
-    `seed=${seed} guarantee=${guarantee} phase=${driver.conflict}${resource} expected=${JSON.stringify(expected)} actual=${JSON.stringify(actual)} replay=${failure.actions.join(',')}`
+    `seed=${seed} guarantee=${guarantee} phase=${driver.conflict}${resource} expected=${diagnostic(expected)} actual=${diagnostic(actual)} replay=${failure.actions.join(',')}`
   );
 }

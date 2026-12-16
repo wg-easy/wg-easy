@@ -19,7 +19,9 @@ The tagged API tests exercise reconciliation requests against a simulated host. 
 
 The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. The manager checks the running driver, routes, ports, and firewall capabilities on the host.
 
-To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/lifecycle.ts) → [Reconciliation adapter](../src/server/features/vpn/tunnelReconcile.ts) → [Go request handler](internal/api/server.go) → [Controller](internal/network/controller.go) → [Live tunnel update](internal/network/apply.go)
+To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/lifecycle.ts) → [Reconciliation adapter](../src/server/features/vpn/tunnelReconcile.ts) → [Go request handler](internal/api/server.go) → [Controller](internal/network/controller.go) → [Save planner](internal/network/planner.go) → [Live tunnel update](internal/network/apply.go)
+
+When adding a tunnel setting, decide what can change during withdrawal, a live save and a rebuild. Update the [settings coverage check](internal/network/planner_test.go) and test the result through reconciliation.
 
 ### Lifecycle and recovery
 
@@ -89,11 +91,11 @@ The [hook journal](internal/network/hook_transition.go) records a command in fli
 
 ### Adding a prerequisite
 
-1. Find the first [teardown](internal/network/hooks.go) or [startup](internal/network/startup.go) operation that uses the resource. Add its `prerequisite` to that step’s `requires` in [`lifecycleSteps`](internal/network/transition.go). See the [listener and gateway](internal/network/resources.go) for examples. Userspace binds during configuration and the kernel binds when the link comes up. Each driver runs only its own probe and verification.
-2. Put the probe in `check` and list the earlier hooks that may supply the resource in `handoff`. The same plan runner handles admission, teardown and startup. The checkpoints after the PreDown snapshot and PostDown cleanup inspect only the remaining steps. Recovery without a replacement plan checks the remaining teardown steps.
+1. Find the first [teardown](internal/network/hooks.go) or [startup](internal/network/startup.go) operation that uses the resource. Add its `prerequisite` to that step’s `requires` in [`lifecycleSteps`](internal/network/transition.go). See the [listener](internal/network/listener.go) and [gateway](internal/network/gateway.go) for examples. Userspace binds during configuration and the kernel binds when the link comes up. Each driver runs only its own probe and verification.
+2. Put the probe in `check` and list the earlier hooks that may supply the resource in `handoff`. Admission, teardown and startup walk the same plan. The checkpoints after the PreDown snapshot and PostDown cleanup inspect only the remaining steps. Recovery without a replacement plan checks the remaining teardown steps.
    - If an expanded command can still help, `deferred` can check the requirements that already apply. For instance, PreUp may free a cold listener but a distinct warm port must already be available.
    - Identify whether the blocker also prevents restoration of the previous network.
-   - Use `atUse` for a separate check that needs the live interface. Some operations, such as a bind, must acquire the resource themselves. Use `verify` to observe the effect and `afterPostUp` to recheck facts the hook can change.
+   - Use `atUse` for a separate check that needs the live interface. Some operations, such as a bind, must acquire the resource themselves. Use `verify` to observe the effect. Recheck facts that PostUp can change in [startup verification](internal/network/startup.go) before the next consumer. The listener and gateway share the device observation used to reconcile routes.
 3. Extend the [phase tests](internal/network/transition_test.go) and run the [teardown](internal/network/teardown_fault_linux_test.go), [startup](internal/network/startup_fault_linux_test.go) and [checkpoint](internal/network/hook_transition_test.go) fault cases. Cover failure after a successful probe and recovery by a fresh manager.
 4. Run both the real controller and the [seeded model](../src/test/helpers/lifecycleModel.ts) against the [simulated host](../src/test/helpers/simulatedHost.ts). Add raw observations and effects behind the `simhost` build tag. Leave generation classification, restart admission and publication to the production controller. [Replay instructions](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures)
 5. Use [`restartScenario`](../src/test/e2e/restartScenario.ts) in the [packaged tests](../src/test/e2e/recovery.spec.ts). Include a passing control, an early blocker, changes by each relevant down hook, any supported repair by a later hook, two rejections and a corrected retry. Compare SQLite and downloads with the exact peer grants, port, namespace, index, group, health and hook count.

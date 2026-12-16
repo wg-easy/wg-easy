@@ -82,7 +82,7 @@ func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths rou
 	inputs.departingIndex = r.Index
 	inputs.poolsMayDefer = len(paths.replacementRoutes.passive) != 0
 	if padding != 0 && s.hasRestartHooks(r) {
-		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && (s.preUpFile() != m.generation(name).base.preUpFile || r.Env.Table != s.RoutingTable || r.Env.MTU != s.MTU || r.Env.DisableIPv6 != s.DisableIPv6) {
+		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && !s.samePreUp(m.generation(name).base, r) {
 			return fmt.Errorf("%w: cannot predict the endpoint path of a changed PreUp hook with S4 padding. Set an explicit MTU before restarting with this hook", ErrAutomaticMTU)
 		}
 		if s.Hooks.PostUp != "" && s.Hooks.PostUp != m.generation(name).base.postUp {

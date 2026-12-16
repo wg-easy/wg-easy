@@ -139,11 +139,13 @@ describe('VPN operations', () => {
     }
   );
 
-  test('returns the authorized client configuration', async () => {
-    await vpnFixture();
+  test('returns the complete authorized client configuration', async () => {
+    const { store } = await vpnFixture();
     const download = await provisioning.download(admin, 1);
     expect(download.filename).toBe('Client.conf');
     expect(download.contents).toContain('PrivateKey = private');
+    await store.clients.update(1, { postDown: 'echo café\0echo next' });
+    await expect(provisioning.download(admin, 1)).rejects.toThrow(/PostDown/);
   });
 
   test('rejects unknown one-time links', async () => {

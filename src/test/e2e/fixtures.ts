@@ -19,6 +19,8 @@ export type App = {
   restart: () => Promise<string>;
   recreateContainer: () => Promise<string>;
   startProcess: (disableIpv6?: boolean) => Promise<string>;
+  startNative: () => Promise<string>;
+  stopNative: (signal: 'TERM' | 'KILL') => Promise<string>;
   stopProcess: (signal: 'KILL' | 'TERM') => Promise<void>;
   logs: () => Promise<string>;
   connectClient: (configuration: string, index?: number) => Promise<void>;
@@ -59,6 +61,7 @@ export const test = base.extend<{
   app: App;
   initialized: boolean;
   keepNamespace: boolean;
+  native: boolean;
   networkMtu: number;
   strictReversePath: boolean;
   ipv6: boolean;
@@ -68,6 +71,7 @@ export const test = base.extend<{
 }>({
   strictReversePath: [false, { option: true }],
   keepNamespace: [false, { option: true }],
+  native: [false, { option: true }],
   networkMtu: [1500, { option: true }],
   initialized: [true, { option: true }],
   ipv6: [false, { option: true }],
@@ -83,6 +87,7 @@ export const test = base.extend<{
         backend,
         interfaceName,
         keepNamespace,
+        native,
         networkMtu,
         strictReversePath,
       },
@@ -95,8 +100,12 @@ export const test = base.extend<{
       }
 
       const project = `wg-easy-e2e-${randomUUID()}`;
-      const profile = keepNamespace ? 'recovery' : '';
-      const server = profile ? 'wg-easy-' + profile : 'wg-easy';
+      const profile = native
+        ? 'recovery,upgrade'
+        : keepNamespace
+          ? 'recovery'
+          : '';
+      const server = profile ? 'wg-easy-recovery' : 'wg-easy';
       // Fixture teardown can be skipped when startup is interrupted.
       const marker = `${runDir}/${project}`;
       await writeFile(marker, '');
@@ -148,7 +157,15 @@ export const test = base.extend<{
         execServer(['sh', '-ec', script], input);
       const show = (field: string) => wg(['show', interfaceName, field]);
       const waitForServer = () =>
-        compose(['up', '-d', '--wait', '--wait-timeout', '90', server]);
+        compose([
+          'up',
+          '-d',
+          '--no-recreate',
+          '--wait',
+          '--wait-timeout',
+          '90',
+          server,
+        ]);
       const startProcess = (disableIpv6 = !ipv6) =>
         compose([
           'exec',
@@ -161,12 +178,26 @@ export const test = base.extend<{
           '-ec',
           'echo $$ > /tmp/e2e-node.pid; exec iptables-backend node server/index.mjs >/proc/1/fd/1 2>/proc/1/fd/2',
         ]);
+      const startNative = () =>
+        compose([
+          'up',
+          '-d',
+          '--no-deps',
+          '--pull',
+          'never',
+          '--wait',
+          '--wait-timeout',
+          '90',
+          'wg-easy-native',
+        ]);
       try {
-        if (keepNamespace) {
+        if (profile) {
           await compose(['up', '-d', server]);
-          await startProcess();
+          if (!native) {
+            await startProcess();
+          }
         }
-        await waitForServer();
+        await (native ? startNative() : waitForServer());
         await use({
           url: await getUrl(),
           peers: async () => (await show('peers')).split(/\s+/).filter(Boolean),
@@ -193,6 +224,13 @@ export const test = base.extend<{
           read: (path) => execServer(['cat', path]),
           show,
           startProcess,
+          startNative,
+          stopNative: (signal) =>
+            compose(
+              signal === 'KILL'
+                ? ['kill', 'wg-easy-native']
+                : ['stop', '-t', '20', 'wg-easy-native']
+            ),
           stopProcess: async (signal) => {
             await execServer([
               'sh',

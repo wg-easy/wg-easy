@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -96,17 +95,12 @@ func (s tunnelConfig) preUpFile() hookConfigFile {
 	return hookConfigFile{digest: sha256.Sum256([]byte(s.config)), command: s.Hooks.PreUp}
 }
 
-func (m *Manager) prepareUpdate(name string, saved tunnelConfig) (tunnelConfig, error) {
-	g := m.generation(name)
-	return saved.forGeneration(name, g.base, g.runtime.record)
-}
-
 func (s Startup) startConfig(name string) (tunnelConfig, error) {
 	saved, err := s.parseConfig()
 	if err != nil {
 		return tunnelConfig{}, err
 	}
-	return saved.forGeneration(name, configuredTunnel{}, nil)
+	return saved.forGeneration(name, configuredTunnel{})
 }
 
 // Publish the server export and return the directory hooks should read from.
@@ -125,103 +119,64 @@ func (m *Manager) writeStartupConfig(journal *state.HookJournal, name string, s 
 	return dir, m.owner.WriteConfig(name, s.config)
 }
 
-// A pending default must not widen a peer's AllowedIPs or its firewall
-// sources before that family is enabled. Removing an existing grant is
-// immediate. Keep the saved peer list intact for the export and restart.
-func (s tunnelConfig) servingGrants(base configuredTunnel) tunnelConfig {
-	if s.RoutingTable == "off" {
-		return s
+// A file's server addresses and hook placeholders come from the same pools.
+// Whether the resulting addresses can be installed is a separate startup check.
+func (s *tunnelConfig) setPools(network *NetworkSettings, values *hooks.Variables) bool {
+	v4, err4 := netip.ParsePrefix(network.IPv4CIDR)
+	v6, err6 := netip.ParsePrefix(network.IPv6CIDR)
+	if err4 != nil || !v4.Addr().Is4() || err6 != nil || !v6.Addr().Is6() {
+		return false
 	}
-	v4 := s.explicitSites[defaultIPv4] && !base.defaults.families.IPv4
-	v6 := s.explicitSites[defaultIPv6] && !base.defaults.families.IPv6
-	if !v4 && !v6 {
-		return s
+	values.IPv4CIDR = v4.Masked().String()
+	values.IPv6CIDR = formatCIDR(v6.Masked(), strings.Contains(network.IPv6CIDR, "."))
+	s.addresses = []netip.Prefix{gatewayCIDR(v4)}
+	if !s.DisableIPv6 {
+		s.addresses = append(s.addresses, gatewayCIDR(v6))
 	}
-	pending := func(prefix netip.Prefix) bool { return v4 && prefix == defaultIPv4 || v6 && prefix == defaultIPv6 }
-	s.peers = slices.Clone(s.peers)
-	filter := *s.Firewall
-	filter.Clients = slices.Clone(filter.Clients)
-	s.Firewall = &filter
-	var peers strings.Builder
-	for i := range s.peers {
-		p := &s.peers[i]
-		p.AllowedIPs = slices.DeleteFunc(slices.Clone(p.AllowedIPs), pending)
-		allowed := make([]string, len(p.AllowedIPs))
-		for j, prefix := range p.AllowedIPs {
-			allowed[j] = prefix.String()
-		}
-		writePeer(&peers, s.Clients[i], allowed)
-		if *filter.Enabled {
-			c := &filter.Clients[i]
-			c.SitePrefixes = slices.DeleteFunc(slices.Clone(c.SitePrefixes), pending)
-		}
-	}
-	s.peerConfig = peers.String()
-	return s
+	return true
 }
 
-func (s tunnelConfig) forGeneration(name string, running configuredTunnel, record *state.HookRecord) (tunnelConfig, error) {
+func (s tunnelConfig) forGeneration(name string, running configuredTunnel) (tunnelConfig, error) {
 	saved := s.Network
-	active, port := saved, s.Device.ListenPort
-	if running.network != nil {
-		active, port = running.network, running.port
-	}
-	v4, err4 := netip.ParsePrefix(active.IPv4CIDR)
-	v6, err6 := netip.ParsePrefix(active.IPv6CIDR)
-	if err4 != nil || !v4.Addr().Is4() || err6 != nil || !v6.Addr().Is6() {
-		return tunnelConfig{}, errors.New("server configuration requires IPv4 and IPv6 address pools")
-	}
-	ipv4 := gatewayCIDR(v4)
-	if ipv4.Addr().IsUnspecified() {
-		return tunnelConfig{}, fmt.Errorf("cannot assign IPv4 gateway %s to %s", ipv4, name)
-	}
-	s.addresses = []netip.Prefix{ipv4}
-	if !s.DisableIPv6 {
-		gateway := gatewayCIDR(v6)
-		addr := gateway.Addr()
-		// Linux treats mapped addresses as IPv6 when installing the gateway.
-		if !addr.Is4In6() && (addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast()) {
-			return tunnelConfig{}, fmt.Errorf("cannot assign IPv6 gateway %s to %s", gateway, name)
-		}
-		s.addresses = append(s.addresses, gateway)
-	}
-	filter := *s.Firewall
-	filter.IPv4CIDR, filter.IPv6CIDR = active.IPv4CIDR, active.IPv6CIDR
-	s.Firewall = &filter
+	active, device := s.deviceFor(running)
 	values := hooks.Variables{
 		Interface: name,
 		Table:     s.RoutingTable,
 		MTU:       s.MTU,
 		UIPort:    saved.UIPort,
-		IPv4CIDR:  v4.Masked().String(),
-		IPv6CIDR:  formatCIDR(v6.Masked(), strings.Contains(active.IPv6CIDR, ".")),
-		Uplink:    saved.Uplink,
-		Port:      s.Device.ListenPort,
+		Uplink:    active.Uplink,
+		Port:      device.ListenPort,
 	}
-	templates := s.Hooks
-	s.hookTemplates = templates
-	exportHooks := values.Expand(templates)
-	s.Hooks = exportHooks
+	if !s.setPools(active, &values) {
+		return tunnelConfig{}, errors.New("server configuration requires IPv4 and IPv6 address pools")
+	}
+	if ipv4 := s.addresses[0]; ipv4.Addr().IsUnspecified() {
+		return tunnelConfig{}, fmt.Errorf("cannot assign IPv4 gateway %s to %s", ipv4, name)
+	}
+	if !s.DisableIPv6 {
+		gateway := s.addresses[1]
+		addr := gateway.Addr()
+		// Linux treats mapped addresses as IPv6 when installing the gateway.
+		if !addr.Is4In6() && (addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast()) {
+			return tunnelConfig{}, fmt.Errorf("cannot assign IPv6 gateway %s to %s", gateway, name)
+		}
+	}
+	filter := *s.Firewall
+	filter.IPv4CIDR, filter.IPv6CIDR = active.IPv4CIDR, active.IPv6CIDR
+	s.Firewall = &filter
+	s.hookTemplates = s.Hooks
+	export := s
+	s.Device, s.Network = device, new(*active)
+	s.Hooks = values.Expand(s.hookTemplates)
 	s.config = s.renderConfig()
-
-	// The file advertises the saved port and uplink. A recovery
-	// still runs the new templates against this generation's port and uplink.
-	if values.Uplink != active.Uplink || values.Port != port {
-		values.Uplink, values.Port = active.Uplink, port
-		s.Hooks = values.Expand(templates)
-	}
-	device := *s.Device
-	staged := device.ListenPort != port || exportHooks != s.Hooks
-	device.ListenPort = port
-	s.Device, s.Network = &device, new(*active)
-	if staged {
-		s.hookConfig = s.renderConfig()
-	}
-	if record.HasDownHooks() {
-		down := s.servingGrants(running)
-		down.cleanupSettings(running, record)
-		if down.peerConfig != s.peerConfig || down.MTU != s.MTU || down.RoutingTable != s.RoutingTable || down.Hooks != s.Hooks {
-			s.downConfig = down.renderConfig()
+	if export.stagesNetwork(running) {
+		values.Uplink, values.Port = saved.Uplink, export.Device.ListenPort
+		// A malformed legacy pool cannot block withdrawal. Keep the serving
+		// prefixes in that case, just as before the edit.
+		export.setPools(saved, &values)
+		export.Hooks = values.Expand(export.hookTemplates)
+		if public := export.renderConfig(); public != s.config {
+			s.hookConfig, s.config = s.config, public
 		}
 	}
 	return s, nil
@@ -235,32 +190,6 @@ func (s *tunnelConfig) cleanupSettings(base configuredTunnel, r *state.HookRecor
 		PreUp: base.preUpFile.command, PostUp: base.postUp,
 		PreDown: r.PreDown, PostDown: r.PostDown,
 	}
-}
-
-// Recovery can recreate the serving network with updated peer permissions.
-// Keep the saved export, but expand hooks for the actual table and transport.
-// A rollback can never authorize publication of the proposed client addresses.
-func (s tunnelConfig) forServingStart(name string, base configuredTunnel, recorded hooks.Environment) (tunnelConfig, *routePlan, error) {
-	export := s.config
-	// Project grants before restoring the old table. It may have been
-	// "off" while the proposed table includes a new managed default.
-	s = s.servingGrants(base)
-	s.RoutingTable = base.table.spelling(s.RoutingTable, recorded.Table)
-	s.MTU, s.Hooks = base.mtu, s.hookTemplates
-	device := *s.Device
-	device.Amnezia = base.amnezia
-	s.Device = &device
-	s.hookConfig, s.downConfig = "", ""
-	s, err := s.forGeneration(name, base, nil)
-	if err != nil {
-		return s, nil, err
-	}
-	if s.config != export {
-		s.hookConfig = s.config
-	}
-	s.config = export
-	routes, err := s.desiredRoutes(base.table, &base.defaults, nil)
-	return s, routes, err
 }
 
 func gatewayCIDR(pool netip.Prefix) netip.Prefix {

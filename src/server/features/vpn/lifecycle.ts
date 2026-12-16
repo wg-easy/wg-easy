@@ -234,16 +234,6 @@ function options(): Parameters<typeof tunnelSettings>[1] {
   };
 }
 
-async function requiredReplyFamilies(tx: Repositories, now: number) {
-  if (!(await tx.interfaces.get()).firewallEnabled) {
-    return new Set<string>();
-  }
-  const routes = await tx.clients.getEnabledRoutes();
-  return replyFamilies(
-    routes.filter((peer) => !isExpired(peer.expiresAt, now))
-  );
-}
-
 function replyFamilies(
   clients: Pick<
     Saved['clients'][number],
@@ -738,6 +728,21 @@ function mayReadTunnelErrors(actor: Actor | undefined) {
   return actor === undefined || hasPermissions(actor, 'admin', 'any');
 }
 
+// Throwing this request rolls back the preview, releasing the SQLite writer
+// before the manager runs the routed-reply checks.
+class ReplyCheck extends Error {
+  constructor(
+    readonly source: Saved,
+    readonly proposed: Saved,
+    readonly families: Set<string>
+  ) {
+    super('Check routed replies before committing');
+  }
+}
+
+// A change must only validate input/authorization and edit the supplied
+// repositories. A new reply family runs it again after a rolled-back preview.
+// Generate keys and perform other external effects outside this callback.
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
   mode?: 'restart' | 'peer' | 'live',
@@ -751,39 +756,64 @@ export function commit<T>(
     let committed: Saved | undefined;
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
-    const now = Date.now();
-    const result = await database.transaction(async (tx) => {
+    const edit = async (tx: Repositories, checked?: ReplyCheck) => {
+      const now = Date.now();
+      const source = await readSettings(tx);
+      if (checked) {
+        assertSameSnapshot(checked.source, source);
+        if (actor) {
+          const user = await tx.users.get(actor.id);
+          if (!user?.enabled || user.role !== actor.role) {
+            throw createError({ status: 403, statusText: 'Permission denied' });
+          }
+        }
+      }
       const previous = isRepairingSavedSettings()
-        ? repairState(await readSettings(tx), now)
+        ? repairState(source, now)
         : undefined;
-      const before = previous
-        ? savedReplyFamilies(previous.preview, now)
-        : await requiredReplyFamilies(tx, now);
-      if (!allowQueuedRead) {
+      const before = savedReplyFamilies(previous?.preview ?? source, now);
+      if (!allowQueuedRead || checked) {
         assertOpen(database);
       }
       phase = 'change';
       const value = await change(tx);
       phase = 'validation';
-      if (value !== unchanged) {
-        // A callback that can return unchanged is allowed to drain a read.
-        // Roll back any write if shutdown started inside the transaction.
-        assertOpen(database);
-        const next = validateChange(await readSettings(tx), previous, now);
-        committed = next.saved;
-        remainingProblems = next.remainingProblems;
-        const added = savedReplyFamilies(committed, now).difference(before);
-        if (added.size) {
-          await checkReplies(
-            connection(database).manager,
-            committed.network.name,
-            added
-          );
+      if (value === unchanged) {
+        if (checked) {
+          throw staleEdit();
         }
-        assertOpen(database);
+        return value;
       }
+      assertOpen(database);
+      const next = validateChange(await readSettings(tx), previous, now);
+      const added = savedReplyFamilies(next.saved, now).difference(before);
+      if (checked) {
+        assertSameSnapshot(checked.proposed, next.saved);
+        if (!isDeepStrictEqual(checked.families, added)) {
+          throw staleEdit();
+        }
+      } else if (added.size) {
+        throw new ReplyCheck(source, next.saved, added);
+      }
+      committed = next.saved;
+      remainingProblems = next.remainingProblems;
+      assertOpen(database);
       return value;
-    });
+    };
+    const result = await database
+      .transaction(edit)
+      .catch(async (error: unknown) => {
+        if (!(error instanceof ReplyCheck)) {
+          throw error;
+        }
+        await checkReplies(
+          connection(database).manager,
+          error.proposed.network.name,
+          error.families
+        );
+        assertOpen(database);
+        return database.transaction((tx) => edit(tx, error));
+      });
     changed = result !== unchanged;
     if (host && remainingProblems) {
       host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
@@ -902,12 +932,16 @@ function snapshotFields(saved: Saved) {
   };
 }
 
+function staleEdit() {
+  return createError({
+    status: 409,
+    message: 'Tunnel settings changed during validation. Retry the save.',
+  });
+}
+
 function assertSameSnapshot(checked: Saved, current: Saved) {
   if (!isDeepStrictEqual(snapshotFields(checked), snapshotFields(current))) {
-    throw createError({
-      status: 409,
-      message: 'Tunnel settings changed during validation. Retry the save.',
-    });
+    throw staleEdit();
   }
 }
 

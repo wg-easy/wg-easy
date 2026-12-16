@@ -130,10 +130,12 @@ func Guard(ctx context.Context, name string, ipv6 bool) error {
 	return nil
 }
 
+const ownerPrefix = "WG_OWNER_"
+
 // A private, unreferenced chain pins the public chain across hook edits. The
 // kernel will not delete the public chain as long as this reference survives.
 func anchor(id uint64) string {
-	return fmt.Sprintf("WG_OWNER_%016x", id)
+	return fmt.Sprintf(ownerPrefix+"%016x", id)
 }
 
 func (t table) ownsChain(listing filterListing, id uint64) bool {
@@ -148,35 +150,53 @@ func (t table) checkOwnership(listing filterListing, id uint64) (bool, error) {
 	}
 	if listing.declared[t.chain()] || (id != 0 && listing.declared[anchor(id)]) {
 		err := fmt.Errorf("%s filter chain %s conflicts with an existing chain whose ownership cannot be verified", t.binary(), t.chain())
-		// 15.5 attached only to FORWARD and ended its unmarked chain with DROP.
-		// 15.5 did not record ownership, so cleanup requires operator verification.
+		// The old managers left unmarked chains. Their jump patterns can
+		// suggest a cleanup guide, but cannot establish ownership.
 		rules := listing.rules[t.chain()]
 		if len(rules) > 0 && matchesRule(rules[len(rules)-1], []string{"-j", "DROP"}) &&
-			countRule(listing.rules["FORWARD"], t.jump()) == 1 && countRule(listing.rules["INPUT"], t.jump()) == 0 {
-			return false, fmt.Errorf("%w. Version 15.5 can leave these rules after shutdown. See shared network namespace cleanup in the 15.5 to 15.6 upgrade guide", err)
+			countRule(listing.rules["FORWARD"], t.jump()) == 1 {
+			// A different Go generation can have the same two jumps.
+			for parent, refs := range listing.rules {
+				if strings.HasPrefix(parent, ownerPrefix) && countRule(refs, []string{"-j", t.chain()}) > 0 {
+					return false, err
+				}
+			}
+			switch countRule(listing.rules["INPUT"], t.jump()) {
+			case 0:
+				return false, fmt.Errorf("%w. Version 15.5 can leave these rules after shutdown. See shared network namespace cleanup in the 15.5 to 15.6 upgrade guide", err)
+			case 1:
+				return false, fmt.Errorf("%w. INPUT and FORWARD both reference this chain. See the wg-quick and awg-quick development image cleanup instructions in the 15.5 to 15.6 upgrade guide", err)
+			}
 		}
 		return false, err
 	}
 	return false, nil
 }
 
+// Use one ownership observation for the selected operation, including
+// the restore tool that a removal will need after the link is gone.
+func (t table) check(ctx context.Context, id uint64) (filterListing, bool, error) {
+	for _, binary := range []string{t.binary(), t.binary() + "-restore"} {
+		if err := checkTool(binary); err != nil {
+			if errors.Is(err, exec.ErrNotFound) {
+				err = fmt.Errorf("%w: install %s on the host system", ErrMissingTool, binary)
+			}
+			return filterListing{}, false, err
+		}
+	}
+	listing, err := t.list(ctx)
+	if err != nil {
+		return filterListing{}, false, err
+	}
+	owned, err := t.checkOwnership(listing, id)
+	return listing, owned, err
+}
+
 // Check both filter tables before recording a cleanup obligation. A missing
 // binary on first enable therefore cannot prevent a later unfiltered start.
 func Check(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	for _, t := range tables(name, ipv6) {
-		for _, binary := range []string{t.binary(), t.binary() + "-restore"} {
-			if err := checkTool(binary); err != nil {
-				if errors.Is(err, exec.ErrNotFound) {
-					return fmt.Errorf("%w: install %s on the host system", ErrMissingTool, binary)
-				}
-				return err
-			}
-		}
-		listing, err := t.list(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := t.checkOwnership(listing, id); err != nil {
+		if _, _, err := t.check(ctx, id); err != nil {
 			return err
 		}
 	}
@@ -188,11 +208,7 @@ func Check(ctx context.Context, name string, ipv6 bool, id uint64) error {
 // when committing the same deletion would fail with EBUSY.
 func CheckRemoval(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	for _, t := range tables(name, ipv6) {
-		listing, err := t.list(ctx)
-		if err != nil {
-			return err
-		}
-		owned, err := t.checkOwnership(listing, id)
+		listing, owned, err := t.check(ctx, id)
 		if err != nil {
 			return err
 		}
