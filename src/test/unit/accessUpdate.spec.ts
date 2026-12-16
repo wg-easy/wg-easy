@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 import { testKey } from '../helpers/wireguardKeys';
 
 import * as clients from '#server/features/vpn/clients';
@@ -87,18 +87,7 @@ for (const backend of ['kernel', 'userspace']) {
       peers: [],
     });
     await driver.step('release');
-    const next = await driver.step('restart');
-    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
-    expect(next).toMatchObject({
-      port: 51901,
-      address: '10.91.0.2',
-      publications: 1,
-      hookRuns: 1,
-      ready: true,
-      restartRequired: false,
-      syncPending: false,
-      peers: [],
-    });
+    await restartAndVerify(driver, []);
   });
 }
 

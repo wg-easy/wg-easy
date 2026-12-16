@@ -3,7 +3,11 @@ import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import {
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -37,28 +41,12 @@ test.each(['before', 'after'])(
       expect(effects.match(/^ip6tables-new-chain /gm)).toHaveLength(
         when === 'after' ? 1 + attempt : 1
       );
-      expect(await observe()).toMatchObject({
-        address: '10.8.0.42',
-        profile: original.profile,
-        publications: 0,
-        ready: false,
-        hookRuns: 1,
-        restartRequired: true,
-      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile)
+      );
     }
     await control('fault');
-    const next = await driver.step('restart');
-    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
-    expect(next).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      port: 51901,
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
+    await restartAndVerify(driver);
     for (const tool of ['iptables', 'ip6tables']) {
       const installed = await filter(tool);
       expect(installed).toMatch(/-A WG_OWNER_\w+ -j WG_CLIENTS_wg0/);
@@ -98,12 +86,6 @@ test('retains the serving filter when PreDown prevents chain deletion and PreUp 
     });
   }
   await control('fault');
-  expect(await driver.step('restart')).toMatchObject({
-    address: '10.91.0.2',
-    publications: 1,
-    hookRuns: 1,
-    ready: true,
-    restartRequired: false,
-  });
+  await restartAndVerify(driver);
   expect(await readFile(join(dir, 'pre-up'), 'utf8')).toBe('ran\n');
 });

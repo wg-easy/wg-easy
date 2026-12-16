@@ -6,90 +6,6 @@ import (
 	"fmt"
 )
 
-// Restart admission runs on the lifecycle worker. Keep the application's
-// intent across observations, including an explicit inspection acknowledgement.
-type restartIntent struct {
-	kind   string
-	manual bool
-}
-
-type restartStep uint8
-
-const (
-	restartRequested restartStep = iota
-	checkProposal
-	checkServing
-	releaseServing
-	restartPrepared
-)
-
-type restartFacts struct {
-	completed     restartStep
-	servingKind   string
-	proposal      *preparedRestart
-	link          *Status
-	sameNamespace bool
-	err           error
-}
-
-// Admission is not authority to discard the serving record. A failed
-// observation must leave it available for a non-disruptive maintenance read.
-func (intent restartIntent) next(f restartFacts) (restartStep, error) {
-	if f.err != nil {
-		return 0, f.err
-	}
-	switch f.completed {
-	case restartRequested:
-		if f.servingKind != "" && f.servingKind != intent.kind {
-			return 0, errors.New("tunnel protocol changed during restart")
-		}
-		return checkProposal, nil
-	case checkProposal:
-		if f.proposal == nil {
-			// No managed generation. Resolve any interrupted journal first.
-			return releaseServing, nil
-		}
-		return checkServing, nil
-	case checkServing:
-		if !f.sameNamespace || f.link == nil || !f.link.Owned || f.link.Kind != intent.kind {
-			return 0, ErrForeignLink
-		}
-		return releaseServing, nil
-	case releaseServing:
-		return restartPrepared, nil
-	default:
-		return 0, errors.New("invalid restart transition")
-	}
-}
-
-// The executor owns host reads and mutations. Keep the actual teardown
-// checks too: an earlier observation cannot authorize a later deletion.
-func (m *Manager) reconcileRestart(name string, intent restartIntent, families []string, input Startup) (*preparedRestart, error) {
-	g := m.generation(name)
-	facts := restartFacts{servingKind: g.base.kind}
-	for {
-		step, err := intent.next(facts)
-		if err != nil {
-			if facts.completed == checkServing {
-				g.replacement.clear()
-			}
-			return nil, err
-		}
-		switch step {
-		case checkProposal:
-			facts.proposal, facts.err = m.PrepareRestart(name, families, input)
-		case checkServing:
-			facts.link, facts.sameNamespace, facts.err = m.linkForTeardown(g.runtime.record)
-			facts.proposal.refreshGrants = true
-		case releaseServing:
-			facts.err = m.recover(name, intent.manual, facts.proposal)
-		case restartPrepared:
-			return facts.proposal, nil
-		}
-		facts.completed = step
-	}
-}
-
 // ReconcileRequest starts a lifecycle intent or answers a single data request.
 // The worker returns to the dispatcher while the application reads SQLite.
 type ReconcileRequest struct {
@@ -98,6 +14,12 @@ type ReconcileRequest struct {
 	RevokedKeys []string      `json:"revokedKeys"`
 	Unchanged   bool          `json:"unchanged"`
 	Resume      *dataResponse `json:"resume"`
+}
+
+// Only a startup proposal can authorize renumbering.
+type savedSettings struct {
+	desiredConfig
+	Kind string `json:"kind"`
 }
 
 type restartProposal struct {
@@ -149,15 +71,14 @@ type dataRequest struct {
 }
 
 type continuation struct {
-	command ReconcileRequest
-	step    work
+	ReconcileRequest
+	step work
 
 	unpublished bool
 	prepared    *preparedActivation
 	verified    *verifiedActivation
 	request     dataRequest
-	name        string
-	intent      restartIntent
+	kind        string
 	rejection   error
 }
 
@@ -178,9 +99,12 @@ func (m *Manager) requestData(p *continuation, request dataRequest) dataRequest 
 	return request
 }
 
-func (m *Manager) refreshGrants(name string, response *dataResponse) error {
-	check := m.begin(name, access, nil)
+func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error {
 	grants := response.Grants
+	if grants != nil && (p.step == restrict || p.step == restrictInvalid) {
+		return m.applyAccess(p.Name, *grants, p.RevokedKeys)
+	}
+	check := m.begin(p.Name, access, nil)
 	var err error
 	switch {
 	case grants == nil:
@@ -190,7 +114,7 @@ func (m *Manager) refreshGrants(name string, response *dataResponse) error {
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)
 	default:
-		return m.applyAccess(name, accessUpdate{grantSettings: *grants})
+		return m.applyAccess(p.Name, *grants, nil)
 	}
 	check.finish(&err)
 	return err

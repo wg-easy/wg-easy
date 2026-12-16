@@ -3,35 +3,13 @@ import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import {
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
-
-type Host = Awaited<ReturnType<typeof simulatedHost>>;
-
-async function expectReplacement({ driver, dir }: Host) {
-  const next = await driver.step('restart');
-  expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
-  expect(next).toMatchObject({
-    generation: {
-      namespace: driver.original.namespace,
-      protocol: driver.original.protocol,
-    },
-    address: '10.91.0.2',
-    profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-    peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-    port: 51901,
-    publications: 1,
-    ready: true,
-    hookRuns: 1,
-    restartRequired: false,
-  });
-  const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
-  expect(link.Addresses).toEqual([
-    '10.91.0.1/24',
-    'fdcc:ad94:bacf:61a4::cafe:1/112',
-  ]);
-}
 
 test.each(['warm', 'cold'])(
   'preserves the manual allocation when the export target changes between %s admission and rename',
@@ -61,19 +39,14 @@ test.each(['warm', 'cold'])(
           code: 'ENOENT',
         });
       }
-      expect(await observe()).toMatchObject({
-        address: '10.8.0.42',
-        profile: original.profile,
-        publications: 0,
-        ready: false,
-        hookRuns: 1,
-        restartRequired: true,
-      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile)
+      );
     }
     await control('block-export-on-create');
     await rmdir(target);
     await symlink(dir, target);
-    await expectReplacement(host);
+    await restartAndVerify(host.driver);
     expect((await lstat(target)).isFile()).toBe(true);
     expect(await readFile(join(dir, 'pre-up'), 'utf8')).toBe('ran\n');
   }
@@ -92,7 +65,7 @@ test('allows PostDown to repair both the export and the IPv6 default changed by 
     }
   );
   await host.driver.step('save');
-  await expectReplacement(host);
+  await restartAndVerify(host.driver);
   expect(await readFile(join(host.dir, 'post-down'), 'utf8')).toBe('ran\n');
 });
 
@@ -136,17 +109,12 @@ test.each([
       await expect(lstat(join(dir, 'post-up'))).rejects.toMatchObject({
         code: 'ENOENT',
       });
-      expect(await observe()).toMatchObject({
-        address: '10.8.0.42',
-        profile: original.profile,
-        publications: 0,
-        ready: false,
-        hookRuns: 1,
-        restartRequired: true,
-      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile)
+      );
     }
     await store.hooks.update({ preUp: enable });
-    await expectReplacement(host);
+    await restartAndVerify(host.driver);
     expect(await readFile(join(dir, 'post-up'), 'utf8')).toBe('ran\n');
     expect(await readFile(join(dir, 'default.disable_ipv6'), 'utf8')).toBe(
       '1\n'

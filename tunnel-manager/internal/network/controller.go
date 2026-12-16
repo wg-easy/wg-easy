@@ -45,18 +45,27 @@ func (p *continuation) accepts(r *dataResponse) bool {
 	if count != 1 || (r.Invalid && r.Failure == "") {
 		return false
 	}
-	if p.verified != nil || p.prepared != nil {
-		return !r.Invalid && r.Cold == nil && r.Serving == nil && r.Replacement == nil && p.acceptsActivation(r)
+	kind := p.request.Kind
+	var operation Operation
+	switch kind {
+	case requestSnapshot:
+		operation = activate
+	case requestConfirm, requestPublish:
+		operation = p.verified.operation
 	}
-	if r.Operation != "" {
+	if r.Operation != operation {
 		return false
 	}
-	kind := p.request.Kind
 	if r.Failure != "" {
 		return !r.Invalid || kind == requestCold || kind == requestReplacement || kind == requestServing || kind == requestRebuild
 	}
-	protocol := func(k string) bool { return vpn.ValidKind(k) && (p.intent.kind == "" || p.intent.kind == k) }
+	protocol := func(k string) bool { return vpn.ValidKind(k) && (p.kind == "" || p.kind == k) }
 	switch kind {
+	case requestSnapshot, requestConfirm:
+		return validFingerprint(r.Snapshot)
+	case requestPublish:
+		pub := r.Publication
+		return pub != nil && pub.AddressPlan == p.request.AddressPlan && (pub.Status == "committed" || pub.Status == "stale")
 	case requestCold:
 		return r.Cold != nil && r.Cold.valid() && protocol(r.Cold.Kind)
 	case requestReplacement:
@@ -83,7 +92,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 	p := m.pending
 	answer := r.Resume
 	if answer != nil {
-		if p == nil || p.name != r.Name || p.command.Intent != r.Intent || r.RevokedKeys != nil || r.Unchanged || p.request.Token != answer.Token || !p.accepts(answer) {
+		if p == nil || p.Name != r.Name || p.Intent != r.Intent || r.RevokedKeys != nil || r.Unchanged || p.request.Token != answer.Token || !p.accepts(answer) {
 			return nil, ErrInvalidReconcile
 		}
 		m.pending = nil
@@ -91,11 +100,10 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		if p != nil {
 			return nil, ErrInvalidReconcile
 		}
-		p = &continuation{name: r.Name, command: r, step: beginIntent}
-		p.intent = restartIntent{kind: m.generation(r.Name).base.kind, manual: r.Intent == restart}
+		p = &continuation{ReconcileRequest: r, step: beginIntent, kind: m.generation(r.Name).base.kind}
 	}
 
-	c := m.controller(p.name)
+	c := m.controller(p.Name)
 	for {
 		e := event{step: p.step, before: c.last}
 		e.err = m.execute(p, answer, &e)
@@ -103,7 +111,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		e.prepared, e.verified = p.prepared, p.verified
 		answer = nil
 		var next work
-		*c, next = c.decide(p.command, e)
+		*c, next = c.decide(p.ReconcileRequest, e)
 		if next == done {
 			return m.result(p, e)
 		}
@@ -121,7 +129,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 }
 
 func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
-	name := p.name
+	name := p.Name
 	switch p.step {
 	case beginIntent:
 		g := m.generation(name)
@@ -134,7 +142,7 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 	case verifyHeld:
 		// Revocation can check a held generation without authorizing cleanup.
 		check := m.begin(name, recoverOperation, nil)
-		check.revoked = retiredKeys(p.command.RevokedKeys)
+		check.revoked = retiredKeys(p.RevokedKeys)
 		err := m.heldError(name)
 		check.finish(&err)
 		return err
@@ -158,14 +166,12 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		return err
 	case recoverJournal:
 		e.unpublished = p.unpublished
-		p.intent.kind = ""
-		return m.Recover(name, p.intent.manual, p.command.RevokedKeys...)
+		p.kind = ""
+		return m.Recover(name, p.Intent == restart, p.RevokedKeys...)
 	case activatePrepared:
 		return m.resumeActivation(p, r)
-	case restrict, restrictInvalid:
-		return m.restrictAccess(p, r)
-	case refresh:
-		return m.refreshGrants(name, r)
+	case restrict, restrictInvalid, refresh:
+		return m.reconcileGrants(p, r)
 	case restoreRejected, refreshRejected:
 		return m.reconcileRejected(p, r)
 	}
@@ -176,7 +182,7 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 	}
 	switch p.step {
 	case update:
-		return m.applyServing(name, servingUpdate{savedSettings: *r.Serving, RevokedKeys: p.command.RevokedKeys})
+		return m.applyServing(name, *r.Serving, p.RevokedKeys)
 	case restore:
 		return m.RecoverServing(name, r.Serving.startup())
 	case cold, replace:
@@ -192,28 +198,18 @@ func (m *Manager) heldError(name string) error {
 	return ErrHookHold
 }
 
-func (m *Manager) restrictAccess(p *continuation, r *dataResponse) error {
-	if r.Grants == nil {
-		err := fmt.Errorf("%w: %s", ErrAccessPending, r.Failure)
-		check := m.begin(p.name, access, nil)
-		check.finish(&err)
-		return err
-	}
-	return m.applyAccess(p.name, accessUpdate{grantSettings: *r.Grants, RevokedKeys: p.command.RevokedKeys})
-}
-
 // Report the original operation after any required follow-up observation.
 func (m *Manager) result(p *continuation, e event) (any, error) {
 	switch e.step {
 	case update, restore:
-		return UpdateResult(e.err)
+		return updateResult(e.err)
 	case restrictInvalid:
 		return nil, errors.Join(p.rejection, e.err)
 	case refresh:
 		if e.err != nil {
 			return nil, errors.Join(p.rejection, e.err)
 		}
-		return UpdateResult(p.rejection)
+		return updateResult(p.rejection)
 	case replace:
 		if e.err != nil && !e.readFailed {
 			p.rejection = e.err
@@ -228,4 +224,15 @@ func (m *Manager) result(p *continuation, e event) (any, error) {
 		return nil, e.err
 	}
 	return true, nil
+}
+
+// Only the restart notice is a successful live save. A joined failure also
+// reports independent live work to retry on the same generation.
+func updateResult(err error) (any, error) {
+	if OnlyPendingRestart(err) {
+		return struct {
+			RestartReason string `json:"restartReason"`
+		}{err.Error()}, nil
+	}
+	return true, err
 }

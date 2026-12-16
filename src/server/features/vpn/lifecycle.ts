@@ -17,7 +17,6 @@ import {
 import {
   afterOutcome,
   errorOutcome,
-  failedTransition,
   serving,
   stagedSettings,
   type TunnelState,
@@ -356,7 +355,7 @@ function fallbackGrants(
 }
 
 async function currentGrants(database: DatabaseStore, host: Host) {
-  const saved = await database.transaction((tx) => readSettings(tx));
+  const saved = await database.transaction(readSettings);
   try {
     return { settings: currentSettings(host, saved), exportFields: {} };
   } catch (error) {
@@ -388,7 +387,7 @@ function planId(
 }
 
 async function currentFingerprint(database: DatabaseStore) {
-  const saved = await database.transaction((tx) => readSettings(tx));
+  const saved = await database.transaction(readSettings);
   try {
     return planStartupAddresses(saved).fingerprint;
   } catch {
@@ -397,19 +396,20 @@ async function currentFingerprint(database: DatabaseStore) {
   }
 }
 
-function publishStartedPlan(
-  database: DatabaseStore,
-  manager: Manager,
-  id: string,
-  publishedFingerprint?: string
-) {
+async function publishStartedPlan(
+  run: Reconciliation,
+  operation: 'start' | 'activate' | 'recover',
+  request: Extract<Request, { kind: 'publish' }>
+): Promise<DataResponse> {
+  const { token, addressPlan, publishedFingerprint } = request;
+  const { database, manager } = run;
   function assertActive() {
     assertOpen(database);
     if (hosts.get(database)?.manager !== manager) {
       throw new Error('Tunnel manager exited during address assignment');
     }
   }
-  return database.transaction(async (tx) => {
+  const published = await database.transaction(async (tx) => {
     assertActive();
     const saved = await readSettings(tx);
     assertActive();
@@ -426,7 +426,7 @@ function publishStartedPlan(
       // The exact post-commit snapshot is already saved. Never replay UPDATEs.
       return saved;
     }
-    if (plan.id !== id) {
+    if (plan.addressPlan !== addressPlan) {
       return;
     }
     await renumberClients(tx, saved.clients, changes, assertActive);
@@ -435,6 +435,14 @@ function publishStartedPlan(
     assertActive();
     return next;
   });
+  if (operation === 'recover') {
+    run.published = published;
+  }
+  return {
+    token,
+    operation,
+    publication: { addressPlan, status: published ? 'committed' : 'stale' },
+  };
 }
 
 type Intent =
@@ -446,13 +454,17 @@ type Request = Exclude<
   ReconcileReply['result'],
   true | { restartReason: string }
 >;
-type Snapshot = {
-  proposed?: Saved;
-  addressPlan?: string;
+type Reconciliation = {
+  database: DatabaseStore;
+  host: Host;
+  manager: Manager;
+  name: string;
+  committed?: Saved;
+  proposal?: ReturnType<typeof planStartupAddresses>;
   published?: Saved;
   live?: Saved;
   pendingRoutes?: string;
-  validation?: unknown;
+  invalid?: boolean;
 };
 
 function settingsFor(
@@ -472,15 +484,11 @@ function settingsFor(
 // Keep SQLite transactions local to each answer. In particular neither an
 // address assignment nor a grant read spans the next host operation.
 async function answer(
-  database: DatabaseStore,
-  host: Host,
-  manager: Manager,
-  name: string,
+  run: Reconciliation,
   request: Request,
-  outcome: LifecycleOutcome,
-  snapshot: Snapshot,
-  committed?: Saved
+  outcome: LifecycleOutcome
 ): Promise<DataResponse> {
+  const { database, host, name } = run;
   if ('request' in request) {
     const link = request;
     const { operation } = outcome;
@@ -490,11 +498,11 @@ async function answer(
       outcome.generation !== 'started' ||
       !outcome.ready ||
       !outcome.accessConfirmed ||
-      !snapshot.proposed ||
-      link.addressPlan !== snapshot.addressPlan ||
+      !run.proposal ||
+      link.addressPlan !== run.proposal.addressPlan ||
       (link.request.kind === 'publish'
-        ? link.request.addressPlan !== snapshot.addressPlan
-        : !!snapshot.addressPlan) ||
+        ? link.request.addressPlan !== run.proposal.addressPlan
+        : !!run.proposal.addressPlan) ||
       link.name !== name ||
       link.kind !== WG_ENV.WG_KIND ||
       !link.owned ||
@@ -505,17 +513,11 @@ async function answer(
         message: 'Could not verify the newly started tunnel.',
       });
     }
-    snapshot.pendingRoutes = link.pendingRoutes;
+    run.pendingRoutes = link.pendingRoutes;
     if (link.request.kind === 'confirm') {
       return { token, operation, snapshot: await currentFingerprint(database) };
     }
-    const { addressPlan } = link.request;
-    const saved = await publishStartedPlan(database, manager, addressPlan);
-    return {
-      token,
-      operation,
-      publication: { addressPlan, status: saved ? 'committed' : 'stale' },
-    };
+    return publishStartedPlan(run, operation, link.request);
   }
   const { token, kind } = request;
   switch (kind) {
@@ -526,21 +528,7 @@ async function answer(
           message: 'Could not verify the recovered allocation.',
         });
       }
-      const { addressPlan, publishedFingerprint } = request;
-      snapshot.published = await publishStartedPlan(
-        database,
-        manager,
-        addressPlan,
-        publishedFingerprint
-      );
-      return {
-        token,
-        operation: 'recover',
-        publication: {
-          addressPlan,
-          status: snapshot.published ? 'committed' : 'stale',
-        },
-      };
+      return publishStartedPlan(run, 'recover', request);
     }
     case 'snapshot':
       host.state = { phase: 'starting' };
@@ -557,90 +545,72 @@ async function answer(
       };
     }
     case 'held': {
-      const saved = await database.transaction((tx) => readSettings(tx));
+      const saved = await database.transaction(readSettings);
       return {
         token,
         serving: settingsFor(name, tunnelSettings(saved, options())),
       };
     }
-    case 'serving':
-    case 'rebuild': {
-      if (snapshot.published) {
-        setServing(host, snapshot.published, outcome);
-      }
-      const saved =
-        snapshot.published ??
-        committed ??
-        (await database.transaction((tx) => readSettings(tx)));
+  }
+
+  const live = kind === 'serving' || kind === 'rebuild';
+  if (live && run.published) {
+    setServing(host, run.published, outcome);
+  }
+  if (kind === 'cold') {
+    host.state = { phase: 'starting' };
+  }
+
+  // A startup proposal always needs a new read, even after a save. Only
+  // a live update can reuse the rows just committed by this operation.
+  const committed = live ? (run.published ?? run.committed) : undefined;
+  const saved = committed ?? (await database.transaction(readSettings));
+  try {
+    if (live) {
       forgetReplacedProposal(host, saved.network);
-      snapshot.live = saved;
-      try {
-        return {
-          token,
-          serving: settingsFor(name, currentSettings(host, saved)),
-        };
-      } catch (error) {
-        snapshot.validation = error;
-        throw error;
-      }
+      run.live = saved;
+      return {
+        token,
+        serving: settingsFor(name, currentSettings(host, saved)),
+      };
     }
-    case 'cold':
-    case 'replacement': {
-      if (kind === 'cold') {
-        host.state = { phase: 'starting' };
-      }
-      const saved = await database.transaction((tx) => readSettings(tx));
-      const now = Date.now();
-      try {
-        const { network } = saved;
-        if (
-          !MtuSchema.safeParse(network.mtu).success ||
-          !RoutingTableSchema.safeParse(network.routingTable).success
-        ) {
-          throw createError({
-            status: 422,
-            message:
-              'Correct the saved MTU or routing table in the admin panel.',
-          });
-        }
-        const {
-          changes,
-          next,
-          id: addressPlan,
-          fingerprint,
-          publishedFingerprint,
-        } = planStartupAddresses(saved);
-        const proposed = currentSettings(host, next, now);
-        const proposal = {
-          fingerprint,
-          publishedFingerprint,
-          addressPlan,
-          replyFamilies: [...savedReplyFamilies(next, now)],
-        };
-        snapshot.proposed = next;
-        snapshot.addressPlan = addressPlan;
-        if (kind === 'cold') {
-          return {
-            token,
-            cold: { ...settingsFor(name, proposed), ...proposal },
-          };
-        }
-        return {
-          token,
-          replacement: {
-            ...settingsFor(name, currentSettings(host, saved, now)),
-            ...proposal,
-            replacementClients: changes.size ? proposed.clients : undefined,
-          },
-        };
-      } catch (error) {
-        snapshot.validation = error;
-        if (kind === 'cold') {
-          host.state = { phase: 'repair' };
-        }
-        throw error;
-      }
+    const { network } = saved;
+    if (
+      !MtuSchema.safeParse(network.mtu).success ||
+      !RoutingTableSchema.safeParse(network.routingTable).success
+    ) {
+      throw createError({
+        status: 422,
+        message: 'Correct the saved MTU or routing table in the admin panel.',
+      });
     }
+    const now = Date.now();
+    const plan = planStartupAddresses(saved);
+    const { changes, next, ...fingerprints } = plan;
+    const proposed = currentSettings(host, next, now);
+    const proposal = {
+      ...fingerprints,
+      replyFamilies: [...savedReplyFamilies(next, now)],
+    };
+    run.proposal = plan;
+    if (kind === 'cold') {
+      return { token, cold: { ...settingsFor(name, proposed), ...proposal } };
+    }
+    const current = changes.size ? currentSettings(host, saved, now) : proposed;
+    return {
+      token,
+      replacement: {
+        ...settingsFor(name, current),
+        ...proposal,
+        replacementClients: changes.size ? proposed.clients : undefined,
+      },
+    };
+  } catch (error) {
+    run.invalid = true;
+    if (kind === 'cold') {
+      host.state = { phase: 'repair' };
+    }
+    throw error;
   }
 }
 
@@ -649,21 +619,16 @@ function failedAnswer(
   outcome: LifecycleOutcome,
   invalid: boolean
 ): DataResponse {
-  if ('request' in request) {
+  if ('request' in request || request.kind === 'publish') {
+    const started = 'request' in request;
+    const operation = outcome.operation === 'start' ? 'start' : 'activate';
     return {
-      token: request.request.token,
-      operation: outcome.operation === 'start' ? 'start' : 'activate',
+      token: started ? request.request.token : request.token,
+      operation: started ? operation : 'recover',
       failure: 'Could not confirm the saved client addresses.',
     };
   }
   const { token, kind } = request;
-  if (kind === 'publish') {
-    return {
-      token,
-      operation: 'recover',
-      failure: 'Could not confirm the saved client addresses.',
-    };
-  }
   if (kind === 'snapshot') {
     return {
       token,
@@ -696,7 +661,7 @@ async function reconcile(
     revokedKeys: access.revokedKeys,
     unchanged: intent.kind === 'save' && !committed,
   };
-  const snapshot: Snapshot = {};
+  const run: Reconciliation = { database, host, manager, name, committed };
   let startup =
     intent.kind === 'boot' || intent.kind === 'restart' || !host.state.current;
   let received: ReconcileReply;
@@ -713,22 +678,13 @@ async function reconcile(
       }
       let resume: DataResponse;
       try {
-        resume = await answer(
-          database,
-          host,
-          manager,
-          name,
-          request,
-          outcome,
-          snapshot,
-          committed
-        );
+        resume = await answer(run, request, outcome);
       } catch (error) {
         assertOpen(database);
-        resume = failedAnswer(request, outcome, !!snapshot.validation);
+        resume = failedAnswer(request, outcome, !!run.invalid);
         if (
           'request' in request ||
-          snapshot.validation ||
+          run.invalid ||
           !['grants', 'held'].includes(request.kind)
         ) {
           localFailure = error;
@@ -756,14 +712,14 @@ async function reconcile(
       host.state = afterOutcome(host.state, outcome);
       return;
     }
-    if (snapshot.proposed) {
-      setServing(host, snapshot.proposed, outcome);
+    if (run.proposal) {
+      setServing(host, run.proposal.next, outcome);
     } else {
       startup = false;
       host.pendingRestart = result === true ? undefined : result.restartReason;
       host.state = afterOutcome(host.state, outcome);
-      if (host.manager === manager && host.state.current && snapshot.live) {
-        const { network, hooks } = snapshot.live;
+      if (host.manager === manager && host.state.current && run.live) {
+        const { network, hooks } = run.live;
         host.state.current.settings = { network, hooks };
       }
     }
@@ -774,25 +730,28 @@ async function reconcile(
       localFailure instanceof Error
         ? Object.assign(localFailure, { outcome: observed })
         : cause;
-    const failure = failedTransition(host.state, error);
+    const message = error instanceof Error ? error.message : String(error);
     if (observed?.operation === 'routes') {
-      host.routeMaintenanceError = failure.message;
+      host.routeMaintenanceError = message;
       throw error;
     }
-    host.state = failure.state;
+    if (observed) {
+      host.state = afterOutcome(host.state, observed);
+    }
     const held = host.state.phase === 'held';
+    const routing = observed?.restartCause === 'routing' && !held;
     // A restart rejection and unfinished live work can coexist. Each
     // diagnostic lasts until its own operation succeeds or is withdrawn.
-    if (startup || held || failure.routing) {
+    if (startup || held || routing) {
       host.failure = {
-        kind: failure.routing ? 'routing' : 'restart',
-        message: failure.message,
+        kind: routing ? 'routing' : 'restart',
+        message,
       };
     }
     if (!startup && !held) {
-      host.syncFailure = failure.message;
+      host.syncFailure = message;
       if (
-        failure.outcome?.operation === 'apply' &&
+        observed?.operation === 'apply' &&
         host.state.current &&
         !host.state.restartRequired
       ) {
@@ -802,12 +761,12 @@ async function reconcile(
         }
       }
     }
-    if (startup && host.state.current && !failure.routing) {
+    if (startup && host.state.current && !routing) {
       host.stagedFailure = {
         settings: stagedSettings(await database.interfaces.get()),
-        message: failure.message,
+        message,
       };
-      if (failure.outcome?.stagedOnly) {
+      if (observed?.stagedOnly) {
         delete host.failure;
       }
     }
@@ -819,7 +778,7 @@ async function reconcile(
   if (startup || !host.state.current || !host.state.restartRequired) {
     delete host.failure;
   }
-  const { pendingRoutes } = snapshot;
+  const { pendingRoutes } = run;
   if (pendingRoutes) {
     host.syncFailure = pendingRoutes;
     throw createError({ status: 409, message: pendingRoutes });
@@ -866,7 +825,7 @@ function planStartupAddresses(saved: Saved) {
     next,
     publishedFingerprint: changes.size ? planId(next, new Map()) : undefined,
     fingerprint,
-    id: changes.size ? fingerprint : undefined,
+    addressPlan: changes.size ? fingerprint : undefined,
   };
 }
 

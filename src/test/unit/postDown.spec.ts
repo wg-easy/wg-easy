@@ -3,7 +3,11 @@ import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import {
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { roles } from '#shared/utils/permissions';
@@ -65,14 +69,9 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
         namespace: driver.original.namespace,
         protocol: driver.original.protocol,
       });
-      expect(await observe()).toMatchObject({
-        address: '10.8.0.42',
-        profile: original.profile,
-        ready: true,
-        hookRuns: 1,
-        publications: 0,
-        restartRequired: true,
-      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile, true)
+      );
       expect(await up()).toBe(restored);
       const { restartReason } = lifecycle.interfaceStatus(
         await store.interfaces.get()
@@ -81,18 +80,8 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
       expect(restartReason).toContain('51820');
     }
     await driver.step('release');
-    const next = await driver.step('restart');
+    const next = await restartAndVerify(driver, grants('10.91.0.2'));
     expect(next.generation.linkGroup).not.toBe(previous!.linkGroup);
-    expect(next).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      port: 51901,
-      peers: grants('10.91.0.2'),
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
     expect(await up()).toBe(
       restored + (change === 'keep' ? '51901 1\n' : '51901 0\n')
     );
@@ -130,14 +119,9 @@ test.each([
       await expect(readFile(join(dir, 'link.json'))).rejects.toMatchObject({
         code: 'ENOENT',
       });
-      expect(await observe()).toMatchObject({
-        address: '10.8.0.42',
-        profile: original.profile,
-        ready: false,
-        hookRuns: 1,
-        publications: 0,
-        restartRequired: true,
-      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile)
+      );
       expect(
         lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
       ).toContain(reason);
@@ -148,18 +132,7 @@ test.each([
       await control('fault');
       await control('occupied');
     }
-    const next = await driver.step('restart');
-    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
-    expect(next).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      port: 51901,
-      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
+    await restartAndVerify(driver);
   }
 );
 
@@ -188,33 +161,14 @@ test('a disable after a failed grant read preserves the previous network for res
     }),
     'revoke'
   );
-  expect(await observe()).toMatchObject({
-    address: '10.8.0.42',
-    profile: original.profile,
-    publications: 0,
-    hookRuns: 1,
-    ready: false,
-  });
+  expect(await observe()).toMatchObject(unpublishedAfterDown(original.profile));
   await control('occupied');
   await lifecycle.maintain();
   const previous = await live();
   expect(previous.generation.linkGroup).not.toBe(driver.original.linkGroup);
   expect(previous).toMatchObject({ port: 51820, peers: [] });
-  expect(await observe()).toMatchObject({
-    address: '10.8.0.42',
-    profile: original.profile,
-    publications: 0,
-    hookRuns: 1,
-    ready: true,
-    restartRequired: true,
-  });
-  expect(await driver.step('restart')).toMatchObject({
-    port: 51901,
-    address: '10.91.0.2',
-    publications: 1,
-    hookRuns: 1,
-    ready: true,
-    restartRequired: false,
-    peers: [],
-  });
+  expect(await observe()).toMatchObject(
+    unpublishedAfterDown(original.profile, true)
+  );
+  await restartAndVerify(driver, []);
 });

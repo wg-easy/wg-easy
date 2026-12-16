@@ -156,7 +156,7 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 }
 
 // Keep the serving generation's listener and pools until an explicit restart.
-func (m *Manager) applyServing(name string, input servingUpdate) (err error) {
+func (m *Manager) applyServing(name string, input savedSettings, revoked []string) (err error) {
 	g := m.generation(name)
 	if !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
 		g.replacement.phase == awaitingActivation || g.replacement.restore != nil {
@@ -165,7 +165,7 @@ func (m *Manager) applyServing(name string, input servingUpdate) (err error) {
 	// Recovery can resume a preflight interrupted before teardown. Its
 	// grant set predates this save, even if the device update later fails.
 	g.replacement.clear()
-	a := m.beginUpdate(name, apply, input.desiredConfig, input.RevokedKeys)
+	a := m.beginUpdate(name, apply, input.desiredConfig, revoked)
 	defer a.finish(&err)
 	if g.base.rebuild || g.runtime.record == nil {
 		return ErrRebuildRequired

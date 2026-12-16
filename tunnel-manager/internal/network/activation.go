@@ -10,14 +10,9 @@ var ErrStaleSnapshot = errors.New("tunnel settings changed during startup. Retry
 
 // A proposal identifies the source rows and the deterministic allocation.
 // A fingerprint is required even if no addresses will change.
-type directProposal struct {
-	desiredConfig
-	Kind        string `json:"kind"`
-	Fingerprint string `json:"fingerprint"`
-}
-
 type coldProposal struct {
-	directProposal
+	savedSettings
+	Fingerprint          string   `json:"fingerprint"`
 	ReplyFamilies        []string `json:"replyFamilies"`
 	AddressPlan          string   `json:"addressPlan"`
 	PublishedFingerprint string   `json:"publishedFingerprint"`
@@ -80,14 +75,14 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 	if r.Replacement != nil {
 		v = &r.Replacement.coldProposal
 	}
-	p.intent.kind = v.Kind
+	p.kind = v.Kind
 	s := v.startup()
 	s.AddressPlan = v.AddressPlan
 	warm := r.Replacement != nil
 	if warm {
 		s.ReplacementClients = r.Replacement.ReplacementClients
 	} else if v.AddressPlan == "" && len(v.ReplyFamilies) == 0 {
-		link, err := m.StartTunnel(p.name, v.Kind, s)
+		link, err := m.StartTunnel(p.Name, v.Kind, s)
 		if err != nil {
 			return err
 		}
@@ -96,7 +91,7 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 		s.ResolveEndpoints = true
 	}
 
-	ticket, err := m.PrepareStart(p.name, v.Kind, warm, p.intent.manual, v.ReplyFamilies, s)
+	ticket, err := m.PrepareStart(p.Name, v.Kind, warm, p.Intent == restart, v.ReplyFamilies, s)
 	if err != nil {
 		return err
 	}
@@ -107,7 +102,7 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 		}
 		s.ResolveEndpoints = true
-		ticket, err = m.PrepareStart(p.name, v.Kind, false, p.intent.manual, v.ReplyFamilies, s)
+		ticket, err = m.PrepareStart(p.Name, v.Kind, false, p.Intent == restart, v.ReplyFamilies, s)
 		if err != nil {
 			return err
 		}
@@ -116,41 +111,23 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 	return nil
 }
 
-func (p *continuation) acceptsActivation(response *dataResponse) bool {
-	op := activate
-	if p.verified != nil {
-		op = p.verified.operation
-	}
-	if response.Grants != nil || response.Operation != op {
-		return false
-	}
-	if response.Failure != "" {
-		return response.Snapshot == "" && response.Publication == nil
-	}
-	if p.request.Kind == requestPublish {
-		pub := response.Publication
-		return pub != nil && response.Snapshot == "" && pub.AddressPlan == p.request.AddressPlan && (pub.Status == "committed" || pub.Status == "stale")
-	}
-	return response.Publication == nil && validFingerprint(response.Snapshot)
-}
-
 func (m *Manager) resumeActivation(p *continuation, response *dataResponse) error {
 	a := p.prepared
 	p.prepared = nil
 	if response.Snapshot != a.fingerprint {
-		m.generation(p.name).replacement.clear()
+		m.generation(p.Name).replacement.clear()
 		err := ErrStaleSnapshot
 		if response.Failure != "" {
 			err = fmt.Errorf("read tunnel settings: %s", response.Failure)
 		}
 		// Successful teardown left no peers to update. Confirm absence again
 		// before reporting that the stale proposal grants no access.
-		check := m.begin(p.name, activate, nil)
-		check.before = m.controller(p.name).departed
+		check := m.begin(p.Name, activate, nil)
+		check.before = m.controller(p.Name).departed
 		check.finish(&err)
 		return err
 	}
-	link, err := m.Activate(p.name, p.intent.kind, a.ticket)
+	link, err := m.Activate(p.Name, p.kind, a.ticket)
 	if err != nil {
 		return err
 	}
@@ -164,13 +141,13 @@ type verifiedLink struct {
 }
 
 func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snapshot activationSnapshot) error {
-	o := m.Outcome(p.name)
-	runtime := &m.generation(p.name).runtime
+	o := m.Outcome(p.Name)
+	runtime := &m.generation(p.Name).runtime
 	// Until acknowledgement, recovery must withdraw unconfirmed grants
 	// before running shutdown hooks, even for an unchanged allocation.
 	runtime.unpublished = &snapshot
 	if o.Operation != op || o.Generation != Started || !o.Ready || !o.AccessConfirmed ||
-		link == nil || !link.Owned || !link.Up || link.Name != p.name || link.Kind != p.intent.kind ||
+		link == nil || !link.Owned || !link.Up || link.Name != p.Name || link.Kind != p.kind ||
 		link.AddressPlan != snapshot.addressPlan {
 		return errors.New("could not verify the newly started tunnel")
 	}

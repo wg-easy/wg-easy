@@ -6,7 +6,7 @@ import { expect, test, onTestFinished } from 'vitest';
 
 import { profileAddresses } from '../helpers/lifecycleModel';
 import { testKey } from '../helpers/wireguardKeys';
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { download } from '#server/features/vpn/provisioning';
@@ -110,18 +110,7 @@ test.each([true, false])(
       code: 'ENOENT',
     });
     await store.hooks.update({ postUp: '' });
-    const retry = await driver.step('restart');
-    expect(retry).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      port: 51901,
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
-    expect(retry.generation.linkGroup).not.toBe(driver.original.linkGroup);
+    await restartAndVerify(driver);
   }
 );
 

@@ -11,7 +11,11 @@ import { join } from 'node:path';
 import { expect, test } from 'vitest';
 
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
-import { simulatedHost } from '../helpers/simulatedHost';
+import {
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -71,13 +75,7 @@ test('allows PostDown to restore the executable checked before PreDown', async (
     postDown: repair,
   });
   await driver.step('save');
-  expect(await driver.step('restart')).toMatchObject({
-    ready: true,
-    publications: 1,
-    address: '10.91.0.2',
-    hookRuns: 1,
-    restartRequired: false,
-  });
+  await restartAndVerify(driver);
 });
 
 test('keeps a foreign public socket after PostDown and waits for release', async () => {
@@ -96,25 +94,12 @@ test('keeps a foreign public socket after PostDown and waits for release', async
     await expect(stat(join(dir, 'link.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
-    expect(await observe()).toMatchObject({
-      profile: original.profile,
-      address: '10.8.0.42',
-      publications: 0,
-      ready: false,
-      restartRequired: true,
-      hookRuns: 1,
-    });
+    expect(await observe()).toMatchObject(
+      unpublishedAfterDown(original.profile)
+    );
   }
   await unlink(socket);
-  expect(await driver.step('restart')).toMatchObject({
-    address: '10.91.0.2',
-    peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-    port: 51901,
-    publications: 1,
-    ready: true,
-    hookRuns: 1,
-    restartRequired: false,
-  });
+  await restartAndVerify(driver);
   expect((await stat(socket)).isSocket()).toBe(true);
   expect(await readFile(join(dir, 'operator'), 'utf8')).toBe('operator\n');
 });
@@ -208,12 +193,6 @@ test('withholds readiness and access confirmation when the private control is re
   } finally {
     await rename(join(dir, 'owned'), socket);
   }
-  expect(await driver.step('restart')).toMatchObject({
-    address: '10.91.0.2',
-    ready: true,
-    publications: 1,
-    hookRuns: 1,
-    restartRequired: false,
-  });
+  await restartAndVerify(driver);
   expect(await readFile(join(dir, 'operator'), 'utf8')).toBe('unrelated');
 });

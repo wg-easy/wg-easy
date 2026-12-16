@@ -30,6 +30,43 @@ vi.mock('#server/utils/config', () => ({
   },
 }));
 
+// These expectations apply to the fixture's single staged subnet change.
+// A restored network can still be ready while publication is pending.
+export function unpublishedAfterDown(profile: string[], ready = false) {
+  return {
+    address: '10.8.0.42',
+    profile,
+    publications: 0,
+    ready,
+    hookRuns: 1,
+    restartRequired: true,
+  };
+}
+
+export async function restartAndVerify(
+  driver: Driver,
+  peers = [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`]
+) {
+  const next = await driver.step('restart');
+  const { namespace, protocol, linkGroup } = driver.original;
+  expect(next.generation.linkGroup).not.toBe(linkGroup);
+  expect(next).toMatchObject({
+    generation: { namespace, protocol },
+    address: '10.91.0.2',
+    profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
+    gateways: ['10.91.0.1/24', 'fdcc:ad94:bacf:61a4::cafe:1/112'],
+    port: 51901,
+    peers,
+    publications: 1,
+    ready: true,
+    hookRuns: 1,
+    restartRequired: false,
+    syncPending: false,
+    rejected: false,
+  });
+  return next;
+}
+
 let running = false;
 export async function simulatedHost(
   preDown = '',

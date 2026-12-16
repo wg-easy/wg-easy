@@ -100,13 +100,30 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 	g := m.generation(name)
 	g.replacement.clear()
 	if warm {
-		intent := restartIntent{kind: kind, manual: manual}
-		proposal, err := m.reconcileRestart(name, intent, families, input)
+		if g.base.kind != "" && g.base.kind != kind {
+			return "", errors.New("tunnel protocol changed during restart")
+		}
+		proposal, err := m.PrepareRestart(name, families, input)
 		if err != nil {
 			return "", err
 		}
 		if proposal == nil {
-			return "", nil
+			// Resolve any interrupted journal before a fresh cold preparation.
+			return "", m.recover(name, manual, nil)
+		}
+		// Invalidate only the proposal on a failed observation. Teardown
+		// rechecks the serving record before it deletes the link.
+		link, same, err := m.linkForTeardown(g.runtime.record)
+		if err == nil && (!same || link == nil || !link.Owned || link.Kind != kind) {
+			err = ErrForeignLink
+		}
+		if err != nil {
+			g.replacement.clear()
+			return "", err
+		}
+		proposal.refreshGrants = true
+		if err := m.recover(name, manual, proposal); err != nil {
+			return "", err
 		}
 	} else if err := m.CheckStart(name, kind, families, input); err != nil {
 		return "", err
