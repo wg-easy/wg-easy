@@ -115,6 +115,9 @@ func (g *Gateway) prepareFilters(index int, port uint16, deferred []netip.Prefix
 // Check the planned addresses before the replacement link exists. Both now
 // and during installation, xtables parses the exact matches and targets.
 func (g *Gateway) CheckFirewall(ctx context.Context, name string, port uint16, addresses []netip.Prefix) error {
+	if err := firewall.CheckGatewayTables(ctx, g.Families.IPv4, g.Families.IPv6); err != nil {
+		return err
+	}
 	filters, err := g.prepareFilters(0, port, addresses)
 	if err != nil {
 		return err

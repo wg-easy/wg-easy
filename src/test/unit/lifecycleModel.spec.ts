@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
@@ -17,29 +17,57 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 
 async function adapter(
   phase: Scenario['phase'],
-  resource: Scenario['resource'] = 'listener'
+  resource: Scenario['resource'] = 'listener',
+  seed = 12
 ): Promise<Driver> {
   const gateway = resource === 'gateway';
+  // Sample the four protocol/driver combinations without multiplying the
+  // number of cases. Short packaged histories keep the packaged defaults.
+  const alternate = gateway && seed % 2 !== 0;
+  const protocol = alternate && phase !== 'early' ? 'amneziawg' : 'wireguard';
+  const userspace = alternate && phase !== 'postDown';
   const occupy = gateway
     ? 'echo 600 > "$WG_TEST_HOST/default-table"'
     : 'echo 51901 > "$WG_TEST_HOST/occupied"';
-  const { driver, control } = await simulatedHost(
+  const { driver, control, dir } = await simulatedHost(
     phase === 'preDown' ? occupy : '',
     {
       postDown: phase === 'postDown' ? occupy : '',
       rejectMessage: gateway ? 'conflicting route' : 'listen port',
       noDownHook: gateway && phase === 'early',
       gateway,
+      protocol,
+      backend: userspace ? 'userspace' : 'kernel',
     }
   );
-  if (phase === 'early') {
-    if (gateway) {
-      await control('default-table', '600');
-    } else {
+  expect(driver.original.protocol).toBe(protocol);
+  const model = { ...driver, conflict: phase, resource };
+  if (!gateway) {
+    if (phase === 'early') {
       await control('occupied', '51901');
     }
+    return model;
   }
-  return { ...driver, conflict: phase, resource };
+  await control('default-table', phase === 'early' ? '600' : '');
+  const read = (file: string) => readFile(join(dir, file), 'utf8');
+  return {
+    ...model,
+    async step(action) {
+      const observed = await driver.step(action);
+      if (userspace) {
+        expect((await stat(join(dir, protocol, 'wg0.sock'))).isSocket()).toBe(
+          true
+        );
+      }
+      const operator = (await read('default-table')).trim();
+      return {
+        ...observed,
+        defaultTable:
+          JSON.parse(await read('link.json')).Defaults?.['0.0.0.0/0'] ?? null,
+        operatorTable: operator ? Number(operator) : null,
+      };
+    },
+  };
 }
 
 test(
@@ -76,6 +104,30 @@ test(
     );
   }
 );
+
+test('reports an unreadable device separately from absence without leaking the error', async () => {
+  const run = checkSequence(12, ['save', 'restart', 'release'], async () => {
+    const driver = await admissionFault({
+      resource: 'export',
+      phase: 'postDown',
+      seed: 12,
+    });
+    return {
+      ...driver,
+      async step(action) {
+        const observation = await driver.step(action);
+        if (observation.generation === null) {
+          throw new Error('PrivateKey = do-not-log');
+        }
+        return observation;
+      },
+    };
+  });
+  await expect(run).rejects.toThrow(
+    /seed=12 guarantee=observe restart phase=postDown resource=export .*actual=unknown replay=save,restart$/
+  );
+  await expect(run).rejects.not.toThrow('do-not-log');
+});
 
 test.each(['generation', 'profile', 'publications'])(
   'detects an incorrect %s after restoration',
@@ -120,7 +172,7 @@ test(
       'interrupt',
     ] as const;
     const run = checkSequence(13, actions, async () => {
-      const driver = await adapter('preDown', 'gateway');
+      const driver = await adapter('preDown', 'gateway', 13);
       return {
         ...driver,
         async step(action) {
@@ -134,6 +186,112 @@ test(
     });
     await expect(run).rejects.toThrow(
       /seed=13 guarantee=gateways phase=preDown resource=gateway .*replay=save,restart,release,interrupt$/
+    );
+  }
+);
+
+test(
+  'reduces a stale gateway grant to rotation and restaging around the conflict',
+  { timeout: 30_000 },
+  async () => {
+    const run = checkSequence(
+      12,
+      [
+        'save',
+        'rotate',
+        'restart',
+        'maintain',
+        'restage',
+        'restart',
+        'release',
+        'restart',
+        'maintain',
+      ],
+      async () => {
+        const driver = await adapter('postDown', 'gateway');
+        return {
+          ...driver,
+          async step(action) {
+            const observed = await driver.step(action);
+            if (observed.port === 51902) {
+              observed.peers = observed.peers.map((peer) =>
+                peer.replace(/^\S+/, driver.key)
+              );
+            }
+            return observed;
+          },
+        };
+      }
+    );
+    await expect(run).rejects.toThrow(
+      /seed=12 guarantee=peers phase=postDown resource=gateway .*replay=save,rotate,restage,restart,release,restart$/
+    );
+  }
+);
+
+test.each([
+  {
+    guarantee: 'defaultTable',
+    failure:
+      /expected=600 actual=null replay=save,restart,release,restart,expire$/,
+  },
+  {
+    guarantee: 'savedKey',
+    failure:
+      /expected=redacted actual=redacted replay=save,restart,release,restart,expire,rotate$/,
+  },
+] as const)(
+  'checks $guarantee while the expired gateway has no live peer',
+  { timeout: 30_000 },
+  async ({ guarantee, failure }) => {
+    const run = checkSequence(
+      12,
+      ['save', 'restart', 'release', 'restart', 'expire', 'rotate'],
+      async () => {
+        const driver = await adapter('postDown', 'gateway');
+        return {
+          ...driver,
+          async step(action) {
+            const observed = await driver.step(action);
+            if (action === 'expire' && guarantee === 'defaultTable') {
+              observed.defaultTable = null;
+            }
+            if (action === 'rotate' && guarantee === 'savedKey') {
+              observed.savedKey = driver.key;
+            }
+            return observed;
+          },
+        };
+      },
+      0
+    );
+    await expect(run).rejects.toThrow('guarantee=' + guarantee);
+    await expect(run).rejects.toThrow(failure);
+  }
+);
+
+test(
+  'preserves independent live work through the rejected gateway restart',
+  { timeout: 30_000 },
+  async () => {
+    const run = checkSequence(
+      12,
+      ['save', 'rotate', 'failSync', 'restart', 'maintain'],
+      async () => {
+        const driver = await adapter('preDown', 'gateway');
+        return {
+          ...driver,
+          async step(action) {
+            const observed = await driver.step(action);
+            return action === 'restart'
+              ? { ...observed, syncPending: false }
+              : observed;
+          },
+        };
+      }
+    );
+    await expect(run).rejects.toThrow(
+      /guarantee=syncPending .*expected=true actual=false replay=save,failSync,restart$/
     );
   }
 );
@@ -193,7 +351,7 @@ test.each(scenarios('long'))(
   async (scenario) => {
     await checkSequence(scenario.seed, sequence(scenario, 'long'), () =>
       scenario.resource === 'gateway' || scenario.resource === 'listener'
-        ? adapter(scenario.phase, scenario.resource)
+        ? adapter(scenario.phase, scenario.resource, scenario.seed)
         : admissionFault(scenario)
     );
   }
@@ -292,4 +450,32 @@ test('a failed live grant write stops access and rebuilds the previous network o
     hookRuns: 1,
     peers: [],
   });
+});
+
+test('reducing a socket assertion cannot substitute a shorter link assertion', async () => {
+  const run = checkSequence(13, ['save', 'rotate', 'restart'], async () => {
+    const driver = await adapter('preDown', 'gateway', 13);
+    let rotated = false;
+    return {
+      ...driver,
+      async step(action) {
+        const observation = await driver.step(action);
+        if (action === 'rotate') {
+          rotated = true;
+        }
+        if (action === 'restart') {
+          if (rotated) {
+            expect(false, 'socket PrivateKey = do-not-log').toBe(true);
+          } else {
+            expect(false, 'link').toBe(true);
+          }
+        }
+        return observation;
+      },
+    };
+  });
+  await expect(run).rejects.toThrow(
+    /seed=13 guarantee=assert .*actual=failed replay=save,rotate,restart$/
+  );
+  await expect(run).rejects.not.toThrow('do-not-log');
 });

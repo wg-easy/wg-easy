@@ -27,6 +27,7 @@ type Link struct {
 	Up        bool
 	MTU       int
 	Addresses []netip.Prefix
+	Defaults  map[netip.Prefix]uint32 `json:",omitempty"`
 	Device    wgtypes.Device
 }
 
@@ -141,6 +142,17 @@ func (l *Link) Bind(operation string) error {
 		}
 		return l.Write()
 	})
+}
+
+func (l *Link) AddDefault(prefix netip.Prefix, table uint32) error {
+	if l.Defaults[prefix] == table {
+		return nil
+	}
+	if l.Defaults == nil {
+		l.Defaults = make(map[netip.Prefix]uint32)
+	}
+	l.Defaults[prefix] = table
+	return Effect("default-route", prefix.String()+" "+strconv.Itoa(int(table)), l.Write)
 }
 
 // DefaultTable returns the table containing the operator's IPv4 default.

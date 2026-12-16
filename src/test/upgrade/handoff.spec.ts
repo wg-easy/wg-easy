@@ -1,0 +1,352 @@
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { createClient } from '@libsql/client';
+import { drizzle } from 'drizzle-orm/libsql';
+import { migrate } from 'drizzle-orm/libsql/migrator';
+import { expect, onTestFinished, test, vi } from 'vitest';
+
+import { watchAssignments } from '../helpers/database';
+import { profileAddresses } from '../helpers/lifecycleModel';
+import { simulatedManager } from '../helpers/simulatedManager';
+
+import { setDatabase } from '#db';
+import * as schema from '#db/schema';
+import { createStore } from '#db/store';
+import * as vpn from '#server/features/vpn/lifecycle';
+import { WG_ENV } from '#server/utils/config';
+import { download, redeemOneTimeLink } from '#server/features/vpn/provisioning';
+import { roles } from '#shared/utils/permissions';
+
+vi.mock('#server/utils/config', () => ({
+  WG_ENV: {
+    WG_INTERFACE: 'wg0',
+    WG_KIND: 'wireguard',
+    PORT: '51821',
+    DISABLE_IPV6: false,
+  },
+}));
+
+const fixtures = process.env.WG_UPGRADE_DIR!;
+const admin = { id: 1, role: roles.ADMIN };
+const baselines = ['quick', 'native'] as const;
+
+async function upgrade(source: (typeof baselines)[number], changed = false) {
+  const host = await simulatedManager();
+  Object.assign(WG_ENV, { WG_KIND: 'wireguard', DISABLE_IPV6: false });
+  const target = join(host.dir, 'wg-easy.db');
+  await copyFile(
+    join(fixtures, source + (changed ? '-changed.db' : '.db')),
+    target
+  );
+  const connection = createClient({ url: 'file:' + target });
+  const observer = createClient({ url: 'file:' + target });
+  onTestFinished(() => {
+    observer.close();
+    connection.close();
+  });
+  const db = drizzle({ client: connection, schema });
+  await migrate(db, { migrationsFolder: './server/database/migrations' });
+  const store = createStore(db, 'wg0');
+  setDatabase(store);
+  const assignments = await watchAssignments(observer);
+  const keys = (
+    await observer.execute('SELECT public_key FROM clients_table ORDER BY id')
+  ).rows;
+  const peers = (first = '10.8.0.42', second = '10.8.0.11') =>
+    [first, second].map((address, i) => {
+      const ipv6 = WG_ENV.DISABLE_IPV6
+        ? ''
+        : ` fdcc:ad94:bacf:61a4::cafe:${i + 2}/128`;
+      return `${keys[i]!.public_key} ${address}/32${ipv6}`;
+    });
+
+  async function expectOffline() {
+    expect(await vpn.tunnelReady()).toBe(false);
+    await expect(readFile(join(host.dir, 'link.json'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  }
+
+  async function blockedStart(reason: RegExp) {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await vpn.start();
+    } finally {
+      logs.mockRestore();
+    }
+    await expectOffline();
+    expect(vpn.interfaceStatus(await store.interfaces.get())).toMatchObject({
+      restartRequired: true,
+      restartReason: expect.stringMatching(reason),
+    });
+  }
+
+  return {
+    ...host,
+    store,
+    assignments,
+    peers,
+    db,
+    blockedStart,
+    expectOffline,
+  };
+}
+
+const quickFilter = [
+  '-N WG_CLIENTS_wg0',
+  '-A INPUT -i wg0 -j WG_CLIENTS_wg0',
+  '-A FORWARD -i wg0 -j WG_CLIENTS_wg0',
+  '-A WG_CLIENTS_wg0 -j DROP',
+].join('\n');
+
+test.each(['iptables', 'ip6tables'])(
+  'preserves the unmarked quick filter and identifies both parent chains in %s',
+  async (tool) => {
+    const {
+      control,
+      dir,
+      readDevice,
+      assignments,
+      peers,
+      blockedStart,
+      expectOffline,
+    } = await upgrade('quick');
+    const before = await assignments();
+    await control(tool, quickFilter);
+    const reason = new RegExp(
+      tool +
+        ' filter chain WG_CLIENTS_wg0.*ownership cannot be verified.*INPUT and FORWARD.*quick'
+    );
+    await blockedStart(reason);
+    expect(await readFile(join(dir, tool), 'utf8')).toBe(quickFilter);
+    expect(await assignments()).toEqual(before);
+    await expect(vpn.restart()).rejects.toThrow(reason);
+    await expectOffline();
+    expect(await readFile(join(dir, tool), 'utf8')).toBe(quickFilter);
+    expect(await assignments()).toEqual(before);
+
+    // Model a clean namespace after operator verification.
+    await control(tool);
+    await vpn.restart();
+    expect(await vpn.tunnelReady()).toBe(true);
+    expect((await readDevice()).peers).toEqual(peers());
+    for (const table of ['iptables', 'ip6tables']) {
+      const owned = await readFile(join(dir, table), 'utf8');
+      expect(owned).toMatch(/-A WG_OWNER_\w+ -j WG_CLIENTS_wg0/);
+      expect(owned).toContain('-A INPUT -i wg0 -j WG_CLIENTS_wg0');
+      expect(owned).toContain('-A FORWARD -i wg0 -j WG_CLIENTS_wg0');
+    }
+  }
+);
+
+test('leaves a foreign owner reference intact without suggesting quick cleanup', async () => {
+  const { control, dir, store, blockedStart, assignments } =
+    await upgrade('quick');
+  const before = await assignments();
+  const marked = [
+    '-N WG_OWNER_1111111111111111',
+    quickFilter,
+    '-A WG_OWNER_1111111111111111 -j WG_CLIENTS_wg0',
+  ].join('\n');
+  await control('iptables', marked);
+  await blockedStart(/ownership cannot be verified/);
+  expect(
+    vpn.interfaceStatus(await store.interfaces.get()).restartReason
+  ).not.toContain('wg-quick');
+  expect(await readFile(join(dir, 'iptables'), 'utf8')).toBe(marked);
+  expect(await assignments()).toEqual(before);
+});
+
+test.each(baselines)(
+  '%s CIDR save survives a rejected first start and publishes only outstanding changes on retry',
+  async (source) => {
+    const { control, readDevice, assignments, peers, blockedStart } =
+      await upgrade(source, true);
+    const staged = source === 'native';
+    const check = async (first: string, second: string, writes: number) => {
+      expect(await assignments()).toMatchObject([
+        {
+          id: 1,
+          ipv4: first,
+          ipv6: 'fdcc:ad94:bacf:61a4::cafe:2',
+          writes,
+        },
+        {
+          id: 2,
+          ipv4: second,
+          ipv6: 'fdcc:ad94:bacf:61a4::cafe:3',
+          writes,
+        },
+      ]);
+      for (const [id, address] of [
+        [1, first],
+        [2, second],
+      ] as const) {
+        expect(profileAddresses((await download(admin, id)).contents)).toEqual([
+          `Address = ${address}/32, fdcc:ad94:bacf:61a4::cafe:${id + 1}/128`,
+        ]);
+      }
+    };
+    const incoming = () =>
+      staged
+        ? check('10.8.0.42', '10.8.0.11', 0)
+        : check('10.91.0.2', '10.91.0.3', 0);
+    await incoming();
+    await control('occupied', '51820');
+    await blockedStart(/listen port/);
+    await incoming();
+
+    await control('occupied');
+    await vpn.restart();
+    expect(await vpn.tunnelReady()).toBe(true);
+    const active = await readDevice();
+    expect(active.gateways).toContain('10.91.0.1/24');
+    expect(active.peers).toEqual(peers('10.91.0.2', '10.91.0.3'));
+    await check('10.91.0.2', '10.91.0.3', staged ? 1 : 0);
+    await vpn.maintain();
+    expect(await readDevice()).toEqual(active);
+    await check('10.91.0.2', '10.91.0.3', staged ? 1 : 0);
+  }
+);
+
+for (const source of baselines) {
+  for (const kind of ['wireguard', 'amneziawg'] as const) {
+    test.each([false, true])(
+      `${source} downloads and issued links match the original ${kind} profiles (IPv6 %s)`,
+      async (ipv6) => {
+        const { readDevice, peers, assignments } = await upgrade(source);
+        Object.assign(WG_ENV, { WG_KIND: kind, DISABLE_IPV6: !ipv6 });
+        const before = await assignments();
+        await vpn.start();
+        expect(await vpn.tunnelReady()).toBe(true);
+        const running = await readDevice();
+        expect(running.generation.protocol).toBe(kind);
+        expect(running.port).toBe(51820);
+        expect(running.gateways).toContain('10.8.0.15/24');
+        expect(running.peers).toEqual(peers());
+        expect(await assignments()).toEqual(before);
+        const hashes = JSON.parse(
+          await readFile(join(fixtures, source + '.json'), 'utf8')
+        );
+        for (const id of [1, 2]) {
+          const expected = hashes[[id, ipv6, kind === 'amneziawg'].join('-')];
+          for (const result of [
+            await download(admin, id),
+            await redeemOneTimeLink('fixture' + id),
+          ]) {
+            expect(result.isTemplate).toBe(id === 1);
+            expect(
+              createHash('sha256').update(result.contents).digest('hex')
+            ).toBe(expected);
+          }
+        }
+      }
+    );
+  }
+}
+
+test('requires native teardown in the original namespace even after a rename and explicit restart', async () => {
+  const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
+    await upgrade('native');
+  const before = await assignments();
+  const path = join(dir, '.wg-easy');
+  await mkdir(path, { mode: 0o700 });
+  const file = join(path, 'wg-old.json');
+  const record = JSON.stringify({
+    version: 1,
+    name: 'wg-old',
+    phase: 'deleting',
+  });
+  await writeFile(file, record, { mode: 0o600 });
+  const reason =
+    /unfinished Node tunnel teardown for wg-old.*original network namespace/;
+  await blockedStart(reason);
+  expect(await readFile(file, 'utf8')).toBe(record);
+  expect(await assignments()).toEqual(before);
+  await expect(vpn.restart()).rejects.toThrow(reason);
+  await expectOffline();
+  expect(await readFile(file, 'utf8')).toBe(record);
+  expect(await assignments()).toEqual(before);
+
+  // The old manager removes the record only after finishing teardown.
+  await unlink(file);
+  await vpn.restart();
+  expect(await vpn.tunnelReady()).toBe(true);
+  expect((await readDevice()).peers).toEqual(peers());
+  expect(await assignments()).toEqual(before);
+});
+
+test.each(['cleared', 'failed'])(
+  'respects a %s native inspection marker and protects rollback until clean teardown',
+  async (state) => {
+    const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
+      await upgrade('native');
+    const before = await assignments();
+    const path = join(dir, '.wg-easy');
+    await mkdir(path, { mode: 0o700 });
+    const file = join(path, 'failed-post-up');
+    const marker =
+      state === 'cleared'
+        ? ''
+        : JSON.stringify({
+            name: 'wg-old',
+            generation: 'wg-easy-12345678-1234-1234-1234-123456789012',
+            failedDownHook: 'PostDown',
+          });
+    await writeFile(file, marker, { mode: 0o600 });
+
+    if (state === 'failed') {
+      await blockedStart(/hook failure marker/);
+      await vpn.maintain();
+      await expectOffline();
+      expect(await readFile(file, 'utf8')).toBe(marker);
+      expect(await assignments()).toEqual(before);
+      await vpn.restart();
+    } else {
+      await vpn.start();
+    }
+    expect(await vpn.tunnelReady()).toBe(true);
+    expect((await readDevice()).peers).toEqual(peers());
+    expect(await assignments()).toEqual(before);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+      name: 'wg0',
+      generation: expect.stringMatching(/^wg-easy-[\da-f-]{36}$/),
+    });
+    await vpn.stop();
+    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+);
+
+test('a second manager waits for the volume owner to stop before handoff', async () => {
+  const { store, db, readDevice, assignments } = await upgrade('native');
+  await vpn.start();
+  expect(await vpn.tunnelReady()).toBe(true);
+  const serving = await readDevice();
+  const before = await assignments();
+
+  // Each store starts a separate Go process against the same volume.
+  const next = createStore(db, 'wg0');
+  setDatabase(next);
+  try {
+    await expect(vpn.restart()).rejects.toThrow(
+      /another tunnel manager owns this configuration volume/
+    );
+    expect(await vpn.tunnelReady()).toBe(false);
+    expect(await readDevice()).toEqual(serving);
+    expect(await assignments()).toEqual(before);
+  } finally {
+    await vpn.stop();
+    setDatabase(store);
+  }
+  expect(await vpn.tunnelReady()).toBe(true);
+  await vpn.stop();
+  setDatabase(next);
+  await vpn.restart();
+  expect(await vpn.tunnelReady()).toBe(true);
+  const active = await readDevice();
+  expect(active.generation.linkGroup).not.toBe(serving.generation.linkGroup);
+  expect(active.peers).toEqual(serving.peers);
+  expect(await assignments()).toEqual(before);
+});

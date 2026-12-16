@@ -209,18 +209,6 @@ export class ClientRepository {
     return this.db.$count(client);
   }
 
-  getEnabledRoutes() {
-    return this.db.query.client.findMany({
-      columns: {
-        ipv4Address: true,
-        ipv6Address: true,
-        serverAllowedIps: true,
-        expiresAt: true,
-      },
-      where: eq(client.enabled, true),
-    });
-  }
-
   /**
    * Returns all clients without sensitive data
    */
@@ -315,6 +303,18 @@ export class ClientRepository {
       where: eq(client.id, id),
       columns: omitRawHooks,
       extras: clientHooks,
+    });
+    return row && decodeHooks(row);
+  }
+
+  // One SQLite snapshot includes the client's keys, address and profile
+  // defaults. A read must not reserve the writer while publication is open.
+  async getProfile(id: number) {
+    const row = await this.db.query.client.findFirst({
+      where: eq(client.id, id),
+      columns: omitRawHooks,
+      extras: clientHooks,
+      with: { interface: { with: { userConfig: true } } },
     });
     return row && decodeHooks(row);
   }

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test } from 'vitest';
 
 import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
+import { testKey } from '../helpers/wireguardKeys';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -192,3 +193,142 @@ test('a staged gateway leaves site grants live and its withdrawal preserves a fa
   expect(await live()).toEqual(serving);
   expect(await observe()).toEqual(original);
 });
+
+test('moves a gateway on the serving table while another family and network wait', async () => {
+  const { driver, store, readDevice, observe, control } = await simulatedHost(
+    '',
+    { gateway: true, filtering: true }
+  );
+  const first = (await store.clients.get(1))!;
+  const second = testKey(79);
+  await lifecycle.commit(async (tx) => {
+    await tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] });
+    await tx.clients.insert({
+      ...first,
+      id: 2,
+      publicKey: second,
+      name: 'B',
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    });
+  }, 'peer');
+  await lifecycle.restart();
+  const active = await readDevice();
+  expect(active.peers).toContain(
+    `${driver.key} 0.0.0.0/0 10.8.0.42/32 ${driver.ipv6}/128`
+  );
+  const original = await observe();
+  const move = (routingTable: string, sites: string[]) =>
+    lifecycle.commit(async (tx) => {
+      await tx.interfaces.update({ routingTable, port: 51901, device: 'eth9' });
+      await tx.clients.update(1, { serverAllowedIps: [site] });
+      await tx.clients.update(2, { serverAllowedIps: sites });
+    }, 'live');
+  const moved = {
+    ...active,
+    peers: [
+      `${driver.key} 10.8.0.42/32 ${site} ${driver.ipv6}/128`,
+      `${second} 0.0.0.0/0 10.8.0.3/32 fdcc:ad94:bacf:61a4::cafe:3/128`,
+    ],
+  };
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  await control('default-table', '601');
+  await move('601', ['0.0.0.0/0', '::/0']);
+  expect(await readDevice()).toEqual(moved);
+  expect(await status()).toMatchObject({
+    restartReason: expect.stringContaining('default routes'),
+    pendingFields: ['port', 'device'],
+    syncReason: undefined,
+  });
+  await move('600', ['0.0.0.0/0']);
+  expect(await status()).toMatchObject({
+    restartReason: undefined,
+    pendingFields: ['port', 'device'],
+    syncReason: undefined,
+  });
+  await lifecycle.maintain();
+  expect(await readDevice()).toEqual(moved);
+  expect(await observe()).toEqual({ ...original, restartRequired: true });
+});
+
+test('Table=off leaves default grants live under operator routing', async () => {
+  const { driver, store, readDevice, observe } = await simulatedHost();
+  const original = await observe();
+  await lifecycle.commit(async (tx) => {
+    await tx.interfaces.update({ routingTable: 'off' });
+    await tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0', '::/0'] });
+  }, 'live');
+  const grants = {
+    generation: driver.original,
+    peers: [`${driver.key} 0.0.0.0/0 10.8.0.42/32 ::/0 ${driver.ipv6}/128`],
+  };
+  expect(await readDevice()).toMatchObject(grants);
+  await lifecycle.maintain();
+  expect(await readDevice()).toMatchObject(grants);
+  expect(await observe()).toEqual(original);
+  await store.interfaces.update({ mtu: 1280.5 });
+  expect(await driver.step('expire')).toMatchObject({
+    generation: driver.original,
+    address: '10.8.0.42',
+    publications: 0,
+    peers: [],
+  });
+});
+
+test.each(['preDown', 'postDown'] as const)(
+  '%s uses serving addresses while the public export keeps the saved pools after rejection',
+  async (phase) => {
+    const block = capture + ' && echo 51901 > "$WG_TEST_HOST/occupied"';
+    const { dir, driver, control, store, readDevice, observe } =
+      await simulatedHost(phase === 'preDown' ? block : '', {
+        postDown: phase === 'postDown' ? block : '',
+      });
+    const read = async (file: string) =>
+      (await readFile(join(dir, file), 'utf8'))
+        .split('\n')
+        .filter((line) =>
+          /^(Address|ListenPort|PreUp|AllowedIPs) =/.test(line)
+        );
+    const original = await read('wg0.conf');
+    await driver.step('save');
+    await lifecycle.commit(
+      (tx) => tx.hooks.update({ preUp: 'echo {{ipv4Cidr}}' }),
+      'live'
+    );
+    const server = [
+      'Address = 10.91.0.1/24, fdcc:ad94:bacf:61a4::cafe:1/112',
+      'ListenPort = 51901',
+      'PreUp = echo 10.91.0.0/24',
+    ];
+    const saved = [...server, `AllowedIPs = 10.8.0.42/32, ${driver.ipv6}/128`];
+    expect(await read('wg0.conf')).toEqual(saved);
+    const retained = phase === 'preDown';
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      outcome: {
+        generation: retained ? 'retained' : 'restored',
+        ready: !retained,
+      },
+    });
+    const serving = await readDevice();
+    expect(serving.generation.linkGroup === driver.original.linkGroup).toBe(
+      retained
+    );
+    expect(serving.gateways).toContain('10.8.0.1/24');
+    expect(await observe()).toMatchObject({
+      address: '10.8.0.42',
+      publications: 0,
+      hookRuns: 1,
+    });
+    expect((await store.interfaces.get()).ipv4Cidr).toBe('10.91.0.0/24');
+    expect(await read('served.conf')).toEqual(original);
+    expect(await read('wg0.conf')).toEqual(saved);
+    await control('occupied');
+    const active = await restartAndVerify(driver);
+    expect(active.generation.linkGroup).not.toBe(serving.generation.linkGroup);
+    expect(await read('wg0.conf')).toEqual([
+      ...server,
+      `AllowedIPs = 10.91.0.2/32, ${driver.ipv6}/128`,
+    ]);
+  }
+);

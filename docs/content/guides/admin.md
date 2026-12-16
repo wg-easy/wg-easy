@@ -106,6 +106,8 @@ wg show wg0 allowed-ips
 
 In the same network namespace, an unchanged index and group identify the retained interface. A new group with the old listener and peer addresses indicates a recreated network. The interface name and index alone can be reused. Check client traffic as well, especially after a hook changed forwarding.
 
+A restored interface needs fresh handshakes. If the previous network is ready and an enabled client still has its assigned address and keys but cannot pass traffic, reconnect that client with its existing profile. After a successful retry, update any profiles whose addresses changed.
+
 If you see **Live access removal is pending**, the change was saved but wg-easy could not verify removal of every affected key or confirm that the tunnel is gone. Check the running peers and resolve the reported problem. A disabled row alone cannot confirm live removal. An unrelated routing error can remain after a successful revocation.
 
 ### Per-Client Firewall
@@ -144,7 +146,9 @@ Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, `echo o
 
 wg-easy saves shutdown hooks when the tunnel starts. The next shutdown uses those commands and the original routing table and configured MTU for cleanup, even after a live edit. With automatic MTU, `$MTU` stays empty. Edits to the commands take effect on the next tunnel.
 
-Read `$CONFIG_FILE` inside a hook. The public server file can already contain staged changes. The shutdown file keeps the original cleanup settings and includes verified peer changes. After a partial update, wg-easy checks which peer addresses, routes and endpoints took effect. If it cannot verify them, the last saved shutdown file may still be in use.
+Read `$CONFIG_FILE` inside a hook. When wg-easy writes the public server file, the server address and hook placeholders reflect the saved pools, port and device, even while a restart is pending. Client addresses in that file and in downloads stay at their saved values until wg-easy verifies the replacement and publishes the new assignments together.
+
+The shutdown file keeps the original cleanup settings and includes verified peer changes. After a partial update, wg-easy checks which peer addresses, routes and endpoints took effect. If it cannot verify them, the last saved shutdown file may still be in use.
 
 Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$CONFIG_FILE`, `cmd`, `get_fwmark` and Bash extended globs. For new hooks, use the placeholders above. To read the active firewall mark, run `wg show {{interface}} fwmark` or `awg show {{interface}} fwmark` for AmneziaWG.
 

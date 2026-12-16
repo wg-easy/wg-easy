@@ -1,5 +1,7 @@
 package network
 
+import "fmt"
+
 // Report is present only on the terminal response, including a rejected
 // intent. Scope describes the work that succeeded or failed, even when the
 // last host operation was a grant refresh. State says which application
@@ -36,10 +38,16 @@ func (r *Report) follow(next work) {
 	}
 }
 
-func (m *Manager) complete(p *continuation, e event) (any, error) {
-	err := m.result(p, e)
-	c, g := m.controller(p.Name), m.generation(p.Name)
-	r := p.report
+// complete derives the public state from the decision and the latest host
+// evidence. It does not read the host or publish a device.
+func (c *controller) complete(e event) {
+	r := c.report
+	err := c.failure
+	rejected := e.step == replace && !e.readFailed
+	refreshed := (e.step == restoreRejected || e.step == refreshRejected) && e.err == nil
+	if err != nil && (rejected || refreshed) {
+		err = c.last.restartRejection(err, e.network)
+	}
 	// A revoke can finish by proving absence. It cannot resolve the
 	// validation error that prevented a previous cold start.
 	if e.step == recoverJournal && err == nil {
@@ -52,7 +60,7 @@ func (m *Manager) complete(p *continuation, e event) (any, error) {
 	switch {
 	case c.last.InspectionHold:
 		r.State = "held"
-	case !c.serving && g.runtime.unpublished != nil:
+	case !c.serving && e.unpublished:
 		r.State = "unpublished"
 	case !c.serving && c.repair:
 		r.State = "repair"
@@ -67,17 +75,30 @@ func (m *Manager) complete(p *continuation, e event) (any, error) {
 		}
 		// During interrupted cleanup the last published network can outlive
 		// the link. Never substitute staged fields for a missing baseline.
-		if n := g.base.network; n != nil {
-			r.Network = &servingNetwork{Port: g.base.port, Device: n.Uplink, IPv4CIDR: n.IPv4CIDR, IPv6CIDR: n.IPv6CIDR}
-		}
+		r.Network = e.network
+	}
+	c.failure = err
+	if c.last.Generation == Started && err != nil {
+		c.last.AccessProof = nil
 	}
 	c.last.Terminal = &r
 	c.last.Ready = c.serving && !c.last.InspectionHold && c.last.Ready
-	if device := g.link.device; device != nil {
-		device.published.Store(c.last.Ready)
+}
+
+// The admin notice outlives the RPC. Describe only a verified generation.
+// Routing errors already include a diagnostic from the API.
+func (o Outcome) restartRejection(err error, n *servingNetwork) error {
+	if RestartCauseFor(err) == Routing || o.InspectionHold {
+		return err
 	}
-	if err != nil {
-		return nil, err
+	switch {
+	case o.Generation == Restored && o.Ready && n != nil:
+		return fmt.Errorf("%w\nRestored the previous network on UDP port %d.", err, n.Port)
+	case o.Generation == Retained && o.Ready && n != nil:
+		return fmt.Errorf("%w\nThe previous network is still serving on UDP port %d.", err, n.Port)
+	case o.Generation == Absent:
+		return fmt.Errorf("%w\nThe tunnel is down. Correct the problem and restart the interface.", err)
+	default:
+		return err
 	}
-	return true, nil
 }

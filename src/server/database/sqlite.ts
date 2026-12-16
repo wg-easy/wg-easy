@@ -15,7 +15,8 @@ export async function connect(options: {
   interfaceName: string;
   disableIpv6: boolean;
 }) {
-  const client = createClient({ url: 'file:/etc/wireguard/wg-easy.db' });
+  const url = 'file:/etc/wireguard/wg-easy.db';
+  const client = createClient({ url });
   const db = drizzle({ client, schema });
   try {
     await migrate(db);
@@ -24,7 +25,7 @@ export async function connect(options: {
       await disableIpv6(db, options.interfaceName);
     }
     return {
-      store: createStore(db, options.interfaceName),
+      store: createStore(db, options.interfaceName, { url, client }),
       close: () => client.close(),
     };
   } catch (error) {

@@ -74,15 +74,13 @@ type dataRequest struct {
 
 type continuation struct {
 	ReconcileRequest
-	step   work
-	report Report
+	step work
 
 	unpublished bool
 	prepared    *preparedActivation
 	verified    *verifiedActivation
 	request     dataRequest
 	kind        string
-	rejection   error
 }
 
 var ErrInvalidReconcile = errors.New("invalid or stale tunnel reconciliation request")

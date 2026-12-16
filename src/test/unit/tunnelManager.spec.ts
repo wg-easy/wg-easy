@@ -9,6 +9,7 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
 
+import * as clients from '#server/features/vpn/clients';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as interfaces from '#server/features/vpn/interface';
 import * as ipc from '#server/features/vpn/tunnelManager';
@@ -1252,4 +1253,92 @@ test('cold routed replies use the prepared hook sequence without a renumber', as
     )
   ).toBe(true);
   expect(await lifecycle.tunnelReady()).toBe(true);
+});
+
+test.each(['unrelated', 'settings', 'account', 'proposal'] as const)(
+  'releases SQLite while probing the first filtered site and rechecks the %s change',
+  async (change) => {
+    const { store, manager, observer } = await fileBackedVpn();
+    await store.interfaces.update({ firewallEnabled: true });
+    await lifecycle.start();
+    await observer.executeMultiple(`
+      CREATE TABLE changes (id INTEGER);
+      CREATE TRIGGER record_change AFTER UPDATE OF server_allowed_ips ON clients_table
+      BEGIN INSERT INTO changes VALUES (NEW.id); END;`);
+    const checking = Promise.withResolvers<undefined>();
+    const finish = Promise.withResolvers<true>();
+    manager.check.mockImplementationOnce(() => {
+      checking.resolve(undefined);
+      return finish.promise;
+    });
+    let site = '192.0.2.0/24';
+    const result = lifecycle.commitClient(admin, (tx) =>
+      tx.clients.update(1, { serverAllowedIps: [site] })
+    );
+    try {
+      await Promise.race([checking.promise, result]);
+      expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
+      await observer.execute(
+        'UPDATE clients_table SET enabled=enabled WHERE 0'
+      );
+      if (change === 'settings') {
+        await store.clients.update(1, { name: 'Concurrent edit' });
+      } else if (change === 'account') {
+        await store.users.update(1, { role: roles.CLIENT });
+      } else if (change === 'proposal') {
+        site = '198.51.100.0/24';
+      } else {
+        await store.oneTimeLinks.save(1, 'profile', '2099-01-01');
+      }
+    } finally {
+      finish.resolve(true);
+    }
+    const accepted = change === 'unrelated';
+    if (accepted) {
+      await result;
+      expect(await store.oneTimeLinks.getByToken('profile')).toBeDefined();
+    } else {
+      await expect(result).rejects.toMatchObject({
+        status: change === 'account' ? 403 : 409,
+      });
+    }
+    const client = await store.clients.get(1);
+    expect(client?.serverAllowedIps).toEqual(accepted ? [site] : []);
+    if (change === 'settings') {
+      expect(client?.name).toBe('Concurrent edit');
+    }
+    expect((await observer.execute('SELECT * FROM changes')).rows).toHaveLength(
+      accepted ? 1 : 0
+    );
+  }
+);
+
+test('rechecks client ownership after probing a filtered site during enable', async () => {
+  const { store, manager } = await fileBackedVpn();
+  const owner = { id: 2, role: roles.CLIENT };
+  await store.users.insert({
+    ...owner,
+    username: 'owner',
+    name: 'Owner',
+    totpVerified: false,
+    enabled: true,
+  });
+  await store.clients.update(1, {
+    userId: owner.id,
+    enabled: false,
+    serverAllowedIps: ['192.0.2.0/24'],
+  });
+  await store.interfaces.update({ firewallEnabled: true });
+  await lifecycle.start();
+  manager.check.mockImplementationOnce(async () => {
+    await store.clients.update(1, { userId: admin.id });
+    return true;
+  });
+  await expect(clients.apply(owner, 1, 'enable')).rejects.toMatchObject({
+    status: 403,
+  });
+  expect(await store.clients.get(1)).toMatchObject({
+    userId: admin.id,
+    enabled: false,
+  });
 });

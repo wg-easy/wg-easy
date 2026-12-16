@@ -14,21 +14,6 @@ import (
 
 var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation")
 
-// Access reconciliation can change peer keys, source ownership and
-// filtering. It never submits transport, endpoint or route changes.
-type grantSettings struct {
-	peers  []vpn.Peer
-	filter *firewall.Config
-}
-
-func (s tunnelConfig) accessPolicy() grantSettings {
-	peers := make([]vpn.Peer, len(s.peers))
-	for i, p := range s.peers {
-		peers[i] = vpn.Peer{ID: p.ID, PublicKey: p.PublicKey, PreSharedKey: p.PreSharedKey, AllowedIPs: p.AllowedIPs}
-	}
-	return grantSettings{peers: peers, filter: s.Firewall}
-}
-
 // Removing a host can reveal a different peer's site at the same prefix.
 // Recompute all retained grants under the packet guards. A new peer still
 // waiting for its endpoint must wait for a full sync before it can join.
@@ -165,24 +150,16 @@ func (m *Manager) applyAccess(name string, input grantSnapshot, revoked []string
 		}
 		return ErrForeignLink
 	}
-	if err := a.checkGrants(); err != nil {
-		return err
-	}
-	saved, err := input.configWithExport(input.ExportFields)
+	u, err := a.planSave(input.desiredConfig, input.ExportFields)
 	if err != nil {
 		return err
 	}
-	s, err := m.prepareUpdate(name, saved)
-	if err != nil {
-		return err
-	}
-	return m.rejectSettings(name, s, nil)
+	return m.rejectSettings(name, u.live, nil)
 }
 
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
-	s = s.servingGrants(m.generation(name).base)
 	err := m.reconcileRejectedUpdate(name, s.accessPolicy(), cause)
 	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
 }

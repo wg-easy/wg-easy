@@ -140,13 +140,11 @@ type verifiedLink struct {
 }
 
 func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snapshot activationSnapshot) error {
-	o := m.Outcome(p.Name)
 	runtime := &m.generation(p.Name).runtime
 	// Until acknowledgement, recovery must withdraw unconfirmed grants
 	// before running shutdown hooks, even for an unchanged allocation.
 	runtime.unpublished = &snapshot
-	if o.Operation != op || o.Generation != Started || !o.Ready || !o.AccessConfirmed ||
-		link == nil || !link.Owned || !link.Up || link.Name != p.Name || link.Kind != p.kind ||
+	if link == nil || !link.Owned || !link.Up || link.Name != p.Name || link.Kind != p.kind ||
 		link.AddressPlan != snapshot.addressPlan {
 		return errors.New("could not verify the newly started tunnel")
 	}
@@ -179,7 +177,8 @@ func (a *verifiedActivation) requestPublication(m *Manager, p *continuation) any
 // Acknowledgement is the only way to promote the verified activation to a
 // published network. A stale snapshot leaves recovery responsible for cleanup.
 type publishedActivation struct {
-	managed bool
+	managed       bool
+	pendingRoutes error
 }
 
 func (m *Manager) acknowledge(name string, a *verifiedActivation, response *dataResponse) (*publishedActivation, error) {
@@ -188,18 +187,21 @@ func (m *Manager) acknowledge(name string, a *verifiedActivation, response *data
 		return nil, fmt.Errorf("confirm tunnel startup: %s", response.Failure)
 	}
 	if a.plan != nil {
-		if response.Publication.Status == "committed" {
-			if err := m.consumePublication(name, a.plan); err != nil {
-				return nil, err
-			}
-			return &publishedActivation{managed: a.plan.Managed}, nil
+		if response.Publication.Status != "committed" {
+			return nil, nil
 		}
-	} else if response.Snapshot == a.fingerprint {
+		if err := m.consumePublication(name, a.plan); err != nil {
+			return nil, err
+		}
+	} else {
+		if response.Snapshot != a.fingerprint {
+			return nil, nil
+		}
 		m.generation(name).runtime.unpublished = nil
-		return &publishedActivation{managed: true}, nil
 	}
-	if a.operation == recoverOperation {
-		return nil, nil
+	receipt := &publishedActivation{managed: a.plan == nil || a.plan.Managed}
+	if a.link != nil {
+		receipt.pendingRoutes = a.link.PendingRoutes
 	}
-	return nil, errors.Join(ErrStaleSnapshot, m.Recover(name, false))
+	return receipt, nil
 }

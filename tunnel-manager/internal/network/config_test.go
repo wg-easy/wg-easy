@@ -302,11 +302,11 @@ func TestServerConfigDuringStagedEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	live, err := inputs.forGeneration("wg0", running, nil)
+	live, err := inputs.forGeneration("wg0", running)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := inputs.forGeneration("wg0", configuredTunnel{}, nil)
+	fresh, err := inputs.forGeneration("wg0", configuredTunnel{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +316,7 @@ func TestServerConfigDuringStagedEdit(t *testing.T) {
 		gateway, subnet, runtimeHook, exportHook string
 		port                                     uint16
 	}{
-		{"live", live, "10.8.0.15/24", "10.8.0.15/24", "eth0 51820 10.8.0.0/24 fd00::/64 8080", "eth1 51830 10.8.0.0/24 fd00::/64 8080", 51820},
+		{"live", live, "10.9.0.1/24", "10.8.0.15/24", "eth0 51820 10.8.0.0/24 fd00::/64 8080", "eth1 51830 10.9.0.0/24 fd09::/64 8080", 51820},
 		{"fresh", fresh, "10.9.0.1/24", "10.9.0.0/24", "eth1 51830 10.9.0.0/24 fd09::/64 8080", "eth1 51830 10.9.0.0/24 fd09::/64 8080", 51830},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -404,11 +404,15 @@ func TestRollbackKeepsPendingGatewayOutOfServingConfig(t *testing.T) {
 		Hooks:   hooks.Commands{PostUp: "echo {{table}} {{port}}"},
 		Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerAllowedIPs: []string{"0.0.0.0/0", "192.0.2.0/24"}}},
 	}
-	s, err := saved.startConfig("wg0")
+	s, err := saved.parseConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, plan, err := s.forServingStart("wg0", base, hooks.Environment{Table: "off"})
+	u, err := (&generation{base: base}).planUpdate("wg0", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, plan, err := u.live.forServingStart("wg0", base, hooks.Environment{Table: "off"})
 	if err != nil {
 		t.Fatal(err)
 	}

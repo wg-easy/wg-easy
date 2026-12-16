@@ -5,8 +5,12 @@ import { createClient } from '@libsql/client';
 import { expect, test, onTestFinished } from 'vitest';
 
 import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
+import { testKey } from '../helpers/wireguardKeys';
+import { profileAddresses } from '../helpers/lifecycleModel';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
+import { download, redeemOneTimeLink } from '#server/features/vpn/provisioning';
+import { roles } from '#shared/utils/permissions';
 
 async function interrupted(crash?: 'activation' | 'commit', filtering = false) {
   const host = await simulatedHost('', { filtering });
@@ -29,7 +33,12 @@ fs.appendFileSync(root+"/at-teardown",JSON.stringify({address,peers:peers?.lengt
     await observer.execute(`CREATE TRIGGER reject_update BEFORE UPDATE OF ipv4_address ON clients_table
     BEGIN SELECT RAISE(ABORT,'publication interrupted'); END`);
     await expect(lifecycle.restart()).rejects.toMatchObject({
-      outcome: { generation: 'started', ready: false, next: 'recover' },
+      outcome: {
+        generation: 'started',
+        ready: false,
+        next: 'recover',
+        terminal: { scope: 'startup', state: 'unpublished' },
+      },
     });
     await observer.execute('DROP TRIGGER reject_update');
   }
@@ -195,7 +204,8 @@ test('an acknowledged publication cannot be replayed after an edit back to the o
   await control('occupied');
   expect(await driver.step('restart')).toMatchObject({
     address: '10.91.0.2',
-    publications: 2,
+    // Initial publication, manual edit back, then the new activation.
+    publications: 3,
     ready: true,
   });
 });
@@ -297,3 +307,189 @@ test.each([false, true])(
     );
   }
 );
+
+test.each(['acknowledge', 'interrupt', 'edit'] as const)(
+  'profile readers see the whole commit before acknowledgement (%s)',
+  async (action) => {
+    const { driver, store, observe, live, interruptStats, assignments } =
+      await simulatedHost();
+    const ipv6 = 'fdcc:ad94:bacf:61a4::cafe:3';
+    await store.clients.insert({
+      ...(await store.clients.get(1))!,
+      id: 2,
+      publicKey: testKey(32),
+      ipv4Address: '10.8.0.43',
+      ipv6Address: ipv6,
+      enabled: false,
+    });
+    const checkWrites = async (first: number, second: number) => {
+      expect(await assignments()).toMatchObject([
+        { id: 1, writes: first },
+        { id: 2, writes: second },
+      ]);
+    };
+    const checkSecondProfile = async (address: string) => {
+      const file = await download({ id: 1, role: roles.ADMIN }, 2);
+      expect(profileAddresses(file.contents)).toEqual([
+        `Address = ${address}/32, ${ipv6}/128`,
+      ]);
+    };
+    await driver.step('save');
+    const token = 'profile2';
+    await store.oneTimeLinks.save(
+      2,
+      token,
+      new Date(Date.now() + 300_000).toISOString()
+    );
+    const writing = Promise.withResolvers<undefined>();
+    const commit = Promise.withResolvers<undefined>();
+    const committed = Promise.withResolvers<undefined>();
+    const acknowledge = Promise.withResolvers<undefined>();
+    const transaction = store.transaction;
+    store.transaction = async (run) => {
+      let publishing = false;
+      const result = await transaction((tx) => {
+        const update = tx.clients.update.bind(tx.clients);
+        tx.clients.update = async (...args) => {
+          const updated = await update(...args);
+          publishing = true;
+          writing.resolve(undefined);
+          await commit.promise;
+          return updated;
+        };
+        return run(tx);
+      });
+      if (publishing) {
+        committed.resolve(undefined);
+        await acknowledge.promise;
+      }
+      return result;
+    };
+
+    const restart = lifecycle.restart();
+    let replacement;
+    try {
+      await Promise.race([writing.promise, restart]);
+      replacement = await live();
+      expect(replacement.generation.linkGroup).not.toBe(
+        driver.original.linkGroup
+      );
+      expect(replacement.peers).toEqual([
+        `${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`,
+      ]);
+      expect(await observe()).toMatchObject({
+        address: '10.8.0.42',
+        profile: [`Address = 10.8.0.42/32, ${driver.ipv6}/128`],
+        publications: 0,
+        ready: false,
+      });
+      await checkSecondProfile('10.8.0.43');
+      await checkWrites(0, 0);
+      const redemption = redeemOneTimeLink(token);
+      // Redemption is a writer. It waits for the publication transaction,
+      // but doesn't need to wait for the manager's acknowledgement.
+      await Promise.race([
+        redemption.then(() => {
+          throw new Error('Redeemed before commit');
+        }),
+        new Promise<void>((resolve) => setImmediate(resolve)),
+      ]);
+      commit.resolve(undefined);
+      await Promise.race([committed.promise, restart]);
+      expect(await observe()).toMatchObject({
+        address: '10.91.0.2',
+        profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
+        publications: 1,
+        ready: false,
+      });
+      await checkSecondProfile('10.91.0.3');
+      await checkWrites(1, 1);
+      expect(profileAddresses((await redemption).contents)).toEqual([
+        `Address = 10.91.0.3/32, ${ipv6}/128`,
+      ]);
+      const redeemed = await store.oneTimeLinks.getByToken(token);
+      expect(Date.parse(redeemed!.expiresAt)).toBeLessThanOrEqual(
+        Date.now() + 10_000
+      );
+      expect(await live()).toEqual(replacement);
+      if (action !== 'acknowledge') {
+        // Interrupt an unrelated read with SQLite committed but the publication
+        // receipt still in transit. The kernel link and journal survive.
+        await interruptStats();
+      }
+    } finally {
+      store.transaction = transaction;
+      commit.resolve(undefined);
+      acknowledge.resolve(undefined);
+    }
+    if (action === 'acknowledge') {
+      await restart;
+      expect(await live()).toEqual(replacement);
+      expect(await observe()).toMatchObject({ publications: 1, ready: true });
+      await checkWrites(1, 1);
+      return;
+    }
+    await expect(restart).rejects.toThrow('Tunnel manager');
+    const edited = action === 'edit';
+    if (edited) {
+      await store.clients.update(1, { ipv4Address: '10.91.0.57' });
+    }
+    const address = edited ? '10.91.0.57' : '10.91.0.2';
+    const retry = await driver.step('restart');
+    expect(retry.generation.linkGroup).not.toBe(
+      replacement.generation.linkGroup
+    );
+    await checkSecondProfile('10.91.0.3');
+    await checkWrites(edited ? 2 : 1, 1);
+    expect(retry).toMatchObject({
+      address,
+      profile: [`Address = ${address}/32, ${driver.ipv6}/128`],
+      peers: [`${driver.key} ${address}/32 ${driver.ipv6}/128`],
+      publications: edited ? 2 : 1,
+      ready: true,
+    });
+  }
+);
+
+test('a waiting redemption respects revocation before the writer releases SQLite', async () => {
+  const { store } = await simulatedHost();
+  const token = 'revoked';
+  await store.oneTimeLinks.save(
+    1,
+    token,
+    new Date(Date.now() + 300_000).toISOString()
+  );
+  const { redemption } = await store.transaction(async (tx) => {
+    await tx.oneTimeLinks.delete(1);
+    // Start redemption before committing the revocation.
+    return { redemption: redeemOneTimeLink(token) };
+  });
+  await expect(redemption).rejects.toMatchObject({ status: 404 });
+});
+
+test('a separate SQLite writer can commit while a link waits, and the next save still works', async () => {
+  const { dir, store } = await simulatedHost();
+  const writer = createClient({ url: 'file:' + join(dir, 'wg-easy.db') });
+  onTestFinished(() => writer.close());
+  const token = 'external';
+  await store.oneTimeLinks.save(
+    1,
+    token,
+    new Date(Date.now() + 300_000).toISOString()
+  );
+  const tx = await writer.transaction();
+  try {
+    await tx.execute("UPDATE clients_table SET name='After' WHERE id=1");
+    const redemption = redeemOneTimeLink(token);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await tx.commit();
+    expect((await redemption).filename).toBe('After.conf');
+  } finally {
+    tx.close();
+  }
+  await lifecycle.commit(
+    (tx) => tx.clients.update(1, { name: 'Next' }),
+    'peer'
+  );
+  expect((await store.clients.get(1))?.name).toBe('Next');
+});

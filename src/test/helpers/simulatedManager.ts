@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,5 +108,17 @@ export async function simulatedManager(backend = 'kernel') {
       exited.mockRestore();
     }
   }
-  return { dir, control, live, readDevice, crashBeforeReply };
+  async function interruptStats() {
+    // Interrupt a read without EOF cleanup. The kernel link survives.
+    await crashBeforeReply('"id":', () =>
+      expect(lifecycle.peerStats('wg0')).rejects.toThrow('Tunnel manager')
+    );
+    if (backend === 'userspace') {
+      // Linux closes the last TUN descriptor on daemon exit.
+      const { generation } = await readDevice();
+      await unlink(join(dir, 'link.json'));
+      return generation;
+    }
+  }
+  return { dir, control, live, readDevice, crashBeforeReply, interruptStats };
 }

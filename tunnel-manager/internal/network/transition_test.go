@@ -39,7 +39,7 @@ func TestReplacementTransitions(t *testing.T) {
 }
 
 // Observe the probes scheduled by the real admission traversal, without
-// touching the host. The two delete probes cover cleanup and withdrawal.
+// touching the host. Socket, filter and gateway removal all precede deletion.
 func TestRequirementsFollowHookConsumers(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -48,9 +48,9 @@ func TestRequirementsFollowHookConsumers(t *testing.T) {
 		want     string
 	}{
 		{"before PreDown", beforeDown, hooks.Commands{PreDown: "repair"}, "guard raise routes(deferred)"},
-		{"only PostDown remains", afterPreDown, hooks.Commands{PostDown: "repair"}, "guard delete delete raise routes(deferred)"},
-		{"before deletion", afterPreDown, hooks.Commands{PostDown: "{{mtu}}"}, "guard delete delete create export preUp addresses raise routes postUp"},
-		{"PreUp cannot repair creation", beforeDown, hooks.Commands{PreUp: "repair"}, "guard delete delete create export preUp raise(deferred) routes(deferred)"},
+		{"only PostDown remains", afterPreDown, hooks.Commands{PostDown: "repair"}, "guard delete delete delete raise routes(deferred)"},
+		{"before deletion", afterPreDown, hooks.Commands{PostDown: "{{mtu}}"}, "guard delete delete delete create export preUp addresses raise routes postUp"},
+		{"PreUp cannot repair creation", beforeDown, hooks.Commands{PreUp: "repair"}, "guard delete delete delete create export preUp raise(deferred) routes(deferred)"},
 		{"after deletion", afterPostDown, hooks.Commands{PreUp: "repair"}, "create export preUp raise(deferred) routes(deferred)"},
 		{"PostUp cannot repair addresses or policy", coldStart, hooks.Commands{PostUp: "repair"}, "create export preUp addresses raise routes postUp"},
 		{"empty PreUp", coldStart, hooks.Commands{PreUp: "{{mtu}}"}, "create export preUp addresses raise routes postUp"},
@@ -97,7 +97,7 @@ func phaseAdmission(phase transitionPhase, commands hooks.Commands) admission {
 }
 
 // Exercise the actual plan order and replace only the resource probes and
-// effects. Recovery has no proposed start but must check both prerequisites
+// effects. Recovery has no proposed start but must check all prerequisites
 // before deleting the inherited interface.
 func TestPlanRechecksRemainingConsumers(t *testing.T) {
 	for _, tc := range []struct {
@@ -105,8 +105,8 @@ func TestPlanRechecksRemainingConsumers(t *testing.T) {
 		recovery, shutdown bool
 		want               string
 	}{
-		{"restart", false, false, "preDown probe-delete probe-delete delete postDown probe-create"},
-		{"inherited generation", true, false, "preDown probe-delete probe-delete delete postDown"},
+		{"restart", false, false, "preDown probe-delete probe-delete probe-delete delete postDown probe-create"},
+		{"inherited generation", true, false, "preDown probe-delete probe-delete probe-delete delete postDown"},
 		{"shutdown", true, true, "preDown delete postDown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,7 +165,7 @@ func TestPlanRechecksRemainingConsumers(t *testing.T) {
 					}
 				}
 			}
-			if err := plan.run(lifecycleRun{down: &x}); err != nil {
+			if err := plan.teardown(&x); err != nil {
 				t.Fatal(err)
 			}
 			if got := strings.Join(events, " "); got != tc.want {

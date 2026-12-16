@@ -169,6 +169,62 @@ for (const backend of ['userspace', 'kernel'] as const) {
     expect(await readFile(join(dir, 'post-up'), 'utf8')).toBe('ran\n');
   });
 
+  test.each(['PreUp', 'manual'])(
+    `reclaims the ${backend} port taken in PostDown with a %s release`,
+    async (handoff) => {
+      const { driver, dir, control, store, observe } = await simulatedHost('', {
+        backend,
+        automaticMTU: true,
+        postDown: 'echo {{port}} > "$WG_TEST_HOST/occupied"',
+      });
+      const read = (file: string) => readFile(join(dir, file), 'utf8');
+      const original = await observe();
+      await store.hooks.update({
+        preUp: handoff === 'PreUp' ? ': > "$WG_TEST_HOST/occupied"' : '{{mtu}}',
+      });
+      await lifecycle.stageCidrs({
+        ipv4Cidr: '10.91.0.0/24',
+        ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
+      });
+      if (handoff === 'manual') {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(lifecycle.restart()).rejects.toMatchObject({
+            message: expect.stringContaining('listen port'),
+            outcome: { generation: 'absent', ready: false },
+          });
+          expect(await observe()).toMatchObject(
+            unpublishedAfterDown(original.profile)
+          );
+          await expect(read('link.json')).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+          expect(await read('occupied')).toBe('51820\n');
+        }
+        await control('occupied');
+      }
+      const next = await driver.step('restart');
+      expect(next.generation.index).not.toBe(driver.original.index);
+      expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
+      expect(next).toMatchObject({
+        port: 51820,
+        gateways: ['10.91.0.1/24', 'fdcc:ad94:bacf:61a4::cafe:1/112'],
+        peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
+        address: '10.91.0.2',
+        profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
+        publications: 1,
+        ready: true,
+        restartRequired: false,
+        hookRuns: 1,
+      });
+      expect(await read('occupied')).toBe('');
+      const bind = backend === 'userspace' ? 'configure' : 'raise';
+      expect((await read('effects')).match(/^bind .+$/gm)).toEqual([
+        `bind ${bind} 51820`,
+        `bind ${bind} 51820`,
+      ]);
+    }
+  );
+
   test.each(['before', 'after'])(
     `a fault %s the ${backend} bind leaves the proposal unpublished`,
     async (when) => {

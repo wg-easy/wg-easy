@@ -14,7 +14,6 @@ import (
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
@@ -102,6 +101,21 @@ func (d defaultRoutes) automatic() policy.Families {
 	return policy.Families{}
 }
 
+func (s tunnelConfig) routePlan() (*routePlan, error) {
+	table, err := parseRoutingTable(s.RoutingTable)
+	var routes *routePlan
+	if err == nil {
+		routes, err = s.desiredRoutes(table, nil, nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.DisableIPv6 && routes.defaults.automatic().IPv6 {
+		return nil, errors.New("IPv6 automatic default requested with IPv6 disabled")
+	}
+	return routes, nil
+}
+
 // A live update keeps the running default routes. After a partial peer write,
 // only verified site prefixes can be added to them.
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
@@ -169,33 +183,6 @@ func (p *routePlan) addPrefix(prefix netip.Prefix) {
 		p.entries[key] = make(map[netip.Prefix]bool)
 	}
 	p.entries[key][prefix] = true
-}
-
-// Install the default routes before activating their lookup rules. The socket
-// mark is read after PreUp and device configuration on the verified link.
-func (m *Manager) startRoutes(ctx context.Context, routes *routePlan, r *state.HookRecord, j *state.HookJournal, deferred []netip.Prefix) (pending, err error) {
-	automatic := routes.defaults.automatic()
-	if automatic == (policy.Families{}) {
-		return m.syncRoutePlan(r.Name, routes, nil)
-	}
-	device, err := vpn.OpenDevice(m.sessionContext, m, r.Name)
-	if err != nil {
-		return nil, err
-	}
-	defer device.Release()
-	gateway, rules, err := automatic.Prepare(uint32(device.FirewallMark), r.Env.DisableIPv6, nil, 0)
-	if err != nil {
-		return nil, err
-	}
-	if err := device.SetMark(gateway.Mark); err != nil {
-		return nil, err
-	}
-	pending, err = m.syncRoutePlan(r.Name, routes, gateway)
-	if err != nil {
-		return pending, err
-	}
-	r.Gateway = gateway
-	return pending, gateway.Install(ctx, r.Name, r.Index, uint16(device.ListenPort), rules, deferred, func() error { return j.Save(r, r.Phase) })
 }
 
 // The gateway table belongs to the running link. Keep it out of the saved
@@ -396,4 +383,29 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		return pending, link.verify()
 	}
 	return pending, nil
+}
+
+// A hook or peer roam can change the path after the initial installation.
+func (x *startup) reconcileRoutes(device *vpn.DeviceStats) error {
+	paths := x.m.deviceEndpoints(x.name, device)
+	// Keep the observation even when a pool conflict rolls back startup.
+	if hints := x.routes.durableHints(device.Peers); len(hints) > 0 {
+		if err := saveLearned(x.journal, x.record, hints); err != nil {
+			return err
+		}
+	}
+	if len(x.deferred) > 0 {
+		if err := checkPoolRoutes(x.record.Index, x.deferred, paths, false, hookRouteChanges{}); err != nil {
+			return err
+		}
+		if err := x.m.EnsureAddresses(x.name, x.deferred); err != nil {
+			return err
+		}
+	}
+	var err error
+	x.pendingRoutes, err = x.m.syncRoutePlanWithStats(x.name, x.routes, x.record.Gateway, device)
+	if err != nil {
+		return err
+	}
+	return paths.checkStartedPools(x.record.Index, x.next.addresses)
 }
