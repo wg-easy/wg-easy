@@ -338,7 +338,7 @@
         "options": {
           "all": "Elke verloopdatum",
           "permanent": "Verloopt nooit",
-          "expiring": "Verloopt over 7 dagen",
+          "expiring": "Verloopt binnen 7 dagen",
           "expired": "Verlopen"
         }
       },
