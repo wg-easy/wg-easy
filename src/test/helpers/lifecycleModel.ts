@@ -22,11 +22,59 @@ const allActions = [
 ] as const;
 type Action = (typeof allActions)[number];
 
-export const seeds = process.env.WG_LIFECYCLE_SEED
-  ? [Number(process.env.WG_LIFECYCLE_SEED)]
-  : [12, 13, 42, 107, 4815, 12012];
+const phases = ['preDown', 'postDown'] as const;
+const resources = ['listener', 'gateway'] as const;
+export type Scenario = {
+  seed: number;
+  phase: 'early' | (typeof phases)[number];
+  resource: (typeof resources)[number];
+};
 
-export function sequence(seed: number, length: 'short' | 'long'): Action[] {
+// Keep the expensive Linux runs bounded. Both adapters exercise the same
+// two retry orders for each resource after each hook. The longer random
+// tails exercise live edits, expiry and journal faults on the simulator.
+export function scenarios(length: 'short' | 'long') {
+  const seedFilter = process.env.WG_LIFECYCLE_SEED;
+  const phaseFilter = process.env.WG_LIFECYCLE_PHASE;
+  // Previously recorded action lists all used the listener.
+  const resourceFilter =
+    process.env.WG_LIFECYCLE_RESOURCE ??
+    (process.env.WG_LIFECYCLE_REPLAY ? 'listener' : undefined);
+  const cases: Scenario[] = [];
+  for (const resource of resources) {
+    const seeds = seedFilter
+      ? [Number(seedFilter)]
+      : length === 'long' && resource === 'listener'
+        ? [12, 13, 42, 107, 4815, 12012]
+        : [12, 13];
+    for (const phase of phases) {
+      for (const seed of seeds) {
+        cases.push({ resource, phase, seed });
+      }
+    }
+  }
+  if (!seedFilter || phaseFilter === 'early') {
+    cases.push({
+      resource: 'listener',
+      phase: 'early',
+      seed: Number(seedFilter ?? 12),
+    });
+  }
+  const selected = cases.filter(
+    ({ resource, phase }) =>
+      (!phaseFilter || phase === phaseFilter) &&
+      (!resourceFilter || resource === resourceFilter)
+  );
+  if (!selected.length) {
+    throw new Error('Invalid WG_LIFECYCLE_PHASE or WG_LIFECYCLE_RESOURCE');
+  }
+  return selected;
+}
+
+export function sequence(
+  { seed, phase, resource }: Scenario,
+  length: 'short' | 'long'
+): readonly Action[] {
   if (!Number.isSafeInteger(seed)) {
     throw new Error('Invalid WG_LIFECYCLE_SEED');
   }
@@ -35,11 +83,14 @@ export function sequence(seed: number, length: 'short' | 'long'): Action[] {
     const actions = replay.split(',') as Action[];
     if (
       actions.some((action) => !allActions.includes(action)) ||
-      !valid(actions)
+      !valid(actions, resource)
     ) {
       throw new Error('Invalid WG_LIFECYCLE_REPLAY');
     }
     return actions;
+  }
+  if (phase === 'early') {
+    return earlyConflict;
   }
 
   let state = seed;
@@ -54,9 +105,17 @@ export function sequence(seed: number, length: 'short' | 'long'): Action[] {
   if (roll(2)) {
     steps.push('restart');
   }
-  steps.splice(1 + roll(steps.length), 0, 'disable');
+  const revokeAt = 1 + roll(steps.length);
+  const coldRetry = roll(2);
+  // Disabling the sole peer also withdraws the proposed default. Keep
+  // that grant in both gateway cases so the conflict persists on retry.
+  if (resource === 'gateway') {
+    steps.push('release', coldRetry ? 'interrupt' : 'restart');
+    return steps;
+  }
+  steps.splice(revokeAt, 0, 'disable');
   steps.push('release');
-  if (roll(2)) {
+  if (coldRetry) {
     steps.push('interrupt', 'restart');
   } else {
     steps.push('restart', 'interrupt');
@@ -107,7 +166,8 @@ export const earlyConflict = [
 ] as const;
 
 export type Driver = {
-  conflict?: 'early';
+  conflict: Scenario['phase'];
+  resource?: Scenario['resource'];
   original: Generation;
   key: string;
   ipv6: string;
@@ -115,6 +175,7 @@ export type Driver = {
     address: string;
     profile: string[];
     publications: number;
+    gateways: string[];
     peers: string[];
     endpoint?: string;
     port: number;
@@ -146,17 +207,9 @@ export function watchPublications(clientId: number) {
       BEGIN INSERT INTO publications VALUES (NEW.ipv4_address); END;`;
 }
 
-export function hookPhase(seed: number) {
-  return seed % 2 === 0 ? 'preDown' : 'postDown';
-}
-
 // A single manual address and one armed hook. Only activation may publish
 // the new assignment. Restoration gives the old network a new identity.
-async function replay(
-  seed: number,
-  actions: readonly Action[],
-  driver: Driver
-) {
+async function replay(actions: readonly Action[], driver: Driver) {
   let previous = driver.original;
   let enabled = true;
   let key = driver.key;
@@ -171,9 +224,9 @@ async function replay(
   let released = false;
   let publications = 0;
   const networks = {
-    original: { address: '10.8.0.42', port: 51820 },
-    save: { address: '10.91.0.2', port: 51901 },
-    restage: { address: '10.92.0.2', port: 51902 },
+    original: { address: '10.8.0.42', port: 51820, gateway: '10.8.0.1/24' },
+    save: { address: '10.91.0.2', port: 51901, gateway: '10.91.0.1/24' },
+    restage: { address: '10.92.0.2', port: 51902, gateway: '10.92.0.1/24' },
   };
   let saved = networks.original;
   let active = networks.original;
@@ -186,8 +239,7 @@ async function replay(
       saved = networks[action];
     }
     const admitted = released || driver.conflict !== 'early';
-    const restored =
-      admitted && restart && !ran && hookPhase(seed) === 'postDown';
+    const restored = restart && !ran && driver.conflict === 'postDown';
     if (action === 'rotate') {
       key = Buffer.alloc(32, 52 + rotations++).toString('base64');
     }
@@ -195,7 +247,7 @@ async function replay(
       endpoint = '198.51.100.1:51820';
     }
     if (action === 'lostAck') {
-      site = '192.0.2.10/32 ';
+      site = '192.0.2.10/32';
     }
     if (action === 'checkpoint') {
       checkpointRuns++;
@@ -221,7 +273,14 @@ async function replay(
         active = saved;
       }
     }
-    const { address, port } = active;
+    const { address, port, gateway } = active;
+    const allowed = [address + '/32', driver.ipv6 + '/128'];
+    if (driver.resource === 'gateway' && active !== networks.original) {
+      allowed.push('0.0.0.0/0');
+    }
+    if (site) {
+      allowed.push(site);
+    }
     // This model runs an unfiltered kernel link. A suspended PreDown
     // must retire the peers even while their saved grants remain enabled.
     const hasPeer = enabled && action !== 'checkpoint';
@@ -229,17 +288,16 @@ async function replay(
       address,
       profile: [`Address = ${address}/32, ${driver.ipv6}/128`],
       publications,
+      gateways: [gateway, 'fdcc:ad94:bacf:61a4::cafe:1/112'],
       ...(checkEndpoint ? { endpoint: hasPeer ? endpoint : undefined } : {}),
-      peers: hasPeer
-        ? [key + ' ' + address + '/32 ' + site + driver.ipv6 + '/128']
-        : [],
+      peers: hasPeer ? [[key, ...allowed.sort()].join(' ')] : [],
       port,
       generation: restored || (restart && released) ? 'new' : 'same',
       ready:
         action !== 'checkpoint' &&
         (!ran ||
           active !== networks.original ||
-          hookPhase(seed) === 'postDown'),
+          driver.conflict === 'postDown'),
       restartRequired: active !== saved || action === 'checkpoint',
       syncPending,
       hookRuns: Number(ran) + checkpointRuns,
@@ -280,7 +338,15 @@ async function replay(
   }
 }
 
-function valid(actions: readonly Action[]) {
+function valid(actions: readonly Action[], resource?: Scenario['resource']) {
+  if (
+    resource === 'gateway' &&
+    actions.some(
+      (action) => !['save', 'restart', 'release', 'interrupt'].includes(action)
+    )
+  ) {
+    return false;
+  }
   const release = actions.indexOf('release');
   const blocked = actions.slice(1, release < 0 ? actions.length : release);
   // Keep a write paired with its retry and a checkpoint with the generation
@@ -336,9 +402,8 @@ export async function checkSequence(
   setup: () => Promise<Driver>,
   budget = 64
 ) {
-  const run = async (steps: readonly Action[]) =>
-    replay(seed, steps, await setup());
-  const first = await run(actions);
+  const driver = await setup();
+  const first = await replay(actions, driver);
   if (!first) {
     return;
   }
@@ -352,13 +417,15 @@ export async function checkSequence(
   ) {
     for (let i = 1; i + size <= failure.actions.length && budget > 0; i++) {
       const candidate: Action[] = failure.actions.toSpliced(i, size);
-      if (!valid(candidate)) {
+      if (!valid(candidate, driver.resource)) {
         continue;
       }
       budget--;
       // A broken deployment may prevent another setup. Keep the last
       // confirmed reproducer in that case.
-      const shorter = await run(candidate).catch(() => undefined);
+      const shorter = await setup()
+        .then((fresh) => replay(candidate, fresh))
+        .catch(() => undefined);
       if (shorter && shorter.guarantee === failure.guarantee) {
         failure = shorter;
         i = 0;
@@ -366,7 +433,8 @@ export async function checkSequence(
     }
   }
   const { guarantee, expected, actual } = failure;
+  const resource = driver.resource ? ` resource=${driver.resource}` : '';
   throw new Error(
-    `seed=${seed} guarantee=${guarantee} expected=${JSON.stringify(expected)} actual=${JSON.stringify(actual)} replay=${failure.actions.join(',')}`
+    `seed=${seed} guarantee=${guarantee} phase=${driver.conflict}${resource} expected=${JSON.stringify(expected)} actual=${JSON.stringify(actual)} replay=${failure.actions.join(',')}`
   );
 }

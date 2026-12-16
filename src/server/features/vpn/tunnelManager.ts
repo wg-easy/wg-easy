@@ -17,6 +17,7 @@ const maxPendingReads = 8;
 const requestTimeoutMs = 5 * 60 * 1000;
 
 const id = z.int().positive();
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 export const lifecycleOutcome = z.object({
   operation: z.enum([
     'prepare',
@@ -33,6 +34,9 @@ export const lifecycleOutcome = z.object({
   generation: z.enum(['retained', 'restored', 'started', 'absent', 'unknown']),
   ready: z.boolean(),
   accessConfirmed: z.boolean(),
+  accessProof: z
+    .strictObject({ kind: z.enum(['removed', 'peers']), fingerprint })
+    .optional(),
   syncPending: z.boolean(),
   restartRequired: z.boolean(),
   restartCause: z.enum(['routing', 'transport']).optional(),
@@ -53,7 +57,6 @@ const reply = z.union([
   }),
 ]);
 const token = z.string().min(1);
-const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 type Proposal = Omit<Settings, 'name'> & {
   fingerprint: string;
   addressPlan?: string;

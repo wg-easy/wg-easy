@@ -222,6 +222,8 @@ describe('client mutation sequencing', () => {
   test.each([
     { generation: 'retained' as const, accessConfirmed: false },
     { generation: 'unknown' as const, accessConfirmed: true },
+    { accessProof: undefined },
+    { accessProof: { kind: 'peers', fingerprint: 'a'.repeat(64) } },
   ])(
     'requires proof on the serving generation for a committed disable (%j)',
     async (result) => {
@@ -237,6 +239,35 @@ describe('client mutation sequencing', () => {
         testKey(31),
       ]);
       expect(manager.peerStats).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['success', 'error'])(
+    'does not confirm a deletion with a different removal proof on %s',
+    async (reply) => {
+      await disableClient(clientEvent(2));
+      const other = manager.servingReply.mock.lastCall![0].outcome.accessProof;
+      expect(other?.kind).toBe('removed');
+      manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
+        outcome.accessProof = other;
+        if (reply === 'error') {
+          throw Object.assign(new Error('Unrelated export failed'), {
+            outcome,
+          });
+        }
+      });
+      await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+        status: 503,
+        data: { committed: true },
+      });
+      expect(await clients.get(1)).toBeUndefined();
+      expect((await manager.live()).peers).toHaveLength(1);
+      await maintain();
+      expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+        testKey(31),
+      ]);
+      await maintain();
+      expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
     }
   );
 
@@ -401,6 +432,22 @@ describe('client mutation sequencing', () => {
   test('keeps earlier keys until an observed update confirms a rotation', async () => {
     manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
       outcome.generation = 'unknown';
+    });
+    await rotateKeyPair(clientEvent());
+    await disableClient(clientEvent());
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+      keyPair.publicKey,
+      testKey(31),
+    ]);
+  });
+
+  test('a previous peer set cannot confirm a later rotation', async () => {
+    const earlier = manager.reply.mock.lastCall![0].outcome.accessProof;
+    expect(earlier?.kind).toBe('peers');
+    manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
+      expect(outcome.accessProof?.kind).toBe('peers');
+      expect(outcome.accessProof).not.toEqual(earlier);
+      outcome.accessProof = earlier;
     });
     await rotateKeyPair(clientEvent());
     await disableClient(clientEvent());

@@ -40,22 +40,24 @@ The Linux network tests need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isola
 
 ### Replaying tunnel lifecycle failures
 
-CI runs six seeded sequences through the application queue and the Go controller over the same stdio interface as the container. A test worker built with `-tags=simhost` simulates host resources. After every action the model compares the expected network with the simulated device, a separate SQLite connection, a downloaded profile, health and hook effects. The packaged tests replay the short sequences for seeds 12 and 13 against SQLite and Linux. Even seeds trigger a port conflict in PreDown. Odd seeds trigger it in PostDown.
+Both the simulated host and packaged Linux tests run the same restart cases through the application queue and the Go controller. Each down hook can occupy the proposed UDP port (`listener`) or install a competing IPv4 default in table 600 (`gateway`). Both cases reject two restarts before releasing the resource. Seed 12 retries in the same process and seed 13 retries after a process exit. A separate `early` case occupies the port before PreDown.
 
-On failure, the test reports the first violated guarantee, expected and actual state, and the shortest sequence it reproduced within its replay budget. Run these commands from `src` with the reported seed and comma-separated actions. Omit `WG_LIFECYCLE_REPLAY` to regenerate the sequence.
+After each action the model checks both client addresses through a separate SQLite connection, the number of committed IPv4 assignments, the downloaded profile, the serving interface identity, gateway prefixes, peer grants, port, health and hook count. A PreDown rejection must retain the original interface. A PostDown rejection must restore the previous network on a new generation. The second rejection must preserve whichever generation survived the first.
+
+On failure, the test reports the first violated guarantee, expected and actual state, and the shortest sequence it reproduced within its replay budget. Run these commands from `src` with the reported seed, phase, resource and comma-separated actions. Omit `WG_LIFECYCLE_REPLAY` to regenerate the sequence. Omit `WG_LIFECYCLE_PHASE` to exercise both hooks.
 
 ```sh
-WG_LIFECYCLE_SEED=12 WG_LIFECYCLE_REPLAY=save,restart,disable pnpm test:unit test/unit/lifecycleModel.spec.ts
-WG_LIFECYCLE_SEED=12 pnpm test:e2e lifecycleModel.spec.ts
+WG_LIFECYCLE_SEED=12 WG_LIFECYCLE_PHASE=preDown WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,restart,disable pnpm test:unit test/unit/lifecycleModel.spec.ts
+WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=postDown WG_LIFECYCLE_RESOURCE=gateway WG_LIFECYCLE_REPLAY=save,restart,restart,release,interrupt pnpm test:e2e lifecycleModel.spec.ts
 ```
 
 For a live failure that must remain pending through a rejected restart, run the following replay. It checks that maintenance clears the live error while the new subnet stays staged.
 
 ```sh
-WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_REPLAY=save,failSync,restart,maintain,release,restart pnpm test:unit test/unit/lifecycleModel.spec.ts
+WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,failSync,restart,maintain,release,restart pnpm test:unit test/unit/lifecycleModel.spec.ts
 ```
 
-The packaged sequence supports `save`, `restart`, `disable`, `enable`, `release` and `interrupt`. The longer simulated sequences also restage settings, rotate and expire keys and exercise these failures.
+Gateway replays support `save`, `restart`, `release` and `interrupt`. The peer must stay enabled to keep its proposed default route. Listener replays also support `disable` and `enable`. Six longer listener sequences per hook use the Go worker built with `-tags=simhost` to restage settings, rotate and expire keys and exercise these failures.
 
 | Actions | What to check |
 | --- | --- |

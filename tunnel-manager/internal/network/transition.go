@@ -56,10 +56,16 @@ func (a *admission) remainingHooks() hookSet {
 
 func (a *admission) due(handoff hookSet) bool { return a.pending&handoff == 0 }
 
+// A handoff can defer acquisition while some facts are still needed now.
+// A probe never reserves the resource. Check the effect at its first
+// consumer and recheck any state that PostUp could have changed.
 type prerequisite struct {
-	handoff hookSet
-	check   func(*admission) error
-	verify  func(*startup) error
+	backend     driverSelection
+	handoff     hookSet
+	check       func(*admission) error
+	deferred    func(*admission) error
+	verify      func(*startup) error
+	afterPostUp func(*startup, *vpn.DeviceStats) error
 }
 
 // Admission, journaled teardown and activation follow one order. A check
@@ -97,15 +103,15 @@ func lifecycleSteps() []lifecycleStep {
 		}},
 		{name: "configure", up: (*startup).configure, requires: []prerequisite{
 			{check: (*admission).configuredEndpoints},
-			userspaceBind,
+			listener(userspaceDriver),
 		}},
 		{name: "addresses", up: (*startup).addresses, requires: []prerequisite{
 			{check: (*admission).ipv6, handoff: throughPreUp},
 			{check: (*admission).initialPools},
 		}},
-		{name: "raise", up: (*startup).raise, requires: []prerequisite{kernelBind}},
+		{name: "raise", up: (*startup).raise, requires: []prerequisite{listener(kernelDriver)}},
 		{name: "routes", up: (*startup).installRoutes, requires: []prerequisite{
-			{check: (*admission).gateway},
+			gatewayResource(),
 			{check: (*admission).transportRoutes},
 			{check: (*admission).initialMTU},
 		}},
@@ -196,8 +202,15 @@ func (a *admission) checkSteps(steps []lifecycleStep) error {
 			continue
 		}
 		for _, req := range step.requires {
-			if req.check != nil && a.due(req.handoff) {
-				if err := req.check(a); err != nil {
+			if !req.backend.matches(a.next.driver, a.m, a.name) {
+				continue
+			}
+			check := req.check
+			if !a.due(req.handoff) {
+				check = req.deferred
+			}
+			if check != nil {
+				if err := check(a); err != nil {
 					return fmt.Errorf("%s: %w", step.name, err)
 				}
 			}
@@ -407,64 +420,4 @@ func (a *admission) clientRules() error {
 		return nil
 	}
 	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !a.next.DisableIPv6, a.next.Firewall))
-}
-
-// A userspace device can bind during the configuration write. A kernel
-// link first consumes its configured port when brought up.
-var (
-	userspaceBind = listener(true)
-	kernelBind    = listener(false)
-)
-
-func listener(userspace bool) prerequisite {
-	return prerequisite{
-		check: func(a *admission) error {
-			if userspace != (a.next.driver.executable != nil) {
-				return nil
-			}
-			return a.port()
-		},
-		verify: func(x *startup) error {
-			selected := x.m.generation(x.name).runtime.daemon != nil
-			if x.next.driver != nil {
-				selected = x.next.driver.executable != nil
-			}
-			if userspace != selected {
-				return nil
-			}
-			return x.verifyListener()
-		},
-	}
-}
-
-func (a *admission) port() error {
-	port := a.next.Device.ListenPort
-	changed := int(port) != a.previousPort
-	// The serving listener owns an unchanged port until deletion. Only
-	// cold starts and the released original port allow a PreUp handoff.
-	if !changed && a.old != nil {
-		return nil
-	}
-	if !a.due(preUpHook) && (a.phase == coldStart || !changed) {
-		return nil
-	}
-	if err := CheckListenPort(a.name, port); err != nil {
-		// After deletion an occupied unchanged port blocks restoration too.
-		return prerequisiteFailure{cause: err, shared: !changed}
-	}
-	return nil
-}
-
-// A successful write is not evidence that the requested port took effect.
-// Check the owned device before continuing. Activation checks it again
-// after any remaining hooks and before committing the address plan.
-func (x *startup) verifyListener() error {
-	device, err := x.m.readDeviceStats(x.ctx, x.name)
-	if err != nil {
-		return err
-	}
-	if port := x.next.Device.ListenPort; device.ListenPort != int(port) {
-		return fmt.Errorf("expected UDP listen port %d for %s, observed %d", port, x.name, device.ListenPort)
-	}
-	return nil
 }

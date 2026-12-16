@@ -1,41 +1,69 @@
 import {
   checkSequence,
-  earlyConflict,
-  hookPhase,
   profileAddresses,
-  seeds,
+  scenarios,
   sequence,
   type Driver,
 } from '../helpers/lifecycleModel';
 
 import { expect, test } from './fixtures';
-import { generation, restartScenario } from './restartScenario';
+import { gateways, generation, restartScenario } from './restartScenario';
 
 const iface = '/api/admin/interface';
 
 test.use({ keepNamespace: true, ipv6: true });
 
-for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
-  const early = scenarioSeed === null;
-  const seed = scenarioSeed ?? 12;
-  const title = early
-    ? 'packaged port conflict before PreDown'
-    : `packaged lifecycle sequence seed=${seed} (${hookPhase(seed)})`;
+for (const model of scenarios('short')) {
+  const { phase, seed, resource } = model;
+  const gateway = resource === 'gateway';
+  const title = `packaged lifecycle sequence seed=${seed} ${resource} ${phase}`;
   test(title, async ({ app, api, request }) => {
     test.slow();
+    if (gateway) {
+      await api.post(iface, {
+        ...(await api.json(iface)),
+        routingTable: '600',
+      });
+    } else {
+      await app.shell(
+        '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
+      );
+    }
     const scenario = await restartScenario(app, api, request);
     const saved = await api.json(iface);
-    await app.shell(
-      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-    );
+    const occupy = gateway
+      ? 'ip -4 route add default dev lo table 600'
+      : 'wg set wg-holder listen-port 51901';
     const release = () =>
-      app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+      gateway
+        ? app.shell('ip -4 route del default dev lo table 600')
+        : app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+    const defaults = async () =>
+      (await app.shell('ip -4 route show table all exact default'))
+        .split('\n')
+        .filter((route) => /\btable 600\b/.test(route));
+    // A reduced replay can end before the armed hook runs. Resetting the
+    // original network can then run that hook for the first time.
+    async function resetConflict() {
+      if (
+        !gateway ||
+        (await defaults()).some((route) => /\bdev lo\b/.test(route))
+      ) {
+        await release();
+      }
+    }
 
     let first = true;
     async function setup(): Promise<Driver> {
       const { client, peer } = scenario;
       if (!first) {
-        await release();
+        await resetConflict();
+        if (gateway) {
+          await api.post(client, {
+            ...(await api.json(client)),
+            serverAllowedIps: [],
+          });
+        }
         await api.post(iface, saved);
         await api.post(iface + '/cidr', {
           ipv4Cidr: saved.ipv4Cidr,
@@ -47,19 +75,19 @@ for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
           ...(await api.json(client)),
           ipv4Address: '10.8.0.42',
         });
-        await release();
+        await resetConflict();
       }
       first = false;
-      const occupy = 'wg set wg-holder listen-port 51901';
       const original = await scenario.arm(
-        hookPhase(seed),
-        early ? 'true' : occupy
+        phase === 'early' ? 'preDown' : phase,
+        phase === 'early' ? 'true' : occupy
       );
-      if (early) {
+      if (phase === 'early') {
         await app.shell(occupy);
       }
       return {
-        conflict: early ? 'early' : undefined,
+        conflict: phase,
+        resource,
         original,
         key: peer.publicKey,
         ipv6: peer.ipv6Address,
@@ -68,6 +96,12 @@ for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
           switch (action) {
             case 'save':
               await scenario.stageNetwork();
+              if (gateway) {
+                await api.post(client, {
+                  ...(await api.json(client)),
+                  serverAllowedIps: ['0.0.0.0/0'],
+                });
+              }
               break;
             case 'disable':
             case 'enable':
@@ -96,6 +130,15 @@ for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
           const status = await api.json(iface);
           const health = (await request.get('/api/health')).status();
           expect([204, 503]).toContain(health);
+          if (gateway) {
+            if (action === 'save' || action === 'release') {
+              expect(await defaults()).toEqual([]);
+            } else {
+              expect(await defaults()).toEqual([
+                expect.stringMatching(rejected ? /\bdev lo\b/ : /\bdev wg0\b/),
+              ]);
+            }
+          }
           const peers = (await app.show('allowed-ips'))
             .split('\n')
             .filter(Boolean)
@@ -109,6 +152,7 @@ for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
             peers,
             port: Number(await app.show('listen-port')),
             generation: await generation(app),
+            gateways: await gateways(app),
             ready: health === 204,
             restartRequired: status.restartRequired,
             syncPending: !!status.syncReason,
@@ -119,11 +163,6 @@ for (const scenarioSeed of [null, ...seeds.slice(0, 2)]) {
         },
       };
     }
-    await checkSequence(
-      seed,
-      early ? earlyConflict : sequence(seed, 'short'),
-      setup,
-      6
-    );
+    await checkSequence(seed, sequence(model, 'short'), setup, 6);
   });
 }

@@ -75,6 +75,9 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		t.Fatal("serving update consumed the prepared startup ticket")
 	}
 	verified := resume(token, id)
+	if verified.Outcome.AccessProof != nil {
+		t.Fatalf("unpublished activation confirmed peer changes: %+v", verified.Outcome)
+	}
 	var link struct {
 		Request struct{ Kind, Token, AddressPlan string }
 	}
@@ -141,9 +144,11 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		}
 
 	} else {
-		if r := publish(id); r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || r.Outcome.Generation != network.Started || r.Outcome.RestartRequired {
+		r := publish(id)
+		if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || r.Outcome.Generation != network.Started || r.Outcome.RestartRequired {
 			t.Fatalf("publication: %+v", r)
 		}
+		expectProof(t, r, "peers", proposal["clients"].([]message)[0]["publicKey"].(string))
 		if r := publish(id); r.Error == "" {
 			t.Fatal("accepted duplicate publication")
 		}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -121,6 +122,22 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 							if got := runCommand(t, "ip", "-4", "route", "show", "table", "500"); !strings.Contains(got, "10.8.0.2 dev "+name) {
 								t.Fatal("rollback lost the serving routing table:", got)
 							}
+						}
+						// No hook remains to release the resource. Recheck before
+						// touching either the retained or the restored generation.
+						if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); err == nil ||
+							(gateway.conflict != nil && !errors.Is(err, gateway.conflict)) {
+							t.Fatalf("second gateway rejection: %v", err)
+						}
+						again, statusErr := m.Status(name)
+						if statusErr != nil || again == nil || !again.Owned || !again.Up || again.Index != live.Index ||
+							m.Outcome(name).Generation != network.Retained || m.Ready(t.Context(), name) != (phase == "PostDown") {
+							t.Fatalf("second rejection changed the serving generation: %+v (%v)", again, statusErr)
+						}
+						grants := strings.Fields(runCommand(t, "wg", "show", name, "allowed-ips"))
+						if len(grants) != 3 || grants[0] != s.Clients[0].PublicKey ||
+							!slices.Contains(grants, "10.8.0.2/32") || !slices.Contains(grants, "fd08::2/128") {
+							t.Fatalf("wrong serving grants after second rejection: %v", grants)
 						}
 						runCommand(t, "bash", "-ec", gateway.free)
 						prepare()
@@ -639,7 +656,7 @@ func TestGatewayResourceHandoff(t *testing.T) {
 		{"600", "0.0.0.0/0", "ip route add default dev lo table 600", "ip route del default dev lo table 600"},
 		{"auto", "::/0", "ip -6 rule add pref 32765 lookup 600", "ip -6 rule del pref 32765 lookup 600"},
 	} {
-		for _, phase := range []string{"PreDown", "PostDown", "PreUp"} {
+		for _, phase := range []string{"PreDown", "PostDown", "PreUp", "PreDown then PostDown"} {
 			t.Run(gateway.table+"/"+phase, func(t *testing.T) {
 				enterNetworkNamespace(t)
 				runCommand(t, "ip", "link", "set", "lo", "up")
@@ -653,11 +670,16 @@ func TestGatewayResourceHandoff(t *testing.T) {
 					s.Hooks.PreDown = gateway.release
 				case "PostDown":
 					s.Hooks.PostDown = gateway.release
+				case "PreDown then PostDown":
+					s.Hooks.PreDown = gateway.occupy
+					s.Hooks.PostDown = gateway.release
 				}
 				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 					t.Fatal(err)
 				}
-				runCommand(t, "bash", "-ec", gateway.occupy)
+				if phase != "PreDown then PostDown" {
+					runCommand(t, "bash", "-ec", gateway.occupy)
+				}
 				s.Hooks = hooks.Commands{}
 				if phase == "PreUp" {
 					s.Hooks.PreUp = gateway.release

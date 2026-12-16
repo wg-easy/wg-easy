@@ -491,6 +491,12 @@ test.each([false, true])(
     if (warm) {
       await lifecycle.start();
     }
+    const original = warm ? await manager.live() : undefined;
+    await store.hooks.update({
+      preDown: `node -e 'const fs=require("node:fs"),root=process.env.WG_TEST_HOST;
+        const link=JSON.parse(fs.readFileSync(root+"/link.json"));
+        fs.appendFileSync(root+"/discarded", JSON.stringify([link.Group,link.Device.Peers?.length ?? 0])+"\\n")'`,
+    });
     manager.reply.mockImplementation(async (reply) => {
       if (reply.result !== true && 'request' in reply.result) {
         reply.outcome.ready = false;
@@ -502,8 +508,23 @@ test.each([false, true])(
     });
     expect(await addresses()).toEqual(['10.8.0.42']);
     expect(await lifecycle.tunnelReady()).toBe(false);
+    const unconfirmed = await manager.live();
+    expect(unconfirmed.generation.linkGroup).not.toBe(
+      original?.generation.linkGroup
+    );
+    expect(unconfirmed.peers).toHaveLength(1);
     manager.reply.mockReset();
     await lifecycle.maintain();
+    const discarded = await readFile(join(manager.dir, 'discarded'), 'utf8');
+    expect(discarded.trim().split('\n')).toEqual([
+      JSON.stringify([unconfirmed.generation.linkGroup, 0]),
+    ]);
+    const recovered = await manager.live();
+    expect(recovered.generation.linkGroup).not.toBe(
+      unconfirmed.generation.linkGroup
+    );
+    expect(recovered.peers).toEqual(unconfirmed.peers);
+    expect(await addresses()).toEqual(['10.8.0.42']);
     expect(await lifecycle.tunnelReady()).toBe(true);
   }
 );

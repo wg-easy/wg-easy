@@ -19,24 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (t routeTable) defaultPrefix() netip.Prefix {
-	if t.ipv6 {
-		return defaultIPv6
-	}
-	return defaultIPv4
-}
-
 func (t routeTable) family() uint8 {
 	if t.ipv6 {
 		return unix.AF_INET6
 	}
 	return unix.AF_INET
-}
-
-func (r routeState) sortedTables() []routeTable {
-	return slices.SortedFunc(maps.Keys(r), func(a, b routeTable) int {
-		return cmp.Or(cmp.Compare(a.id, b.id), cmp.Compare(a.family(), b.family()))
-	})
 }
 
 // Keep route changes and reported conflicts in a stable order.
@@ -51,14 +38,6 @@ func (t routeTable) scope() uint8 {
 		return unix.RT_SCOPE_UNIVERSE
 	}
 	return unix.RT_SCOPE_LINK
-}
-
-func (t routeTable) metric() uint32 {
-	if t.ipv6 {
-		return 1024
-	}
-	// Linux treats priority zero as a wildcard on IPv4 route deletion.
-	return 1
 }
 
 func (t routeTable) connectedMetric() uint32 {
@@ -354,41 +333,6 @@ func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned
 		live[prefix] = slices.Delete(live[prefix], entry, entry+1)
 	}
 	return failures
-}
-
-// Check defaults against the routes that survive deletion of the old link.
-// A hook can put routes in any table, including ones wg-easy does not own.
-func (p *routePlan) checkNumericDefaults(index int) error {
-	var removedNexthops map[uint32]bool
-	for _, table := range p.entries.sortedTables() {
-		prefix := table.defaultPrefix()
-		if !p.entries[table][prefix] {
-			continue
-		}
-		live, err := table.read(index, false)
-		if err != nil {
-			return fmt.Errorf("read routing table %d: %w", table.id, err)
-		}
-		metric := table.metric()
-		for _, entry := range live[prefix] {
-			if entry.removedWithLink || entry.metric > metric {
-				continue
-			}
-			if index != 0 && entry.nextHopID != 0 {
-				if removedNexthops == nil {
-					removedNexthops, err = nexthopsRemovedWithLink(index)
-					if err != nil {
-						return fmt.Errorf("read nexthops for table %d: %w", table.id, err)
-					}
-				}
-				if removedNexthops[entry.nextHopID] {
-					continue
-				}
-			}
-			return fmt.Errorf("cannot restart with %s in table %d: %w at metric %d", prefix, table.id, ErrRouteConflict, entry.metric)
-		}
-	}
-	return nil
 }
 
 // An earlier rule may currently protect a pool peer through the very table

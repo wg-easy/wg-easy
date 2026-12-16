@@ -120,6 +120,7 @@ type startup struct {
 	pendingRoutes   error
 	autoMTU         *mtuInputs
 	mtuBeforeHook   int
+	afterPostUp     []func(*startup, *vpn.DeviceStats) error
 	link            *Status
 }
 
@@ -151,6 +152,12 @@ func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
 			return nil, err
 		}
 		for _, req := range step.requires {
+			if !req.backend.matches(x.next.driver, x.m, x.name) {
+				continue
+			}
+			if req.afterPostUp != nil && x.next.Hooks.PostUp != "" {
+				x.afterPostUp = append(x.afterPostUp, req.afterPostUp)
+			}
 			if req.verify != nil {
 				if err := req.verify(x); err != nil {
 					return nil, fmt.Errorf("%s: %w", step.name, err)
@@ -345,9 +352,9 @@ func (x *startup) verify() error {
 		if err != nil {
 			return err
 		}
-		if gateway := x.record.Gateway; gateway != nil && s.Hooks.PostUp != "" {
-			// Keep traffic guarded until the hook's changes are verified.
-			if err := gateway.Verify(x.ctx, x.name, uint32(device.FirewallMark)); err != nil {
+		// Verify the same observation that will drive pool and route writes.
+		for _, check := range x.afterPostUp {
+			if err := check(x, device); err != nil {
 				return err
 			}
 		}

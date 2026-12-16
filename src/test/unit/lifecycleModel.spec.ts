@@ -5,21 +5,35 @@ import { expect, test } from 'vitest';
 
 import {
   checkSequence,
-  hookPhase,
+  scenarios,
   sequence,
-  seeds,
   type Driver,
+  type Scenario,
 } from '../helpers/lifecycleModel';
 import { simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
-async function adapter(phase: 'preDown' | 'postDown'): Promise<Driver> {
-  const occupy = 'echo 51901 > "$WG_TEST_HOST/occupied"';
-  const { driver } = await simulatedHost(phase === 'preDown' ? occupy : '', {
-    postDown: phase === 'postDown' ? occupy : '',
-  });
-  return { ...driver, conflict: undefined };
+async function adapter(
+  phase: Scenario['phase'],
+  resource: Scenario['resource'] = 'listener'
+): Promise<Driver> {
+  const gateway = resource === 'gateway';
+  const occupy = gateway
+    ? 'echo 600 > "$WG_TEST_HOST/default-table"'
+    : 'echo 51901 > "$WG_TEST_HOST/occupied"';
+  const { driver, control } = await simulatedHost(
+    phase === 'preDown' ? occupy : '',
+    {
+      postDown: phase === 'postDown' ? occupy : '',
+      rejectMessage: gateway ? 'conflicting route' : 'listen port',
+      gateway,
+    }
+  );
+  if (phase === 'early') {
+    await control('occupied', '51901');
+  }
+  return { ...driver, conflict: phase, resource };
 }
 
 test(
@@ -82,8 +96,38 @@ test.each(['generation', 'profile', 'publications'])(
     });
     await expect(run).rejects.toThrow(
       new RegExp(
-        `seed=13 guarantee=${guarantee} expected=.*actual=.*replay=save,restart$`
+        `seed=13 guarantee=${guarantee} phase=postDown resource=listener expected=.*actual=.*replay=save,restart$`
       )
+    );
+  }
+);
+
+test(
+  'keeps the gateway conflict and cold retry when reducing a failing replay',
+  { timeout: 30_000 },
+  async () => {
+    const actions = [
+      'save',
+      'restart',
+      'restart',
+      'release',
+      'interrupt',
+    ] as const;
+    const run = checkSequence(13, actions, async () => {
+      const driver = await adapter('preDown', 'gateway');
+      return {
+        ...driver,
+        async step(action) {
+          const observation = await driver.step(action);
+          if (action === 'interrupt') {
+            observation.gateways = ['10.8.0.1/24'];
+          }
+          return observation;
+        },
+      };
+    });
+    await expect(run).rejects.toThrow(
+      /seed=13 guarantee=gateways phase=preDown resource=gateway .*replay=save,restart,release,interrupt$/
     );
   }
 );
@@ -97,12 +141,12 @@ test('distinguishes a rejected endpoint write from the successful retry', async 
 });
 
 // Allow for fresh SQLite fixtures while shrinking a failing seed.
-test.each(seeds)(
-  'lifecycle sequence seed=%i',
+test.each(scenarios('long'))(
+  'lifecycle sequence seed=$seed $resource $phase',
   { timeout: 180_000 },
-  async (seed) => {
-    await checkSequence(seed, sequence(seed, 'long'), () =>
-      adapter(hookPhase(seed))
+  async (scenario) => {
+    await checkSequence(scenario.seed, sequence(scenario, 'long'), () =>
+      adapter(scenario.phase, scenario.resource)
     );
   }
 );

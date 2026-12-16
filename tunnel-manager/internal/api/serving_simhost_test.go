@@ -3,6 +3,8 @@
 package api_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"os"
 	"path/filepath"
@@ -91,10 +93,50 @@ func checkUpdate(t *testing.T, tag, operation, legacy string) {
 	if string(r.Outcome.Operation) != operation || r.Outcome.Generation != network.Retained || !r.Outcome.Ready || !r.Outcome.AccessConfirmed {
 		t.Fatalf("live update: %+v", r)
 	}
+	expectProof(t, r, "removed", revoked[0])
 	if l, err := simhost.Read(); err != nil || l == nil || l.Index != original.Index || l.Group != original.Group ||
 		!l.Up || l.Device.ListenPort != 51820 || len(l.Device.Peers) != 0 {
 		t.Fatalf("serving generation did not apply only the peer removal: %v", err)
 	}
+}
+
+// Fingerprints use canonical base64 sorted in ASCII order. List the expected
+// observed identities here independently of their spelling on the wire.
+func expectProof(t *testing.T, r reply, kind string, keys ...string) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(kind + "\n" + strings.Join(keys, "\n")))
+	want := network.AccessProof{Kind: kind, Fingerprint: hex.EncodeToString(sum[:])}
+	if proof := r.Outcome.AccessProof; proof == nil || *proof != want {
+		t.Fatalf("got proof %+v, want %+v (%s)", proof, want, r.Error)
+	}
+}
+
+func TestAccessProofScope(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	base := servingSettings()
+	startServing(t, call, base)
+	delete(base, "name")
+	peer := base["clients"].([]message)[0]["publicKey"].(string)
+	save := func() reply {
+		token := begin(t, call, "save", "serving")
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": "save", "resume": message{"token": token, "serving": base}})
+	}
+	expectProof(t, save(), "peers", peer)
+	base["clients"] = []message{}
+	other := "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	legacy := strings.TrimSuffix(peer, "4=") + "5="
+	keys := []string{legacy, other, peer, "legacy invalid"}
+	begin := call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "revokedKeys": keys})
+	if begin.Outcome.AccessProof != nil {
+		t.Fatalf("prior proof leaked into data request: %+v", begin.Outcome)
+	}
+	token := requestToken(t, begin, "serving")
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "resume": message{"token": token, "serving": base}})
+	expectProof(t, r, "removed", other, peer)
+	if r := call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain"}); r.Error != "" || r.Outcome.AccessProof != nil {
+		t.Fatalf("route maintenance repeated a previous proof: %+v", r)
+	}
+	expectProof(t, save(), "peers")
 }
 
 func TestCheckCannotChangeServingPeers(t *testing.T) {

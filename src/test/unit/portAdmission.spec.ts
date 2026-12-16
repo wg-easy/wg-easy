@@ -17,7 +17,7 @@ test('rejects a busy port twice before PreDown and publishes once on retry', asy
 });
 
 test('rechecks a changed port after deletion even with no PostDown and a pending PreUp', async () => {
-  // Seed 13 expects a restored network with a fresh identity, followed by
+  // The conflict after deletion requires a fresh identity, followed by
   // a second rejection on that same generation and a corrected retry.
   await checkSequence(13, earlyConflict, async () => {
     const { driver, control } = await simulatedHost();
@@ -30,7 +30,7 @@ test('rechecks a changed port after deletion even with no PostDown and a pending
       'live'
     );
     await control('occupy-after-delete', '51901');
-    return { ...driver, conflict: undefined };
+    return { ...driver, conflict: 'postDown' };
   });
 });
 

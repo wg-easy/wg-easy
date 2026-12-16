@@ -198,13 +198,28 @@ func (*Manager) observePoolBroadcast(string, []netip.Prefix) func() { return fun
 func (*Manager) watchHookRoutes(string) func()                      { return func() {} }
 func recoverLegacyStagedLink(string, string) error                  { return nil }
 func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
-func (*routePlan) syncRoutes(*linkBatch, routeState, routeState, routeEndpoints) (error, error) {
+func (p *routePlan) syncRoutes(*linkBatch, routeState, routeState, routeEndpoints) (error, error) {
+	if err := p.checkNumericDefaults(0); err != nil {
+		return nil, err
+	}
 	return simhost.Fault("pending-route"), simhost.Fault("read-routes")
 }
 func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwners) error {
 	return simhost.Fault("read-routes")
 }
-func (*routePlan) checkNumericDefaults(int) error { return nil }
+
+// A metric-zero default on the operator's uplink survives tunnel removal.
+// The production admission check decides whether this blocks the proposal.
+func (t routeTable) read(_ int, _ bool) (routeSnapshot, error) {
+	id, err := simhost.DefaultTable()
+	if err != nil || id == 0 || t.ipv6 || id != t.id {
+		return nil, err
+	}
+	return routeSnapshot{defaultIPv4: {{metric: 0, offTunnel: true}}}, nil
+}
+
+func nexthopsRemovedWithLink(int) (map[uint32]bool, error) { return nil, nil }
+
 func (*routePlan) checkLearnedSites(int, routeEndpoints, hookRouteChanges) error {
 	return nil
 }

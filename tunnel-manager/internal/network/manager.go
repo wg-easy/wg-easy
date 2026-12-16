@@ -81,7 +81,7 @@ type restartDriver struct {
 type tunnelRuntime struct {
 	// Keep the withdrawal settings with this exact managed generation across
 	// failed SQLite transactions and lost replies, including a new session.
-	unpublished      *verifiedActivation
+	unpublished      *activationSnapshot
 	pendingRoutes    bool // Startup published this generation with unfinished route work.
 	preDownCompleted bool // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process

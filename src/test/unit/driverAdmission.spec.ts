@@ -54,7 +54,7 @@ test('rejects a swapped userspace executable after PreDown and permits a correct
     });
     return {
       ...driver,
-      conflict: undefined,
+      conflict: 'preDown',
       async step(action) {
         if (action === 'release') {
           await rename(join(dir, 'original'), join(dir, 'executable'));
@@ -128,7 +128,7 @@ test('restores userspace after a kernel replacement is blocked, then switches on
     await control('driver', 'kernel');
     return {
       ...driver,
-      conflict: undefined,
+      conflict: 'postDown',
       async step(action) {
         const result = await driver.step(action);
         const socket = join(dir, 'wireguard/wg0.sock');
@@ -153,7 +153,7 @@ test('keeps private control and rejects a public alias replaced by PreDown', asy
     const original = await stat(socket);
     return {
       ...driver,
-      conflict: undefined,
+      conflict: 'preDown',
       async step(action) {
         if (action === 'release') {
           await unlink(socket);

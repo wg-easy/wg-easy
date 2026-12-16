@@ -49,7 +49,7 @@ test("checks a global endpoint's zone against the selected replacement driver", 
 test.each([
   { seed: 12, phase: 'preDown' },
   { seed: 13, phase: 'postDown' },
-])(
+] as const)(
   'retains a silent peer hint after $phase removes its journal and host route',
   async ({ phase, seed }) => {
     await checkSequence(seed, earlyConflict, async () => {
@@ -67,7 +67,7 @@ test.each([
       await control('uplink', route);
       return {
         ...driver,
-        conflict: undefined,
+        conflict: phase,
         async step(action) {
           if (action === 'release') {
             await control('uplink', route);

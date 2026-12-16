@@ -62,14 +62,17 @@ func TestListenPortHandoff(t *testing.T) {
 				steps := lifecycleSteps()
 				for _, step := range steps {
 					for i, req := range step.requires {
-						if req.verify == nil {
-							step.requires[i].check = nil
+						if req.backend == anyDriver {
+							step.requires[i] = prerequisite{}
 						}
 					}
 				}
 				err := a.checkSteps(steps)
 				if tc.probe {
-					if !errors.Is(err, syscall.EADDRINUSE) || !strings.HasPrefix(err.Error(), consumer+":") {
+					failure, blocked := errors.AsType[prerequisiteFailure](err)
+					wantShared := tc.phase == afterPostDown && !tc.changed
+					if !errors.Is(err, syscall.EADDRINUSE) || !strings.HasPrefix(err.Error(), consumer+":") ||
+						!blocked || failure.shared != wantShared {
 						t.Fatalf("expected occupied port at %s, got %v", consumer, err)
 					}
 				} else if err != nil {

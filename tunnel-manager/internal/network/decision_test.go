@@ -1,0 +1,199 @@
+package network
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+)
+
+// Cross the axes independently. A pending setting can coexist with any
+// observation, including a failed live sync or an inspection hold.
+func TestDecideIntent(t *testing.T) {
+	intents := []Intent{boot, save, revoke, restart, maintain}
+	for _, test := range []struct {
+		action      Action
+		interrupted bool
+		want        [5]work
+	}{
+		{Maintain, false, [5]work{replace, update, update, replace, routes}},
+		{Sync, false, [5]work{replace, update, update, replace, update}},
+		{Rebuild, false, [5]work{restore, restrict, restrict, replace, restore}},
+		{Recover, false, [5]work{restrict, restrict, restrict, restrict, restrict}},
+		{Recover, true, [5]work{restrict, restrict, restrict, restrict, inspectJournal}},
+		{Hold, false, [5]work{exportHeld, exportHeld, verifyHeld, inspectJournal, skipIntent}},
+	} {
+		for i, intent := range intents {
+			for _, staged := range []bool{false, true} {
+				c := controller{serving: true, last: Outcome{
+					Next: test.action, InspectionHold: test.action == Hold, RestartRequired: staged,
+					AccessProof: &AccessProof{}, AccessConfirmed: true,
+				}}
+				r := ReconcileRequest{Intent: intent}
+				if intent == revoke {
+					r.RevokedKeys = []string{"retired"}
+				}
+				after, got := c.decide(r, event{step: beginIntent, interrupted: test.interrupted})
+				if got != test.want[i] || after.last.AccessProof != nil || c.last.AccessProof == nil {
+					t.Fatalf("%s with %s staged=%t interrupted=%t: work %d, want %d, outcome %+v", intent, test.action, staged, test.interrupted, got, test.want[i], after.last)
+				}
+			}
+		}
+	}
+}
+
+// A successful host operation, publication and journal recovery are three
+// different observations. Only a managed acknowledgement permits reuse.
+func TestDecidePublication(t *testing.T) {
+	r := ReconcileRequest{Intent: restart}
+	c := controller{serving: true}
+	c, next := c.decide(r, event{step: replace, prepared: &preparedActivation{ticket: "ticket"}})
+	if next != activatePrepared || c.serving {
+		t.Fatal("prepared ticket bypassed snapshot confirmation")
+	}
+	c.last = Outcome{Generation: Started, Operation: activate, Ready: true, AccessConfirmed: true}
+	c, next = c.decide(r, event{step: activatePrepared, verified: &verifiedActivation{operation: activate}})
+	if next != confirmStart || c.serving || !c.last.AccessConfirmed {
+		t.Fatal("verified activation bypassed publication")
+	}
+	failed, next := c.decide(r, event{step: confirmStart, err: errors.New("commit failed")})
+	if next != done || failed.serving || failed.last.Ready || failed.last.Next != Recover {
+		t.Fatalf("failed publication: %+v", failed)
+	}
+	published, next := c.decide(r, event{step: confirmStart, published: &publishedActivation{managed: true}})
+	if next != done || !published.serving || !published.last.Ready {
+		t.Fatalf("published activation: %+v", published)
+	}
+
+	for _, intent := range []Intent{boot, save, restart, maintain, revoke} {
+		r := ReconcileRequest{Intent: intent}
+		for _, managed := range []bool{false, true} {
+			for _, committed := range []bool{false, true} {
+				c, next := failed.decide(r, event{step: beginIntent})
+				if next != inspectJournal {
+					t.Fatalf("%s skipped journal inspection", intent)
+				}
+				a := &verifiedActivation{operation: recoverOperation, plan: &StartedPlan{Managed: managed}}
+				c, next = c.decide(r, event{step: inspectJournal, verified: a})
+				if next != publishRecovered || c.serving || c.last.Ready {
+					t.Fatal("journal inspection bypassed publication")
+				}
+				e := event{step: publishRecovered}
+				if committed {
+					e.published = &publishedActivation{managed: managed}
+				}
+				c, next = c.decide(r, e)
+				reuse := committed && managed && intent != revoke
+				if reuse != c.serving || reuse && next != update || !reuse && next != recoverJournal {
+					t.Fatalf("%s managed=%t committed=%t: %+v, next %d", intent, managed, committed, c, next)
+				}
+				if !reuse {
+					_, next = c.decide(r, event{step: recoverJournal, unpublished: true})
+					if (next == cold) != (intent != revoke && intent != save) {
+						t.Fatalf("%s after discarded publication: next %d", intent, next)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestActivationRequiresThePreparedAllocation(t *testing.T) {
+	for _, test := range []struct {
+		name, live, recorded, proof string
+	}{
+		{"missing allocation", "", "expected", "proof"},
+		{"different allocation", "different", "different", "proof"},
+		{"different journal", "expected", "different", "proof"},
+		{"missing proof", "expected", "expected", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := NewManager(t.TempDir())
+			p := &continuation{name: "wg0", intent: restartIntent{kind: "wireguard"}}
+			c := m.controller(p.name)
+			c.last = Outcome{Operation: activate, Generation: Started, Ready: true, AccessConfirmed: true}
+			m.generation(p.name).runtime.record = &state.HookRecord{AddressPlan: test.recorded, AddressProof: test.proof}
+			link := &Status{Name: p.name, Kind: p.intent.kind, Up: true, Owned: true, AddressPlan: test.live}
+			err := m.verifyStart(p, link, activate, activationSnapshot{addressPlan: "expected"})
+			after, next := c.decide(ReconcileRequest{Intent: restart}, event{step: activatePrepared, err: err, verified: p.verified})
+			if err == nil || p.verified != nil || next != done || after.last.Ready || after.last.Next != Recover {
+				t.Fatalf("mismatched allocation advanced startup: %+v (%v)", after.last, err)
+			}
+		})
+	}
+}
+
+func TestDecideRejectedRestart(t *testing.T) {
+	r := ReconcileRequest{Intent: restart}
+	for _, test := range []struct {
+		generation     Generation
+		ready, restore bool
+		want           work
+	}{
+		{Retained, true, false, done},
+		{Retained, false, false, refreshRejected},
+		{Unknown, false, false, done},
+		{Absent, false, false, done},
+		{Absent, false, true, restoreRejected},
+	} {
+		for _, pending := range []bool{false, true} {
+			c := controller{serving: true, last: Outcome{
+				Operation: prepare, Generation: test.generation, Ready: test.ready, RestorePending: test.restore,
+				RestartCause: Routing, RestartRequired: true, SyncPending: pending,
+			}}
+			c, next := c.decide(r, event{step: replace, err: ErrRouteConflict})
+			if next != test.want {
+				t.Fatalf("%+v: next %d", test, next)
+			}
+			if next == restoreRejected {
+				before := c.last
+				c.last.Operation, c.last.Generation = rebuild, Restored
+				c.last.RestorePending = false
+				c, next = c.decide(r, event{step: restoreRejected, before: before, err: ErrRouteConflict})
+				if next != refreshRejected {
+					t.Fatal("restoration hooks did not require a second grant read")
+				}
+			}
+			if next == refreshRejected {
+				before := c.last
+				c.last.Operation, c.last.Generation, c.last.RestartCause = access, Retained, ""
+				c, next = c.decide(r, event{step: refreshRejected, before: before})
+				if c.last.Generation != before.Generation {
+					t.Fatalf("refresh lost generation: %+v", c.last)
+				}
+			}
+			if next != done || c.last.Operation != prepare || c.last.RestartCause != Routing || c.last.SyncPending != pending {
+				t.Fatalf("%+v lost original rejection or live work: %+v", test, c.last)
+			}
+		}
+	}
+}
+
+func TestObservationPriorities(t *testing.T) {
+	for _, generation := range []Generation{Started, Retained, Restored, Unknown, Absent} {
+		for mask := range 16 {
+			held, restore, rebuild, pending := mask&1 != 0, mask&2 != 0, mask&4 != 0, mask&8 != 0
+			o := Outcome{
+				Operation: prepare, Generation: generation, InspectionHold: held,
+				RestorePending: restore, SyncPending: pending,
+			}
+			o = o.observed(observation{err: ErrRouteConflict, rebuild: rebuild})
+			want := Maintain
+			if pending {
+				want = Sync
+			}
+			if generation == Unknown || generation == Absent {
+				want = Recover
+			}
+			if restore || rebuild {
+				want = Rebuild
+			}
+			if held {
+				want = Hold
+			}
+			if o.Next != want || !o.RestartRequired || o.SyncPending != pending {
+				t.Fatalf("generation=%s mask=%04b: %+v, want %s", generation, mask, o, want)
+			}
+		}
+	}
+}
