@@ -68,14 +68,14 @@ The gateway histories restage the pool and port between rejections, keeping the 
 
 For the first four resources below, seed 13 also disables the peer through a separate SQLite connection inside the hook. After repair, the model exercises a failed endpoint write or a lost site update acknowledgement while another subnet is pending.
 
-| Resource | Fault and independent observation |
-| --- | --- |
-| `driver` | Kernel support disappears and the fallback cannot open TUN. Restore kernel support for the retry. |
-| `export` | A directory occupies the public configuration path. Restore the original file and check that publication happens once. |
-| `socket` | A foreign file blocks the other driver’s staging directory. Its inode and contents must survive rejection. |
-| `firewall` | IPv6 chain deletion fails, or the restore tool disappears after deletion. Inspect both families’ INPUT and FORWARD rules. |
-| `mtu` | An IPv4 path selected by the staged port becomes too narrow. Check the original MTU and the new MTU after repair. |
-| `dns` | The endpoint loses its DNS answer. A warm restart already in a down hook must finish with its checked address. The next two restarts fail. Repair DNS and check the new address on the device. |
+| Resource   | Fault and independent observation                                                                                                                                                              |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `driver`   | Kernel support disappears and the fallback cannot open TUN. Restore kernel support for the retry.                                                                                              |
+| `export`   | A directory occupies the public configuration path. Restore the original file and check that publication happens once.                                                                         |
+| `socket`   | A foreign file blocks the other driver’s staging directory. Its inode and contents must survive rejection.                                                                                     |
+| `firewall` | IPv6 chain deletion fails, or the restore tool disappears after deletion. Inspect both families’ INPUT and FORWARD rules.                                                                      |
+| `mtu`      | An IPv4 path selected by the staged port becomes too narrow. Check the original MTU and the new MTU after repair.                                                                              |
+| `dns`      | The endpoint loses its DNS answer. A warm restart already in a down hook must finish with its checked address. The next two restarts fail. Repair DNS and check the new address on the device. |
 
 On failure, the test reports the first violated guarantee and the shortest sequence it reproduced within its replay budget. It prints only safe values or counts for the failed check. An observation error appears as `unknown`, separate from a confirmed `absent` link. Run these commands from `src` with the reported seed, phase, resource and comma-separated actions. Omit `WG_LIFECYCLE_REPLAY` to regenerate the sequence. Omit `WG_LIFECYCLE_PHASE` to exercise all applicable phases.
 
@@ -94,10 +94,10 @@ WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,fai
 
 Both adapters support `save`, `restart`, `release` and `interrupt`. Listener replays also support `disable` and `enable`. On the simulator, keep the gateway peer enabled until correction so the proposed default remains in conflict. The simulator also supports `restage`, `rotate`, `expire` and `maintain`. Six longer listener sequences per hook use the Go worker built with `-tags=simhost` to exercise these failures.
 
-| Actions | What to check |
-| --- | --- |
-| `beforeWrite,maintain` | The endpoint changes only on retry. |
-| `lostAck,maintain` | The device already has the new site grant when the write reports an error. |
+| Actions                                                                                   | What to check                                                                                                                         |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `beforeWrite,maintain`                                                                    | The endpoint changes only on retry.                                                                                                   |
+| `lostAck,maintain`                                                                        | The device already has the new site grant when the write reports an error.                                                            |
 | `armCheckpoint,restart,checkpoint,maintain` or `armCheckpoint,restart,checkpoint,restart` | A later generation runs PreDown once. Maintenance or an explicit restart retries the failed journal write without repeating the hook. |
 
 Keep a reduced regression with the seed and actions. Replay the corresponding scenario on Linux with the packaged application for driver, kernel and ownership checks.
