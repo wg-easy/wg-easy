@@ -118,18 +118,8 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 
 // An access update can change grants and filtering, never the transport,
 // routes or network. A target key may predate the latest saved rotation.
-type accessUpdate struct {
-	grantSettings
-	RevokedKeys []string `json:"revokedKeys"`
-}
-
-func (m *Manager) withdrawAccess(name string, s desiredConfig) error {
-	s.Clients = []ClientSettings{}
-	return m.applyAccess(name, accessUpdate{grantSettings: grantSettings{desiredConfig: s}})
-}
-
-func (m *Manager) applyAccess(name string, input accessUpdate) (err error) {
-	a := m.beginUpdate(name, access, input.desiredConfig, input.RevokedKeys)
+func (m *Manager) applyAccess(name string, input grantSettings, revoked []string) (err error) {
+	a := m.beginUpdate(name, access, input.desiredConfig, revoked)
 	defer a.finish(&err)
 	g := m.generation(name)
 	// Discard any proposal that could still grant the old keys. A pending

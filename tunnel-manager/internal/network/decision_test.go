@@ -109,11 +109,11 @@ func TestActivationRequiresThePreparedAllocation(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := NewManager(t.TempDir())
-			p := &continuation{name: "wg0", intent: restartIntent{kind: "wireguard"}}
-			c := m.controller(p.name)
+			p := &continuation{ReconcileRequest: ReconcileRequest{Name: "wg0"}, kind: "wireguard"}
+			c := m.controller(p.Name)
 			c.last = Outcome{Operation: activate, Generation: Started, Ready: true, AccessConfirmed: true}
-			m.generation(p.name).runtime.record = &state.HookRecord{AddressPlan: test.recorded, AddressProof: test.proof}
-			link := &Status{Name: p.name, Kind: p.intent.kind, Up: true, Owned: true, AddressPlan: test.live}
+			m.generation(p.Name).runtime.record = &state.HookRecord{AddressPlan: test.recorded, AddressProof: test.proof}
+			link := &Status{Name: p.Name, Kind: p.kind, Up: true, Owned: true, AddressPlan: test.live}
 			err := m.verifyStart(p, link, activate, activationSnapshot{addressPlan: "expected"})
 			after, next := c.decide(ReconcileRequest{Intent: restart}, event{step: activatePrepared, err: err, verified: p.verified})
 			if err == nil || p.verified != nil || next != done || after.last.Ready || after.last.Next != Recover {

@@ -9,13 +9,13 @@ import (
 // Check the journal before running any hooks or deleting the link that can
 // prove activation. No previous session's token can authorize this retry.
 func (m *Manager) recoverPublication(p *continuation) error {
-	plan, err := m.StartedPlan(p.name)
+	plan, err := m.StartedPlan(p.Name)
 	if err != nil {
 		return err
 	}
 	// A new worker can inherit a proof, while a managed generation can
 	// still owe withdrawal after its proof has been invalidated.
-	a := m.generation(p.name).runtime.unpublished
+	a := m.generation(p.Name).runtime.unpublished
 	p.unpublished = plan != nil || a != nil
 	if plan != nil {
 		p.verified = &verifiedActivation{operation: recoverOperation, plan: plan}
@@ -46,7 +46,7 @@ func (m *Manager) withdrawUnpublished(name string) error {
 	if link == nil {
 		return nil
 	}
-	if err = m.withdrawAccess(name, a.withdraw); err == nil {
+	if err = m.applyAccess(name, grantSettings{desiredConfig: a.withdraw}, nil); err == nil {
 		stats, readErr := m.deviceStats(name)
 		if readErr == nil && len(stats.Peers) == 0 {
 			return nil

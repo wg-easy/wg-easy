@@ -18,7 +18,7 @@ func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startu
 	}
 	id := strings.Repeat("a", 64)
 	request := send(nil).(dataRequest)
-	link := send(&dataResponse{Token: request.Token, Cold: &coldProposal{directProposal: directProposal{desiredConfig: s.desired(), Kind: kind, Fingerprint: id}}}).(verifiedLink)
+	link := send(&dataResponse{Token: request.Token, Cold: &coldProposal{savedSettings: savedSettings{desiredConfig: s.desired(), Kind: kind}, Fingerprint: id}}).(verifiedLink)
 	send(&dataResponse{Token: link.Request.Token, Operation: start, Snapshot: id})
 	if !m.Outcome(name).Ready {
 		t.Fatal("unready generation")

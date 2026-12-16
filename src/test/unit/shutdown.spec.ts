@@ -5,7 +5,7 @@ import { createClient } from '@libsql/client';
 import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { profileAddresses } from '../helpers/lifecycleModel';
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 import { testKey } from '../helpers/wireguardKeys';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
@@ -56,14 +56,7 @@ test('a blocked restart reports its committed edit, cancels the queued save and 
     profile: [`Address = 10.8.0.42/32, ${driver.ipv6}/128`],
     hookRuns: 1,
   });
-  const retry = await driver.step('restart');
-  expect(retry).toMatchObject({
-    ready: true,
-    address: '10.91.0.2',
-    profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-    peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-    hookRuns: 1,
-  });
+  await restartAndVerify(driver);
   expect(await readFile(join(dir, 'post'), 'utf8')).toBe('finished\n');
 }, 15_000);
 

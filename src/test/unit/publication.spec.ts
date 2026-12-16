@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createClient } from '@libsql/client';
 import { expect, test, onTestFinished } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -85,22 +85,14 @@ test.each(['gateway', 'listener', 'grant', 'disable'])(
       await store.clients.update(1, { enabled: false });
     }
     await control('link.json', JSON.stringify(link));
-    const retry = await driver.step('restart');
+    const retry = await restartAndVerify(
+      driver,
+      change === 'disable' ? [] : undefined
+    );
     expect(await teardown()).toEqual([{ address: '10.8.0.42', peers: 0 }]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
-    expect(retry).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      peers:
-        change === 'disable'
-          ? []
-          : [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-    });
   }
 );
 
@@ -171,19 +163,11 @@ test.each(['activation', 'commit'] as const)(
   'loses the %s reply, then recovers an inherited generation without replaying the write',
   async (point) => {
     const { replacement, driver, teardown } = await interrupted(point);
-    const retry = await driver.step('restart');
+    const retry = await restartAndVerify(driver);
     expect(await teardown()).toEqual([{ address: '10.91.0.2', peers: 1 }]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
-    expect(retry).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-    });
   }
 );
 
@@ -306,19 +290,10 @@ test.each([false, true])(
     }
 
     await control('fault');
-    const retry = await driver.step('restart');
+    const retry = await restartAndVerify(driver, []);
     expect(await teardown()).toEqual([{ address: '10.8.0.42', peers: 0 }]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
-    expect(retry).toMatchObject({
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      port: 51901,
-      peers: [],
-    });
   }
 );

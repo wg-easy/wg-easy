@@ -4,7 +4,11 @@ import { join } from 'node:path';
 import { test, expect } from 'vitest';
 
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
-import { simulatedHost } from '../helpers/simulatedHost';
+import {
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -89,14 +93,7 @@ test.each([
       hookRuns: 0,
       restartRequired: true,
     });
-    expect(await driver.step('restart')).toMatchObject({
-      address: '10.91.0.2',
-      port: 51901,
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
+    await restartAndVerify(driver);
   }
 );
 
@@ -109,44 +106,17 @@ async function stagedBind(backend: 'userspace' | 'kernel') {
     await expect(readFile(join(dir, 'link.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
-    expect(await observe()).toMatchObject({
-      ready: false,
-      profile: original.profile,
-      address: '10.8.0.42',
-      publications: 0,
-      hookRuns: 1,
-      restartRequired: true,
-    });
-  }
-
-  async function retry() {
-    const replacement = await driver.step('restart');
-    expect(replacement.generation.linkGroup).not.toBe(
-      driver.original.linkGroup
+    expect(await observe()).toMatchObject(
+      unpublishedAfterDown(original.profile)
     );
-    expect(replacement).toMatchObject({
-      generation: {
-        namespace: driver.original.namespace,
-        protocol: driver.original.protocol,
-      },
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-      port: 51901,
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-      rejected: false,
-    });
   }
 
-  return { control, dir, expectUnpublished, retry };
+  return { control, dir, expectUnpublished, driver };
 }
 
 for (const backend of ['userspace', 'kernel'] as const) {
   test(`holds a failed ${backend} bind after PreUp takes the port`, async () => {
-    const { control, dir, expectUnpublished, retry } =
+    const { control, dir, expectUnpublished, driver } =
       await stagedBind(backend);
     await lifecycle.commit(
       (tx) =>
@@ -174,12 +144,12 @@ for (const backend of ['userspace', 'kernel'] as const) {
     await expectUnpublished();
     const runs = () => readFile(join(dir, 'pre-up'), 'utf8');
     expect(await runs()).toBe('ran\n');
-    await retry();
+    await restartAndVerify(driver);
     expect(await runs()).toBe('ran\nran\n');
   });
 
   test(`checks the ${backend} listener before PostUp`, async () => {
-    const { control, dir, expectUnpublished, retry } =
+    const { control, dir, expectUnpublished, driver } =
       await stagedBind(backend);
     await lifecycle.commit(
       (tx) =>
@@ -195,14 +165,14 @@ for (const backend of ['userspace', 'kernel'] as const) {
     await expectUnpublished();
     expect(await readFile(join(dir, 'post-up'), 'utf8')).toBe('');
     await control('bound-port');
-    await retry();
+    await restartAndVerify(driver);
     expect(await readFile(join(dir, 'post-up'), 'utf8')).toBe('ran\n');
   });
 
   test.each(['before', 'after'])(
     `a fault %s the ${backend} bind leaves the proposal unpublished`,
     async (when) => {
-      const { control, dir, expectUnpublished, retry } =
+      const { control, dir, expectUnpublished, driver } =
         await stagedBind(backend);
       await control('fault', when + ':bind');
       await expect(lifecycle.restart()).rejects.toMatchObject({
@@ -222,7 +192,7 @@ for (const backend of ['userspace', 'kernel'] as const) {
         ...(when === 'after' ? [`bind ${bind} 51901`] : []),
       ]);
       await control('fault');
-      await retry();
+      await restartAndVerify(driver);
     }
   );
 }
@@ -307,22 +277,7 @@ test.each(['keep', 'disable', 'expire'])(
       expect(restartReason).toContain('PreDown');
     }
     await driver.step('release');
-    const next = await driver.step('restart');
-    expect(next).toMatchObject({
-      generation: {
-        namespace: driver.original.namespace,
-        protocol: driver.original.protocol,
-      },
-      address: '10.91.0.2',
-      profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-      port: 51901,
-      peers: grants('10.91.0.2'),
-      publications: 1,
-      ready: true,
-      hookRuns: 1,
-      restartRequired: false,
-    });
-    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
+    await restartAndVerify(driver, grants('10.91.0.2'));
   }
 );
 
@@ -353,26 +308,14 @@ test('withholds readiness if PreDown changes the generation marker', async () =>
       port: 51820,
       peers: original.peers,
     });
-    expect(await observe()).toMatchObject({
-      ready: false,
-      address: '10.8.0.42',
-      profile: original.profile,
-      publications: 0,
-      hookRuns: 1,
-      restartRequired: true,
-    });
+    expect(await observe()).toMatchObject(
+      unpublishedAfterDown(original.profile)
+    );
   } finally {
     const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
     link.Group = driver.original.linkGroup;
     await control('link.json', JSON.stringify(link));
     await control('occupied');
   }
-  expect(await driver.step('restart')).toMatchObject({
-    address: '10.91.0.2',
-    port: 51901,
-    publications: 1,
-    ready: true,
-    hookRuns: 1,
-    restartRequired: false,
-  });
+  await restartAndVerify(driver);
 });

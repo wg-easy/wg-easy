@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 import { expect, test, vi } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as clients from '#server/features/vpn/clients';
@@ -63,15 +63,7 @@ test('repairs two saved settings independently, then waits for inspection before
     restartRequired: true,
   });
   expect((await store.clients.get(1))?.enabled).toBe(false);
-  const result = await driver.step('restart');
-  expect(result).toMatchObject({
-    ready: true,
-    port: 51901,
-    address: '10.91.0.2',
-    publications: 1,
-    restartRequired: false,
-    peers: [],
-  });
+  await restartAndVerify(driver, []);
   expect(await runs()).toBe('ran\nran\n');
 });
 
@@ -243,17 +235,7 @@ test.each(['maintenance', 'revocation'])(
       syncPending: false,
       restartRequired: true,
     });
-    expect(await driver.step('restart')).toMatchObject({
-      address: '10.91.0.2',
-      ready: true,
-      publications: 1,
-      hookRuns: 1,
-      port: 51901,
-      peers:
-        operation === 'revocation'
-          ? []
-          : [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
-    });
+    await restartAndVerify(driver, operation === 'revocation' ? [] : undefined);
   }
 );
 
@@ -355,14 +337,9 @@ test('a failed live grant and PostDown hold prevent automatic rebuild', async ()
     publications: 0,
     hookRuns: 1,
   });
-  expect(await driver.step('restart')).toMatchObject({
-    address: '10.91.0.2',
-    ready: true,
-    publications: 1,
-    hookRuns: 1,
-    port: 51901,
-    peers: [`${driver.key} 10.91.0.2/32 192.0.2.9/32 ${driver.ipv6}/128`],
-  });
+  await restartAndVerify(driver, [
+    `${driver.key} 10.91.0.2/32 192.0.2.9/32 ${driver.ipv6}/128`,
+  ]);
 });
 
 test('keeps the gateway notice separate from live synchronization errors', async () => {

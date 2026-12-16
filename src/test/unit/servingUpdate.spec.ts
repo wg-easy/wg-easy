@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -121,19 +121,9 @@ test('retries a failed live save after a rejected restart without activating the
   await checkServing(false);
   expect((await status()).restartReason).toBe(rejected.restartReason);
   await driver.step('release');
-  const next = await driver.step('restart');
-  expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
-  expect(next).toMatchObject({
-    port: 51901,
-    address: '10.91.0.2',
-    publications: 1,
-    peers: [`${driver.key} 10.91.0.2/32 ${site} ${driver.ipv6}/128`],
-    profile: [`Address = 10.91.0.2/32, ${driver.ipv6}/128`],
-    ready: true,
-    restartRequired: false,
-    syncPending: false,
-    hookRuns: 1,
-  });
+  await restartAndVerify(driver, [
+    `${driver.key} 10.91.0.2/32 ${site} ${driver.ipv6}/128`,
+  ]);
 });
 
 test('withdrawing a rejected proposal clears only its notice even when the live retry fails', async () => {

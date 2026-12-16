@@ -71,16 +71,3 @@ export function errorOutcome(error: unknown) {
     ? lifecycleOutcome.safeParse(error.outcome).data
     : undefined;
 }
-
-export function failedTransition(state: TunnelState, error: unknown) {
-  const outcome = errorOutcome(error);
-  if (outcome) {
-    state = afterOutcome(state, outcome);
-  }
-  return {
-    state,
-    outcome,
-    routing: outcome?.restartCause === 'routing' && state.phase !== 'held',
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
