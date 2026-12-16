@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { createError } from 'nuxt/server';
 
+import { PeerAccess, type PeerIdentity, type Revocation } from './peerAccess';
 import { isExpired, type Actor } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
 import {
@@ -53,14 +54,10 @@ import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
 import { hasPermissions } from '#shared/utils/permissions';
 
-type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
 type Host = {
   manager?: Manager;
   state: TunnelState;
-  requestedKeys?: Map<number, string>;
-  previousKeys?: Map<number, Set<string>>;
-  // Deleted clients can no longer be reconstructed from a later SQLite read.
-  pendingRemovals?: Map<number, PeerIdentity>;
+  access: PeerAccess;
   failure?: { kind: 'restart' | 'routing'; message: string };
   syncFailure?: string;
   pendingRestart?: string;
@@ -150,7 +147,7 @@ export function interfaceStatus(saved: InterfaceType) {
       failure?.kind === 'routing' ? failure.message : undefined,
     syncReason:
       host?.syncFailure ??
-      (host?.pendingRemovals?.size
+      (host?.access.removalPending
         ? pendingRemoval
         : host?.routeMaintenanceError),
   };
@@ -181,7 +178,10 @@ function assertOpen(database: DatabaseStore) {
 
 function connection(database: DatabaseStore) {
   assertOpen(database);
-  const host: Host = hosts.get(database) ?? { state: { phase: 'starting' } };
+  const host: Host = hosts.get(database) ?? {
+    state: { phase: 'starting' },
+    access: new PeerAccess(),
+  };
   if (host.manager) {
     return { host, manager: host.manager };
   }
@@ -302,21 +302,12 @@ async function checkReplies(
   }
 }
 
-function peerKeys(host: Host | undefined, { id, publicKey }: PeerIdentity) {
-  const requested = host?.requestedKeys?.get(id);
-  return [
-    canonicalPeerKey(publicKey),
-    ...(requested ? [requested] : []),
-    ...(host?.previousKeys?.get(id) ?? []),
-  ];
-}
-
 // A failed transfer can leave an earlier key assigned to a different
 // client in SQLite. A rebuild must not silently activate that assignment.
 // An explicit re-enable of the same client is a new grant.
 function currentSettings(host: Host, saved: Saved, now?: number) {
   const settings = tunnelSettings(saved, options(), now);
-  const conflict = pendingTransfer(host);
+  const conflict = host.access.pendingTransfer();
   const peer = conflict && settings.clients.find(conflict);
   if (peer) {
     throw createError({
@@ -327,29 +318,13 @@ function currentSettings(host: Host, saved: Saved, now?: number) {
   return settings;
 }
 
-function pendingTransfer(host: Host) {
-  if (!host.pendingRemovals?.size) {
-    return;
-  }
-  const keys = new Map<string, number>();
-  for (const peer of host.pendingRemovals.values()) {
-    for (const key of peerKeys(host, peer)) {
-      keys.set(key, peer.id);
-    }
-  }
-  return ({ id, publicKey }: PeerIdentity) => {
-    const owner = keys.get(canonicalPeerKey(publicKey));
-    return owner !== undefined && owner !== id;
-  };
-}
-
 function fallbackGrants(
   host: Host,
   saved: Saved,
   current: NonNullable<TunnelState['current']>
 ) {
   try {
-    const conflict = pendingTransfer(host);
+    const conflict = host.access.pendingTransfer();
     return peerAccessSettings(
       {
         ...saved,
@@ -462,8 +437,6 @@ function publishStartedPlan(
   });
 }
 
-// A known removal survives a later error applying unrelated settings.
-type Revocation = { kind: 'revoke'; revokedKeys: string[]; confirmed: boolean };
 type Intent =
   | { kind: 'boot' | 'restart' | 'maintain' }
   | { kind: 'save'; committed: Saved | undefined }
@@ -717,19 +690,10 @@ async function reconcile(
   const { host, manager } = connection(database);
   const name = WG_ENV.WG_INTERFACE;
   const committed = intent.kind === 'save' ? intent.committed : undefined;
-  const revocation = intent.kind === 'revoke' ? intent : undefined;
-  const removals =
-    intent.kind === 'maintain' && host.pendingRemovals?.size
-      ? [...host.pendingRemovals.values()]
-      : [];
-  const revokedKeys =
-    revocation?.revokedKeys ??
-    (removals.length
-      ? [...new Set(removals.flatMap((peer) => peerKeys(host, peer)))]
-      : undefined);
+  const access = host.access.begin(intent);
   const command: Command = {
     intent: intent.kind,
-    revokedKeys,
+    revokedKeys: access.revokedKeys,
     unchanged: intent.kind === 'save' && !committed,
   };
   const snapshot: Snapshot = {};
@@ -771,27 +735,16 @@ async function reconcile(
         }
       }
       assertOpen(database);
-      const data =
-        'serving' in resume
-          ? resume.serving
-          : 'grants' in resume
-            ? resume.grants
-            : 'replacement' in resume
-              ? resume.replacement
-              : 'cold' in resume
-                ? resume.cold
-                : undefined;
-      const call = manager.reconcile(name, { intent: intent.kind, resume });
-      received =
-        data && !('kind' in request && request.kind === 'held')
-          ? await trackPeerUpdate(host, data.clients, call, !!revokedKeys)
-          : await call;
+      if ('kind' in request && request.kind !== 'held') {
+        access.sent(resume);
+      }
+      received = await manager.reconcile(name, { intent: intent.kind, resume });
     }
     const { outcome, result } = received;
     if (localFailure) {
       throw Object.assign(localFailure, { outcome });
     }
-    confirmRemovals(host, outcome, revocation, removals);
+    access.finish(outcome, true);
     if (outcome.operation === 'idle') {
       return;
     }
@@ -816,7 +769,7 @@ async function reconcile(
     }
   } catch (cause) {
     const observed = errorOutcome(cause);
-    confirmRemovals(host, observed, revocation, removals);
+    access.finish(observed, false);
     const error =
       localFailure instanceof Error
         ? Object.assign(localFailure, { outcome: observed })
@@ -1093,116 +1046,13 @@ export function commitClientAccess<T>(
   });
 }
 
-// WireGuard returns canonical base64 even when an older row used nonzero padding bits.
-function canonicalPeerKey(key: string) {
-  const compact = key.replace(/[\r\n]/g, '');
-  return /^[A-Za-z0-9+/]{43}=$/.test(compact)
-    ? Buffer.from(compact, 'base64').toString('base64')
-    : key;
-}
-
-function confirmRemovals(
-  host: Host,
-  outcome: LifecycleOutcome | undefined,
-  revocation: Revocation | undefined,
-  removals: PeerIdentity[]
-) {
-  if (
-    !outcome ||
-    !outcome.accessConfirmed ||
-    outcome.generation === 'unknown'
-  ) {
-    return;
-  }
-  if (
-    (outcome.operation === 'start' || outcome.operation === 'activate') &&
-    outcome.generation === 'started' &&
-    outcome.ready
-  ) {
-    // The final confirmation, unlike the preparation reply, proves the
-    // complete peer set on the published generation.
-    delete host.pendingRemovals;
-    delete host.previousKeys;
-    return;
-  }
-  if (
-    revocation &&
-    ['access', 'recover', 'apply'].includes(outcome.operation)
-  ) {
-    revocation.confirmed = true;
-  }
-  if (['apply', 'access', 'rebuild'].includes(outcome.operation)) {
-    for (const { id } of removals) {
-      host.pendingRemovals?.delete(id);
-      host.previousKeys?.delete(id);
-    }
-  }
-}
-
-async function trackPeerUpdate(
-  host: Host,
-  clients: PeerIdentity[],
-  request: Promise<ReconcileReply>,
-  targeted: boolean
-) {
-  const next = new Map(
-    clients.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
-  );
-  // An explicit re-enable supersedes a queued removal, including when
-  // this write fails. The rotation history still needs a verified reply.
-  if (host.pendingRemovals) {
-    for (const id of host.pendingRemovals.keys()) {
-      if (next.has(id)) {
-        host.pendingRemovals.delete(id);
-      }
-    }
-  }
-  function rememberPartialUpdate() {
-    // A failed update can leave either key live, even on a rejected preflight.
-    for (const [id, key] of host.requestedKeys ?? []) {
-      if (next.get(id) !== key) {
-        const previous = (host.previousKeys ??= new Map());
-        const keys = previous.get(id) ?? new Set<string>();
-        keys.add(key);
-        previous.set(id, keys);
-      }
-    }
-    host.requestedKeys = next;
-  }
-  const result = await request.catch((error: unknown) => {
-    rememberPartialUpdate();
-    throw error;
-  });
-  // A preparation ticket cannot confirm the replacement peer set. A
-  // targeted proof says nothing about another client's pending rotation.
-  if (
-    targeted ||
-    (result.result !== true && !('restartReason' in result.result)) ||
-    (host.pendingRemovals?.size && result.outcome.operation === 'access') ||
-    !result.outcome.accessConfirmed ||
-    result.outcome.generation === 'unknown'
-  ) {
-    rememberPartialUpdate();
-  } else {
-    host.requestedKeys = next;
-    delete host.previousKeys;
-    delete host.pendingRemovals;
-  }
-  return result;
-}
-
 async function applyRevocation<T>(
   database: DatabaseStore,
   result: T,
   peers: PeerIdentity[],
   actor?: Actor
 ) {
-  const host = hosts.get(database);
-  const revocation: Revocation = {
-    kind: 'revoke',
-    revokedKeys: [...new Set(peers.flatMap((peer) => peerKeys(host, peer)))],
-    confirmed: false,
-  };
+  const revocation: Revocation = { kind: 'revoke', peers, confirmed: false };
   try {
     await reconcile(database, revocation);
     if (!revocation.confirmed) {
@@ -1212,13 +1062,7 @@ async function applyRevocation<T>(
     if (revocation.confirmed) {
       return;
     }
-    const current = hosts.get(database);
-    if (current) {
-      const pending = (current.pendingRemovals ??= new Map());
-      for (const { id, publicKey } of peers) {
-        pending.set(id, { id, publicKey });
-      }
-    }
+    hosts.get(database)?.access.defer(peers);
     const detailed = mayReadTunnelErrors(actor);
     throw createError({
       status: 503,
@@ -1228,13 +1072,6 @@ async function applyRevocation<T>(
       data: { committed: true, result },
       cause: detailed ? cause : undefined,
     });
-  } finally {
-    if (revocation.confirmed) {
-      for (const { id } of peers) {
-        host?.previousKeys?.delete(id);
-        host?.pendingRemovals?.delete(id);
-      }
-    }
   }
 }
 

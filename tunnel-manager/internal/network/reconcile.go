@@ -152,14 +152,13 @@ type continuation struct {
 	command ReconcileRequest
 	step    work
 
-	publishedFingerprint string
-	unpublished          bool
-	prepared             *preparedActivation
-	verified             *verifiedActivation
-	request              dataRequest
-	name                 string
-	intent               restartIntent
-	rejection            error
+	unpublished bool
+	prepared    *preparedActivation
+	verified    *verifiedActivation
+	request     dataRequest
+	name        string
+	intent      restartIntent
+	rejection   error
 }
 
 var ErrInvalidReconcile = errors.New("invalid or stale tunnel reconciliation request")
@@ -170,24 +169,13 @@ func (s desiredConfig) complete() bool {
 	return s.Device != nil && s.Network != nil && s.Firewall != nil && s.Firewall.Enabled != nil && s.Clients != nil && s.RoutingTable != ""
 }
 
-func (m *Manager) afterRejection(p *continuation) (any, error) {
-	o := m.Outcome(p.name)
-	if !o.InspectionHold && (o.Generation == Retained && !o.Ready || o.Generation == Absent && o.RestorePending) {
-		p.step = rejected
-		return m.requestData(p, requestGrants), nil
-	}
-	return nil, m.restartRejection(p)
-}
-
 // A fresh token binds the reply to this attempt and this particular request.
 // The pre-hook snapshot cannot prove current grants while the worker waits.
-func (m *Manager) requestData(p *continuation, kind requestKind) dataRequest {
-	p.request = dataRequest{Kind: kind, Token: rand.Text()}
+func (m *Manager) requestData(p *continuation, request dataRequest) dataRequest {
+	request.Token = rand.Text()
+	p.request = request
 	m.pending = p
-	if p.verified == nil && kind != requestHeld {
-		m.controller(p.name).last.AccessConfirmed = false
-	}
-	return p.request
+	return request
 }
 
 func (m *Manager) refreshGrants(name string, response *dataResponse) error {

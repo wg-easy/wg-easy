@@ -23,20 +23,36 @@ type coldProposal struct {
 	PublishedFingerprint string   `json:"publishedFingerprint"`
 }
 
+// Keep the source, allocation and expected post-commit fingerprint together
+// across both snapshot reads. Withdrawal never reuses a saved peer grant.
+type activationSnapshot struct {
+	fingerprint          string
+	addressPlan          string
+	publishedFingerprint string
+	withdraw             desiredConfig
+}
+
+func (v coldProposal) snapshot() activationSnapshot {
+	withdraw := v.desiredConfig
+	withdraw.Clients = []ClientSettings{}
+	return activationSnapshot{
+		fingerprint: v.Fingerprint, addressPlan: v.AddressPlan,
+		publishedFingerprint: v.PublishedFingerprint, withdraw: withdraw,
+	}
+}
+
 type preparedActivation struct {
-	ticket      string
-	fingerprint string
-	withdraw    desiredConfig
+	activationSnapshot
+	ticket string
 }
 
 // The private ticket never leaves the worker. Only the result of a verified
 // activation can request publication of the corresponding address plan.
 type verifiedActivation struct {
-	plan                 *StartedPlan
-	publishedFingerprint string
-	operation            Operation
-	fingerprint          string
-	withdraw             desiredConfig
+	activationSnapshot
+	link      *Status
+	plan      *StartedPlan
+	operation Operation
 }
 
 type publicationResult struct {
@@ -57,30 +73,47 @@ func validPlan(id, addressPlan, published string) bool {
 		(published == "" || addressPlan != "" && validFingerprint(published))
 }
 
-func (m *Manager) prepareActivation(p *continuation, s Startup, families []string, id string, warm bool) (any, error) {
-	if !validPlan(id, s.AddressPlan, p.publishedFingerprint) {
-		return nil, ErrInvalidReconcile
+// A cold start without an allocation or routed reply checks needs no
+// preparation. Every other start must spend a ticket against a fresh snapshot.
+func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
+	v := r.Cold
+	if r.Replacement != nil {
+		v = &r.Replacement.coldProposal
 	}
-	ticket, err := m.PrepareStart(p.name, p.intent.kind, warm, p.intent.manual, families, s)
-	if err != nil {
-		if !warm {
-			return nil, err
+	p.intent.kind = v.Kind
+	s := v.startup()
+	s.AddressPlan = v.AddressPlan
+	warm := r.Replacement != nil
+	if warm {
+		s.ReplacementClients = r.Replacement.ReplacementClients
+	} else if v.AddressPlan == "" && len(v.ReplyFamilies) == 0 {
+		link, err := m.StartTunnel(p.name, v.Kind, s)
+		if err != nil {
+			return err
 		}
-		p.rejection = err
-		return m.afterRejection(p)
+		return m.verifyStart(p, link, start, v.snapshot())
+	} else {
+		s.ResolveEndpoints = true
 	}
-	if ticket == "" {
-		// A warm request found only an interrupted journal. Its cleanup may
-		// have run down hooks. Prepare against the proposed clients now.
+
+	ticket, err := m.PrepareStart(p.name, v.Kind, warm, p.intent.manual, v.ReplyFamilies, s)
+	if err != nil {
+		return err
+	}
+	if warm && ticket == "" {
+		// Only an interrupted journal remained. Its cleanup may have run down
+		// hooks. Prepare against the proposed clients on the resulting host.
 		if s.ReplacementClients != nil {
 			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 		}
 		s.ResolveEndpoints = true
-		return m.prepareActivation(p, s, families, id, false)
+		ticket, err = m.PrepareStart(p.name, v.Kind, false, p.intent.manual, v.ReplyFamilies, s)
+		if err != nil {
+			return err
+		}
 	}
-	m.controller(p.name).serving = false
-	p.prepared = &preparedActivation{ticket: ticket, fingerprint: id, withdraw: s.desired()}
-	return m.requestData(p, requestSnapshot), nil
+	p.prepared = &preparedActivation{ticket: ticket, activationSnapshot: v.snapshot()}
+	return nil
 }
 
 func (p *continuation) acceptsActivation(response *dataResponse) bool {
@@ -101,8 +134,9 @@ func (p *continuation) acceptsActivation(response *dataResponse) bool {
 	return response.Publication == nil && validFingerprint(response.Snapshot)
 }
 
-func (m *Manager) resumeActivation(p *continuation, response *dataResponse) (any, error) {
+func (m *Manager) resumeActivation(p *continuation, response *dataResponse) error {
 	a := p.prepared
+	p.prepared = nil
 	if response.Snapshot != a.fingerprint {
 		m.generation(p.name).replacement.clear()
 		err := ErrStaleSnapshot
@@ -114,14 +148,13 @@ func (m *Manager) resumeActivation(p *continuation, response *dataResponse) (any
 		check := m.begin(p.name, activate, nil)
 		check.before = m.controller(p.name).departed
 		check.finish(&err)
-		return nil, err
+		return err
 	}
 	link, err := m.Activate(p.name, p.intent.kind, a.ticket)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	p.prepared = nil
-	return m.verifyStart(p, link, activate, a.fingerprint, a.withdraw)
+	return m.verifyStart(p, link, activate, a.activationSnapshot)
 }
 
 type verifiedLink struct {
@@ -130,56 +163,71 @@ type verifiedLink struct {
 	PendingRoutes string      `json:"pendingRoutes,omitempty"`
 }
 
-func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, id string, withdraw desiredConfig) (any, error) {
+func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snapshot activationSnapshot) error {
 	o := m.Outcome(p.name)
+	runtime := &m.generation(p.name).runtime
+	// Until acknowledgement, recovery must withdraw unconfirmed grants
+	// before running shutdown hooks, even for an unchanged allocation.
+	runtime.unpublished = &snapshot
 	if o.Operation != op || o.Generation != Started || !o.Ready || !o.AccessConfirmed ||
 		link == nil || !link.Owned || !link.Up || link.Name != p.name || link.Kind != p.intent.kind ||
-		link.AddressPlan != "" && link.AddressPlan != id {
-		return nil, errors.New("could not verify the newly started tunnel")
+		link.AddressPlan != snapshot.addressPlan {
+		return errors.New("could not verify the newly started tunnel")
 	}
-	withdraw.Clients = []ClientSettings{}
-	p.verified = &verifiedActivation{operation: op, fingerprint: id, withdraw: withdraw}
-	kind := requestConfirm
+	a := &verifiedActivation{link: link, operation: op, activationSnapshot: snapshot}
 	if link.AddressPlan != "" {
-		kind = requestPublish
-		p.verified.publishedFingerprint = p.publishedFingerprint
-		runtime := &m.generation(p.name).runtime
-		p.verified.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: runtime.record.AddressProof}
-		runtime.unpublished = p.verified
+		r := runtime.record
+		if r == nil || r.AddressPlan != snapshot.addressPlan || r.AddressProof == "" {
+			return errors.New("missing journal proof for the started address plan")
+		}
+		a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof}
 	}
-	m.requestData(p, kind)
-	p.request.AddressPlan = link.AddressPlan
-	reply := verifiedLink{Status: link, Request: p.request}
-	if link.PendingRoutes != nil {
-		reply.PendingRoutes = link.PendingRoutes.Error()
-	}
-	return reply, nil
+	p.verified = a
+	return nil
 }
 
-func (m *Manager) finishActivation(p *continuation, response *dataResponse) (any, error) {
-	a := p.verified
-	c := m.controller(p.name)
+// Only a verified start or a reverified journal entry can ask SQLite to
+// publish. A recovery request has no fresh startup status to return.
+func (a *verifiedActivation) requestPublication(m *Manager, p *continuation) any {
+	request := dataRequest{Kind: requestConfirm}
+	if a.plan != nil {
+		request.Kind, request.AddressPlan = requestPublish, a.plan.AddressPlan
+	}
+	if a.operation == recoverOperation {
+		request.PublishedFingerprint = a.publishedFingerprint
+		return m.requestData(p, request)
+	}
+	reply := verifiedLink{Status: a.link, Request: m.requestData(p, request)}
+	if a.link.PendingRoutes != nil {
+		reply.PendingRoutes = a.link.PendingRoutes.Error()
+	}
+	return reply
+}
+
+// Acknowledgement is the only way to promote the verified activation to a
+// published network. A stale snapshot leaves recovery responsible for cleanup.
+type publishedActivation struct {
+	managed bool
+}
+
+func (m *Manager) acknowledge(name string, a *verifiedActivation, response *dataResponse) (*publishedActivation, error) {
 	if response.Failure != "" {
 		// A failed commit leaves the journal proof and the serving link intact.
-		// Recovery must reverify both before another publication attempt.
-		c.last.Ready, c.last.RestartRequired, c.last.Next = false, true, Recover
 		return nil, fmt.Errorf("confirm tunnel startup: %s", response.Failure)
 	}
-	if response.Publication != nil && response.Publication.Status == "committed" {
-		if err := m.consumePublication(p); err != nil {
-			c.last.Ready, c.last.RestartRequired, c.last.Next = false, true, Recover
-			return nil, err
+	if a.plan != nil {
+		if response.Publication.Status == "committed" {
+			if err := m.consumePublication(name, a.plan); err != nil {
+				return nil, err
+			}
+			return &publishedActivation{managed: a.plan.Managed}, nil
 		}
-		return true, nil
+	} else if response.Snapshot == a.fingerprint {
+		m.generation(name).runtime.unpublished = nil
+		return &publishedActivation{managed: true}, nil
 	}
-	if response.Snapshot == a.fingerprint {
-		return true, nil
+	if a.operation == recoverOperation {
+		return nil, nil
 	}
-	// The newly started generation no longer matches the saved grants. Retire
-	// all its peers before a potentially slow shutdown hook can observe them.
-	// A stale start without renumbering needs the same withdrawal on retry.
-	m.generation(p.name).runtime.unpublished = a
-	recoveryErr := m.Recover(p.name, false)
-	c.last.Operation = a.operation
-	return nil, errors.Join(ErrStaleSnapshot, recoveryErr)
+	return nil, errors.Join(ErrStaleSnapshot, m.Recover(name, false))
 }

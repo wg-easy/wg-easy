@@ -75,6 +75,7 @@ type Outcome struct {
 	Generation      Generation   `json:"generation"`
 	Ready           bool         `json:"ready"`
 	AccessConfirmed bool         `json:"accessConfirmed"`
+	AccessProof     *AccessProof `json:"accessProof,omitempty"`
 	SyncPending     bool         `json:"syncPending"`
 	RestartRequired bool         `json:"restartRequired"`
 	RestartCause    RestartCause `json:"restartCause,omitempty"`
@@ -90,9 +91,8 @@ type controller struct {
 	repair  bool  // Saved validation failed before cold preparation.
 	hold    error // Preserve the original diagnostic until acknowledged.
 
-	last        Outcome
-	syncPending bool
-	departed    *state.HookRecord // Identity for a fresh absence check after teardown.
+	last     Outcome
+	departed *state.HookRecord // Identity for a fresh absence check after teardown.
 }
 
 func (m *Manager) controller(name string) *controller {
@@ -280,7 +280,7 @@ func (a attempt) finish(err *error) {
 	c := a.m.controller(a.name)
 	o := c.last
 	o.Operation, o.Generation = a.operation, a.observe()
-	o.AccessConfirmed = a.confirmAccess(o.Generation, *err)
+	o.AccessConfirmed, o.AccessProof = a.accessProof(o.Generation, *err)
 	g := a.m.generation(a.name)
 	if g.runtime.record != nil {
 		c.departed = nil
@@ -303,48 +303,65 @@ func (a attempt) finish(err *error) {
 			o.Generation = Unknown
 		}
 	}
-	survived := o.Generation == Retained || o.Generation == Restored || o.Generation == Started
-	o.Ready = survived && a.m.Ready(a.m.sessionContext, a.name)
-	o.RestartCause = RestartCauseFor(*err)
+	o.Ready = o.survived() && a.m.Ready(a.m.sessionContext, a.name)
 	o.RestorePending = g.replacement.restore != nil
+	c.last = o.observed(observation{
+		err: *err, staged: a.staged, retryLive: a.retryLive, restoring: a.restoring,
+		preDownCompleted: g.runtime.preDownCompleted, pendingRoutes: g.runtime.pendingRoutes,
+		rebuild: g.base.rebuild,
+	})
+}
+
+// The host supplies facts about one attempt. Only the decision below carries
+// pending work across observations of different generations.
+type observation struct {
+	err                                      error
+	staged, retryLive, restoring             bool
+	preDownCompleted, pendingRoutes, rebuild bool
+}
+
+func (o Outcome) survived() bool {
+	return o.Generation == Retained || o.Generation == Restored || o.Generation == Started
+}
+
+func (o Outcome) observed(f observation) Outcome {
+	o.RestartCause = RestartCauseFor(f.err)
 	switch {
-	case a.operation == start || a.operation == activate:
+	case o.Operation == start || o.Operation == activate:
 		o.StagedOnly = false
 		o.RestartRequired = o.Generation != Started
-		if o.Generation == Started && *err == nil {
-			c.syncPending = g.runtime.pendingRoutes
+		if o.Generation == Started && f.err == nil {
+			o.SyncPending = f.pendingRoutes
 		}
-	case a.operation == prepare || a.operation == recoverOperation || a.restoring:
-		o.StagedOnly = a.staged && (survived || o.RestorePending) && !g.runtime.preDownCompleted && (!o.RestartRequired || o.StagedOnly)
+	case o.Operation == prepare || o.Operation == recoverOperation || f.restoring:
+		o.StagedOnly = f.staged && (o.survived() || o.RestorePending) && !f.preDownCompleted && (!o.RestartRequired || o.StagedOnly)
 		o.RestartRequired = true
-		if o.Generation == Restored && g.runtime.pendingRoutes {
-			c.syncPending = true
-		}
-	case a.operation == apply || a.operation == rebuild:
+		_, failedLive := errors.AsType[liveUpdateFailure](f.err)
+		o.SyncPending = o.SyncPending || failedLive || o.Generation == Restored && f.pendingRoutes
+	case o.Operation == apply || o.Operation == rebuild:
 		pending := o.RestartCause != ""
-		o.RestartRequired = a.staged || pending || g.runtime.preDownCompleted
-		o.StagedOnly = a.staged && !pending && !g.runtime.preDownCompleted
-		c.syncPending = a.retryLive || !survived || (*err != nil && !OnlyPendingRestart(*err))
-	case a.operation == access:
-		c.syncPending = c.syncPending || *err != nil
+		o.RestartRequired = f.staged || pending || f.preDownCompleted
+		o.StagedOnly = f.staged && !pending && !f.preDownCompleted
+		o.SyncPending = f.retryLive || !o.survived() || (f.err != nil && !OnlyPendingRestart(f.err))
+	case o.Operation == access:
+		o.SyncPending = o.SyncPending || f.err != nil
 	}
-	o.SyncPending = c.syncPending || errors.Is(*err, ErrAccessPending) || errors.Is(*err, ErrRebuildRequired)
-	c.syncPending = o.SyncPending
-	if *err == nil && (a.operation == recoverOperation || a.operation == prepare) {
+	o.SyncPending = o.SyncPending || errors.Is(f.err, ErrAccessPending) || errors.Is(f.err, ErrRebuildRequired)
+	if f.err == nil && (o.Operation == recoverOperation || o.Operation == prepare) {
 		o.InspectionHold = false
 	}
-	o.InspectionHold = o.InspectionHold || errors.Is(*err, ErrHookHold) || errors.Is(*err, hooks.ErrUnconfirmedGroup)
+	o.InspectionHold = o.InspectionHold || errors.Is(f.err, ErrHookHold) || errors.Is(f.err, hooks.ErrUnconfirmedGroup)
 	switch {
 	case o.InspectionHold:
 		o.Next = Hold
-	case o.RestorePending || g.base.rebuild:
+	case o.RestorePending || f.rebuild:
 		o.Next = Rebuild
-	case !survived:
+	case !o.survived():
 		o.Next = Recover
 	case o.SyncPending:
 		o.Next = Sync
 	default:
 		o.Next = Maintain
 	}
-	c.last = o
+	return o
 }

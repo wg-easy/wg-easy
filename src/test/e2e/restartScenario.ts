@@ -12,7 +12,7 @@ const hooks = { preUp: '', postUp: '', preDown: '', postDown: '' };
 function readAddressQuery(id: number) {
   expect(Number.isSafeInteger(id), 'client ID').toBe(true);
   return `const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { readOnly: true });
-    const row = db.prepare("SELECT ipv4_address FROM clients_table WHERE id = ?").get(${id});
+    const row = db.prepare("SELECT ipv4_address, ipv6_address FROM clients_table WHERE id = ?").get(${id});
     if (!row) throw new Error("Missing SQLite client ${id}");
     console.log(row.ipv4_address);`;
 }
@@ -55,7 +55,7 @@ ip -details -json link show dev wg0`)
 type Generation = Awaited<ReturnType<typeof generation>>;
 type Grants = string[] | 'disabled';
 
-export async function expectGateways(app: App, expected: string[]) {
+export async function gateways(app: App): Promise<string[]> {
   // iproute2 can emit an empty object for a TUN link-local address when
   // filtering by scope on the command line.
   const [link] = JSON.parse(await app.shell('ip -json address show dev wg0'));
@@ -65,7 +65,11 @@ export async function expectGateways(app: App, expected: string[]) {
       ({ local, prefixlen }: { local: string; prefixlen: number }) =>
         `${local}/${prefixlen}`
     );
-  expect(addresses.sort(), 'live gateway prefixes').toEqual(expected);
+  return addresses.sort();
+}
+
+export async function expectGateways(app: App, expected: string[]) {
+  expect(await gateways(app), 'live gateway prefixes').toEqual(expected);
 }
 
 export async function restartScenario(
@@ -85,9 +89,11 @@ export async function restartScenario(
       'node',
       '-e',
       `${readAddress}
+      console.log(row.ipv6_address);
       console.log(db.prepare("SELECT count(*) AS n FROM publications").get().n);`,
     ]);
-    const [address, count] = output.split('\n');
+    const [address, ipv6, count] = output.split('\n');
+    expect(ipv6, 'SQLite IPv6 address').toBe(peer.ipv6Address);
     return { address, publications: Number(count) };
   }
   const addresses = (address: string) => [

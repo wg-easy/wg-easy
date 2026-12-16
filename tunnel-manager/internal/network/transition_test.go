@@ -45,13 +45,13 @@ func TestRequirementsFollowHookConsumers(t *testing.T) {
 		commands hooks.Commands
 		want     string
 	}{
-		{"before PreDown", beforeDown, hooks.Commands{PreDown: "repair"}, "guard"},
-		{"only PostDown remains", afterPreDown, hooks.Commands{PostDown: "repair"}, "guard delete delete"},
-		{"before deletion", afterPreDown, hooks.Commands{PostDown: "{{mtu}}"}, "guard delete delete create export preUp addresses postUp"},
-		{"PreUp cannot repair creation", beforeDown, hooks.Commands{PreUp: "repair"}, "guard delete delete create export preUp"},
-		{"after deletion", afterPostDown, hooks.Commands{PreUp: "repair"}, "create export preUp"},
-		{"PostUp cannot repair addresses or policy", coldStart, hooks.Commands{PostUp: "repair"}, "create export preUp addresses postUp"},
-		{"empty PreUp", coldStart, hooks.Commands{PreUp: "{{mtu}}"}, "create export preUp addresses postUp"},
+		{"before PreDown", beforeDown, hooks.Commands{PreDown: "repair"}, "guard raise routes(deferred)"},
+		{"only PostDown remains", afterPreDown, hooks.Commands{PostDown: "repair"}, "guard delete delete raise routes(deferred)"},
+		{"before deletion", afterPreDown, hooks.Commands{PostDown: "{{mtu}}"}, "guard delete delete create export preUp addresses raise routes postUp"},
+		{"PreUp cannot repair creation", beforeDown, hooks.Commands{PreUp: "repair"}, "guard delete delete create export preUp raise(deferred) routes(deferred)"},
+		{"after deletion", afterPostDown, hooks.Commands{PreUp: "repair"}, "create export preUp raise(deferred) routes(deferred)"},
+		{"PostUp cannot repair addresses or policy", coldStart, hooks.Commands{PostUp: "repair"}, "create export preUp addresses raise routes postUp"},
+		{"empty PreUp", coldStart, hooks.Commands{PreUp: "{{mtu}}"}, "create export preUp addresses raise routes postUp"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := phaseAdmission(tc.phase, tc.commands)
@@ -59,6 +59,12 @@ func TestRequirementsFollowHookConsumers(t *testing.T) {
 			steps := lifecycleSteps()
 			for _, step := range steps {
 				for i, req := range step.requires {
+					if req.deferred != nil {
+						step.requires[i].deferred = func(*admission) error {
+							probes = append(probes, step.name+"(deferred)")
+							return nil
+						}
+					}
 					step.requires[i].check = func(*admission) error {
 						if req.handoff != 0 || step.name == "guard" {
 							probes = append(probes, step.name)
@@ -83,6 +89,7 @@ func phaseAdmission(phase transitionPhase, commands hooks.Commands) admission {
 	if phase == beforeDown || phase == afterPreDown {
 		a.old = &state.HookRecord{PreDown: expanded.PreDown, PostDown: expanded.PostDown}
 	}
+	a.next.driver = &restartDriver{}
 	a.next.Hooks = expanded
 	return a
 }

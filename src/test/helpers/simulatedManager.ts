@@ -53,7 +53,7 @@ export async function simulatedManager(backend = 'kernel') {
       await rm(dir, { recursive: true, force: true });
     }
   });
-  const live = async (up = true, observeEndpoint = false) => {
+  const readDevice = async (up = true) => {
     const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
     expect(link.Up).toBe(up);
     const generation: Driver['original'] = {
@@ -75,13 +75,18 @@ export async function simulatedManager(backend = 'kernel') {
       }
       peers.push([key, ...prefixes.sort()].join(' '));
     }
-    const endpoint = observeEndpoint && link.Device.Peers?.[0]?.Endpoint;
+    const endpoint = link.Device.Peers?.[0]?.Endpoint;
     return {
       generation,
       peers,
+      gateways: (link.Addresses ?? []).sort() as string[],
       port: Number(link.Device.ListenPort),
       ...(endpoint ? { endpoint: endpoint.IP + ':' + endpoint.Port } : {}),
     };
+  };
+  const live = async (up = true) => {
+    const { generation, peers, port } = await readDevice(up);
+    return { generation, peers, port };
   };
   async function crashBeforeReply(
     pattern: string,
@@ -102,5 +107,5 @@ export async function simulatedManager(backend = 'kernel') {
       exited.mockRestore();
     }
   }
-  return { dir, control, live, crashBeforeReply };
+  return { dir, control, live, readDevice, crashBeforeReply };
 }

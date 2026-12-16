@@ -143,6 +143,16 @@ func (l *Link) Bind(operation string) error {
 	})
 }
 
+// DefaultTable returns the table containing the operator's IPv4 default.
+func DefaultTable() (uint32, error) {
+	value, err := control("default-table")
+	if err != nil || value == "" {
+		return 0, err
+	}
+	id, err := strconv.ParseUint(value, 10, 32)
+	return uint32(id), err
+}
+
 func Binding(port int) error {
 	occupied, err := control("occupied")
 	if err != nil {

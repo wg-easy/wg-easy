@@ -40,6 +40,7 @@ export async function simulatedHost(
     filtering = false,
     learned = '',
     automaticMTU = false,
+    gateway = false,
   } = {}
 ) {
   // Shrinking a mismatch can create another fixture within this test.
@@ -47,7 +48,7 @@ export async function simulatedHost(
     await lifecycle.stop();
   }
   running = true;
-  const { dir, control, live, crashBeforeReply } =
+  const { dir, control, live, readDevice, crashBeforeReply } =
     await simulatedManager(backend);
   const url = 'file:' + join(dir, 'wg-easy.db');
   const { store } = await vpnDatabaseFixture(url);
@@ -64,6 +65,9 @@ export async function simulatedHost(
   }
   if (automaticMTU) {
     await store.interfaces.update({ mtu: null });
+  }
+  if (gateway) {
+    await store.interfaces.update({ routingTable: '600' });
   }
   const network = await store.interfaces.get();
   const settings = interfaceUpdateSchemas.wireguard.parse(network);
@@ -99,7 +103,10 @@ export async function simulatedHost(
   const observe = async () => {
     const status = lifecycle.interfaceStatus(await store.interfaces.get());
     const saved = await observer.execute(
-      'SELECT ipv4_address, (SELECT count(*) FROM publications) AS publications FROM clients_table WHERE id=1'
+      'SELECT ipv4_address, ipv6_address, (SELECT count(*) FROM publications) AS publications FROM clients_table WHERE id=1'
+    );
+    expect(saved.rows[0]?.ipv6_address, 'SQLite IPv6 address').toBe(
+      peer.ipv6Address
     );
     const response = await health(requestEvent('http://localhost/api/health'));
     expect([204, 503]).toContain(response.status);
@@ -134,6 +141,11 @@ export async function simulatedHost(
             ipv4Cidr: action === 'save' ? '10.91.0.0/24' : '10.92.0.0/24',
             ipv6Cidr: network.ipv6Cidr,
           });
+          if (gateway) {
+            await lifecycle.commitClient(admin, (tx) =>
+              tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] })
+            );
+          }
           break;
         case 'expire':
           await store.clients.update(1, { expiresAt: '2000-01-01' });
@@ -223,7 +235,7 @@ export async function simulatedHost(
           break;
         }
         case 'release':
-          await control('occupied');
+          await control(gateway ? 'default-table' : 'occupied');
           break;
         case 'restart':
           await lifecycle.restart().catch((error: Error) => {
@@ -238,7 +250,7 @@ export async function simulatedHost(
       }
       return {
         ...(await observe()),
-        ...(await live(action !== 'checkpoint', true)),
+        ...(await readDevice(action !== 'checkpoint')),
         rejected,
       };
     },

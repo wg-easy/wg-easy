@@ -279,48 +279,6 @@ func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filte
 	return nil
 }
 
-// A pending hook may release a priority, a numeric default or a firewall
-// extension. Warm path checks still need the proposed socket mark.
-func (a *admission) gateway() error {
-	s, r, routes := a.next, a.old, a.routes
-	var old *policy.Gateway
-	var removingIndex int
-	if r != nil {
-		old, removingIndex = r.Gateway, r.Index
-		if base := a.m.generation(r.Name).base; base.preUpMark != 0 && r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
-			r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile() {
-			a.mark = base.preUpMark
-		}
-	}
-	next := routes.defaults.automatic()
-	if next == (policy.Families{}) {
-		if (a.checkOnly || a.due(throughPreUp)) && !routes.table.automatic {
-			return proposalBlocker(routes.checkNumericDefaults(removingIndex))
-		}
-		return nil
-	}
-	if !a.checkOnly && !a.due(throughPreUp) {
-		if a.phase != beforeDown {
-			return nil
-		}
-		// With no families to install, Prepare selects the socket mark
-		// against host policy without claiming priorities or a sysctl.
-		next = policy.Families{}
-	}
-	gateway, _, err := next.Prepare(a.mark, s.DisableIPv6, old, removingIndex)
-	if err != nil {
-		return proposalBlocker(err)
-	}
-	a.mark = gateway.Mark
-	if !a.due(throughPreUp) {
-		return nil
-	}
-	if err := firewall.CheckGatewayTables(a.ctx, next.IPv4, next.IPv6); err != nil {
-		return proposalBlocker(err)
-	}
-	return proposalBlocker(gateway.CheckFirewall(a.ctx, a.name, s.Device.ListenPort, s.addresses))
-}
-
 func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
 	j, err := m.owner.OpenHookJournal()
 	if err != nil {

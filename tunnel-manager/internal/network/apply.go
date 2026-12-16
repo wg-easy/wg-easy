@@ -270,6 +270,12 @@ type liveUpdate struct {
 	routes *routePlan
 }
 
+// A failed live apply inside restart admission needs a retry even when
+// the outer operation reports a routing conflict.
+type liveUpdateFailure struct{ error }
+
+func (e liveUpdateFailure) Unwrap() error { return e.error }
+
 // A routing conflict can reject a replacement while still allowing a live
 // save. Both paths publish the same verified down-hook snapshot.
 func (m *Manager) reconcileLive(r *state.HookRecord, u liveUpdate, conflict error) error {
@@ -288,8 +294,7 @@ func (m *Manager) reconcileLive(r *state.HookRecord, u liveUpdate, conflict erro
 	}
 	exportErr := m.exportLiveUpdate(r.Name, u.config, serving, restart || applyErr != nil || routeErr != nil)
 	if applyErr != nil || routeErr != nil || exportErr != nil {
-		m.controller(r.Name).syncPending = true
-		return errors.Join(pending, applyErr, routeErr, exportErr)
+		return liveUpdateFailure{errors.Join(pending, applyErr, routeErr, exportErr)}
 	}
 	return pending
 }
