@@ -9,6 +9,7 @@ import { vpnDatabaseFixture } from './database';
 import {
   profileAddresses,
   watchPublications,
+  type Action,
   type Driver,
 } from './lifecycleModel';
 import { testKey } from './wireguardKeys';
@@ -78,6 +79,9 @@ export async function simulatedHost(
     learned = '',
     automaticMTU = false,
     gateway = false,
+    noDownHook = false,
+    serverEndpoint = '',
+    dns = '',
   } = {}
 ) {
   // Shrinking a mismatch can create another fixture within this test.
@@ -97,6 +101,12 @@ export async function simulatedHost(
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   const peer = (await store.clients.get(1))!;
   await observer.executeMultiple(watchPublications(peer.id));
+  if (serverEndpoint) {
+    await store.clients.update(1, { serverEndpoint });
+  }
+  if (dns) {
+    await control('dns', dns);
+  }
   if (filtering) {
     await store.interfaces.update({ firewallEnabled: true });
   }
@@ -114,7 +124,7 @@ export async function simulatedHost(
   await store.hooks.update({
     preUp: '',
     postUp: '',
-    preDown: onlyPostDown ? '' : count(preDown),
+    preDown: onlyPostDown || noDownHook ? '' : count(preDown),
     postDown: onlyPostDown ? count(postDown) : postDown,
   });
   await control('runs');
@@ -160,12 +170,12 @@ export async function simulatedHost(
     };
   };
   let rotations = 0;
-  const driver: Driver = {
-    conflict: 'early',
+  const driver = {
+    conflict: 'early' as const,
     original,
     key: peer.publicKey,
     ipv6: peer.ipv6Address,
-    async step(action) {
+    async act(action: Action) {
       let rejected = false;
       switch (action) {
         case 'save':
@@ -285,12 +295,23 @@ export async function simulatedHost(
         default:
           throw new Error('Unsupported action ' + action);
       }
+      return { ...(await observe()), rejected };
+    },
+    async step(action: Action) {
       return {
-        ...(await observe()),
+        ...(await driver.act(action)),
         ...(await readDevice(action !== 'checkpoint')),
-        rejected,
       };
     },
   };
-  return { driver, control, live, observe, dir, store, crashBeforeReply };
+  return {
+    driver,
+    control,
+    live,
+    observe,
+    readDevice,
+    dir,
+    store,
+    crashBeforeReply,
+  };
 }

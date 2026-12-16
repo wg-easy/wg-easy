@@ -18,12 +18,12 @@ const (
 	userspaceDriver
 )
 
-func (d driverSelection) matches(driver *restartDriver, m *Manager, name string) bool {
+func (d driverSelection) matches(plan *startPlan, m *Manager, name string) bool {
 	if d == anyDriver {
 		return true
 	}
-	if driver != nil {
-		return (d == userspaceDriver) == (driver.executable != nil)
+	if plan != nil && plan.next.driver != nil {
+		return (d == userspaceDriver) == (plan.next.driver.executable != nil)
 	}
 	return (d == userspaceDriver) == (m.generation(name).runtime.daemon != nil)
 }

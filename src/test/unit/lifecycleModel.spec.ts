@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
+import { admissionFault } from '../helpers/admissionFaults';
 import {
   checkSequence,
   scenarios,
@@ -27,11 +28,16 @@ async function adapter(
     {
       postDown: phase === 'postDown' ? occupy : '',
       rejectMessage: gateway ? 'conflicting route' : 'listen port',
+      noDownHook: gateway && phase === 'early',
       gateway,
     }
   );
   if (phase === 'early') {
-    await control('occupied', '51901');
+    if (gateway) {
+      await control('default-table', '600');
+    } else {
+      await control('occupied', '51901');
+    }
   }
   return { ...driver, conflict: phase, resource };
 }
@@ -140,13 +146,55 @@ test('distinguishes a rejected endpoint write from the successful retry', async 
   expect((await driver.step('maintain')).endpoint).toBe('198.51.100.1:51820');
 });
 
+test.each([
+  { resource: 'dns', guarantee: 'endpoint' },
+  { resource: 'mtu', guarantee: 'mtu' },
+  { resource: 'export', guarantee: 'enabled' },
+] as const)(
+  'detects a stale $guarantee value after the $resource fault in PostDown',
+  { timeout: 30_000 },
+  async ({ resource, guarantee }) => {
+    const seed = 13;
+    const run = checkSequence(seed, ['save', 'restart'], async () => {
+      const driver = await admissionFault({
+        seed,
+        phase: 'postDown',
+        resource,
+      });
+      return {
+        ...driver,
+        async step(action) {
+          const observed = await driver.step(action);
+          if (action === 'restart') {
+            if (guarantee === 'endpoint') {
+              observed.endpoint = '198.51.100.78:51821';
+            } else if (guarantee === 'mtu') {
+              observed.mtu = 1390;
+            } else {
+              observed.enabled = true;
+            }
+          }
+          return observed;
+        },
+      };
+    });
+    await expect(run).rejects.toThrow(
+      new RegExp(
+        `guarantee=${guarantee} phase=postDown resource=${resource} .*replay=save,restart$`
+      )
+    );
+  }
+);
+
 // Allow for fresh SQLite fixtures while shrinking a failing seed.
 test.each(scenarios('long'))(
   'lifecycle sequence seed=$seed $resource $phase',
   { timeout: 180_000 },
   async (scenario) => {
     await checkSequence(scenario.seed, sequence(scenario, 'long'), () =>
-      adapter(scenario.phase, scenario.resource)
+      scenario.resource === 'gateway' || scenario.resource === 'listener'
+        ? adapter(scenario.phase, scenario.resource)
+        : admissionFault(scenario)
     );
   }
 );

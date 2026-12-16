@@ -93,6 +93,9 @@ export async function restartScenario(
       console.log(db.prepare("SELECT count(*) AS n FROM publications").get().n);`,
     ]);
     const [address, ipv6, count] = output.split('\n');
+    if (!address || !count) {
+      throw new Error('Missing SQLite address or publication count');
+    }
     expect(ipv6, 'SQLite IPv6 address').toBe(peer.ipv6Address);
     return { address, publications: Number(count) };
   }

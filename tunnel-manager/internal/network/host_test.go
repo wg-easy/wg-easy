@@ -67,7 +67,7 @@ func TestListenPortHandoff(t *testing.T) {
 						}
 					}
 				}
-				err := a.checkSteps(steps)
+				err := steps.admit(&a)
 				if tc.probe {
 					failure, blocked := errors.AsType[prerequisiteFailure](err)
 					wantShared := tc.phase == afterPostDown && !tc.changed

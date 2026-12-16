@@ -1098,7 +1098,9 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	hookLog := filepath.Join(dir, "down-hooks")
 	s.Hooks.PreDown = fmt.Sprintf("echo PreDown >> %q", hookLog)
 	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
-	if settingsMethod == "serving" || settingsMethod == "restart" {
+	// Public reads and live changes target an acknowledged generation.
+	// Recovery deliberately starts with an unacknowledged one.
+	if settingsMethod != "recover" {
 		network.StartPublishedForTest(t, m, name, vpn.AmneziaWG, s)
 	} else if _, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s); err != nil {
 		t.Fatal(err)

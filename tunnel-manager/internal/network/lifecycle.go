@@ -69,6 +69,7 @@ func OnlyPendingRestart(err error) bool {
 // Outcome describes observed effects independently of the operation's error.
 // In particular, a completed PreDown can leave an intact, unready tunnel.
 type Outcome struct {
+	Terminal        *Report      `json:"terminal,omitempty"`
 	Intent          Intent       `json:"intent,omitempty"`
 	RestorePending  bool         `json:"restorePending,omitempty"`
 	Operation       Operation    `json:"operation"`

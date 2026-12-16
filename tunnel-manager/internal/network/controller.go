@@ -101,6 +101,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 			return nil, ErrInvalidReconcile
 		}
 		p = &continuation{ReconcileRequest: r, step: beginIntent, kind: m.generation(r.Name).base.kind}
+		m.controller(r.Name).last.Terminal = nil
 	}
 
 	c := m.controller(p.Name)
@@ -113,8 +114,9 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		var next work
 		*c, next = c.decide(p.ReconcileRequest, e)
 		if next == done {
-			return m.result(p, e)
+			return m.complete(p, e)
 		}
+		p.report.follow(next)
 		p.step = next
 		if e.err != nil {
 			p.rejection = e.err
@@ -163,6 +165,12 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		p.verified = nil
 		var err error
 		e.published, err = m.acknowledge(name, a, r)
+		if e.published != nil && e.published.managed && p.Intent != revoke {
+			p.report.State = "published"
+			if a.link != nil && a.link.PendingRoutes != nil {
+				p.report.PendingRoutes = a.link.PendingRoutes.Error()
+			}
+		}
 		return err
 	case recoverJournal:
 		e.unpublished = p.unpublished
@@ -181,8 +189,8 @@ func (m *Manager) execute(p *continuation, r *dataResponse, e *event) error {
 		return errors.New(r.Failure)
 	}
 	switch p.step {
-	case update:
-		return m.applyServing(name, *r.Serving, p.RevokedKeys)
+	case update, withdraw:
+		return m.applyServing(name, *r.Serving, p.RevokedKeys, p.step)
 	case restore:
 		return m.RecoverServing(name, r.Serving.startup())
 	case cold, replace:
@@ -199,40 +207,24 @@ func (m *Manager) heldError(name string) error {
 }
 
 // Report the original operation after any required follow-up observation.
-func (m *Manager) result(p *continuation, e event) (any, error) {
+func (m *Manager) result(p *continuation, e event) error {
 	switch e.step {
-	case update, restore:
-		return updateResult(e.err)
 	case restrictInvalid:
-		return nil, errors.Join(p.rejection, e.err)
+		return errors.Join(p.rejection, e.err)
 	case refresh:
 		if e.err != nil {
-			return nil, errors.Join(p.rejection, e.err)
+			return errors.Join(p.rejection, e.err)
 		}
-		return updateResult(p.rejection)
+		return p.rejection
 	case replace:
 		if e.err != nil && !e.readFailed {
 			p.rejection = e.err
-			return nil, m.restartRejection(p)
+			return m.restartRejection(p)
 		}
 	case restoreRejected, refreshRejected:
 		if e.err == nil {
-			return nil, m.restartRejection(p)
+			return m.restartRejection(p)
 		}
 	}
-	if e.err != nil {
-		return nil, e.err
-	}
-	return true, nil
-}
-
-// Only the restart notice is a successful live save. A joined failure also
-// reports independent live work to retry on the same generation.
-func updateResult(err error) (any, error) {
-	if OnlyPendingRestart(err) {
-		return struct {
-			RestartReason string `json:"restartReason"`
-		}{err.Error()}, nil
-	}
-	return true, err
+	return e.err
 }

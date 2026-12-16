@@ -46,7 +46,7 @@ func (m *Manager) withdrawUnpublished(name string) error {
 	if link == nil {
 		return nil
 	}
-	if err = m.applyAccess(name, grantSettings{desiredConfig: a.withdraw}, nil); err == nil {
+	if err = m.applyAccess(name, grantSnapshot{desiredConfig: a.withdraw}, nil); err == nil {
 		stats, readErr := m.deviceStats(name)
 		if readErr == nil && len(stats.Peers) == 0 {
 			return nil

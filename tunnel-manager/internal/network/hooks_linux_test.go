@@ -614,9 +614,7 @@ func TestCloseBoundsShutdownHooks(t *testing.T) {
 	const name = "wg-deadline"
 	s := testStartup(t)
 	s.Hooks.PostDown = `echo $$ > "$CONFIG_FILE.pid"; exec sleep 30`
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatal(err)
-	}
+	network.StartPublishedForTest(t, m, name, "wireguard", s)
 	// Deliver a responsive final poll together with EOF. The time spent
 	// draining its reply must come out of the same eight seconds as PostDown.
 	input := io.NopCloser(strings.NewReader(`{"id":1,"method":"tunnel.ready","params":{"name":"wg-deadline"}}`))

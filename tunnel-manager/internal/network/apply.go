@@ -156,9 +156,9 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 }
 
 // Keep the serving generation's listener and pools until an explicit restart.
-func (m *Manager) applyServing(name string, input savedSettings, revoked []string) (err error) {
+func (m *Manager) applyServing(name string, input savedSettings, revoked []string, step work) (err error) {
 	g := m.generation(name)
-	if !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
+	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
 		g.replacement.phase == awaitingActivation || g.replacement.restore != nil {
 		return ErrInvalidReconcile
 	}
@@ -177,7 +177,52 @@ func (m *Manager) applyServing(name string, input savedSettings, revoked []strin
 	if err != nil {
 		return err
 	}
+	if step == withdraw {
+		return m.reconcileWithdrawal(g.runtime.record, u)
+	}
 	return m.reconcileLive(g.runtime.record, u, nil)
+}
+
+// A disable, deletion or expiry withdraws access on the serving network.
+// Keep its table and endpoint policy even if a different save is pending.
+func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u liveUpdate) error {
+	base := m.generation(r.Name).base
+	s := u.config.servingGrants(base)
+	verified, err := m.withdrawGrants(r.Name, s.accessPolicy())
+	if err == nil {
+		err = m.syncRemainingSites(r, s, verified)
+	}
+	// The private hook snapshot must describe the observed transport,
+	// even on a successful withdrawal. The public file keeps saved settings.
+	exportErr := m.exportLiveUpdate(r.Name, s, nil, true)
+	var pending error
+	if u.routes.defaults != base.defaults {
+		pending = ErrPendingDefaultRoutes
+	}
+	if err != nil || exportErr != nil {
+		return liveUpdateFailure{errors.Join(pending, err, exportErr)}
+	}
+	return pending
+}
+
+func (m *Manager) syncRemainingSites(r *state.HookRecord, s tunnelConfig, verified vpn.SourceOwners) error {
+	g := m.generation(r.Name)
+	plan, err := s.desiredRoutes(g.base.table, &g.base.defaults, verified)
+	if err != nil {
+		return err
+	}
+	// Withdrawing a grant cannot switch a retained peer between configured
+	// and passive. Keep only the keys still present on the device.
+	clear(plan.passive)
+	clear(plan.configuredEndpoints)
+	for _, key := range verified {
+		if previous := g.link.routePlan; previous != nil && previous.configuredEndpoints[key] {
+			plan.configuredEndpoints[key] = true
+		} else {
+			plan.passive[key] = true
+		}
+	}
+	return errors.Join(m.syncRoutePlan(r.Name, plan, r.Gateway))
 }
 
 func (m *Manager) planUpdate(name string, input desiredConfig) (liveUpdate, error) {

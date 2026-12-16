@@ -20,19 +20,26 @@ const allActions = [
   'armCheckpoint',
   'checkpoint',
 ] as const;
-type Action = (typeof allActions)[number];
+export type Action = (typeof allActions)[number];
 
 const phases = ['preDown', 'postDown'] as const;
-const resources = ['listener', 'gateway'] as const;
+const packaged = ['listener', 'gateway'] as const;
+const simulated = [
+  'driver',
+  'export',
+  'socket',
+  'firewall',
+  'mtu',
+  'dns',
+] as const;
 export type Scenario = {
   seed: number;
   phase: 'early' | (typeof phases)[number];
-  resource: (typeof resources)[number];
+  resource: (typeof packaged)[number] | (typeof simulated)[number];
 };
 
-// Keep the expensive Linux runs bounded. Both adapters exercise the same
-// two retry orders for each resource after each hook. The longer random
-// tails exercise live edits, expiry and journal faults on the simulator.
+// Both adapters exercise listener and gateway changes. Additional resource
+// faults and longer random tails run on the simulator.
 export function scenarios(length: 'short' | 'long') {
   const seedFilter = process.env.WG_LIFECYCLE_SEED;
   const phaseFilter = process.env.WG_LIFECYCLE_PHASE;
@@ -41,19 +48,22 @@ export function scenarios(length: 'short' | 'long') {
     process.env.WG_LIFECYCLE_RESOURCE ??
     (process.env.WG_LIFECYCLE_REPLAY ? 'listener' : undefined);
   const cases: Scenario[] = [];
+  const resources = length === 'long' ? [...packaged, ...simulated] : packaged;
   for (const resource of resources) {
-    const seeds = seedFilter
-      ? [Number(seedFilter)]
-      : length === 'long' && resource === 'listener'
-        ? [12, 13, 42, 107, 4815, 12012]
-        : [12, 13];
-    for (const phase of phases) {
+    const timings =
+      length === 'long' ? (['early', ...phases] as const) : phases;
+    for (const phase of timings) {
+      const seeds = seedFilter
+        ? [Number(seedFilter)]
+        : length === 'long' && resource === 'listener' && phase !== 'early'
+          ? [12, 13, 42, 107, 4815, 12012]
+          : [12, 13];
       for (const seed of seeds) {
         cases.push({ resource, phase, seed });
       }
     }
   }
-  if (!seedFilter || phaseFilter === 'early') {
+  if (length === 'short' && (!seedFilter || phaseFilter === 'early')) {
     cases.push({
       resource: 'listener',
       phase: 'early',
@@ -89,10 +99,23 @@ export function sequence(
     }
     return actions;
   }
-  if (phase === 'early') {
-    return earlyConflict;
+  if (
+    phase === 'early' ||
+    (resource !== 'listener' && resource !== 'gateway')
+  ) {
+    // Warm DNS answers are pinned before teardown. Losing DNS in a
+    // down hook blocks the *following* attempt, not this generation.
+    const pinned = resource === 'dns' && phase !== 'early';
+    const retry = seed % 2 ? 'interrupt' : 'restart';
+    return [
+      'save',
+      ...(pinned ? (['restart'] as const) : []),
+      'restart',
+      'restart',
+      'release',
+      retry,
+    ];
   }
-
   let state = seed;
   function roll(count: number) {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -173,12 +196,14 @@ export type Driver = {
   ipv6: string;
   step(action: Action): Promise<{
     address: string;
+    enabled?: boolean;
     profile: string[];
     publications: number;
     gateways: string[];
     peers: string[];
     endpoint?: string;
     port: number;
+    mtu?: number;
     generation: Generation;
     ready: boolean;
     restartRequired: boolean;
@@ -186,6 +211,18 @@ export type Driver = {
     hookRuns: number;
     rejected: boolean;
   }>;
+};
+
+// Absence must be observed separately from failure to inspect the device.
+// Keep the narrower Driver type for tests that require a live interface.
+type Observation = Awaited<ReturnType<Driver['step']>>;
+type Absent = Omit<Observation, 'generation' | 'port'> & {
+  generation: null;
+  port: null;
+};
+export type ModelDriver = Omit<Driver, 'step'> & {
+  step(action: Action): Promise<Observation | Absent>;
+  revokeInHook?: boolean;
 };
 
 // Keep private keys out of replay diagnostics.
@@ -207,16 +244,43 @@ export function watchPublications(clientId: number) {
       BEGIN INSERT INTO publications VALUES (NEW.ipv4_address); END;`;
 }
 
-// A single manual address and one armed hook. Only activation may publish
-// the new assignment. Restoration gives the old network a new identity.
-async function replay(actions: readonly Action[], driver: Driver) {
+function compareGeneration(previous: Generation, current: Generation | null) {
+  if (!current) {
+    return 'absent';
+  }
+  if (isDeepStrictEqual(current, previous)) {
+    return 'same';
+  }
+  return current.namespace === previous.namespace &&
+    current.protocol === previous.protocol &&
+    current.linkGroup !== previous.linkGroup
+    ? 'new'
+    : 'mismatch';
+}
+
+// Only activation may publish the manual address's replacement. A resource
+// shared with the old network can prevent restoration after link deletion.
+async function replay(actions: readonly Action[], driver: ModelDriver) {
   let previous = driver.original;
+  const { resource, conflict } = driver;
+  const ipv4Only = resource === 'mtu';
+  const shared =
+    resource === 'export' ||
+    resource === 'socket' ||
+    resource === 'driver' ||
+    resource === 'firewall';
+  const earlyWithoutHook =
+    conflict === 'early' && resource && resource !== 'listener';
+  let absent = false;
+  let retryPending = false;
   let enabled = true;
   let key = driver.key;
   let rotations = 0;
   // Other scenarios may supply their own configured or learned endpoint.
-  const checkEndpoint = actions.includes('beforeWrite');
-  let endpoint: string | undefined;
+  const checkEndpoint =
+    actions.includes('beforeWrite') || resource === 'dns' || ipv4Only;
+  let endpoint =
+    resource === 'dns' || ipv4Only ? '198.51.100.77:51821' : undefined;
   let site = '';
   let syncPending = false;
   let checkpointRuns = 0;
@@ -238,8 +302,10 @@ async function replay(actions: readonly Action[], driver: Driver) {
     if (action === 'save' || action === 'restage') {
       saved = networks[action];
     }
-    const admitted = released || driver.conflict !== 'early';
-    const restored = restart && !ran && driver.conflict === 'postDown';
+    const admitted = released || conflict !== 'early';
+    const pinned = resource === 'dns' && conflict !== 'early' && !ran;
+    const blocked = restart && !released && !pinned;
+    const restored = blocked && !ran && conflict === 'postDown' && !shared;
     if (action === 'rotate') {
       key = Buffer.alloc(32, 52 + rotations++).toString('base64');
     }
@@ -255,7 +321,12 @@ async function replay(actions: readonly Action[], driver: Driver) {
     const failed = ['failSync', 'beforeWrite', 'lostAck'].includes(action);
     if (failed) {
       syncPending = true;
-    } else if (action !== 'release' && !(restart && !released)) {
+    } else if (
+      action !== 'release' &&
+      !blocked &&
+      action !== 'disable' &&
+      !(action === 'expire' && enabled)
+    ) {
       syncPending = false;
     }
     if (action === 'enable' || action === 'disable' || action === 'expire') {
@@ -264,9 +335,19 @@ async function replay(actions: readonly Action[], driver: Driver) {
     if (action === 'release') {
       released = true;
     }
+    if (restart) {
+      retryPending = blocked;
+    }
     if (restart && admitted) {
+      if (!ran && driver.revokeInHook) {
+        enabled = false;
+      }
       ran = true;
-      if (released) {
+      absent = blocked && shared && conflict === 'postDown';
+      if (!blocked) {
+        if (resource === 'dns' && released) {
+          endpoint = '198.51.100.78:51821';
+        }
         if (active !== saved) {
           publications++;
         }
@@ -274,34 +355,50 @@ async function replay(actions: readonly Action[], driver: Driver) {
       }
     }
     const { address, port, gateway } = active;
-    const allowed = [address + '/32', driver.ipv6 + '/128'];
+    const allowed = [address + '/32'];
+    if (!ipv4Only) {
+      allowed.push(driver.ipv6 + '/128');
+    }
+    const profile = ['Address = ' + allowed.join(', ')];
     if (driver.resource === 'gateway' && active !== networks.original) {
       allowed.push('0.0.0.0/0');
     }
     if (site) {
       allowed.push(site);
     }
-    // This model runs an unfiltered kernel link. A suspended PreDown
-    // must retire the peers even while their saved grants remain enabled.
-    const hasPeer = enabled && action !== 'checkpoint';
+    // The interrupted checkpoint case uses an unfiltered kernel link.
+    // Suspension must retire peers even while their grants remain enabled.
+    const hasPeer = !absent && enabled && action !== 'checkpoint';
     const expected = {
       address,
-      profile: [`Address = ${address}/32, ${driver.ipv6}/128`],
+      ...(driver.revokeInHook ? { enabled } : {}),
+      profile,
       publications,
-      gateways: [gateway, 'fdcc:ad94:bacf:61a4::cafe:1/112'],
+      gateways: absent
+        ? []
+        : ipv4Only
+          ? [gateway]
+          : [gateway, 'fdcc:ad94:bacf:61a4::cafe:1/112'],
+      ...(ipv4Only ? { mtu: active === networks.original ? 1440 : 1390 } : {}),
       ...(checkEndpoint ? { endpoint: hasPeer ? endpoint : undefined } : {}),
       peers: hasPeer ? [[key, ...allowed.sort()].join(' ')] : [],
-      port,
-      generation: restored || (restart && released) ? 'new' : 'same',
+      port: absent ? null : port,
+      generation: absent
+        ? 'absent'
+        : restored || (restart && !blocked)
+          ? 'new'
+          : 'same',
       ready:
+        !absent &&
         action !== 'checkpoint' &&
         (!ran ||
           active !== networks.original ||
           driver.conflict === 'postDown'),
-      restartRequired: active !== saved || action === 'checkpoint',
+      restartRequired:
+        active !== saved || retryPending || action === 'checkpoint',
       syncPending,
-      hookRuns: Number(ran) + checkpointRuns,
-      rejected: (restart && !released) || failed || action === 'checkpoint',
+      hookRuns: Number(ran && !earlyWithoutHook) + checkpointRuns,
+      rejected: blocked || failed || action === 'checkpoint',
     };
     let observation;
     try {
@@ -315,13 +412,7 @@ async function replay(actions: readonly Action[], driver: Driver) {
       };
     }
     const current = observation.generation;
-    const generation = isDeepStrictEqual(current, previous)
-      ? 'same'
-      : current.namespace === previous.namespace &&
-          current.protocol === previous.protocol &&
-          current.linkGroup !== previous.linkGroup
-        ? 'new'
-        : 'mismatch';
+    const generation = compareGeneration(previous, current);
     const actual = { ...observation, generation };
     const guarantees = Object.keys(expected) as (keyof typeof expected)[];
     for (const guarantee of guarantees) {
@@ -334,13 +425,16 @@ async function replay(actions: readonly Action[], driver: Driver) {
         };
       }
     }
-    previous = current;
+    if (current) {
+      previous = current;
+    }
   }
 }
 
 function valid(actions: readonly Action[], resource?: Scenario['resource']) {
   if (
-    resource === 'gateway' &&
+    resource &&
+    resource !== 'listener' &&
     actions.some(
       (action) => !['save', 'restart', 'release', 'interrupt'].includes(action)
     )
@@ -399,7 +493,7 @@ function valid(actions: readonly Action[], resource?: Scenario['resource']) {
 export async function checkSequence(
   seed: number,
   actions: readonly Action[],
-  setup: () => Promise<Driver>,
+  setup: () => Promise<ModelDriver>,
   budget = 64
 ) {
   const driver = await setup();

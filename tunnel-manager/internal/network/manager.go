@@ -313,9 +313,10 @@ func (m *Manager) WireGuardControl(name string) (vpn.Control, error) {
 }
 
 type peerDevice struct {
-	link   Status
-	daemon *supervisor.Process
-	ready  atomic.Bool
+	link      Status
+	daemon    *supervisor.Process
+	ready     atomic.Bool
+	published atomic.Bool // Public health also requires a terminal serving decision.
 }
 
 func (d *peerDevice) control() vpn.Control {

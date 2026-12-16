@@ -16,22 +16,49 @@ var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation"
 
 // Access reconciliation can change peer keys, source ownership and
 // filtering. It never submits transport, endpoint or route changes.
-type accessPolicy struct {
+type grantSettings struct {
 	peers  []vpn.Peer
 	filter *firewall.Config
 }
 
-func (s tunnelConfig) accessPolicy() accessPolicy {
+func (s tunnelConfig) accessPolicy() grantSettings {
 	peers := make([]vpn.Peer, len(s.peers))
 	for i, p := range s.peers {
 		peers[i] = vpn.Peer{ID: p.ID, PublicKey: p.PublicKey, PreSharedKey: p.PreSharedKey, AllowedIPs: p.AllowedIPs}
 	}
-	return accessPolicy{peers: peers, filter: s.Firewall}
+	return grantSettings{peers: peers, filter: s.Firewall}
+}
+
+// Removing a host can reveal a different peer's site at the same prefix.
+// Recompute all retained grants under the packet guards. A new peer still
+// waiting for its endpoint must wait for a full sync before it can join.
+func (m *Manager) withdrawGrants(name string, grants grantSettings) (vpn.SourceOwners, error) {
+	var sources vpn.SourceOwners
+	err := m.UpdatePeers(name, grants.filter, func(beforePeers func(bool) error) error {
+		if err := m.applyPeerAccess(name, grants, beforePeers, true); err != nil {
+			return err
+		}
+		verified, err := vpn.VerifiedSources(m.sessionContext, m, name, grants.peers)
+		if err != nil {
+			return err
+		}
+		sources = verified
+		if *grants.filter.Enabled {
+			if allowed, reduced := verifiedClients(grants.filter.Clients, verified); reduced {
+				if err := beforePeers(false); err != nil {
+					return err
+				}
+				grants.filter.Clients = allowed
+			}
+		}
+		return nil
+	})
+	return sources, err
 }
 
 // A rejected restart still commits the saved access policy to the serving
 // generation. Port, route and endpoint checks do not participate in this write.
-func (m *Manager) reconcileRejectedUpdate(name string, policy accessPolicy, cause error) error {
+func (m *Manager) reconcileRejectedUpdate(name string, policy grantSettings, cause error) error {
 	r := m.generation(name).runtime.record
 	if r == nil {
 		return cause
@@ -46,7 +73,7 @@ func (m *Manager) reconcileRejectedUpdate(name string, policy accessPolicy, caus
 	return cause
 }
 
-func (m *Manager) applyPeerAccess(name string, policy accessPolicy, beforePeers func(bool) error, retainedOnly bool) error {
+func (m *Manager) applyPeerAccess(name string, policy grantSettings, beforePeers func(bool) error, retainedOnly bool) error {
 	device, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err == nil {
 		err = device.ApplyPeerAccess(policy.peers, beforePeers, retainedOnly)
@@ -118,7 +145,7 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 
 // An access update can change grants and filtering, never the transport,
 // routes or network. A target key may predate the latest saved rotation.
-func (m *Manager) applyAccess(name string, input grantSettings, revoked []string) (err error) {
+func (m *Manager) applyAccess(name string, input grantSnapshot, revoked []string) (err error) {
 	a := m.beginUpdate(name, access, input.desiredConfig, revoked)
 	defer a.finish(&err)
 	g := m.generation(name)

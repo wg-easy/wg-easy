@@ -16,8 +16,8 @@ func TestDecideIntent(t *testing.T) {
 		interrupted bool
 		want        [5]work
 	}{
-		{Maintain, false, [5]work{replace, update, update, replace, routes}},
-		{Sync, false, [5]work{replace, update, update, replace, update}},
+		{Maintain, false, [5]work{replace, update, withdraw, replace, routes}},
+		{Sync, false, [5]work{replace, update, withdraw, replace, update}},
 		{Rebuild, false, [5]work{restore, restrict, restrict, replace, restore}},
 		{Recover, false, [5]work{restrict, restrict, restrict, restrict, restrict}},
 		{Recover, true, [5]work{restrict, restrict, restrict, restrict, inspectJournal}},
@@ -39,6 +39,24 @@ func TestDecideIntent(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestWithdrawalPreservesIndependentWork(t *testing.T) {
+	r := ReconcileRequest{Intent: revoke, RevokedKeys: []string{"retired"}}
+	before := Outcome{Next: Sync, RestartRequired: true, RestartCause: Transport, SyncPending: true}
+	c := controller{serving: true, last: before}
+	c, step := c.decide(r, event{step: beginIntent})
+	if step != withdraw || step.input() != requestServing {
+		t.Fatal("revocation needs the current snapshot without permission to apply the transport")
+	}
+	c.last = Outcome{Operation: apply, Generation: Retained, Ready: true, AccessConfirmed: true, Next: Maintain}
+	c, step = c.decide(r, event{step: step, before: before})
+	if step != done || !c.last.AccessConfirmed || c.last.Next != Sync || !c.last.SyncPending || !c.last.RestartRequired || c.last.RestartCause != Transport {
+		t.Fatalf("withdrawal lost pending work: %+v", c.last)
+	}
+	if _, step := c.decide(ReconcileRequest{Intent: maintain}, event{step: beginIntent}); step != update {
+		t.Fatal("maintenance did not retry the independent live update")
 	}
 }
 

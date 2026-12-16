@@ -28,7 +28,9 @@ type restartProposal struct {
 	ReplacementClients []ClientSettings `json:"replacementClients"`
 }
 
-type grantSettings struct {
+// The saved snapshot is also used to render the public export and to
+// restore a departed generation. Only grantSettings reaches the peer write.
+type grantSnapshot struct {
 	desiredConfig
 	Kind         string             `json:"kind"`
 	ExportFields map[int]PeerExport `json:"exportFields"`
@@ -44,7 +46,7 @@ type dataResponse struct {
 	Operation   Operation          `json:"operation"`
 	Snapshot    string             `json:"snapshot"`
 	Token       string             `json:"token"`
-	Grants      *grantSettings     `json:"grants"`
+	Grants      *grantSnapshot     `json:"grants"`
 	Failure     string             `json:"failure"`
 }
 
@@ -72,7 +74,8 @@ type dataRequest struct {
 
 type continuation struct {
 	ReconcileRequest
-	step work
+	step   work
+	report Report
 
 	unpublished bool
 	prepared    *preparedActivation

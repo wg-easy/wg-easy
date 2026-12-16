@@ -18,7 +18,30 @@ const requestTimeoutMs = 5 * 60 * 1000;
 
 const id = z.int().positive();
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
-export const lifecycleOutcome = z.object({
+const terminal = z.strictObject({
+  scope: z.enum(['startup', 'live', 'access', 'routes', 'idle']),
+  state: z.enum([
+    'held',
+    'repair',
+    'starting',
+    'unpublished',
+    'previous',
+    'updated',
+    'published',
+  ]),
+  network: z
+    .strictObject({
+      port: id,
+      device: z.string(),
+      ipv4Cidr: z.string(),
+      ipv6Cidr: z.string(),
+    })
+    .optional(),
+  restartReason: z.string().optional(),
+  pendingRoutes: z.string().optional(),
+});
+const lifecycleOutcome = z.object({
+  terminal: terminal.optional(),
   operation: z.enum([
     'prepare',
     'activate',
@@ -46,6 +69,8 @@ export const lifecycleOutcome = z.object({
   next: z.enum(['routes', 'sync', 'rebuild', 'recover', 'hold']),
 });
 export type LifecycleOutcome = z.infer<typeof lifecycleOutcome>;
+export const terminalOutcome = lifecycleOutcome.extend({ terminal });
+export type TerminalOutcome = z.infer<typeof terminalOutcome>;
 const intentOutcome = lifecycleOutcome.extend({ intent });
 const reply = z.union([
   z.object({ id, result: z.json(), outcome: intentOutcome.optional() }),
@@ -111,13 +136,11 @@ const interfaceStatus = z.object({
   mtu: z.int().nonnegative(),
   up: z.boolean(),
   owned: z.boolean(),
-  pendingRoutes: z.string().optional(),
   addressPlan: z.string().optional(),
 });
 const reconcileReply = z.object({
   result: z.union([
     z.literal(true),
-    z.strictObject({ restartReason: z.string() }),
     z.strictObject({
       kind: z.enum([
         'cold',
@@ -204,6 +227,13 @@ export function startTunnelManager(executable: string) {
       }
       if (request.intent !== message.outcome?.intent) {
         throw new Error('Unexpected lifecycle outcome');
+      }
+      if (
+        request.intent &&
+        !!message.outcome?.terminal !==
+          ('error' in message || message.result === true)
+      ) {
+        throw new Error('Unexpected terminal lifecycle report');
       }
       clearTimeout(request.timer);
       if ('error' in message) {
@@ -302,7 +332,7 @@ export function startTunnelManager(executable: string) {
       observations.set(name, read);
       return read;
     },
-    reconcile(name: string, command: Command) {
+    exchange(name: string, command: Command) {
       return call(
         'tunnel.reconcile',
         { name, ...command },

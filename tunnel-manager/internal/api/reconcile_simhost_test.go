@@ -180,6 +180,9 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 	checkPeers(1)
 	r := call("tunnel.reconcile", resume("wg0", token, base))
 	o := r.Outcome
+	if report := o.Terminal; report == nil || report.Scope != "startup" || report.State != "previous" || report.Network == nil || report.Network.Port != 51820 {
+		t.Fatalf("grant refresh lost the original operation or serving settings: %+v", report)
+	}
 	if !strings.Contains(r.Error, "listen port") || o.Operation != "prepare" || o.Generation != network.Retained || !o.AccessConfirmed || !o.RestartRequired || o.Ready {
 		t.Fatalf("lost rejection or access proof: %+v", r)
 	}

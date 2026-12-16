@@ -129,7 +129,7 @@ func (m *Manager) executeStart(name, kind string, plan startPlan) (*Status, erro
 	return x.execute(lifecycleSteps())
 }
 
-func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
+func (x *startup) execute(steps lifecyclePlan) (_ *Status, err error) {
 	defer func() {
 		if x.finishBroadcast != nil {
 			x.finishBroadcast()
@@ -144,34 +144,13 @@ func (x *startup) execute(steps []lifecycleStep) (_ *Status, err error) {
 			}
 		}
 	}()
-	for _, step := range steps {
-		if step.up == nil {
-			continue
-		}
-		if err := step.up(x); err != nil {
-			return nil, err
-		}
-		for _, req := range step.requires {
-			if !req.backend.matches(x.next.driver, x.m, x.name) {
-				continue
-			}
-			if req.afterPostUp != nil && x.next.Hooks.PostUp != "" {
-				x.afterPostUp = append(x.afterPostUp, req.afterPostUp)
-			}
-			if req.verify != nil {
-				if err := req.verify(x); err != nil {
-					return nil, fmt.Errorf("%s: %w", step.name, err)
-				}
-			}
-		}
+	if err := steps.run(lifecycleRun{up: x}); err != nil {
+		return nil, err
 	}
 	return x.link, nil
 }
 
 func (x *startup) create() error {
-	if err := vpn.ValidatePeers(x.next.peers); err != nil {
-		return err
-	}
 	if err := x.m.createDown(x.name, x.kind, x.next.driver); err != nil {
 		return err
 	}
@@ -223,9 +202,6 @@ func (x *startup) restoreEndpoints() error {
 
 func (x *startup) preUp() error {
 	s := x.next
-	if err := s.checkStartFirewall(x.ctx, x.name, x.record.FilterID); err != nil {
-		return err
-	}
 	if err := x.journal.Save(x.record, state.HookStarting); err != nil {
 		return err
 	}
@@ -311,11 +287,6 @@ func (x *startup) installRoutes() error {
 func (x *startup) postUp() error {
 	s := x.next
 	if x.record.Filtering {
-		// PreUp can change the available extensions. The generated policy
-		// alone cannot verify sites masked until another peer expires.
-		if err := x.m.checkReplyFamilies(x.ctx, s.replyFamilies); err != nil {
-			return err
-		}
 		apply := firewall.Apply
 		if s.Hooks.PostUp != "" {
 			// A hook can prepend ACCEPT rules ahead of INPUT and FORWARD.
