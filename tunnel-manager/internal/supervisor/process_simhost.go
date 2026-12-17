@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 )
@@ -30,13 +31,14 @@ func StartSimulated(link *simhost.Link, control string, executable os.FileInfo) 
 		return nil, errors.Join(err, listener.Close(), listener.cleanup())
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
+	closeListener := sync.OnceValue(listener.Close)
 	cleanup := func() error {
 		current, err := simhost.Read()
 		if err == nil && current != nil && current.Index == link.Index && current.Group == link.Group &&
 			current.Protocol == link.Protocol && current.Device.Type == link.Device.Type {
 			err = simhost.Remove()
 		}
-		return errors.Join(err, listener.Close(), listener.cleanup())
+		return errors.Join(err, closeListener(), listener.cleanup())
 	}
 	return &Process{Kind: link.Protocol, ControlName: controlName(control), lifetime: lifetime,
 		socket: listener.inode, cleanup: cleanup, handle: processHandle{executable: executable, cancel: cancel}}, nil

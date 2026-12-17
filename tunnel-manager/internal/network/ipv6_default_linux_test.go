@@ -60,32 +60,37 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			s.DisableIPv6, s.Hooks.PreUp, s.Hooks.PostUp = tc.ipv4Only, tc.preUp, tc.postUp
 			// Require the prepared cold path even when no peers need renumbering.
 			s.AddressPlan = strings.Repeat("a", 64)
-			var reply struct {
+			type response struct {
 				Error  string
 				Result struct{ Kind, Token string }
 			}
+			var cold, reply response
 			server, client := net.Pipe()
 			result := make(chan error, 1)
 			go func() {
 				defer client.Close()
 				enc, dec := json.NewEncoder(client), json.NewDecoder(client)
 				params := map[string]any{"name": name, "intent": "boot"}
-				send := func() error {
+				send := func(out *response) error {
 					if err := enc.Encode(map[string]any{"id": 1, "method": "tunnel.reconcile", "params": params}); err != nil {
 						return err
 					}
-					return dec.Decode(&reply)
+					return dec.Decode(out)
 				}
-				if err := send(); err != nil {
+				if err := send(&cold); err != nil {
 					result <- err
 					return
 				}
-				params["resume"] = map[string]any{"token": reply.Result.Token, "cold": struct {
+				if cold.Result.Kind != "cold" || cold.Result.Token == "" {
+					result <- fmt.Errorf("invalid cold request: %+v", cold)
+					return
+				}
+				params["resume"] = map[string]any{"token": cold.Result.Token, "cold": struct {
 					network.Startup
 					Kind        string `json:"kind"`
 					Fingerprint string `json:"fingerprint"`
 				}{s, "wireguard", s.AddressPlan}}
-				result <- send()
+				result <- send(&reply)
 			}()
 			if err := api.Serve(server, server, m); err != nil {
 				t.Fatal(err)

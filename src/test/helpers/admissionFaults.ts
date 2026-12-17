@@ -99,6 +99,7 @@ export async function admissionFault({
     }
   }
 
+  let armAfterSave = phase === 'early';
   return {
     ...driver,
     resource,
@@ -112,9 +113,10 @@ export async function admissionFault({
         action === 'release'
           ? { ...(await observe(true)), rejected: false }
           : await driver.act(action);
-      if (action === 'save' && phase === 'early') {
+      if (action === 'save' && armAfterSave) {
         // Arm the fault after staging so save-time checks see a healthy host.
         await promisify(execFile)('bash', ['-ec', command]);
+        armAfterSave = false;
       }
       if (resource === 'socket' && action === 'restart' && state.rejected) {
         expect(await readFile(slot, 'utf8')).toBe('operator\n');

@@ -1,9 +1,11 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { testKey } from '../helpers/wireguardKeys';
 import { vpnDatabaseFixture } from '../helpers/database';
 
 import { generateClientConfig } from '#server/features/vpn/configuration';
+import { download } from '#server/features/vpn/provisioning';
+import { roles } from '#shared/utils/permissions';
 import { ClientUpdateSchema } from '#shared/contracts/client';
 import { HooksUpdateSchema } from '#shared/contracts/hooks';
 import { UserConfigUpdateSchema } from '#shared/contracts/userConfig';
@@ -11,6 +13,10 @@ import {
   readSettings,
   tunnelSettings,
 } from '#server/features/vpn/tunnelSettings';
+
+vi.mock('#server/utils/config', () => ({
+  WG_ENV: { WG_INTERFACE: 'wg0', WG_KIND: 'wireguard', DISABLE_IPV6: false },
+}));
 
 async function fixture() {
   const { store } = await vpnDatabaseFixture();
@@ -34,6 +40,12 @@ test('preserves invalid saved hook bytes for correction and refuses a partial cl
   const defaults = await store.userConfigs.get();
   expect(() => generateClientConfig(network, defaults, client)).toThrow(
     /PostDown/
+  );
+  await expect(download({ id: 1, role: roles.ADMIN }, 1)).rejects.toMatchObject(
+    {
+      status: 422,
+      message: 'PostDown contains a NUL byte',
+    }
   );
   for (const field of [
     HooksUpdateSchema.shape.postUp,

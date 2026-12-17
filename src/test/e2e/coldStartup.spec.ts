@@ -97,6 +97,7 @@ for (const [prerequisite, binary] of [
         'ip6tables -C FORWARD -i %i -m comment --comment "wg-easy rebuild %i" -j DROP';
       await post('/api/admin/hooks', {
         preUp: [
+          'touch /tmp/cold-pre-up-entered',
           'ip link show dev %i >/dev/null',
           ...(filtering ? [guarded] : []),
           'touch /tmp/cold-pre-up',
@@ -135,10 +136,13 @@ chmod +x "${path}"`);
         });
       }).toPass({ timeout: 15_000 });
       expect((await request.get('/api/health')).status()).toBe(503);
-      await app.execServer(['test', '!', '-e', '/tmp/cold-pre-up']);
-      expect(await savedAddress()).toBe(manualAddress);
+      async function expectBlocked() {
+        await app.execServer(['test', '!', '-e', '/tmp/cold-pre-up-entered']);
+        expect(await savedAddress()).toBe(manualAddress);
+      }
+      await expectBlocked();
       await expect(post(iface + '/restart')).rejects.toThrow();
-      expect(await savedAddress()).toBe(manualAddress);
+      await expectBlocked();
 
       await app.execServer(['mv', '-f', backup, path]);
       await post(iface + '/restart');

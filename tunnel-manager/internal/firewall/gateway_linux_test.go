@@ -36,6 +36,9 @@ esac
 		t.Setenv("CHECK_RESULT", tc.diagnostic)
 		t.Setenv("LISTING", tc.listing)
 		t.Setenv("LIST_STATUS", tc.listStatus)
+		if err := g.CheckInstall(t.Context(), "wg0", g.Filters); (err == nil) != strings.Contains(tc.diagnostic, "Bad rule") {
+			t.Errorf("install check %q returned %v", tc.diagnostic, err)
+		}
 		err := g.Remove(t.Context(), "wg0")
 		if tc.missing && err != nil {
 			t.Errorf("already removed rule: %v", err)
@@ -46,9 +49,53 @@ esac
 	}
 }
 
+func TestLegacyGatewayInstallRequiresWorkingTarget(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for binary, script := range map[string]string{
+		"iptables": `case "$5" in
+    -C) echo 'iptables: No chain/target/match by that name.' >&2; exit 1 ;;
+    -S) echo "$LISTING" ;;
+    *) exit 2 ;;
+esac`,
+		"iptables-restore": `test "$3 $4" = "--noflush --test" || exit 2
+while read -r line; do echo "$line" >> "$0.log"; done
+exit "$RESTORE_STATUS"`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, binary), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := GatewayFilter{Tag: "wg-test", Port: 51820, Mark: 51820}
+	rule := GatewayRule{Kind: RestoreMark}
+	check := func() error { return g.CheckInstall(t.Context(), "wg0", []GatewayRule{rule}) }
+	t.Setenv("LISTING", "-P PREROUTING ACCEPT")
+	t.Setenv("RESTORE_STATUS", "1")
+	if err := check(); err == nil {
+		t.Fatal("accepted a missing extension")
+	}
+	args, err := rule.args("wg0", &g, "-I")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "*mangle\n" + strings.Join(args[2:], " ") + "\nCOMMIT\n"
+	if got, err := os.ReadFile(filepath.Join(dir, "iptables-restore.log")); err != nil || string(got) != want {
+		t.Fatalf("expected a dry run of the exact insert: %q, %v", got, err)
+	}
+	t.Setenv("RESTORE_STATUS", "0")
+	if err := check(); err != nil {
+		t.Fatalf("valid legacy rule: %v", err)
+	}
+	t.Setenv("LISTING", "-A PREROUTING -m comment --comment wg-test -j CONNMARK")
+	if err := check(); err == nil {
+		t.Fatal("dry run alone missed an existing tagged rule")
+	}
+}
+
 func TestGatewayRemoveRejectsRuleSurvivingSuccessfulCommand(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
+echo "$5" >> "$0.log"
 case "$5" in
     -C|-D) exit 0 ;;
     *) exit 2 ;;
@@ -61,5 +108,8 @@ esac
 	g := GatewayFilter{Tag: "wg-test", Filters: []GatewayRule{{Kind: RestoreMark}}}
 	if err := g.Remove(t.Context(), "wg0"); err == nil || !strings.Contains(err.Error(), RestoreMark) {
 		t.Fatalf("withdrawal acknowledged a surviving gateway rule: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "iptables.log")); err != nil || string(got) != "-C\n-D\n-C\n" {
+		t.Fatalf("withdrawal sequence %q: %v", got, err)
 	}
 }

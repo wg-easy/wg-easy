@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -27,7 +26,6 @@ type mtuInputs struct {
 	markMayChange      bool
 	poolsMayDefer      bool
 	routesMayDisappear bool
-	departingIndex     int
 	transportPadding   int
 }
 
@@ -48,21 +46,26 @@ func (inputs *mtuInputs) samePaths(previous *mtuInputs) bool {
 
 // A live update keeps learned endpoints when a saved address cannot be used.
 // ProposedEndpoints records each failure on its peer for the subsequent apply.
-func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) error {
-	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
-	if !checkPools && s.automaticPadding() == 0 {
-		return nil
+// Return the proposed MTU so a padding increase can lower it before the device write.
+func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig, staged bool) (int, error) {
+	padding := s.automaticPadding()
+	if staged {
+		padding = 0 // The saved transport and its MTU wait for restart.
+	}
+	checkPaths := (staged || len(s.addresses) > 0) && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
+	if !checkPaths && padding == 0 {
+		return s.MTU, nil
 	}
 	control, err := m.WireGuardControl(name)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if s.automaticPadding() > 0 {
+	if padding > 0 || staged {
 		control.ResolveEndpoints(ctx, s.peers)
 	}
 	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.generation(name).runtime.daemon != nil}
 	peerCount := len(s.peers)
@@ -71,39 +74,104 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		paths.endpoints = device.Endpoints()
 		peerCount = len(device.Peers)
 	} else {
+		var checkMTU func(netip.AddrPort) error
+		if staged && device.TransportPadding > 0 {
+			link, err := m.activeLinkContext(ctx, name)
+			if err != nil {
+				return 0, err
+			}
+			checkMTU = paths.stagedEndpointCheck(ctx, link, device, s.DisableIPv6)
+		}
 		paths.endpoints, _ = control.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
-			return paths.checkPoolEndpoint(m.generation(name).link.index, s.addresses, ep)
+			if err := paths.checkPoolEndpoint(ctx, m.generation(name).link.index, s.addresses, ep); err != nil || checkMTU == nil {
+				return err
+			}
+			return checkMTU(ep)
 		})
 	}
-	return s.checkPadding(name, paths, peerCount, m.generation(name).base.autoMTU)
-}
-
-func (s tunnelConfig) checkPadding(name string, paths routeEndpoints, peerCount int, previous *mtuInputs) error {
-	padding := s.automaticPadding()
 	if padding == 0 {
-		return nil
+		return s.MTU, nil
 	}
 	inputs := paths.mtuInputs(peerCount, padding)
 	inputs.disableIPv6 = s.DisableIPv6
+	return inputs.proposedMTU(ctx, name, m.generation(name).base.autoMTU)
+}
+
+// A staged reset keeps the link MTU fixed during the peer write. Check
+// each new path once. Retained peers can still receive access changes
+// even if the serving transport cannot use their new endpoint.
+func (paths routeEndpoints) stagedEndpointCheck(ctx context.Context, link *Status, device *vpn.DeviceStats, disableIPv6 bool) func(netip.AddrPort) error {
+	checked := make(map[netip.AddrPort]error)
+	for _, ep := range device.Endpoints() {
+		checked[ep] = nil
+	}
+	return func(ep netip.AddrPort) error {
+		if err, ok := checked[ep]; ok {
+			return err
+		}
+		paths.endpoints = []netip.AddrPort{ep}
+		limit, err := paths.mtuInputs(1, device.TransportPadding).detect(ctx, link.Name, disableIPv6)
+		if err == nil && link.MTU > limit {
+			err = fmt.Errorf("%w: serving MTU %d exceeds the path limit %d with S4=%d", ErrAutomaticMTU, link.MTU, limit, device.TransportPadding)
+		}
+		checked[ep] = err
+		return err
+	}
+}
+
+func (inputs *mtuInputs) proposedMTU(ctx context.Context, name string, previous *mtuInputs) (int, error) {
 	if inputs.samePaths(previous) {
-		return nil
+		return previous.selectedMTU, nil
 	}
-	_, err := inputs.checkedLimit(name, previous)
-	return err
+	if previous != nil && previous.hookOverride {
+		if inputs.transportPadding == 0 {
+			return previous.selectedMTU, nil
+		}
+		return inputs.checkedLimit(ctx, name, previous.selectedMTU)
+	}
+	return inputs.detect(ctx, name, inputs.disableIPv6)
 }
 
-// A PostUp override survives live saves. Check a padding increase against
-// that exact value, both before writing and on the paths the driver kept.
-func (inputs *mtuInputs) checkedLimit(name string, previous *mtuInputs) (int, error) {
-	limit, err := inputs.detect(name, inputs.disableIPv6)
-	if err == nil && previous != nil && previous.hookOverride &&
-		inputs.transportPadding > previous.transportPadding && previous.selectedMTU > limit {
-		return 0, fmt.Errorf("%w: PostUp MTU %d exceeds the path limit %d with S4=%d", ErrAutomaticMTU, previous.selectedMTU, limit, inputs.transportPadding)
+func (m *Manager) lowerMTU(name string, target int) error {
+	link, err := m.activeLink(name)
+	if err != nil || target >= link.MTU {
+		return err
 	}
-	return limit, err
+	return m.writeMTU(link, target)
 }
 
-func (s tunnelConfig) checkColdMTU(name string, paths routeEndpoints, routes *routePlan) error {
+// A peer write may have failed or a passive peer may have roamed. Recheck
+// the actual paths at the proposed S4 before sending it to the driver.
+func (m *Manager) preparePaddingIncrease(ctx context.Context, name string, s tunnelConfig) error {
+	if s.MTU != 0 {
+		return nil // The explicit MTU was already applied if it was smaller.
+	}
+	inputs, err := m.liveMTUInputs(ctx, name)
+	if err != nil {
+		return err
+	}
+	inputs.transportPadding, inputs.disableIPv6 = s.transportPadding(), s.DisableIPv6
+	target, err := inputs.proposedMTU(ctx, name, m.generation(name).base.autoMTU)
+	if err != nil {
+		return err
+	}
+	return m.lowerMTU(name, target)
+}
+
+// A PostUp override survives live saves. Validate that exact value when
+// padding or paths change and before restoring it on retained paths.
+func (inputs *mtuInputs) checkedLimit(ctx context.Context, name string, override int) (int, error) {
+	limit, err := inputs.detect(ctx, name, inputs.disableIPv6)
+	if err != nil || override == 0 {
+		return limit, err
+	}
+	if override > limit {
+		return 0, fmt.Errorf("%w: PostUp MTU %d exceeds the path limit %d with S4=%d", ErrAutomaticMTU, override, limit, inputs.transportPadding)
+	}
+	return override, nil
+}
+
+func (s tunnelConfig) checkColdMTU(ctx context.Context, name string, paths routeEndpoints, routes *routePlan) error {
 	padding := s.transportPadding()
 	// With IPv6 enabled the detector clamps an unpadded path to 1280.
 	if s.MTU != 0 || !s.DisableIPv6 && padding == 0 {
@@ -115,10 +183,10 @@ func (s tunnelConfig) checkColdMTU(name string, paths routeEndpoints, routes *ro
 	if peerCount == 0 && len(s.peers) != 0 {
 		return nil
 	}
-	return s.checkInitialMTU(name, paths.mtuInputs(peerCount, padding))
+	return s.checkInitialMTU(ctx, name, paths.mtuInputs(peerCount, padding))
 }
 
-func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
+func (m *Manager) checkRestartMTU(ctx context.Context, r *state.HookRecord, s tunnelConfig, paths routeEndpoints) error {
 	padding := s.transportPadding()
 	if s.MTU != 0 || padding == 0 && (!s.DisableIPv6 || r.HasDownHooks() || s.Hooks.PreUp != "") {
 		// An unpadded dual-stack device clamps to 1280. Down hooks and
@@ -127,7 +195,6 @@ func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths rou
 	}
 	name := r.Name
 	inputs := paths.mtuInputs(len(s.peers), padding)
-	inputs.departingIndex = r.Index
 	inputs.poolsMayDefer = len(paths.replacementRoutes.passive) != 0
 	if padding != 0 && s.hasRestartHooks(r) {
 		if s.Hooks.PreUp != "" && s.Hooks.PreUp != "true" && s.Hooks.PreUp != ":" && !s.samePreUp(m.generation(name).base, r) {
@@ -147,74 +214,87 @@ func (m *Manager) checkRestartMTU(r *state.HookRecord, s tunnelConfig, paths rou
 			}
 		}
 		after.markMayChange = s.Hooks.PreUp != "" || s.Hooks.PostUp != "" || paths.firewallMark != 0
-		if err := s.checkInitialMTU(name, &after); err != nil {
+		if err := s.checkInitialMTU(ctx, name, &after); err != nil {
 			return err
 		}
 	}
-	return s.checkInitialMTU(name, inputs)
+	return s.checkInitialMTU(ctx, name, inputs)
 }
 
-func (m *Manager) liveMTUInputs(name string) (*mtuInputs, error) {
-	device, err := m.deviceStats(name)
+func (m *Manager) liveMTUInputs(ctx context.Context, name string) (*mtuInputs, error) {
+	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	return m.deviceEndpoints(name, device).mtuInputs(len(device.Peers), device.TransportPadding), nil
 }
 
-func (m *Manager) configureMTU(name string, mtu int, disableIPv6 bool, previous *mtuInputs) (*mtuInputs, error) {
+func (m *Manager) configureMTU(ctx context.Context, name string, mtu int, disableIPv6 bool, previous *mtuInputs) (*mtuInputs, error) {
 	if mtu != 0 {
 		return nil, m.SetMTU(name, mtu)
 	}
-	inputs, err := m.liveMTUInputs(name)
+	inputs, err := m.liveMTUInputs(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return m.applyAutomaticMTU(name, disableIPv6, inputs, previous)
+	return m.applyAutomaticMTU(ctx, name, disableIPv6, inputs, previous)
 }
 
 // A failed MTU write can follow successful changes to both the device and
 // its peers. Check the serving MTU against the endpoints the device kept.
-func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.AmneziaSettings) (*mtuInputs, error) {
+func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous *vpn.AmneziaSettings) (*mtuInputs, error) {
+	// The link write can succeed before its acknowledgement is lost. If
+	// reverting to a smaller MTU, lower it before restoring larger padding.
+	base := m.generation(name).base
+	target, inputs := base.mtu, base.autoMTU
+	if inputs != nil && (previous == nil || inputs.hookOverride && *previous.S4 == 0) {
+		// With no transport change to undo, a roam since selection still
+		// belongs to maintenance. As at startup, an unpadded PostUp override
+		// need not match automatic detection.
+		target = inputs.selectedMTU
+	}
+	if target == 0 {
+		var err error
+		inputs, err = m.liveMTUInputs(m.sessionContext, name)
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil {
+			inputs.transportPadding = *previous.S4
+		}
+		inputs.disableIPv6 = s.DisableIPv6
+		if base.autoMTU != nil && base.autoMTU.hookOverride {
+			inputs.hookOverride, target = true, base.autoMTU.selectedMTU
+		}
+		target, err = inputs.checkedLimit(m.sessionContext, name, target)
+		if err != nil {
+			return nil, err
+		}
+		inputs.selectedMTU = target
+	}
+	if previous == nil {
+		return inputs, m.restoreLinkMTU(name, target)
+	}
 	d, err := vpn.OpenDevice(m.sessionContext, m, name)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Release()
-	// The link write can succeed before its acknowledgement is lost. If
-	// reverting to a smaller MTU, lower it before restoring larger padding.
-	base := m.generation(name).base
-	target, inputs := base.mtu, base.autoMTU
-	if inputs != nil && inputs.hookOverride {
-		target = inputs.selectedMTU
-	}
-	if target == 0 {
-		inputs, err = m.liveMTUInputs(name)
-		if err != nil {
-			return nil, err
-		}
-		inputs.transportPadding = *previous.S4
-		target, err = inputs.detect(name, s.DisableIPv6)
-		if err != nil {
-			return nil, err
-		}
-		inputs.selectedMTU, inputs.disableIPv6 = target, s.DisableIPv6
-	}
 	link, err := m.activeLink(name)
 	if err != nil {
 		return nil, err
 	}
 	if target < link.MTU {
-		if err := m.SetMTU(name, target); err != nil {
+		if err := m.restoreLinkMTU(name, target); err != nil {
 			return nil, err
 		}
 	}
-	if !reflect.DeepEqual(d.PaddingSettings(), previous) {
+	if !reflect.DeepEqual(d.PaddingSettings(), *previous) {
 		var settings vpn.AmneziaSettings
 		if s.Device.Amnezia != nil {
 			settings = *s.Device.Amnezia
 		}
-		if err := d.RestorePadding(settings, previous); err != nil {
+		if err := d.RestorePadding(settings, *previous); err != nil {
 			return nil, err
 		}
 		verified, err := vpn.OpenDevice(m.sessionContext, m, name)
@@ -222,58 +302,65 @@ func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous vpn.Am
 			return nil, err
 		}
 		verified.Release()
-		if !reflect.DeepEqual(verified.PaddingSettings(), previous) {
+		if !reflect.DeepEqual(verified.PaddingSettings(), *previous) {
 			return nil, errors.New("restored transport padding differs from the serving settings")
 		}
 	}
 	if target > link.MTU {
-		return inputs, m.SetMTU(name, target)
+		return inputs, m.restoreLinkMTU(name, target)
 	}
 	return inputs, nil
 }
 
-func (m *Manager) applyAutomaticMTU(name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
+// The rollback acknowledgement can be lost too. A fresh observation of
+// the same generation at its serving MTU is sufficient to keep it running.
+func (m *Manager) restoreLinkMTU(name string, target int) error {
+	if err := m.SetMTU(name, target); err != nil {
+		if link, readErr := m.activeLink(name); readErr != nil || link.MTU != target {
+			return errors.Join(err, readErr)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) applyAutomaticMTU(ctx context.Context, name string, disableIPv6 bool, inputs, previous *mtuInputs) (*mtuInputs, error) {
 	inputs.disableIPv6 = disableIPv6
 	// A failed manual write may have reached the kernel. Even on a cache
 	// hit, SetMTU verifies the link and writes only if the value differs.
 	if inputs.samePaths(previous) {
 		return previous, m.SetMTU(name, previous.selectedMTU)
 	}
-	if previous != nil && previous.hookOverride {
-		if inputs.transportPadding > previous.transportPadding {
-			if _, err := inputs.checkedLimit(name, previous); err != nil {
-				return nil, err
-			}
-		}
-		inputs.selectedMTU, inputs.hookOverride = previous.selectedMTU, true
-	} else {
-		mtu, err := inputs.detect(name, disableIPv6)
-		if err != nil {
-			return nil, err
-		}
-		inputs.selectedMTU = mtu
+	mtu, err := inputs.proposedMTU(ctx, name, previous)
+	if err != nil {
+		return nil, err
 	}
+	inputs.selectedMTU = mtu
+	inputs.hookOverride = previous != nil && previous.hookOverride
 	if err := m.SetMTU(name, inputs.selectedMTU); err != nil {
 		return nil, err
 	}
 	return inputs, nil
 }
 
-func (m *Manager) refreshPostUpMTU(name string, disableIPv6 bool, before int) (*mtuInputs, error) {
+func (m *Manager) refreshPostUpMTU(ctx context.Context, name string, disableIPv6 bool, before int) (*mtuInputs, error) {
 	link, err := m.activeLink(name)
 	if err != nil {
 		return nil, err
 	}
 	if link.MTU != before {
-		// Keep the hook's MTU even if it also changed the socket mark or peers.
-		inputs, err := m.liveMTUInputs(name)
+		// A rebuild must not reinstate an override rejected during rollback.
+		// Check the mark, peers and transport padding left by the hook.
+		inputs, err := m.liveMTUInputs(ctx, name)
 		if err == nil {
 			inputs.hookOverride, inputs.selectedMTU, inputs.disableIPv6 = true, link.MTU, disableIPv6
+			if inputs.transportPadding > 0 {
+				_, err = inputs.checkedLimit(ctx, name, link.MTU)
+			}
 		}
 		return inputs, err
 	}
 	// The hook can change an underlay route without changing any socket selectors.
-	return m.configureMTU(name, 0, disableIPv6, nil)
+	return m.configureMTU(ctx, name, 0, disableIPv6, nil)
 }
 
 // MaintainRoutes follows roaming endpoints for both main-table sites and
@@ -283,7 +370,7 @@ func (m *Manager) MaintainRoutes(name string) error {
 	r := m.generation(name).runtime.record
 	previous := m.generation(name).base.autoMTU
 	watchMTU := previous != nil && !previous.hookOverride && (previous.unknownEndpoint || len(previous.endpoints) > 0)
-	watchPeers := link.routePlan != nil && len(link.routePlan.passive) > 0
+	watchPeers := link.routePlan != nil && (len(link.routePlan.passive) > 0 || link.hintsUncertain)
 	if r == nil || (!link.watchSites && !watchMTU && !watchPeers) {
 		return nil
 	}
@@ -303,13 +390,13 @@ func (m *Manager) MaintainRoutes(name string) error {
 		inheritEndpoints(device, link.learned)
 		hints := link.routePlan.durableHints(device.Peers)
 		m.generation(name).link.learned = hints
-		if !maps.Equal(hints, link.savedLearned) {
+		if !link.hintsSaved(hints) {
 			routeErr = m.rememberLearned(r, hints)
 		}
 	}
 	if inputs != nil {
 		var updated *mtuInputs
-		updated, err = m.applyAutomaticMTU(name, previous.disableIPv6, inputs, previous)
+		updated, err = m.applyAutomaticMTU(m.sessionContext, name, previous.disableIPv6, inputs, previous)
 		if err == nil {
 			m.generation(name).base.autoMTU = updated
 		}

@@ -10,6 +10,12 @@ To enable Prometheus metrics, go to Admin Panel > General and enable Prometheus.
 
 You can optionally set a Bearer Password for the metrics endpoints. This is useful if you want to expose the metrics endpoint to the internet.
 
+## When live statistics are unavailable
+
+Both metrics endpoints report `wireguard_stats_available` as `1` when the tunnel manager returns peer statistics and `0` when the read fails. Configured and enabled peer counts still come from the database.
+
+If the read fails, Prometheus omits the connected peer count, traffic, handshake and endpoint samples. The JSON endpoint returns `null` for those values. Check the availability metric before interpreting a missing sample as an offline peer.
+
 ## Configure Prometheus
 
 You need to add a scrape config to your Prometheus configuration file. Here is an example:

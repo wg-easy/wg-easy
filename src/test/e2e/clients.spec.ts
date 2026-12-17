@@ -110,7 +110,7 @@ for (const backend of ['wg', 'awg'] as const) {
   });
 }
 
-test('CLI QR refuses a stored client hook containing a NUL', async ({
+test('CLI QR and web downloads refuse a stored client hook containing a NUL', async ({
   app,
   page,
 }) => {
@@ -126,6 +126,13 @@ test('CLI QR refuses a stored client hook containing a NUL', async ({
      db.prepare("UPDATE clients_table SET post_down = 'true' || char(0) || 'false' WHERE id = ?").run(process.argv[1]);`,
     id,
   ]);
+  for (const resource of ['configuration', 'qrcode.svg']) {
+    const response = await page.request.get(`/api/client/${id}/${resource}`);
+    expect(response.status()).toBe(422);
+    expect((await response.json()).message).toContain(
+      'PostDown contains a NUL byte'
+    );
+  }
   // Exclude the profile's QR code from test output if the command succeeds unexpectedly.
   await expect(
     app.execServer(['cli', 'clients:qr', id]).then(() => undefined)

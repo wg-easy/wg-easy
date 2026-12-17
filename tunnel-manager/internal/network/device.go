@@ -52,13 +52,13 @@ func (a *admission) selectDriver() error {
 	}
 	// Resumed preparation and restoration already have a selected driver.
 	if s.driver != nil {
-		return s.driver.recheck(s.Device.Amnezia)
+		return s.driver.recheck(a.ctx, s.Device.Amnezia)
 	}
 	var err error
 	if a.old != nil {
 		s.driver, err = a.m.checkReplacementDriver(a.ctx, a.old, s.Device.Amnezia)
 	} else {
-		s.driver, err = newLinkDriver(a.kind, s.Device.Amnezia)
+		s.driver, err = newLinkDriver(a.ctx, a.kind, s.Device.Amnezia)
 	}
 	return err
 }
@@ -76,7 +76,7 @@ func (a *admission) creationResources() error {
 		}
 	}
 	if a.phase != beforeDown {
-		if err := driver.recheck(a.next.Device.Amnezia); err != nil {
+		if err := driver.recheck(a.ctx, a.next.Device.Amnezia); err != nil {
 			return proposalBlocker(err)
 		}
 	}

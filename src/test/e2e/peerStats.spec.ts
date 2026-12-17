@@ -11,12 +11,18 @@ test('starts a new traffic sample when returning from the client editor', async 
   const peer = list.clients[0];
   Object.assign(peer, { transferRx: 100, transferTx: 200 });
   const nextPoll = Promise.withResolvers<undefined>();
-  let returned = false;
+  const checked = Promise.withResolvers<undefined>();
+  let samples = 0;
   await page.route(/\/api\/client\?/, async (route) => {
-    if (returned) {
-      await nextPoll.promise;
+    if (peer.transferRx !== 100) {
+      // Serve the navigation baseline and next sample exactly once each.
+      const sample = samples++;
+      if (sample === 1) {
+        await nextPoll.promise;
+      } else if (sample > 1) {
+        await checked.promise;
+      }
     }
-    returned = peer.transferRx === 900;
     await route.fulfill({ json: list });
   });
   await page.clock.setFixedTime(new Date('2030-01-01T00:00:00Z'));
@@ -27,15 +33,20 @@ test('starts a new traffic sample when returning from the client editor', async 
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue(name);
   await page.clock.setFixedTime(new Date('2030-01-01T00:05:00Z'));
   Object.assign(peer, { transferRx: 900, transferTx: 800 });
-  await page.getByRole('main').getByRole('link', { name: 'Clients' }).click();
-  await expect(card.getByText('900 B', { exact: true })).toBeVisible();
-  const rates = card.getByText(/ B\/s/);
-  await expect(rates).toHaveText(['0 B/s', '0 B/s']);
+  try {
+    await page.getByRole('main').getByRole('link', { name: 'Clients' }).click();
+    await expect(card.getByText('900 B', { exact: true })).toBeVisible();
+    const rates = card.getByText(/ B\/s/);
+    await expect(rates).toHaveText(['0 B/s', '0 B/s']);
 
-  Object.assign(peer, { transferRx: 901, transferTx: 870 });
-  await page.clock.setFixedTime(new Date('2030-01-01T00:05:02Z'));
-  nextPoll.resolve(undefined);
-  await expect(rates).toHaveText(['35 B/s', '0.5 B/s']);
+    Object.assign(peer, { transferRx: 901, transferTx: 870 });
+    await page.clock.setFixedTime(new Date('2030-01-01T00:05:02Z'));
+    nextPoll.resolve(undefined);
+    await expect(rates).toHaveText(['35 B/s', '0.5 B/s']);
+  } finally {
+    nextPoll.resolve(undefined);
+    checked.resolve(undefined);
+  }
 });
 
 test('shows unavailable statistics for a saved peer waiting for endpoint resolution', async ({

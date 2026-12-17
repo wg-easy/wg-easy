@@ -12,9 +12,40 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
+func (m *Manager) recoverReplyProbe(ctx context.Context) (string, error) {
+	ns, err := networkNamespace()
+	if err != nil {
+		return "", err
+	}
+	pending, err := m.owner.PendingProbe(ns)
+	if err != nil || pending == nil {
+		return ns, err
+	}
+	if err := firewall.RecoverReply(ctx, pending.Family, pending.Chain); err != nil {
+		return "", fmt.Errorf("recover %s probe %s: %w", pending.Family, pending.Chain, err)
+	}
+	return ns, m.owner.SaveProbe(ns, nil)
+}
+
 func (m *Manager) checkReplyFamilies(ctx context.Context, families []string) error {
+	if len(families) == 0 {
+		return nil
+	}
+	if _, err := m.owner.Claim(); err != nil {
+		return err
+	}
+	ns, err := m.recoverReplyProbe(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRoutedReply, err)
+	}
 	for _, family := range families {
-		if err := firewall.CheckReply(ctx, m.cleanupContext, family); err != nil {
+		err := firewall.CheckReply(ctx, m.cleanupContext, family, func(chain string) error {
+			if chain == "" {
+				return m.owner.SaveProbe(ns, nil)
+			}
+			return m.owner.SaveProbe(ns, &state.ReplyProbe{Family: family, Chain: chain})
+		})
+		if err != nil {
 			return fmt.Errorf("%w: %w", ErrRoutedReply, err)
 		}
 	}

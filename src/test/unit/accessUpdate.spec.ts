@@ -182,11 +182,20 @@ test('a rebuild cannot silently regrant an earlier key from an unconfirmed rotat
     port: 51820,
     peers: [],
   });
-  await expect(lifecycle.maintain()).rejects.toThrow('removal');
-  expect(await lifecycle.tunnelReady()).toBe(false);
+  // A verified, empty peer set can release the earlier key. A rebuild
+  // itself cannot grant it, even though client 2 has saved that assignment.
+  await lifecycle.maintain();
+  expect(await lifecycle.tunnelReady()).toBe(true);
+  const rebuilt = await live();
+  expect(rebuilt.generation.linkGroup).not.toBe(driver.original.linkGroup);
+  expect(rebuilt).toMatchObject({ port: 51820, peers: [] });
+  expect((await store.clients.get(2))?.publicKey).toBe(first.publicKey);
   await store.clients.update(2, { publicKey: testKey(53) });
   await lifecycle.maintain();
   expect(await lifecycle.tunnelReady()).toBe(true);
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).syncReason
+  ).toBeUndefined();
   expect((await live()).peers).toEqual([
     `${testKey(53)} 10.8.0.3/32 fdcc:ad94:bacf:61a4::cafe:3/128`,
   ]);

@@ -1,7 +1,11 @@
 import { encodeQRCodeTerm } from '../../server/utils/qr';
 
 import { expect, test } from './fixtures';
-import { restartScenario } from './restartScenario';
+import {
+  releasePort,
+  restartScenario,
+  startPortHolder,
+} from './restartScenario';
 
 const iface = '/api/admin/interface';
 
@@ -28,9 +32,7 @@ for (const [backend, phase] of [
       const b = await api.create('Revoked peer');
       const peer = await api.json(b);
       await api.post(b, { ...peer, ipv4Address: '10.8.0.11' });
-      await app.shell(
-        '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-      );
+      await startPortHolder(app);
       expect(Number.isSafeInteger(peer.id)).toBe(true);
       const db =
         'new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db")';
@@ -69,7 +71,7 @@ for (const [backend, phase] of [
       await ping('10.8.0.1', 1);
       await ping('10.8.0.1', 2);
       await a.stageNetwork();
-      await api.post(a.client, {
+      await a.editClient({
         ...(await api.json(a.client)),
         serverAllowedIps: ['0.0.0.0/0'],
       });
@@ -121,7 +123,7 @@ for (const [backend, phase] of [
         return a.expectPreviousNetwork();
       });
 
-      await app.shell('wg set wg-holder listen-port 51902');
+      await app.shell(releasePort);
       await api.post(iface + '/restart');
       await a.expectReplacement(serving, ['0.0.0.0/0']);
       const disabled = await revoked('10.91.0.3', 1);

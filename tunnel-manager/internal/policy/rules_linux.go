@@ -1,11 +1,11 @@
 package policy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -74,23 +75,23 @@ func occupiedPriority(ipv6 bool, priority uint32) error {
 
 // RuleList drops unknown selectors and the rule action. Preserve their
 // presence so a more specific host rule can never look like our plain lookup.
-func readRules(ipv6 bool) ([]rule, error) {
-	return readSocketRules(ipv6, false)
+func readRules(ctx context.Context, ipv6 bool) ([]rule, error) {
+	return readSocketRules(ctx, ipv6, false)
 }
 
-func readSocketRules(ipv6, initialSocket bool) ([]rule, error) {
+func readSocketRules(ctx context.Context, ipv6, initialSocket bool) ([]rule, error) {
 	// Linux sets the input interface of locally generated traffic to
 	// LOOPBACK_IFINDEX. Its name can change inside the network namespace.
 	loopback := sync.OnceValue(func() string {
-		link, err := net.InterfaceByIndex(1)
+		link, err := netlinkctx.Link(ctx, 1, "")
 		if err != nil {
 			return ""
 		}
-		return link.Name
+		return link.Attrs().Name
 	})
 	req := nl.NewNetlinkRequest(unix.RTM_GETRULE, unix.NLM_F_DUMP)
 	req.AddData(nl.NewIfInfomsg(family(ipv6)))
-	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWRULE)
+	msgs, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWRULE)
 	if err != nil {
 		return nil, err
 	}
@@ -239,13 +240,13 @@ const maxSocketMarks = 64
 // The kernel evaluates the other selectors, rule order and route metrics for
 // the actual endpoint. Bound both the search and the resulting route lookups.
 // A more complex policy falls back to inspecting all candidate tables.
-func SocketMarks(ipv4, ipv6 bool) ([]uint32, error) {
+func SocketMarks(ctx context.Context, ipv4, ipv6 bool) ([]uint32, error) {
 	var selectors []markSelector
 	for _, v6 := range []bool{false, true} {
 		if v6 && !ipv6 || !v6 && !ipv4 {
 			continue
 		}
-		rules, err := readRules(v6)
+		rules, err := readRules(ctx, v6)
 		if v6 && errors.Is(err, unix.EAFNOSUPPORT) {
 			continue
 		}
@@ -337,8 +338,8 @@ func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPo
 		(!endpoint.IsValid() && (r.destination.IsValid() || r.destPort != (portSelector{})))
 }
 
-func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (PrefixLookups, error) {
-	rules, err := readRules(ipv6)
+func LookupPrefixes(ctx context.Context, ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (PrefixLookups, error) {
+	rules, err := readRules(ctx, ipv6)
 	if err != nil {
 		return PrefixLookups{}, err
 	}
@@ -368,8 +369,8 @@ func LookupPrefixes(ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (
 // lookup must already have finished before a new route in target can match.
 // The kernel evaluates the actual UDP/mark/destination selectors. A later
 // lookup of the same table makes the winning rule ambiguous.
-func TablesBefore(ipv6 bool, target, vrf uint32) map[uint32]bool {
-	rules, err := readRules(ipv6)
+func TablesBefore(ctx context.Context, ipv6 bool, target, vrf uint32) map[uint32]bool {
+	rules, err := readRules(ctx, ipv6)
 	if err != nil {
 		return nil
 	}
@@ -408,8 +409,14 @@ type SocketRules struct {
 	uid     *uint32
 }
 
-func (g *Gateway) SocketRules(ipv6 bool) (SocketRules, error) {
-	rules, err := readSocketRules(ipv6, true)
+// Zero stands for an unknown listen port when a restart hook can change it.
+func (rules SocketRules) knownFlow(r rule, sourcePort uint16) bool {
+	return !r.unknownFlow && (r.uidRange == nil || rules.uid != nil) &&
+		(sourcePort != 0 || r.sourcePort == (portSelector{}))
+}
+
+func (g *Gateway) SocketRules(ctx context.Context, ipv6 bool) (SocketRules, error) {
+	rules, err := readSocketRules(ctx, ipv6, true)
 	g.markOwnedRules(rules, ipv6)
 	result := SocketRules{ordered: rules}
 	if slices.ContainsFunc(rules, func(r rule) bool { return r.uidRange != nil }) && os.Getuid() == 0 && os.Geteuid() == 0 {
@@ -452,8 +459,7 @@ func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sour
 		if r.terminal {
 			table = 0
 		}
-		certain := canStop && !r.unknownFlow && (r.uidRange == nil || rules.uid != nil) &&
-			(sourcePort != 0 || r.sourcePort == (portSelector{})) && (!r.l3mdev || !r.invert)
+		certain := canStop && rules.knownFlow(r, sourcePort) && (!r.l3mdev || !r.invert)
 		if visit(table, shortest) && certain {
 			return
 		}
@@ -491,7 +497,7 @@ func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, 
 			}
 			r.table = vrf
 		}
-		known := !r.unknownFlow && (r.uidRange == nil || rules.uid != nil)
+		known := rules.knownFlow(r, sourcePort)
 		acceptsCurrent := r.suppress == math.MaxUint32 || currentBits >= 0 && uint32(currentBits) > r.suppress
 		if r.departing {
 			// A replacement can reuse the old automatic table. Its owned
@@ -588,8 +594,8 @@ func (g *Gateway) selector(r RoutingRule) *netlink.Rule {
 	return n
 }
 
-func (g *Gateway) removableRule(want RoutingRule) (bool, error) {
-	rules, err := readRules(want.IPv6)
+func (g *Gateway) removableRule(ctx context.Context, want RoutingRule) (bool, error) {
+	rules, err := readRules(ctx, want.IPv6)
 	if err != nil {
 		return false, err
 	}
@@ -606,8 +612,8 @@ func (g *Gateway) removableRule(want RoutingRule) (bool, error) {
 	return owned, nil
 }
 
-func (g *Gateway) removeRule(want RoutingRule) error {
-	owned, err := g.removableRule(want)
+func (g *Gateway) removeRule(ctx context.Context, want RoutingRule) error {
+	owned, err := g.removableRule(ctx, want)
 	if err != nil || !owned {
 		return err
 	}

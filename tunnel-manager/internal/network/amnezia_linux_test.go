@@ -492,8 +492,7 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 		}
 	}
 
-	// The device accepts S4 before the final link MTU write. A kernel failure
-	// must restore the previous padding without replaying the peer snapshot.
+	// Rejecting the lower MTU must leave the previous padding in place.
 	s.Device.Amnezia.S4 = new(80)
 	for _, mtu := range []int{1280, 0} {
 		s.MTU = mtu
@@ -610,6 +609,9 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
 	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	// The new endpoint permits a larger MTU even after enabling S4.
+	// Fail the final write, after the peer and header changes.
+	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wan", "mtu", "1350")
 	runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "mtu", "1400")
 	const name = "wg-mtu-rollback"
 	dir := t.TempDir()
@@ -1002,6 +1004,112 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 	}
 }
 
+func TestLiveMTUAndPaddingOrder(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-mtu-order"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+	s.Hooks.PostUp = "ip link set dev {{interface}} mtu 1370"
+	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
+		t.Fatal(err)
+	}
+	requireAmneziaS4(t, m, name)
+	padding := func() int {
+		t.Helper()
+		device, err := vpn.OpenDevice(t.Context(), m, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestResource(t, device)
+		return device.S4
+	}
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ mtu, s4, writeMTU, writeS4 int }{
+		{1280, 100, 1280, 64}, // Lower the PostUp override before increasing S4.
+		{0, 64, 1376, 64},     // Confirm reduced padding before raising the link.
+		{0, 100, 1340, 64},    // Lower an automatic MTU before increasing S4 too.
+	} {
+		s.MTU, s.Device.Amnezia.S4 = step.mtu, new(step.s4)
+		wrote := false
+		network.BeforeNextMTUWrite(m, func(mtu int) error {
+			wrote = true
+			if got := padding(); got != step.writeS4 || mtu != step.writeMTU {
+				t.Errorf("writing MTU %d with S4=%d, want MTU %d with S4=%d", mtu, got, step.writeMTU, step.writeS4)
+			}
+			return nil
+		})
+		if err := m.ApplySettings(name, s); err != nil || !wrote || padding() != step.s4 {
+			t.Fatalf("applying MTU %d, S4=%d: wrote=%t (%v)", step.mtu, step.s4, wrote, err)
+		}
+	}
+}
+
+func TestRollbackVerifiesPostUpMTUOnRetainedEndpoint(t *testing.T) {
+	for _, routeMTU := range []string{"1500", "1450"} {
+		t.Run(routeMTU, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-restore-mtu"
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "mtu", "1500", "up")
+			runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+			runCommand(t, "ip", "route", "add", "198.51.100.2/32", "dev", "wan", "mtu", routeMTU)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.Hooks.PostUp = "ip link set dev {{interface}} mtu 1370"
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
+			original, err := m.StartTunnel(name, "amneziawg", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireAmneziaS4(t, m, name)
+			s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
+			if err := m.ApplySettings(name, s); err != nil {
+				t.Fatal(err)
+			}
+			s.MTU, s.Device.Amnezia.S4 = 1280, new(40)
+			s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
+			network.FailNextMTUWrite(m)
+			err = m.ApplySettings(name, s)
+			if !errors.Is(err, syscall.EINVAL) {
+				t.Fatalf("expected failed MTU write: %v", err)
+			}
+			if routeMTU == "1450" {
+				if got := m.Outcome(name); !errors.Is(err, network.ErrRebuildRequired) || !errors.Is(err, network.ErrAutomaticMTU) || got.Ready || got.Next != network.Rebuild {
+					t.Fatalf("unsafe override was not rejected: %+v (%v)", got, err)
+				}
+				if err := m.RecoverServing(name, s); !errors.Is(err, network.ErrAutomaticMTU) || m.Ready(t.Context(), name) {
+					t.Fatalf("rebuild reinstated an unsafe PostUp override: %v", err)
+				}
+				runCommand(t, "ip", "route", "replace", "198.51.100.2/32", "dev", "wan", "mtu", "1500")
+				if err := m.RecoverServing(name, s); err != nil || !m.Ready(t.Context(), name) {
+					t.Fatalf("rebuild after restoring the route: %v", err)
+				}
+				return
+			}
+			if got, err := m.Status(name); err != nil || got == nil || got.Index != original.Index || got.MTU != 1370 {
+				t.Fatalf("lost compatible override: %+v (%v)", got, err)
+			}
+			device, err := vpn.OpenDevice(t.Context(), m, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTestResource(t, device)
+			if device.S4 != 64 || len(device.Peers) != 1 || device.Peers[0].Endpoint.String() != *s.Clients[0].ServerEndpoint {
+				t.Fatalf("expected restored padding on the retained endpoint (S4=%d)", device.S4)
+			}
+		})
+	}
+}
+
 func TestLostMTUAcknowledgementRestoresServingTransport(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
@@ -1023,7 +1131,8 @@ func TestLostMTUAcknowledgementRestoresServingTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
+	// A padding reduction reaches the device before the final link write.
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(40)}
 	s.Clients[0].ServerAllowedIPs = []string{site}
 	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
 	s.MTU, s.RoutingTable = 1280, "200"
@@ -1060,7 +1169,7 @@ func TestLostMTUAcknowledgementRestoresServingTransport(t *testing.T) {
 	}
 	for _, file := range []struct{ path, table, mtu, padding string }{
 		{captured, "100", "1340", "64"},
-		{filepath.Join(dir, name+".conf"), "200", "1280", "100"},
+		{filepath.Join(dir, name+".conf"), "200", "1280", "40"},
 	} {
 		data, err := os.ReadFile(file.path)
 		if err != nil {
@@ -1093,7 +1202,7 @@ func TestFailedMTURollbackRebuildsPreviousTransport(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
+	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(40)}
 	s.Device.ListenPort, s.MTU = 51901, 1280
 	s.Clients[0].ServerEndpoint = new("198.51.100.1:51820")
 	s.Clients[0].ServerAllowedIPs = []string{"203.0.113.0/24"}
@@ -1137,5 +1246,5 @@ func TestFailedMTURollbackRebuildsPreviousTransport(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	check(1280, 100, network.Maintain)
+	check(1280, 40, network.Maintain)
 }

@@ -75,8 +75,9 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 			if !tc.unfiltered {
 				families = []string{tc.family}
 			}
-			if _, err := m.PrepareRestart(name, families, s); err != nil {
-				t.Fatal(err)
+			proposal, err := m.PrepareRestart(name, families, s)
+			if err != nil || proposal == nil {
+				t.Fatalf("missing prepared restart: %v", err)
 			}
 			if tc.when == "after prepare" {
 				if err := os.Remove(private); err != nil {
@@ -86,8 +87,7 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 			err = m.Recover(name, true)
 			wantReject := !tc.unfiltered && tc.repair != "PreUp" && tc.repair != "PostDown"
 			if err == nil {
-				s.Clients = s.ReplacementClients
-				_, startErr := m.StartTunnel(name, "wireguard", s)
+				_, startErr := m.Activate(name, "wireguard", proposal.Ticket)
 				if wantReject || startErr != nil {
 					t.Fatalf("recovery accepted replacement; start returned %v", startErr)
 				}

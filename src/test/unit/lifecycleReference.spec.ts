@@ -82,6 +82,9 @@ async function twoPeers({ backend, phase, revokeInHook }: History) {
     expect(listing).toContain('-A FORWARD -i wg0 -j WG_CLIENTS_wg0');
     expect(listing).toMatch(/-A WG_OWNER_[0-9a-f]{16} -j WG_CLIENTS_wg0/);
     expect(listing).not.toContain('client 2:');
+    for (const address of ['10.8.0.11/32', '10.91.0.3/32', v6 + '3/128']) {
+      expect(listing).not.toContain('-s ' + address);
+    }
     return listing.replaceAll(/WG_OWNER_[0-9a-f]{16}/g, 'WG_OWNER');
   };
   const saved = async () => ({
@@ -285,6 +288,7 @@ async function replay(history: History, interrupt = false) {
   peer.TransmitBytes += 900;
   await control('link.json', JSON.stringify(link));
   const published = async () => ({
+    defaultTable: JSON.parse(await read('link.json')).Defaults?.['0.0.0.0/0'],
     ...(await observe()),
     traffic: await lifecycle.peerStats('wg0'),
     ipv4: await filter('iptables'),
@@ -293,6 +297,7 @@ async function replay(history: History, interrupt = false) {
   const active = await published();
   expectReplacement(active.generation, serving);
   expect(active).toMatchObject({
+    defaultTable: 600,
     assignments: [
       { id: 1, ipv4: '10.91.0.2', ipv6: v6 + '2', enabled: 1, writes: 1 },
       { id: 2, ipv4: '10.91.0.3', ipv6: v6 + '3', enabled: 0, writes: 1 },

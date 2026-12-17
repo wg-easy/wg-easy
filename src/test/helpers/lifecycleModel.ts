@@ -277,7 +277,7 @@ export function watchPublications(clientId: number) {
     DELETE FROM publications;
     CREATE TRIGGER IF NOT EXISTS record_publication
       AFTER UPDATE OF ipv4_address ON clients_table
-      WHEN NEW.id = ${clientId} AND NEW.ipv4_address <> '10.8.0.42'
+      WHEN NEW.id = ${clientId}
       BEGIN INSERT INTO publications VALUES (NEW.ipv4_address); END;`;
 }
 
@@ -496,6 +496,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
         guarantee: 'observe ' + action,
         expected: expected.generation,
         actual: 'unknown',
+        unlabelled: true,
         actions: actions.slice(0, index + 1),
       };
     }

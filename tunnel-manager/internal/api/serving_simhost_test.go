@@ -142,6 +142,106 @@ func TestAccessProofScope(t *testing.T) {
 	expectProof(t, save(), "peers")
 }
 
+func TestMaintenanceProvesRemovalBeforeColdStart(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	key := servingSettings()["clients"].([]message)[0]["publicKey"].(string)
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "revokedKeys": []string{key}})
+	if r.Error != "" || r.Outcome.Terminal == nil || r.Outcome.Terminal.Scope != "access" ||
+		r.Outcome.Generation != network.Absent || !r.Outcome.AccessConfirmed || r.Outcome.Next != network.Recover {
+		t.Fatalf("recovery advanced before reporting removal: %+v", r)
+	}
+	expectProof(t, r, "removed", key)
+	begin(t, call, "maintain", "cold")
+}
+
+func TestHeldMaintenanceVerifiesPendingRemoval(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	base := servingSettings()
+	base["hooks"] = message{"preDown": "exit 1"}
+	startServing(t, call, base)
+	delete(base, "name")
+	base["fingerprint"] = strings.Repeat("a", 64)
+	token := begin(t, call, "restart", "replacement")
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "replacement": base}})
+	token = requestToken(t, r, "held")
+	delete(base, "fingerprint")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "serving": base}})
+	if !r.Outcome.InspectionHold || !strings.Contains(r.Error, "PreDown") {
+		t.Fatalf("expected inspection hold: %+v", r)
+	}
+	key := base["clients"].([]message)[0]["publicKey"].(string)
+	retry := message{"name": "wg0", "intent": "maintain", "revokedKeys": []string{key}}
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r = call("tunnel.reconcile", retry)
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	if r.Error == "" || r.Outcome.AccessConfirmed || r.Outcome.AccessProof != nil || !r.Outcome.InspectionHold {
+		t.Fatalf("failed lookup proved removal or cleared the hold: %+v", r)
+	}
+	r = call("tunnel.reconcile", retry)
+	if r.Error != "" || !r.Outcome.AccessConfirmed || !r.Outcome.InspectionHold || r.Outcome.Next != network.Hold ||
+		r.Outcome.Terminal == nil || r.Outcome.Terminal.Scope != "access" {
+		t.Fatalf("expected proof without acknowledging the hold: %+v", r)
+	}
+	expectProof(t, r, "removed", key)
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain"})
+	if r.Error != "" || r.Outcome.Operation != "idle" || !r.Outcome.InspectionHold || r.Outcome.AccessProof != nil {
+		t.Fatalf("maintenance lost the hold or reused a proof: %+v", r)
+	}
+}
+
+func TestHeldExportPreservesPendingPostDown(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	base := servingSettings()
+	base["hooks"] = message{
+		"preDown":  `echo lookup > "$WG_TEST_HOST/fault"; exit 1`,
+		"postDown": `grep '^ListenPort' "$CONFIG_FILE" > "$WG_TEST_HOST/post-down"`,
+	}
+	startServing(t, call, base)
+	delete(base, "name")
+	delete(base, "hooks")
+	base["device"].(message)["listenPort"] = 51901
+	base["fingerprint"] = strings.Repeat("a", 64)
+	token := begin(t, call, "restart", "replacement")
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "replacement": base}})
+	if err := os.Remove(filepath.Join(simhost.Dir, "fault")); err != nil {
+		t.Fatal(err)
+	}
+	delete(base, "fingerprint")
+	held := func(intent string, pending reply) reply {
+		t.Helper()
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": intent,
+			"resume": message{"token": requestToken(t, pending, "held"), "serving": base}})
+	}
+	checkPort := func(file, port string) {
+		t.Helper()
+		if data, err := os.ReadFile(filepath.Join(simhost.Dir, file)); err != nil || !strings.Contains(string(data), "ListenPort = "+port+"\n") {
+			t.Fatalf("expected %s to use port %s: %v", file, port, err)
+		}
+	}
+	// If the private copy cannot be written, the only copy must survive.
+	blocker := filepath.Join(simhost.Dir, ".wg-easy", "down-configs")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r = held("restart", r)
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Outcome.InspectionHold || !strings.Contains(r.Error, "export held settings") {
+		t.Fatalf("expected failed preservation: %+v", r)
+	}
+	checkPort("wg0.conf", "51820")
+	held("save", call("tunnel.reconcile", message{"name": "wg0", "intent": "save"}))
+	checkPort("wg0.conf", "51901")
+	held("restart", call("tunnel.reconcile", message{"name": "wg0", "intent": "restart"}))
+	checkPort("post-down", "51820")
+}
+
 func TestRevocationReassignsMaskedSiteWithoutApplyingTransport(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	base := servingSettings()

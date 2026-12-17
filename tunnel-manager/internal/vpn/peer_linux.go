@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"iter"
@@ -63,7 +64,7 @@ func kernelBatches(cfg wgtypes.Config) iter.Seq[wgtypes.Config] {
 	}
 }
 
-func encodeKernelPeer(attrs *netlink.AttributeEncoder, version uint8, p wgtypes.PeerConfig) error {
+func encodeKernelPeer(ctx context.Context, attrs *netlink.AttributeEncoder, version uint8, p wgtypes.PeerConfig) error {
 	attrs.Bytes(unix.WGPEER_A_PUBLIC_KEY, p.PublicKey[:])
 	var flags uint32
 	if p.Remove {
@@ -82,7 +83,7 @@ func encodeKernelPeer(attrs *netlink.AttributeEncoder, version uint8, p wgtypes.
 		attrs.Bytes(unix.WGPEER_A_PRESHARED_KEY, p.PresharedKey[:])
 	}
 	if p.Endpoint != nil {
-		data, err := kernelEndpoint(p.Endpoint)
+		data, err := kernelEndpoint(ctx, p.Endpoint)
 		if err != nil {
 			return err
 		}
@@ -121,7 +122,7 @@ func encodeKernelPeer(attrs *netlink.AttributeEncoder, version uint8, p wgtypes.
 	return nil
 }
 
-func kernelEndpoint(ep *net.UDPAddr) ([]byte, error) {
+func kernelEndpoint(ctx context.Context, ep *net.UDPAddr) ([]byte, error) {
 	addr := ep.AddrPort().Addr().Unmap()
 	var data []byte
 	switch {
@@ -130,7 +131,7 @@ func kernelEndpoint(ep *net.UDPAddr) ([]byte, error) {
 		binary.NativeEndian.PutUint16(data, unix.AF_INET)
 		copy(data[4:8], addr.AsSlice())
 	case addr.Is6():
-		scope, err := iputil.ZoneIndex(addr.Zone())
+		scope, err := iputil.ZoneIndex(ctx, addr.Zone())
 		if err != nil {
 			return nil, err
 		}

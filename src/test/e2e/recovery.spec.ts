@@ -2,7 +2,13 @@ import type { APIRequestContext } from '@playwright/test';
 
 import { type App, admin, expect, test } from './fixtures';
 import { clientCard, goto, login } from './helpers';
-import { expectGateways, generation, restartScenario } from './restartScenario';
+import {
+  expectGateways,
+  generation,
+  releasePort,
+  restartScenario,
+  startPortHolder,
+} from './restartScenario';
 
 const iface = '/api/admin/interface';
 const record = '/etc/wireguard/.wg-easy/go-hooks-wg0';
@@ -595,20 +601,17 @@ test('maintenance retries a live site after a rejected restart without activatin
   const site = '192.0.2.0/24';
   const ordinarySite = '203.0.113.0/24';
   const endpoint = '198.51.100.10:51820';
-  await app.shell(
-    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && wg set wg-holder listen-port 51901'
-  );
+  await startPortHolder(app, 51901);
   await app.execServer(['ip', 'route', 'add', site, 'dev', 'lo']);
-  const failed = await request.post(scenario.client, {
-    headers: api.headers,
-    data: {
+  await scenario.editClient(
+    {
       ...client,
       serverAllowedIps: [site, ordinarySite],
       firewallIps: ['198.51.100.11:443/tcp'],
       serverEndpoint: endpoint,
     },
-  });
-  expect(failed.status()).toBe(409);
+    409
+  );
   const checkServing = async () => {
     expect(await generation(app)).toEqual(original);
     expect(await app.show('listen-port')).toBe(String(saved.port));
@@ -664,9 +667,9 @@ test('maintenance retries a live site after a rejected restart without activatin
   });
   expect((await api.json(iface)).restartRequired).toBe(false);
   await checkServing();
-  await api.post(scenario.client, client);
+  await scenario.editClient(client);
   await scenario.stageNetwork();
-  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+  await app.shell(releasePort);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(original);
 });
@@ -692,15 +695,13 @@ test('rejects an occupied port before PreDown and activates the corrected propos
 }) => {
   const scenario = await restartScenario(app, api, request);
   const original = await scenario.stage('preDown', 'true');
-  await app.shell(
-    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && wg set wg-holder listen-port 51901'
-  );
+  await startPortHolder(app, 51901);
   for (let attempt = 0; attempt < 2; attempt++) {
     await scenario.expectRejected({ ready: true, hookRan: false });
     await expectPortConflict(app, api);
     expect(await scenario.expectPreviousNetwork()).toEqual(original);
   }
-  await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+  await app.shell(releasePort);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(original);
 });
@@ -723,9 +724,7 @@ for (const phase of ['preDown', 'postDown'] as const) {
     request,
   }) => {
     const scenario = await restartScenario(app, api, request);
-    await app.shell(
-      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-    );
+    await startPortHolder(app);
     const original = await scenario.stage(
       phase,
       `node -e 'new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec("UPDATE clients_table SET enabled = 0")' && wg set wg-holder listen-port 51901`
@@ -751,7 +750,7 @@ for (const phase of ['preDown', 'postDown'] as const) {
       original,
       observe
     );
-    await app.shell('wg set wg-holder listen-port 51902');
+    await app.shell(releasePort);
     await api.post(iface + '/restart');
     await scenario.expectReplacement(previous, 'disabled');
   });
@@ -762,9 +761,7 @@ for (const phase of ['preDown', 'postDown'] as const) {
     request,
   }) => {
     const scenario = await restartScenario(app, api, request);
-    await app.shell(
-      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-    );
+    await startPortHolder(app);
     const original = await scenario.stage(
       phase,
       'wg set wg-holder listen-port 51901'
@@ -789,7 +786,7 @@ for (const phase of ['preDown', 'postDown'] as const) {
       observe
     );
 
-    await app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+    await app.shell(releasePort);
     await api.post(iface + '/restart');
     await scenario.expectReplacement(serving);
   });
@@ -801,9 +798,7 @@ test('removes a grant revoked by PostUp on the restored network', async ({
   request,
 }) => {
   const scenario = await restartScenario(app, api, request);
-  await app.shell(
-    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-  );
+  await startPortHolder(app);
   const original = await scenario.stage(
     'postDown',
     'wg set wg-holder listen-port 51901'
@@ -832,7 +827,7 @@ test('removes a grant revoked by PostUp on the restored network', async ({
       return generation(app);
     }
   );
-  await app.shell('wg set wg-holder listen-port 51902');
+  await app.shell(releasePort);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(serving, 'disabled');
 });
@@ -844,9 +839,8 @@ test('preserves the manual address if another listener wins the bind after prepa
 }) => {
   const scenario = await restartScenario(app, api, request);
   const original = await scenario.stage('preDown', 'true');
-  await app.shell(
-    '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up && touch /tmp/take-port'
-  );
+  await startPortHolder(app);
+  await app.shell('touch /tmp/take-port');
   // The changed warm port has passed its last check before PreUp runs.
   await api.post('/api/admin/hooks', {
     preUp:
@@ -923,19 +917,16 @@ for (const handoff of ['PreUp', 'manual release'] as const) {
   }) => {
     const port = (await api.json(iface)).port;
     const scenario = await restartScenario(app, api, request, port);
-    await app.shell(
-      '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-    );
+    await startPortHolder(app);
     const original = await scenario.stage(
       'postDown',
       'wg set wg-holder listen-port {{port}}'
     );
     const ownerPort = () =>
       app.execServer(['wg', 'show', 'wg-holder', 'listen-port']);
-    const release = 'wg set wg-holder listen-port 51902';
     if (handoff === 'PreUp') {
       await api.post('/api/admin/hooks', {
-        preUp: release,
+        preUp: releasePort,
         postUp: '',
         preDown: '',
         postDown: '',
@@ -954,7 +945,7 @@ for (const handoff of ['PreUp', 'manual release'] as const) {
       expect(await scenario.savedAddress()).toBe('10.8.0.42');
       expect((await request.get('/api/health')).status()).toBe(503);
       expect(await ownerPort()).toBe(String(port));
-      await app.shell(release);
+      await app.shell(releasePort);
     }
     await api.post(iface + '/restart');
     await scenario.expectReplacement(original);

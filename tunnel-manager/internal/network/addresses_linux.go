@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -54,30 +53,7 @@ func ensureAddress(ctx context.Context, index int, prefix netip.Prefix) error {
 // Hooks may add other addresses. Only the exact gateway prefixes assigned
 // to this link can confirm a startup or an interrupted address publication.
 func verifyGateways(ctx context.Context, index int, gateways []netip.Prefix) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// AddrList owns its decoder and socket. Bound each receive on a private
-	// handle so a stalled dump cannot consume the whole shutdown budget.
-	handle, err := netlink.NewHandle(unix.NETLINK_ROUTE)
-	if err != nil {
-		return err
-	}
-	defer handle.Close()
-	timeout := 250 * time.Millisecond
-	if deadline, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(deadline))
-		if timeout < time.Microsecond {
-			return context.DeadlineExceeded
-		}
-	}
-	if err := handle.SetSocketTimeout(timeout); err != nil {
-		return err
-	}
-	addresses, err := handle.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_ALL)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+	addresses, err := netlinkctx.AddrList(ctx, index, netlink.FAMILY_ALL)
 	if err != nil {
 		return err
 	}
@@ -101,7 +77,7 @@ func (m *Manager) observePoolBroadcast(name string, addresses []netip.Prefix) fu
 		if !base.Is4() || prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
 			continue
 		}
-		existing, err := netlink.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_V4)
+		existing, err := netlinkctx.AddrList(m.sessionContext, index, netlink.FAMILY_V4)
 		if err != nil || len(existing) != 0 {
 			break
 		}
@@ -174,14 +150,14 @@ func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingM
 	return prefixes, nil
 }
 
-func (paths routeEndpoints) checkZones(index int) error {
+func (paths routeEndpoints) checkZones(ctx context.Context) error {
 	for _, ep := range paths.endpoints {
 		if zone := paths.socketAddress(ep.Addr()).Zone(); zone != "" && zone != paths.futureInterface {
-			link, err := endpointZoneLink(zone)
+			link, err := endpointZoneLink(ctx, zone)
 			if err != nil {
 				return err
 			}
-			if link.Attrs().Index == index {
+			if link.Attrs().Index == paths.departingIndex {
 				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
 			}
 		}
@@ -191,7 +167,7 @@ func (paths routeEndpoints) checkZones(index int) error {
 
 // Subscribe before the dump. A more-specific route can disappear even when
 // endpointConflicts succeeds without consulting an earlier policy table.
-func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hooks bool, hookRoutes hookRouteChanges) error {
+func checkCoveredPool(ctx context.Context, index int, gateway netip.Prefix, paths routeEndpoints, hooks bool, hookRoutes hookRouteChanges) error {
 	table := routeTable{unix.RT_TABLE_MAIN, gateway.Addr().Is6()}
 	group, rules := uint(unix.RTNLGRP_IPV4_ROUTE), uint(unix.RTNLGRP_IPV4_RULE)
 	if table.ipv6 {
@@ -222,15 +198,15 @@ func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hoo
 	}
 	defer watch.Close()
 	for range 2 {
-		live, err := table.readAfterTeardown(index, hookRoutes, inspectHops)
+		live, err := table.readAfterTeardown(ctx, index, hookRoutes, inspectHops)
 		if err != nil {
 			return err
 		}
-		if err := checkPoolSnapshot(index, gateway, paths, hooks, live, table); err != nil {
+		if err := checkPoolSnapshot(ctx, index, gateway, paths, hooks, live, table); err != nil {
 			return err
 		}
 		if len(wanted) > 0 {
-			if err := numeric.checkPoolEndpoints(index, paths, wanted); err != nil {
+			if err := numeric.checkPoolEndpoints(ctx, index, paths, wanted); err != nil {
 				return err
 			}
 		}
@@ -249,7 +225,7 @@ func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hoo
 	return fmt.Errorf("%w: routes covering address pool %s changed during preflight", ErrRouteConflict, gateway.Masked())
 }
 
-func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, forwardingMayChange bool, live routeSnapshot, table routeTable) error {
+func checkPoolSnapshot(ctx context.Context, index int, gateway netip.Prefix, paths routeEndpoints, forwardingMayChange bool, live routeSnapshot, table routeTable) error {
 	pool := gateway.Masked()
 	covered := paths
 	covered.endpoints = nil
@@ -259,11 +235,11 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 			covered.endpoints = append(covered.endpoints, ep)
 			continue
 		}
-		route, err := paths.endpointEgress(ep)
+		route, err := paths.endpointEgress(ctx, ep)
 		if err != nil {
 			return fmt.Errorf("%w: no scoped route to %s: %v", ErrRouteConflict, ep, err)
 		}
-		scope, vrf, err := endpointScope(addr)
+		scope, vrf, err := endpointScope(ctx, addr)
 		if err != nil || (!route.unicast && !route.localDelivery) {
 			return fmt.Errorf("%w: no route to %s on its configured interface", ErrRouteConflict, ep)
 		}
@@ -291,7 +267,7 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 		return err
 	}
 	local := routeTable{unix.RT_TABLE_LOCAL, pool.Addr().Is6()}
-	if blocked := routeSnapshot(nil).endpointConflicts(index, localRoutes, covered, local, 0); len(blocked) != 0 {
+	if blocked := routeSnapshot(nil).endpointConflicts(ctx, index, localRoutes, covered, local, 0); len(blocked) != 0 {
 		return fmt.Errorf("address pool %s would install a %w to peer endpoint %s in the local table", pool, ErrRouteConflict, sortedPrefixes(blocked)[0].Addr())
 	}
 	// Linux omits the IPv4 connected route for a host address or when
@@ -300,7 +276,7 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 		return nil
 	}
 
-	blocked := live.endpointConflicts(index, map[netip.Prefix]bool{pool: true}, covered, table, table.connectedMetric())
+	blocked := live.endpointConflicts(ctx, index, map[netip.Prefix]bool{pool: true}, covered, table, table.connectedMetric())
 	if endpoint, ok := blocked[pool]; ok {
 		return fmt.Errorf("address pool %s would install a %w to peer endpoint %s", pool, ErrRouteConflict, endpoint)
 	}
@@ -309,22 +285,22 @@ func checkPoolSnapshot(index int, gateway netip.Prefix, paths routeEndpoints, fo
 
 // PostUp can install an uplink exception or change the socket mark. Check the
 // final path after those hooks and the automatic routing rules are in effect.
-func (paths routeEndpoints) checkStartedPools(index int, addresses []netip.Prefix) error {
+func (paths routeEndpoints) checkStartedPools(ctx context.Context, index int, addresses []netip.Prefix) error {
 	for _, ep := range paths.endpoints {
-		if err := paths.checkPoolEndpoint(index, addresses, ep); err != nil {
+		if err := paths.checkPoolEndpoint(ctx, index, addresses, ep); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (paths routeEndpoints) checkPoolEndpoint(index int, addresses []netip.Prefix, ep netip.AddrPort) error {
+func (paths routeEndpoints) checkPoolEndpoint(ctx context.Context, index int, addresses []netip.Prefix, ep netip.AddrPort) error {
 	for _, gateway := range addresses {
 		if !gateway.Contains(ep.Addr().WithZone("")) {
 			continue
 		}
 		for _, path := range paths.socketEndpoints([]netip.AddrPort{ep}) {
-			route, err := paths.endpointEgress(path)
+			route, err := paths.endpointEgress(ctx, path)
 			if err != nil {
 				return fmt.Errorf("check pool route to %s: %w", ep, err)
 			}

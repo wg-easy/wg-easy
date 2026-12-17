@@ -727,6 +727,57 @@ func TestPoolWithVRFScopedEndpoint(t *testing.T) {
 	}
 }
 
+func TestColdScopedEndpointWithPassiveHint(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-hint-zone"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	control, err := m.WireGuardControl(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if control.Userspace {
+		t.Skip("requires a kernel transport that supports interface zones")
+	}
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "192.0.2.9:51821")
+	if err := m.MaintainRoutes(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.Clients = append(s.Clients, network.ClientSettings{
+		ID: 2, PublicKey: testKey(t).PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3",
+		ServerEndpoint: new("[fe80::2%" + name + "]:51821"),
+	})
+	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("the new interface is a valid zone: %v", err)
+	}
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "departing interface") {
+		t.Fatalf("accepted a zone bound to the departing tunnel: %v", err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A real conflict for the passive peer defers this pool until PostUp.
+	// The scoped peer must also pass the second check on the new interface.
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	s.Hooks.PostUp = "ip route add 192.0.2.9/32 dev wan"
+	s.Network.IPv4CIDR = "192.0.2.0/24"
+	s.Clients[0].IPv4Address, s.Clients[1].IPv4Address = "192.0.2.2", "192.0.2.3"
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatalf("deferred pool: %v", err)
+	}
+}
+
 func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-host-route"
@@ -781,7 +832,7 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "ip", "route", "get", "198.51.100.99"); !strings.Contains(got, "dev wan") {
+	if got := runCommand(t, "ip", "route", "get", roamed); !strings.Contains(got, "dev wan") {
 		t.Fatal("replacement captured the endpoint:", got)
 	}
 	peers, err := m.PeerStats(t.Context(), name)

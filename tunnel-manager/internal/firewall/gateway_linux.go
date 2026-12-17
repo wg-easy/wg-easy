@@ -29,7 +29,20 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, 
 	if slices.Contains(strings.Split(out, "\n"), missing) {
 		return false, nil
 	}
-	// Legacy xtables can also report a missing target on the first check.
+	if !removing {
+		// Legacy xtables also reports a missing target for a valid rule
+		// that isn't installed. A listing cannot verify the extensions.
+		t := table{ipv6: r.IPv6}
+		if !slices.Contains(strings.Split(out, "\n"), t.binary()+": No chain/target/match by that name.") {
+			return false, err
+		}
+		args, _ := r.args(name, g, "-I")
+		batch := newTableBatch(args[1])
+		batch.rule(args[2], args[3], args[4:]...)
+		if probe := batch.restore(ctx, t, "--test"); probe != nil {
+			return false, errors.Join(err, probe)
+		}
+	}
 	// For cleanup, a hook may have removed the rule and its match extension.
 	// A parse failure alone cannot establish whether the rule still exists.
 	// Tagged rules sharing a chain can have the same target. Match the

@@ -374,6 +374,54 @@ func TestAutomaticMTUFallbackNexthops(t *testing.T) {
 	}
 }
 
+func TestManualMTURestoredAfterLostWriteAck(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-manual-mtu"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU = 1340
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.MTU = 1280
+	network.LoseNextMTUAck(m, func(int) error { return nil })
+	if err := m.ApplySettings(name, s); !errors.Is(err, unix.EIO) {
+		t.Fatalf("lost acknowledgement: %v", err)
+	}
+	check := func(step string) {
+		t.Helper()
+		if got, err := m.Status(name); err != nil || got == nil || got.Index != original.Index || got.MTU != 1340 {
+			t.Fatalf("link after %s: %+v (%v)", step, got, err)
+		}
+	}
+	check("rollback")
+	s.MTU = 1340
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatal(err)
+	}
+	check("corrective save")
+}
+
+func TestManualMTUAfterPostUp(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-manual-hook"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU = 1400
+	s.Hooks.PostUp = "ip link set dev {{interface}} mtu 1300"
+	network.BeforeNextMTUWrite(m, func(int) error {
+		network.FailNextMTUWrite(m)
+		return nil
+	})
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, unix.EINVAL) || m.Ready(t.Context(), name) {
+		t.Fatalf("failed post-hook write: %v", err)
+	}
+	if got, err := m.StartTunnel(name, "wireguard", s); err != nil || got.MTU != s.MTU {
+		t.Fatalf("link after PostUp: %+v (%v)", got, err)
+	}
+}
+
 func TestAutomaticMTUAfterPostUp(t *testing.T) {
 	for _, tc := range []struct {
 		name, extraHook string
@@ -1234,6 +1282,75 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 	}
 }
 
+func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
+	for _, retry := range []string{"apply", "maintain", "shutdown", "empty"} {
+		t.Run(retry, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name, first, second = "wg-hint-retry", "192.0.2.5:51821", "192.0.2.6:51821"
+			dir := t.TempDir()
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+				t.Fatal(err)
+			}
+			roam := func(endpoint string) {
+				runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
+			}
+			roam(first)
+			if err := m.MaintainRoutes(name); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
+			original, err := os.ReadFile(path)
+			if err != nil || !bytes.Contains(original, []byte(first)) {
+				t.Fatalf("first observation: %s (%v)", original, err)
+			}
+			roam(second)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.MaintainRoutes(name); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
+				t.Fatalf("failed hint write: %v", err)
+			}
+			// Model an error after rename, when the new value is already visible.
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bytes.ReplaceAll(original, []byte(first), []byte(second)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			roam(first)
+			switch retry {
+			case "empty":
+				s.Clients = s.Clients[:0]
+				if err := m.ApplySettings(name, s); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("retry kept a removed peer's hint: %v", err)
+				}
+				return
+			case "apply":
+				err = m.ApplySettings(name, s)
+			case "maintain":
+				err = m.MaintainRoutes(name)
+			case "shutdown":
+				err = m.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+				t.Fatalf("retry left %s (%v), want %s", got, err, original)
+			}
+		})
+	}
+}
+
 func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, site = "wg-sites", "192.0.2.0/24"
@@ -1449,6 +1566,9 @@ func TestReconcileAccessKeepsRecreatedPeerPassive(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Access reconciliation recreated the peer without configuring an endpoint.
+	if got := runCommand(t, "wg", "show", name, "endpoints"); got != clients[0].PublicKey+"\t(none)" {
+		t.Fatalf("recreated peer endpoint: %s", got)
+	}
 	// Model an observed roaming address before the next retry.
 	runCommand(t, "wg", "set", name, "peer", clients[0].PublicKey, "endpoint", "192.0.2.2:51820")
 	if err := m.ReconcileAccess(name, s, nil); err != nil {

@@ -205,20 +205,27 @@ func NextGroup() uint32 {
 	return uint32(info.Size())
 }
 
-// Effect records the change before reporting a lost acknowledgement.
+// Keep attempts separate from completed changes, including lost acknowledgements.
 func Effect(name, detail string, apply func() error) error {
+	if err := trace("attempts", name, detail); err != nil {
+		return err
+	}
 	if err := Fault("before:" + name); err != nil {
 		return err
 	}
 	if err := apply(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(Dir, "effects"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	return errors.Join(trace("effects", name, detail), Fault("after:"+name))
+}
+
+func trace(file, name, detail string) error {
+	f, err := os.OpenFile(filepath.Join(Dir, file), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	_, err = f.WriteString(name + " " + detail + "\n")
-	return errors.Join(err, f.Close(), Fault("after:"+name))
+	return errors.Join(err, f.Close())
 }
 
 // A single operator route in addition to the namespace's default uplink.

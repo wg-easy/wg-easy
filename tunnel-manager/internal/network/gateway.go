@@ -39,7 +39,7 @@ func (a *admission) probeGateway(due bool) error {
 	next := routes.defaults.automatic()
 	if next == (policy.Families{}) {
 		if (a.checkOnly || due) && !routes.table.automatic {
-			return routes.checkNumericDefaults(a.departingIndex())
+			return routes.checkNumericDefaults(a.ctx, a.departingIndex())
 		}
 		return nil
 	}
@@ -51,7 +51,7 @@ func (a *admission) probeGateway(due bool) error {
 		// save check still needs the actual priorities and source mark.
 		next = policy.Families{}
 	}
-	gateway, _, err := next.Prepare(a.mark, s.DisableIPv6, old, a.departingIndex())
+	gateway, _, err := next.Prepare(a.ctx, a.mark, s.DisableIPv6, old, a.departingIndex())
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (x *startup) startRoutes(routes *routePlan) (pending, err error) {
 		return nil, err
 	}
 	defer device.Release()
-	gateway, rules, err := automatic.Prepare(uint32(device.FirewallMark), r.Env.DisableIPv6, nil, 0)
+	gateway, rules, err := automatic.Prepare(x.ctx, uint32(device.FirewallMark), r.Env.DisableIPv6, nil, 0)
 	if err != nil {
 		return nil, err
 	}

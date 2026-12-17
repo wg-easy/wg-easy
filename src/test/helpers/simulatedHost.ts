@@ -139,8 +139,14 @@ export async function simulatedHost(
       { mode: 0o600 }
     );
   }
-  await lifecycle.start();
-  expect(await lifecycle.tunnelReady()).toBe(true);
+  try {
+    await lifecycle.start();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+  } catch (error) {
+    // A replay can replace the active database before fixture teardown.
+    await lifecycle.stop().catch(() => {});
+    throw error;
+  }
   running = true;
   const { generation: original } = await live();
   await lifecycle.commit(

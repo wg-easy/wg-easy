@@ -55,8 +55,15 @@ func (a *admission) endpoints() error {
 			return err
 		}
 		// A live observation wins over the journal, then the cached hint.
+		// Admission can reject the replacement and reconcile the serving
+		// routes. That write must include fresher hints for silent peers.
+		link := &m.generation(name).link
 		inheritEndpoints(live, a.routes.learned)
-		inheritEndpoints(live, m.generation(name).link.learned)
+		inheritEndpoints(live, link.learned)
+		if !link.hintsSaved(a.routes.learned) {
+			link.hintsUncertain = true
+		}
+		link.retainPassiveHints(live.Peers)
 		a.peers, a.previousPort = live.Peers, live.ListenPort
 	case afterPostDown:
 		// Carry the observation checked at release across the snapshot
@@ -139,7 +146,7 @@ func (a *admission) configuredEndpoints() error {
 			}
 		}
 	}
-	return a.routeFailure(a.devicePaths().checkZones(a.departingIndex()))
+	return a.routeFailure(a.devicePaths().checkZones(a.ctx))
 }
 
 func (a *admission) departingIndex() int {
@@ -167,6 +174,7 @@ func (a *admission) devicePaths() routeEndpoints {
 	}
 	if a.old != nil {
 		paths.departingGateway = a.old.Gateway
+		paths.departingIndex = a.old.Index
 		paths.noLowerBroadcast = a.m.generation(a.old.Name).link.noLowerBroadcast
 	} else if a.phase == coldStart {
 		paths.futureInterface = a.name
@@ -193,7 +201,7 @@ func (a *admission) initialPools() error {
 		paths := a.poolPaths()
 		paths.replacementRoutes = nil
 		var err error
-		a.initialAddresses, _, err = s.initialAddresses(0, paths)
+		a.initialAddresses, _, err = s.initialAddresses(a.ctx, 0, paths)
 		return err
 	}
 	if !s.hasRestartHooks(a.old) {
@@ -218,7 +226,7 @@ func (a *admission) checkPools(hooks bool) error {
 		paths.listenPort, paths.firewallMark = 0, 0
 		paths.replacementRoutes = nil
 	}
-	return a.routeFailure(checkPoolRoutes(a.departingIndex(), a.next.addresses, paths, hooks, history))
+	return a.routeFailure(checkPoolRoutes(a.ctx, a.departingIndex(), a.next.addresses, paths, hooks, history))
 }
 
 func (a *admission) transportRoutes() error {
@@ -241,7 +249,7 @@ func (a *admission) transportRoutes() error {
 		paths.listenPort, paths.firewallMark = 0, 0
 		history = a.m.generation(a.old.Name).link.hookRoutes
 	}
-	return a.routes.checkLearnedSites(a.old.Index, paths, history)
+	return a.routes.checkLearnedSites(a.ctx, a.old.Index, paths, history)
 }
 
 // The initial MTU is selected before PostUp. Passive hints never become
@@ -249,7 +257,7 @@ func (a *admission) transportRoutes() error {
 func (a *admission) initialMTU() error {
 	s, paths := a.next, a.devicePaths()
 	if a.old != nil {
-		return proposalBlocker(a.m.checkRestartMTU(a.old, s, paths))
+		return proposalBlocker(a.m.checkRestartMTU(a.ctx, a.old, s, paths))
 	}
 	if !a.due(throughPreUp) {
 		return nil
@@ -257,7 +265,7 @@ func (a *admission) initialMTU() error {
 	if a.initialAddresses != nil {
 		s.addresses = a.initialAddresses
 	}
-	err := s.checkColdMTU(a.name, paths, a.routes)
+	err := s.checkColdMTU(a.ctx, a.name, paths, a.routes)
 	if a.phase == afterPostDown && errors.Is(err, ErrAutomaticMTU) {
 		return proposalBlocker(err)
 	}

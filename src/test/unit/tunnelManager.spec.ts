@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { format } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -276,6 +276,28 @@ const wireOutcome = {
   next: 'recover',
 };
 
+async function fixtureManager(source: string) {
+  const dir = await mkdtemp(join(tmpdir(), 'wg manager-'));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'manager');
+  // A shebang cannot safely carry a Node path containing spaces.
+  await symlink(process.execPath, executable + '.node');
+  await writeFile(
+    executable + '.mjs',
+    `import { createInterface } from 'node:readline';
+${source}`
+  );
+  await writeFile(executable, '#!/bin/sh\nexec "$0.node" "$0.mjs" "$@"\n', {
+    mode: 0o700,
+  });
+  const manager = ipc.startTunnelManager(executable);
+  onTestFinished(async () => {
+    vi.useRealTimers();
+    await manager.close().catch(() => {});
+  });
+  return manager;
+}
+
 const cancelled = {
   error: 'tunnel manager is closing',
   status: 503,
@@ -290,26 +312,13 @@ const cancelled = {
 };
 
 test('EOF cancellation rejects queued work without interrupting teardown at the request deadline', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'wg-cancel-'));
-  const executable = join(dir, 'manager.mjs');
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-import { createInterface } from 'node:readline';
+  const manager = await fixtureManager(`
 let id;
 for await (const line of createInterface({ input: process.stdin })) {
   id = JSON.parse(line).id;
 }
 console.log(JSON.stringify({ id, ...${JSON.stringify(cancelled)} }));
-`,
-    { mode: 0o700 }
-  );
-  const manager = ipc.startTunnelManager(executable);
-  onTestFinished(async () => {
-    vi.useRealTimers();
-    await manager.close().catch(() => {});
-    await rm(dir, { recursive: true, force: true });
-  });
+`);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const result = manager
     .exchange('wg0', { intent: 'boot' })
@@ -323,25 +332,12 @@ console.log(JSON.stringify({ id, ...${JSON.stringify(cancelled)} }));
 });
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
-  const executable = join(dir, 'manager.mjs');
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-import { createInterface } from 'node:readline';
+  const manager = await fixtureManager(`
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method } = JSON.parse(line);
   if (method === 'ping') console.log(JSON.stringify({ id, result: 'pong' }));
 }
-`,
-    { mode: 0o700 }
-  );
-  const manager = ipc.startTunnelManager(executable);
-  onTestFinished(async () => {
-    vi.useRealTimers();
-    await manager.close().catch(() => {});
-    await rm(dir, { recursive: true, force: true });
-  });
+`);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   await expect(manager.ping()).resolves.toBe('pong');
   vi.runAllTimers();
@@ -364,12 +360,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 });
 
 test('bounds stats and readiness independently while lifecycle commands can still complete', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
-  const executable = join(dir, 'manager.mjs');
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-import { createInterface } from 'node:readline';
+  const manager = await fixtureManager(`
 const polls = [];
 const probes = [];
 let ready = true;
@@ -404,14 +395,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     for (const id of probes.splice(0)) reply(id, true);
   }
 }
-`,
-    { mode: 0o700 }
-  );
-  const manager = ipc.startTunnelManager(executable);
-  onTestFinished(async () => {
-    await manager.close();
-    await rm(dir, { recursive: true, force: true });
-  });
+`);
   const reads = Promise.allSettled(
     Array.from({ length: 16 }, () => manager.peerStats('wg0'))
   );
@@ -456,6 +440,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const retried = manager.peerStats('wg-retry');
   await manager.ping();
   await expect(retried).resolves.toHaveLength(1);
+  await manager.close();
 });
 
 test.each(['', 'true'])(
@@ -737,24 +722,12 @@ test.each([
 ])(
   'treats a recovery reply without the matching outcome as a lost reply',
   async (reply) => {
-    const dir = await mkdtemp(join(tmpdir(), 'wg-invalid-outcome-'));
-    const executable = join(dir, 'manager.mjs');
-    await writeFile(
-      executable,
-      `#!${process.execPath}
-import { createInterface } from 'node:readline';
+    const manager = await fixtureManager(`
 for await (const line of createInterface({ input: process.stdin })) {
   const { id } = JSON.parse(line);
   console.log(JSON.stringify({ id, ...${JSON.stringify(reply)} }));
 }
-`,
-      { mode: 0o700 }
-    );
-    const manager = ipc.startTunnelManager(executable);
-    onTestFinished(async () => {
-      await manager.close().catch(() => {});
-      await rm(dir, { recursive: true, force: true });
-    });
+`);
     await expect(manager.exchange('wg0', { intent: 'boot' })).rejects.toThrow(
       'Invalid tunnel manager reply'
     );
@@ -977,7 +950,10 @@ test('cold start omits reply probes for gateways that expire during recovery', a
     clock.mockReturnValue(now + 2000);
   });
   await lifecycle.start();
-  expect(manager.cold.mock.lastCall?.[0].clients).toEqual([]);
+  expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
+    clients: [],
+    replyFamilies: [],
+  });
   expect(manager.check).not.toHaveBeenCalled();
 });
 

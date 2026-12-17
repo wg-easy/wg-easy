@@ -5,6 +5,7 @@ package network_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,53 @@ type sessionOutput struct {
 	bytes.Buffer
 	token   chan string
 	stopped chan struct{}
+}
+
+func TestReplyProbeRetriesAcrossManagerExit(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	m := network.NewManager(dir)
+	iptables, err := exec.LookPath("iptables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_TABLE", iptables)
+	old := os.Getenv("PATH")
+	t.Setenv("PATH", dir+":"+old)
+	for binary, script := range map[string]string{
+		"iptables": `case "$3" in -F|-X) exit 4 ;; esac
+exec "$REAL_TABLE" "$@"`,
+		"iptables-restore": `exit 4`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, binary), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const foreign = "WG_CT_ABCDEFGHIJKLMNOP"
+	runCommand(t, iptables, "-N", foreign)
+	probe := func() error { return m.Check("wg0", false, []string{"IPv4"}, network.Startup{}) }
+	for range 2 {
+		if err := probe(); !errors.Is(err, network.ErrRoutedReply) {
+			t.Fatalf("locked probe: %v", err)
+		}
+		if got := runCommand(t, iptables, "-S"); strings.Count(got, "-N WG_CT_") != 2 || !strings.Contains(got, "--ctdir REPLY") {
+			t.Fatalf("untracked probe: %s", got)
+		}
+	}
+	if err := m.Close(); err == nil {
+		t.Fatal("ignored outstanding probe")
+	}
+	t.Setenv("PATH", old)
+	m = testManager(t, dir)
+	if err := m.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, iptables, "-S"); strings.Count(got, "-N WG_CT_") != 1 || !strings.Contains(got, "-N "+foreign) {
+		t.Fatalf("cleanup must retire only the recorded probe: %s", got)
+	}
+	if err := probe(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (w *sessionOutput) Write(b []byte) (int, error) {
@@ -107,7 +155,7 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 			case "gateway teardown":
 				s.RoutingTable = "auto"
 				s.Clients = testClients(testKey(t), "::/0")
-				binary, match = "ip6tables", "-C"
+				binary, match = "ip6tables", "-D"
 				method = "tunnel.reconcile"
 			}
 			if step == "apply" {
@@ -126,7 +174,9 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 			// Pause one real operation, then allow Close to finish the same journal.
 			shim := `#!/bin/sh
 for arg do
-	if [ "$arg" = "$MATCH_FIREWALL_ARG" ] && mkdir "$0.started" 2>/dev/null; then
+	if [ "$arg" = "$MATCH_FIREWALL_ARG" ] && mkdir "$0.once" 2>/dev/null; then
+		ip -o link show > "$0.links" || exit 1
+		: > "$0.started"
 		exec sleep 3
 	fi
 done
@@ -170,6 +220,11 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 				deadline := time.Now().Add(5 * time.Second)
 				for time.Now().Before(deadline) {
 					if _, err := os.Stat(path + ".started"); err == nil {
+						if step == "gateway teardown" {
+							if links, err := os.ReadFile(path + ".links"); err != nil || len(links) == 0 || strings.Contains(string(links), ": "+name+":") {
+								t.Errorf("links at gateway removal: %s (%v)", links, err)
+							}
+						}
 						return
 					}
 					time.Sleep(5 * time.Millisecond)

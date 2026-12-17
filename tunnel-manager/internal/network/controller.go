@@ -162,7 +162,7 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 		// Revocation can check a held generation without authorizing cleanup.
 		check := m.begin(name, recoverOperation, nil)
 		check.revoked = retiredKeys(p.RevokedKeys)
-		err := m.controller(name).heldError()
+		err := m.containInterruptedPreDown(m.controller(name).heldError())
 		check.finish(&err)
 		return err
 	case exportHeld:
@@ -188,7 +188,7 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 		return m.resumeActivation(p, r)
 	case restoreRejected:
 		if r.Grants != nil {
-			return m.RecoverServing(name, r.Grants.startup())
+			return m.RecoverServing(name, p.restorationInput(r.Grants.desiredConfig))
 		}
 		fallthrough
 	case restrict, restrictInvalid, refresh, refreshRejected:
@@ -203,7 +203,7 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 	case update, withdraw:
 		return m.applyServing(name, *r.Serving, p.RevokedKeys, p.step)
 	case restore:
-		return m.RecoverServing(name, r.Serving.startup())
+		return m.RecoverServing(name, p.restorationInput(r.Serving.desiredConfig))
 	case cold, replace:
 		return m.prepareActivation(p, r)
 	}

@@ -31,3 +31,32 @@ func TestCancelInFlightReceive(t *testing.T) {
 		t.Fatalf("fresh lookup: %v (%v)", link, err)
 	}
 }
+
+func TestCancellationPreservesConfirmedCollision(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := withSocket(ctx, new(nl.NetlinkRequest), unix.NETLINK_ROUTE, false, func() error {
+		cancel()
+		return unix.EEXIST
+	})
+	if !errors.Is(err, unix.EEXIST) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("collision during cancellation: %v", err)
+	}
+}
+
+func TestAddrListCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := AddrList(ctx, 1, unix.AF_INET); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled address dump: %v", err)
+	}
+	addresses, err := AddrList(t.Context(), 1, unix.AF_INET)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range addresses {
+		if addr.LinkIndex != 1 || addr.IP.To4() == nil {
+			t.Fatalf("unexpected loopback address: %v", addr)
+		}
+	}
+}

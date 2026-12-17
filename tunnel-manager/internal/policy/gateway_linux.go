@@ -12,6 +12,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,12 +25,12 @@ func (f Families) wants(ipv6 bool) bool {
 
 // Prepare plans an automatic gateway without changing host state. During
 // restart preflight, omit the rules and link that teardown will remove.
-func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gateway, removingIndex int) (*Gateway, []RoutingRule, error) {
+func (f Families) Prepare(ctx context.Context, currentMark uint32, disableIPv6 bool, previous *Gateway, removingIndex int) (*Gateway, []RoutingRule, error) {
 	var host []rule
 	var supported []int
 	var additions []RoutingRule
 	for _, ipv6 := range []bool{false, true} {
-		rules, err := readRules(ipv6)
+		rules, err := readRules(ctx, ipv6)
 		if err != nil {
 			if ipv6 && disableIPv6 && !f.IPv6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
 				continue
@@ -51,7 +52,7 @@ func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gatewa
 	if preferred == 0 {
 		preferred = 51820
 	}
-	table, err := unusedTable(preferred, supported, host, removingIndex)
+	table, err := unusedTable(ctx, preferred, supported, host, removingIndex)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -75,7 +76,7 @@ func (f Families) Prepare(currentMark uint32, disableIPv6 bool, previous *Gatewa
 	return gateway, additions, nil
 }
 
-func (g *Gateway) prepareFilters(index int, port uint16, deferred []netip.Prefix) ([]firewall.GatewayRule, error) {
+func (g *Gateway) prepareFilters(ctx context.Context, index int, port uint16, deferred []netip.Prefix) ([]firewall.GatewayRule, error) {
 	g.Tag, g.Port = "wg-easy-"+rand.Text(), port
 	var filters []firewall.GatewayRule
 	for _, ipv6 := range []bool{false, true} {
@@ -83,7 +84,7 @@ func (g *Gateway) prepareFilters(index int, port uint16, deferred []netip.Prefix
 			continue
 		}
 		if index != 0 {
-			addrs, err := netlink.AddrList(&netlink.Device{Index: index}, family(ipv6))
+			addrs, err := netlinkctx.AddrList(ctx, index, family(ipv6))
 			if err != nil {
 				return nil, err
 			}
@@ -118,7 +119,7 @@ func (g *Gateway) CheckFirewall(ctx context.Context, name string, port uint16, a
 	if err := firewall.CheckGatewayTables(ctx, g.Families.IPv4, g.Families.IPv6); err != nil {
 		return err
 	}
-	filters, err := g.prepareFilters(0, port, addresses)
+	filters, err := g.prepareFilters(ctx, 0, port, addresses)
 	if err != nil {
 		return err
 	}
@@ -144,7 +145,7 @@ func sourceMark(enable bool) error {
 }
 
 func (g *Gateway) Install(ctx context.Context, name string, index int, port uint16, rules []RoutingRule, deferred []netip.Prefix, save func() error) error {
-	filters, err := g.prepareFilters(index, port, deferred)
+	filters, err := g.prepareFilters(ctx, index, port, deferred)
 	if err != nil {
 		return err
 	}
@@ -157,7 +158,7 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 		return err
 	}
 	for _, r := range rules {
-		live, err := readRules(r.IPv6)
+		live, err := readRules(ctx, r.IPv6)
 		if err != nil {
 			return err
 		}
@@ -172,7 +173,7 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			// EEXIST is a definitive refusal. With a lost acknowledgement,
 			// retain the journal entry until the exact selector is confirmed absent.
 			if !errors.Is(err, unix.EEXIST) {
-				live, readErr := readRules(r.IPv6)
+				live, readErr := readRules(ctx, r.IPv6)
 				if readErr != nil || slices.ContainsFunc(live, func(other rule) bool { return g.matches(other, r) }) {
 					return errors.Join(err, readErr)
 				}
@@ -180,15 +181,15 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}
-		if err := g.verifyRule(r); err != nil {
+		if err := g.verifyRule(ctx, r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (g *Gateway) verifyRule(r RoutingRule) error {
-	live, err := readRules(r.IPv6)
+func (g *Gateway) verifyRule(ctx context.Context, r RoutingRule) error {
+	live, err := readRules(ctx, r.IPv6)
 	if err != nil {
 		return err
 	}
@@ -222,7 +223,7 @@ func (g *Gateway) Verify(ctx context.Context, name string, mark uint32) error {
 		return fmt.Errorf("gateway mark changed on %s: expected %d, got %d", name, g.Mark, mark)
 	}
 	for _, r := range g.Rules {
-		if err := g.verifyRule(r); err != nil {
+		if err := g.verifyRule(ctx, r); err != nil {
 			return err
 		}
 	}
@@ -231,7 +232,7 @@ func (g *Gateway) Verify(ctx context.Context, name string, mark uint32) error {
 
 func (g *Gateway) CheckRemoval(ctx context.Context, name string) error {
 	for _, rule := range g.Rules {
-		if _, err := g.removableRule(rule); err != nil {
+		if _, err := g.removableRule(ctx, rule); err != nil {
 			return err
 		}
 	}
@@ -241,7 +242,7 @@ func (g *Gateway) CheckRemoval(ctx context.Context, name string) error {
 func (g *Gateway) Remove(ctx context.Context, name string, save func() error) error {
 	for len(g.Rules) > 0 {
 		last := len(g.Rules) - 1
-		if err := g.removeRule(g.Rules[last]); err != nil {
+		if err := g.removeRule(ctx, g.Rules[last]); err != nil {
 			return err
 		}
 		g.Rules = g.Rules[:last]

@@ -16,7 +16,8 @@ const script = fileURLToPath(
 );
 
 function probe(env: NodeJS.ProcessEnv) {
-  return run(process.execPath, [script], { env, timeout: 6000 });
+  // Both Docker images kill a probe that outlives this deadline.
+  return run(process.execPath, [script], { env, timeout: 5000 });
 }
 
 async function tempDir() {

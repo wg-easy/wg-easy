@@ -183,6 +183,9 @@ for (const backend of ['wg', 'awg'] as const) {
       api: { post, headers, create, download, json },
       app,
     }) => {
+      const iface = '/api/admin/interface';
+      const mtu = 1370;
+      await post(iface, { ...(await json(iface)), mtu });
       const clientUrl = await create('Office router');
       const peer = await json(clientUrl);
       const hookRoute = '10.8.0.77/32';
@@ -247,7 +250,8 @@ for (const backend of ['wg', 'awg'] as const) {
           'test "$INTERFACE" = {{interface}}',
           'test "$TABLE" = "{{table}}"',
           'test "$TABLE" = auto',
-          'test "$MTU" = "{{mtu}}"',
+          `test "$MTU" = ${mtu}`,
+          `test "{{mtu}}" = ${mtu}`,
           `cmd ${backend} set %i fwmark 0x42; get_fwmark mark; test "$mark" = 66`,
           `ping -c 1 -W 4 ${siteHost}`,
           `ip route add ${hookRoute} dev %i`,
@@ -270,7 +274,6 @@ for (const backend of ['wg', 'awg'] as const) {
       expect(await readAttempts()).toBe('run\noffice#lan hq #1\nready');
       expect(await app.execServer([backend, 'show', 'interfaces'])).toBe('wg0');
 
-      const iface = '/api/admin/interface';
       await post(iface, { ...(await json(iface)), firewallEnabled: true });
       const localTarget = '192.0.2.99';
       await app.execServer([

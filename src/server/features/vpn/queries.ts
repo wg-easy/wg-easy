@@ -12,15 +12,9 @@ import { isPeerConnected } from '#shared/utils/time';
 
 async function readPeerStats(required = false) {
   const { name } = await getDatabase().interfaces.get();
-  try {
-    return await peerStats(name);
-  } catch (error) {
-    // Administrators still need the stored settings to repair a failed start.
-    if (required) {
-      throw error;
-    }
-    return null;
-  }
+  // Administrators still need the stored settings to repair a failed start.
+  const stats = peerStats(name);
+  return required ? stats : stats.catch(() => null);
 }
 
 function withExpiryInstant<T extends { expiresAt: string | null }>(client: T) {

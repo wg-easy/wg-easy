@@ -24,7 +24,7 @@ export type Snapshots = {
   assertOpen(): void;
   cold(): Promise<Answer<'cold'>>;
   replacement(): Promise<Answer<'replacement'>>;
-  serving(): Promise<Answer<'serving'>>;
+  serving(kind: 'serving' | 'rebuild'): Promise<Answer<'serving'>>;
   held(): Promise<Answer<'serving'>>;
   grants(): Promise<Answer<'grants'>>;
   fingerprint(): Promise<string>;
@@ -115,7 +115,7 @@ async function answer(
       return { token, serving: await source.held() };
     case 'serving':
     case 'rebuild':
-      return { token, serving: await source.serving() };
+      return { token, serving: await source.serving(kind) };
     case 'cold':
       return { token, cold: await source.cold() };
     case 'replacement':

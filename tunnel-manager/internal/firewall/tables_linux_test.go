@@ -92,11 +92,33 @@ func TestCheckReplyCleansUpAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestReplyProbeRequiresDurableIntent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "iptables")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\necho \"$3\" >> \"$0.log\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	full := errors.New("journal full")
+	err := CheckReply(t.Context(), t.Context(), "IPv4", func(chain string) error {
+		if !probeName.MatchString(chain) {
+			t.Fatalf("unexpected probe %q", chain)
+		}
+		return full
+	})
+	if !errors.Is(err, full) {
+		t.Fatalf("probe ignored journal failure: %v", err)
+	}
+	if data, err := os.ReadFile(path + ".log"); err != nil || string(data) != "-S\n" {
+		t.Fatalf("commands before durable intent: %q, %v", data, err)
+	}
+}
+
 func testCancelReplyProbe(t *testing.T, action string) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "iptables")
 	script := `#!/bin/sh
-echo "$3 $4" >> "$0.log"
+echo "$3${4:+ $4}" >> "$0.log"
 if [ "$3" = "$WG_PROBE_PAUSE" ] && mkdir "$0.ready" 2>/dev/null; then exec sleep 30; fi
 if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 `
@@ -108,7 +130,9 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- CheckReply(ctx, t.Context(), "IPv4") }()
+	go func() {
+		done <- CheckReply(ctx, t.Context(), "IPv4", func(string) error { return nil })
+	}()
 	waitForCommand(t, binary+".ready", done)
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) || strings.Count(err.Error(), context.Canceled.Error()) != 1 {
@@ -119,13 +143,16 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	chain := strings.TrimPrefix(lines[0], "-N ")
-	want := []string{"-N " + chain, "-A " + chain, "-F " + chain, "flushed", "-X " + chain}
+	if len(lines) < 2 || !strings.HasPrefix(lines[1], "-N ") {
+		t.Fatalf("missing chain creation: %q", lines)
+	}
+	chain := strings.TrimPrefix(lines[1], "-N ")
+	want := []string{"-S", "-N " + chain, "-A " + chain, "-F " + chain, "flushed", "-X " + chain}
 	switch action {
 	case "-N":
-		want = []string{"-N " + chain, "-X " + chain}
+		want = []string{"-S", "-N " + chain, "-X " + chain}
 	case "-F":
-		want = slices.Insert(want, 2, "-F "+chain)
+		want = slices.Insert(want, 3, "-F "+chain)
 	case "-X":
 		want = append(want, "-X "+chain)
 	}
@@ -179,13 +206,24 @@ func TestRemoveLeavesUnverifiedPolicyAttached(t *testing.T) {
 	t.Setenv("PATH", dir)
 	script := `#!/bin/sh
 echo '-N WG_CLIENTS_wg0'
-echo '-A FORWARD -i wg0 -m comment --comment "operator change" -j WG_CLIENTS_wg0'
+echo "-A FORWARD $INPUT_SELECTOR -m comment --comment \"operator change\" -j WG_CLIENTS_wg0"
 `
 	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := Remove(t.Context(), "wg0", false, 42); err == nil || !strings.Contains(err.Error(), "jump from FORWARD") {
-		t.Fatalf("unverified jump was not reported: %v", err)
+	for _, selector := range []string{"-i wg0", "-i wg+", "-i +", "! -i eth+", ""} {
+		t.Setenv("INPUT_SELECTOR", selector)
+		if err := Remove(t.Context(), "wg0", false, 42); err == nil || !strings.Contains(err.Error(), "jump from FORWARD") {
+			t.Fatalf("%q: unverified jump was not reported: %v", selector, err)
+		}
+	}
+	for _, selector := range []string{"-i wg1", "-i eth+", "! -i wg+"} {
+		if (table{name: "wg0"}).referencesTunnel([]string{selector + ` -m comment --comment "managed by \"ops\"" -j WG_CLIENTS_wg0`}) {
+			t.Errorf("%q incorrectly matched wg0", selector)
+		}
+	}
+	if !(table{name: "wg0"}).referencesTunnel([]string{`-i wg+ -m comment --comment "managed by \"ops\"" -g WG_CLIENTS_wg0`}) {
+		t.Error("escaped comment hid a wildcard goto")
 	}
 }
 
@@ -204,7 +242,7 @@ esac
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckReply(t.Context(), t.Context(), "IPv4"); err != nil {
+	if err := CheckReply(t.Context(), t.Context(), "IPv4", func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(binary + ".deleted"); err != nil {

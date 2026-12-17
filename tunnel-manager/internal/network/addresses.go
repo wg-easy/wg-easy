@@ -82,7 +82,7 @@ func (x *startup) addresses() error {
 		if err != nil {
 			return err
 		}
-		addresses, x.deferred, err = s.initialAddresses(link.index, m.deviceEndpoints(name, device))
+		addresses, x.deferred, err = s.initialAddresses(x.ctx, link.index, m.deviceEndpoints(name, device))
 		if err != nil {
 			return err
 		}
@@ -95,12 +95,12 @@ func (x *startup) addresses() error {
 
 // A peer may have roamed during PreDown. Let PostUp establish an uplink
 // exception before bringing up a conflicting pool.
-func (s tunnelConfig) initialAddresses(index int, paths routeEndpoints) (addresses, deferred []netip.Prefix, err error) {
+func (s tunnelConfig) initialAddresses(ctx context.Context, index int, paths routeEndpoints) (addresses, deferred []netip.Prefix, err error) {
 	// All pools may have to wait for PostUp. An empty address batch still
 	// verifies the link before it is raised.
 	addresses = make([]netip.Prefix, 0, len(s.addresses))
 	for _, address := range s.addresses {
-		err := checkPoolRoutes(index, []netip.Prefix{address}, paths, false, hookRouteChanges{})
+		err := checkPoolRoutes(ctx, index, []netip.Prefix{address}, paths, false, hookRouteChanges{})
 		switch {
 		case errors.Is(err, ErrRouteConflict):
 			deferred = append(deferred, address)

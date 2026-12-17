@@ -57,6 +57,7 @@ type managedLink struct {
 	routes           routeState
 	learned          map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
 	savedLearned     map[wgtypes.Key]netip.AddrPort // Most recently persisted hints for the next generation.
+	hintsUncertain   bool                           // Recovery or an unacknowledged write may have replaced the snapshot.
 }
 
 // A down hook may withdraw the main-table routes its generation's up hooks
@@ -265,7 +266,14 @@ func (m *Manager) status(ctx context.Context, name string, record *state.HookRec
 }
 
 func (m *Manager) activeLink(name string) (*Status, error) {
-	link, err := m.Status(name)
+	return m.activeLinkContext(m.sessionContext, name)
+}
+
+func (m *Manager) activeLinkContext(ctx context.Context, name string) (*Status, error) {
+	if !validName(name) {
+		return nil, errInvalidName
+	}
+	link, err := m.status(ctx, name, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +286,7 @@ func (m *Manager) activeLink(name string) (*Status, error) {
 // Address and route requests select a numeric interface index. Keep checking
 // the same generation across a batch, including any rollback after a failure.
 type linkBatch struct {
+	ctx     context.Context
 	index   int
 	inspect func() (*Status, error)
 	err     error
@@ -292,7 +301,7 @@ func (m *Manager) linkBatch(name string) (*linkBatch, error) {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	device := generation.(*peerDevice)
-	batch := &linkBatch{index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(m.sessionContext) }}
+	batch := &linkBatch{ctx: m.sessionContext, index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(m.sessionContext) }}
 	return batch, batch.verify()
 }
 
@@ -366,7 +375,7 @@ func (m *Manager) checkNewLink(name, kind string) error {
 	if m.generation(name).tracked() {
 		return fmt.Errorf("stop interface %s before starting another generation", name)
 	}
-	current, err := lookup(name)
+	current, err := lookupContext(m.sessionContext, 0, name)
 	if err != nil {
 		return err
 	}
@@ -452,15 +461,15 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 }
 
 func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
-	inspect := func() (*Status, error) {
+	inspect := func(ctx context.Context) (*Status, error) {
 		if record != nil {
-			link, same, err := m.linkForTeardown(m.cleanupContext, record)
+			link, same, err := m.linkForTeardown(ctx, record)
 			if err == nil && !same {
 				return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 			}
 			return link, err
 		}
-		link, err := m.status(m.cleanupContext, name, nil)
+		link, err := m.status(ctx, name, nil)
 		if err == nil && link != nil && !link.Owned {
 			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 		}
@@ -470,7 +479,7 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	if tunnel.daemon != nil {
 		// PreDown can change the generation. Closing the daemon's TUN
 		// descriptor removes the link before the netlink deletion check.
-		if _, err := inspect(); err != nil {
+		if _, err := inspect(m.cleanupContext); err != nil {
 			return err
 		}
 	}
@@ -530,5 +539,6 @@ func (m *Manager) Close() error {
 	}
 	clear(m.generations)
 	clear(m.controllers)
-	return errors.Join(err, m.owner.Close())
+	_, probeErr := m.recoverReplyProbe(cleanup)
+	return errors.Join(err, probeErr, m.owner.Close())
 }

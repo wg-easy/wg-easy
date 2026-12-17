@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 
@@ -11,19 +12,19 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-func (paths routeEndpoints) checkZones(index int) error {
+func (paths routeEndpoints) checkZones(ctx context.Context) error {
 	control := vpn.Control{Userspace: paths.userspace}
 	for _, ep := range paths.endpoints {
 		addr := paths.socketAddress(ep.Addr())
-		if err := control.CheckEndpointZone(addr, paths.futureInterface); err != nil {
+		if err := control.CheckEndpointZone(ctx, addr, paths.futureInterface); err != nil {
 			return fmt.Errorf("%w: %w", ErrRouteConflict, err)
 		}
-		if index != 0 && addr.Zone() != "" && addr.Zone() != paths.futureInterface {
-			scope, err := iputil.ZoneIndex(addr.Zone())
+		if paths.departingIndex != 0 && addr.Zone() != "" && addr.Zone() != paths.futureInterface {
+			scope, err := iputil.ZoneIndex(ctx, addr.Zone())
 			if err != nil {
 				return err
 			}
-			if int(scope) == index {
+			if int(scope) == paths.departingIndex {
 				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
 			}
 		}
@@ -31,7 +32,7 @@ func (paths routeEndpoints) checkZones(index int) error {
 	return nil
 }
 
-func checkCoveredPool(_ int, gateway netip.Prefix, paths routeEndpoints, _ bool, _ hookRouteChanges) error {
+func checkCoveredPool(ctx context.Context, _ int, gateway netip.Prefix, paths routeEndpoints, _ bool, _ hookRouteChanges) error {
 	route, err := simhost.ReadUplink()
 	if err != nil {
 		return err
@@ -53,16 +54,16 @@ func checkCoveredPool(_ int, gateway netip.Prefix, paths routeEndpoints, _ bool,
 	return nil
 }
 
-func (paths routeEndpoints) checkStartedPools(index int, addresses []netip.Prefix) error {
-	return checkPoolRoutes(index, addresses, paths, false, hookRouteChanges{})
+func (paths routeEndpoints) checkStartedPools(ctx context.Context, index int, addresses []netip.Prefix) error {
+	return checkPoolRoutes(ctx, index, addresses, paths, false, hookRouteChanges{})
 }
 
-func (s tunnelConfig) checkInitialMTU(name string, inputs *mtuInputs) error {
-	_, err := inputs.detect(name, s.DisableIPv6)
+func (s tunnelConfig) checkInitialMTU(ctx context.Context, name string, inputs *mtuInputs) error {
+	_, err := inputs.detect(ctx, name, s.DisableIPv6)
 	return err
 }
 
-func (inputs mtuInputs) detect(_ string, disableIPv6 bool) (int, error) {
+func (inputs mtuInputs) detect(ctx context.Context, _ string, disableIPv6 bool) (int, error) {
 	route, err := simhost.ReadUplink()
 	if err != nil {
 		return 0, err

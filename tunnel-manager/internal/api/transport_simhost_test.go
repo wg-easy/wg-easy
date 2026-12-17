@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -82,22 +83,40 @@ func saveTransport(t *testing.T, call func(string, message) reply, s message, fa
 }
 
 func TestAutomaticMTUAfterLostManualAck(t *testing.T) {
-	call, _ := session(t, simulatedManager(t))
-	s := transportSettings()
-	startServing(t, call, s)
-	s["mtu"] = 1300
-	if r := saveTransport(t, call, s, "after:mtu"); !strings.Contains(r.Error, "after:mtu") {
-		t.Fatalf("expected a lost acknowledgement: %+v", r)
-	}
-	if l, err := simhost.Read(); err != nil || l == nil || l.MTU != 1300 {
-		t.Fatalf("manual MTU never reached the device: %v", err)
-	}
-	s["mtu"] = 0
-	if r := saveTransport(t, call, s, ""); r.Error != "" {
-		t.Fatal(r.Error)
-	}
-	if l, err := simhost.Read(); err != nil || l == nil || l.MTU != 1440 {
-		t.Fatalf("expected automatic MTU 1440 after reverting: %v", err)
+	for _, tc := range []struct {
+		name, kind string
+		want       int
+	}{
+		{"automatic", vpn.WireGuard, 1440},
+		{"WireGuard PostUp", vpn.WireGuard, 1450},
+		{"unpadded AmneziaWG PostUp", vpn.AmneziaWG, 1450},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call, _ := session(t, simulatedManager(t))
+			s := transportSettings()
+			s["kind"] = tc.kind
+			if tc.want == 1450 {
+				s["hooks"] = message{"postUp": `cd "$WG_TEST_HOST" && sed 's/"MTU":1440/"MTU":1450/' link.json > changed && mv changed link.json`}
+			}
+			startServing(t, call, s)
+			if l, err := simhost.Read(); err != nil || l == nil || l.MTU != tc.want {
+				t.Fatalf("expected serving MTU %d before save: %v", tc.want, err)
+			}
+			s["mtu"] = 1300
+			if r := saveTransport(t, call, s, "after:mtu"); !strings.Contains(r.Error, "after:mtu") || !r.Outcome.Ready || r.Outcome.Next != network.Sync {
+				t.Fatalf("expected a lost acknowledgement: %+v", r)
+			}
+			if l, err := simhost.Read(); err != nil || l == nil || l.MTU != tc.want {
+				t.Fatalf("expected automatic MTU after losing both write acknowledgements: %v", err)
+			}
+			s["mtu"] = 0
+			if r := saveTransport(t, call, s, ""); r.Error != "" {
+				t.Fatal(r.Error)
+			}
+			if l, err := simhost.Read(); err != nil || l == nil || l.MTU != tc.want {
+				t.Fatalf("expected serving MTU after reverting: %v", err)
+			}
+		})
 	}
 }
 
@@ -142,10 +161,135 @@ func TestPostUpMTULimitsLivePadding(t *testing.T) {
 	}
 }
 
+func TestPostUpMTULimitsEndpointMove(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	s := transportSettings()
+	s["kind"] = vpn.AmneziaWG
+	s["hooks"] = message{"postUp": `cd "$WG_TEST_HOST" && sed 's/"MTU":1440/"MTU":1370/' link.json > changed && mv changed link.json`}
+	startServing(t, call, s)
+	s["device"].(message)["amnezia"] = message{"S4": 64}
+	if r := saveTransport(t, call, s, ""); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	path := filepath.Join(simhost.Dir, "uplink")
+	if err := os.WriteFile(path, []byte(`{"prefix":"192.0.2.0/24","mtu":1450}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s["clients"].([]message)[0]["serverEndpoint"] = "192.0.2.1:51821"
+	if r := saveTransport(t, call, s, ""); !strings.Contains(r.Error, "PostUp MTU 1370") || !r.Outcome.Ready {
+		t.Fatalf("unsafe move with unchanged padding: %+v", r)
+	}
+	check := func(endpoint string) {
+		t.Helper()
+		l, err := simhost.Read()
+		if err != nil || l == nil || l.MTU != 1370 || l.Device.S4 != 64 || len(l.Device.Peers) != 1 || l.Device.Peers[0].Endpoint.String() != endpoint {
+			t.Fatalf("expected PostUp MTU and S4 at %s: %v", endpoint, err)
+		}
+	}
+	check("198.51.100.1:51821")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if r := saveTransport(t, call, s, ""); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	check("192.0.2.1:51821")
+}
+
+func TestPendingTransportChecksServingEndpointPaths(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	s := transportSettings()
+	s["kind"] = vpn.AmneziaWG
+	s["device"].(message)["amnezia"] = message{
+		"S1": 12, "S2": 12, "S3": 12, "S4": 64,
+		"HeaderProtectionKey": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	}
+	startServing(t, call, s)
+	// Clearing kernel header protection stages both the unpadded transport
+	// and its manual MTU. Subsequent peer saves still use S4=64 and MTU 1376.
+	s["device"].(message)["amnezia"] = message{}
+	s["mtu"] = 1280
+	if r := saveTransport(t, call, s, ""); r.Error != "" || r.Outcome.RestartCause != network.Transport {
+		t.Fatalf("stage reset: %+v", r)
+	}
+	peer := s["clients"].([]message)[0]
+	peer["serverEndpoint"] = "192.0.2.1:51821"
+	const site = "203.0.113.0/24"
+	peer["serverAllowedIps"] = []string{site}
+	check := func(endpoint string) {
+		t.Helper()
+		l, err := simhost.Read()
+		if err != nil || l == nil || l.MTU != 1376 || l.Device.S4 != 64 || l.Device.HeaderProtectionKey == nil ||
+			len(l.Device.Peers) != 1 || l.Device.Peers[0].Endpoint.String() != endpoint ||
+			!slices.ContainsFunc(l.Device.Peers[0].AllowedIPs, func(ip net.IPNet) bool { return ip.String() == site }) {
+			t.Fatalf("expected serving transport and live grants at %s: %v", endpoint, err)
+		}
+	}
+	for _, path := range []struct{ mtu, failure string }{
+		{"1400", "below the IPv6 minimum"},
+		{"1450", "serving MTU 1376 exceeds the path limit 1326"},
+		{"1500", ""},
+	} {
+		if err := os.WriteFile(filepath.Join(simhost.Dir, "uplink"), []byte(`{"prefix":"192.0.2.0/24","mtu":`+path.mtu+`}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := saveTransport(t, call, s, "")
+		if !r.Outcome.Ready || r.Outcome.RestartCause != network.Transport {
+			t.Fatalf("lost pending reset on path %s: %+v", path.mtu, r)
+		}
+		if path.failure != "" {
+			if !strings.Contains(r.Error, path.failure) || !strings.Contains(r.Error, "S4=64") || r.Outcome.Next != network.Sync {
+				t.Fatalf("expected rejection on path %s: %+v", path.mtu, r)
+			}
+			check("198.51.100.1:51821")
+			continue
+		}
+		if r.Error != "" || r.Outcome.Next != network.Maintain {
+			t.Fatalf("compatible move: %+v", r)
+		}
+		check("192.0.2.1:51821")
+	}
+}
+
+func TestPaddingIncreaseWaitsForPeerMove(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	s := transportSettings()
+	s["kind"] = vpn.AmneziaWG
+	// The old path allows MTU 1290 without padding, and only 1278 with S4=12.
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "uplink"), []byte(`{"prefix":"198.51.100.0/24","mtu":1350}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	startServing(t, call, s)
+	s["device"].(message)["amnezia"] = message{"S4": 12, "HeaderProtectionKey": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+	s["clients"].([]message)[0]["serverEndpoint"] = "192.0.2.1:51821"
+	// A failed peer write leaves the old path in use. Enabling header
+	// protection first would make rollback require an entirely new link.
+	r := saveTransport(t, call, s, "before:peers")
+	if !strings.Contains(r.Error, "before:peers") || !strings.Contains(r.Error, "below the IPv6 minimum") || !r.Outcome.Ready || r.Outcome.Next != network.Sync {
+		t.Fatalf("rejection on the retained path: %+v", r)
+	}
+	live, err := simhost.Read()
+	if err != nil || live == nil || live.Device.S4 != 0 || live.Device.HeaderProtectionKey != nil || live.MTU != 1290 || len(live.Device.Peers) != 1 || live.Device.Peers[0].Endpoint.String() != "198.51.100.1:51821" {
+		t.Fatalf("failed move changed the original transport: %v", err)
+	}
+	if r := saveTransport(t, call, s, ""); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	updated, err := simhost.Read()
+	if err != nil || updated == nil || updated.Index != live.Index || updated.Device.S4 != 12 || updated.Device.HeaderProtectionKey == nil || updated.MTU != 1428 || len(updated.Device.Peers) != 1 || updated.Device.Peers[0].Endpoint.String() != "192.0.2.1:51821" {
+		t.Fatalf("moving to the wider path failed: %v", err)
+	}
+}
+
 func TestKernelHeaderRollbackRebuildKeepsRevocation(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	s := transportSettings()
 	s["kind"] = vpn.AmneziaWG
+	// Removing the sole peer raises the automatic MTU, so the lost
+	// acknowledgement comes after enabling kernel header protection.
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "uplink"), []byte(`{"prefix":"198.51.100.0/24","mtu":1400}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	startServing(t, call, s)
 	s["device"].(message)["amnezia"] = message{"S4": 64, "HeaderProtectionKey": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
 	s["clients"] = []message{}

@@ -46,9 +46,11 @@ export function generateClientConfig(
     .join('\n');
 }
 
+export class InvalidClientHook extends Error {}
+
 function hookLine(phase: string, command: string) {
   if (command.includes('\0')) {
-    throw new Error(`${phase} contains a NUL byte`);
+    throw new InvalidClientHook(`${phase} contains a NUL byte`);
   }
   return command ? `${phase} = ${command.replace(/\r\n|\r|\n/g, ' ')}` : null;
 }

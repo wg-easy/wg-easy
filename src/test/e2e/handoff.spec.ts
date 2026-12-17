@@ -213,6 +213,13 @@ test.describe('native TypeScript', () => {
     await app.shell('test ! -e /sys/class/net/wg0');
     await app.shell('rm /etc/wireguard/fail');
     await api.post(iface + '/restart');
+    // The active Go generation keeps the native manager from starting.
+    const active = JSON.parse(await app.read(marker));
+    expect(active).toEqual({
+      name: 'wg0',
+      generation: expect.stringMatching(/^wg-easy-/),
+    });
+    expect(active.generation).not.toBe(JSON.parse(hold).generation);
     expect((await request.get('/api/health')).status()).toBe(204);
     expect(await savedAddress()).toBe('10.91.0.2');
     expect(

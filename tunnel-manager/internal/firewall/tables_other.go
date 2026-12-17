@@ -15,4 +15,7 @@ func Matches(context.Context, string, bool, uint64, *Config) bool       { return
 func Apply(context.Context, string, bool, uint64, *Config) error        { return errLinuxRequired }
 func ApplyGuarded(context.Context, string, bool, uint64, *Config) error { return errLinuxRequired }
 func Remove(context.Context, string, bool, uint64) error                { return errLinuxRequired }
-func CheckReply(context.Context, context.Context, string) error         { return errLinuxRequired }
+func CheckReply(context.Context, context.Context, string, func(string) error) error {
+	return errLinuxRequired
+}
+func RecoverReply(context.Context, string, string) error { return errLinuxRequired }

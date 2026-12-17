@@ -617,7 +617,7 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				}
 			}
 			swapped := false
-			err := removeCheckedLink(t.Context(), link.Name, func() (*Status, error) {
+			err := removeCheckedLink(t.Context(), link.Name, func(context.Context) (*Status, error) {
 				if !swapped && when == "before inspection" {
 					swap()
 				}
@@ -653,7 +653,7 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := link.Attrs().Name
-		err := removeCheckedLink(t.Context(), name, func() (*Status, error) {
+		err := removeCheckedLink(t.Context(), name, func(context.Context) (*Status, error) {
 			seen, err := lookup(name)
 			if err != nil || seen == nil || len(seen.altNames) != 0 {
 				t.Fatalf("changed foreign link during inspection: %+v (%v)", seen, err)
@@ -668,7 +668,7 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 
 func testLinkBatch(link netlink.Link) *linkBatch {
 	device := &peerDevice{link: *linkStatus(link)}
-	return &linkBatch{index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(context.Background()) }}
+	return &linkBatch{ctx: context.Background(), index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(context.Background()) }}
 }
 
 func TestRouteReplacementAfterSnapshot(t *testing.T) {
@@ -686,7 +686,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 		if err := table.changeRoute(unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
 			t.Fatal(err)
 		}
-		live, err := table.read(link.Index, false)
+		live, err := table.read(t.Context(), link.Index, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -727,7 +727,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 			t.Fatalf("replacement was lost or still claimed: %v, owned %v", live, owned)
 		}
 
-		current, err := table.read(link.Index, false)
+		current, err := table.read(t.Context(), link.Index, false)
 		if err != nil || len(current[prefix]) != 1 || current[prefix][0].managed {
 			t.Fatalf("kernel lost replacement %s: %v (%v)", prefix, current[prefix], err)
 		}
@@ -753,7 +753,7 @@ func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
 	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64", "0.0.0.0/0"} {
 		prefix := netip.MustParsePrefix(cidr)
 		table := routeTable{id: 100, ipv6: prefix.Addr().Is6()}
-		live, err := table.read(link.Index, false)
+		live, err := table.read(t.Context(), link.Index, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -773,7 +773,7 @@ func TestPreferredRouteAppearsBeforeAdd(t *testing.T) {
 		if _, err := table.sync(testLinkBatch(link), owned, nil, &routePlan{}, routeEndpoints{}); err != nil {
 			t.Fatal(err)
 		}
-		current, err := table.read(link.Index, false)
+		current, err := table.read(t.Context(), link.Index, false)
 		if err != nil || len(current[prefix]) != 1 || !current[prefix][0].offTunnel {
 			t.Fatalf("withdrawing %s changed the uplink route: %v (%v)", prefix, current[prefix], err)
 		}
@@ -821,11 +821,11 @@ func TestLinkDownRouteCannotProtectEndpoint(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
-		live, err := table.read(0, false)
+		live, err := table.read(t.Context(), 0, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		blocked := live.endpointConflicts(0, map[netip.Prefix]bool{site: true}, routeEndpoints{endpoints: []netip.AddrPort{endpoint}}, table, 0)
+		blocked := live.endpointConflicts(t.Context(), 0, map[netip.Prefix]bool{site: true}, routeEndpoints{endpoints: []netip.AddrPort{endpoint}}, table, 0)
 		if (len(blocked) == 0) != carrier {
 			t.Fatalf("carrier %t: conflicts %v (routes %v)", carrier, blocked, live)
 		}
@@ -864,7 +864,7 @@ func TestLocalEndpointSiteRoute(t *testing.T) {
 			if err != nil || errors.Is(pending, ErrRouteConflict) != wantConflict || owned[site] == wantConflict {
 				t.Fatalf("%s: owned %v, pending %v, error %v", site, owned, pending, err)
 			}
-			if route := paths.lookup(ep, 0); !route.localDelivery || route.index != lo.Attrs().Index {
+			if route := paths.lookup(t.Context(), ep, 0); !route.localDelivery || route.index != lo.Attrs().Index {
 				t.Fatalf("%s: expected local delivery, got %+v", ep, route)
 			}
 		}
@@ -874,7 +874,7 @@ func TestLocalEndpointSiteRoute(t *testing.T) {
 			// A merged IPv4 lookup gives a more-specific site priority over
 			// the local 127/8 route that normally delivers this alias.
 			alias := netip.MustParseAddrPort("127.1.2.3:51821")
-			if route := paths.lookup(alias, unix.RTM_F_FIB_MATCH); route.table == unix.RT_TABLE_MAIN {
+			if route := paths.lookup(t.Context(), alias, unix.RTM_F_FIB_MATCH); route.table == unix.RT_TABLE_MAIN {
 				host := netip.PrefixFrom(alias.Addr(), 32)
 				paths.endpoints = append(paths.endpoints, alias)
 				wanted[host] = true

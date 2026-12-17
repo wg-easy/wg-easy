@@ -46,7 +46,7 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
 - **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. If the driver needs a fresh interface to reset a parameter, the panel shows **Restart required**. The associated MTU change waits for the restart too. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
 
-If PostUp changes the interface MTU, wg-easy preserves that value during live saves. A hook that writes the value already on the interface is indistinguishable from one that only changes routes. Set the interface MTU explicitly in the admin panel if it must stay fixed.
+If you set the interface MTU explicitly, wg-easy reapplies it after PostUp. With automatic MTU, wg-easy preserves a value changed by PostUp during live saves. When AmneziaWG transport padding is enabled, the override must fit the measured path at startup. A hook that writes the value already on the interface is indistinguishable from one that only changes routes.
 
 With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 

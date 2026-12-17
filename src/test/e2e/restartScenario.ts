@@ -9,6 +9,15 @@ const manual = '10.8.0.42';
 const replacement = '10.91.0.2';
 const hooks = { preUp: '', postUp: '', preDown: '', postDown: '' };
 
+const idlePort = 51902;
+export const releasePort = `wg set wg-holder listen-port ${idlePort}`;
+
+export async function startPortHolder(app: App, port = idlePort) {
+  // Never let Linux choose the staged port before the intended fault.
+  await app.shell(`(ip link add wg-holder type wireguard || wireguard-go wg-holder) &&
+    wg set wg-holder listen-port ${port} && ip link set wg-holder up`);
+}
+
 function readAddressQuery(id: number) {
   expect(Number.isSafeInteger(id), 'client ID').toBe(true);
   return `const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { readOnly: true });
@@ -84,6 +93,19 @@ export async function restartScenario(
   await api.post(client, { ...peer, ipv4Address: manual });
   const readAddress = readAddressQuery(peer.id);
   const savedAddress = () => app.execServer(['node', '-e', readAddress]);
+  // Full client forms rewrite the current address once. Account for each
+  // intentional edit without hiding an identical write during restart.
+  let clientEdits = 0;
+  async function editClient(data: object, status = 200) {
+    const before = await allocation();
+    const response = await request.post(client, { headers: api.headers, data });
+    expect(response.status()).toBe(status);
+    clientEdits++;
+    expect(await allocation(), 'client form rewrites its address once').toEqual(
+      before
+    );
+  }
+
   async function allocation() {
     const output = await app.execServer([
       'node',
@@ -97,7 +119,7 @@ export async function restartScenario(
       throw new Error('Missing SQLite address or publication count');
     }
     expect(ipv6, 'SQLite IPv6 address').toBe(peer.ipv6Address);
-    return { address, publications: Number(count) };
+    return { address, publications: Number(count) - clientEdits };
   }
   const addresses = (address: string) => [
     address + '/32',
@@ -182,6 +204,7 @@ export async function restartScenario(
   }
 
   async function arm(phase: 'preDown' | 'postDown', command: string) {
+    clientEdits = 0;
     await app.execServer([
       'node',
       '-e',
@@ -238,6 +261,7 @@ export async function restartScenario(
   return {
     client,
     peer,
+    editClient,
     arm,
     stageNetwork,
     stage,

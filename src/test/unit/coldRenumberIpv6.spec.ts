@@ -30,5 +30,6 @@ test('a cold restart keeps saved client addresses while new interfaces have IPv6
     device: { listenPort: 51820 },
     disableIpv6: true,
   });
+  expect((await store.clients.get(1))?.ipv6Address).toBe('fd09::2');
   expect(await lifecycle.tunnelReady()).toBe(true);
 });

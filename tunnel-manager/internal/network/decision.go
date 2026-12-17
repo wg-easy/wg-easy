@@ -78,17 +78,18 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 	o := c.last
 	switch {
 	case o.InspectionHold:
+		if len(r.RevokedKeys) > 0 {
+			return verifyHeld
+		}
 		switch r.Intent {
 		case restart:
 			return inspectJournal
-		case revoke:
-			return verifyHeld
 		case maintain:
 			return skipIntent
 		default:
 			return exportHeld
 		}
-	case !c.serving:
+	case !c.serving || (r.Intent == maintain && o.Next == Recover && interrupted):
 		// Pending removals invalidate the grants behind a publication proof.
 		// Retire that generation before asking SQLite for any new snapshot.
 		if len(r.RevokedKeys) > 0 {
@@ -109,11 +110,6 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 				return replace
 			}
 			return restore
-		}
-		// Once teardown has unpublished the serving record, only journal
-		// recovery can resume a known checkpoint and verify the link.
-		if r.Intent == maintain && interrupted {
-			return inspectJournal
 		}
 		// A fresh device read can verify an uncertain original without teardown.
 		return restrict
@@ -182,6 +178,15 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		return r.first(*c, e.interrupted)
 	case routes:
 		o.Ready = e.ready
+	case verifyHeld:
+		// Maintenance can retire a pending removal without exporting settings
+		// or acknowledging the independent hook failure.
+		if r.Intent == maintain {
+			if o.AccessConfirmed {
+				c.failure = nil
+			}
+			return done
+		}
 	case update:
 		if e.err == nil || OnlyPendingRestart(e.err) || errors.Is(e.err, ErrPendingTransport) {
 			c.transportPending = errors.Is(e.err, ErrPendingTransport)
@@ -195,10 +200,7 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		// Removing access can change routes, but cannot resolve an earlier
 		// live failure or complete a pending restart.
 		if before.SyncPending {
-			o.SyncPending = true
-			if o.Next == Maintain {
-				o.Next = Sync
-			}
+			o.requestSync()
 		}
 		// The new grant set recomputes which defaults are still needed.
 		// Revoking the last proposed gateway withdraws that proposal.
@@ -214,6 +216,11 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		o.Operation, o.RestartCause = before.Operation, before.RestartCause
 		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
+		}
+		if e.step == refresh && len(r.RevokedKeys) > 0 {
+			// A rebuild can omit a reassigned key until the application
+			// receives this removal proof. Fetch the full grants next time.
+			o.requestSync()
 		}
 	case confirmStart, publishRecovered:
 		if e.err == nil && e.published != nil && e.published.managed && r.Intent != revoke {
@@ -263,10 +270,7 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 	if e.invalid && e.step != cold {
 		// Invalid saved settings cannot prevent an independent restriction.
 		if e.step == update || e.step == withdraw {
-			o.SyncPending = true
-			if o.Next == Maintain {
-				o.Next = Sync
-			}
+			o.requestSync()
 		}
 		return restrictInvalid
 	}
@@ -303,18 +307,26 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		return recoverJournal
 	case recoverJournal:
 		c.serving, c.hold = false, nil
-		// Revocation can remove the last invalid peer. Let maintenance
-		// revalidate once, independently of the completed removal.
-		if r.Intent == revoke && o.AccessConfirmed {
-			c.repair = false
+		// Only a terminal proof can release retired keys for a new client.
+		// A cold snapshot in this intent would still reject their transfer.
+		if len(r.RevokedKeys) > 0 {
+			if o.AccessConfirmed {
+				c.repair = false
+			}
+			return done
 		}
 		// A save can invalidate a pending allocation. Finish cleanup and
 		// leave a new start to a separate retry.
-		if r.Intent != revoke && !(r.Intent == save && e.discardedProposal) {
+		if !(r.Intent == save && e.discardedProposal) {
 			c.repair = false
 			return cold
 		}
 	case restrict:
+		// A departed serving link can prove removal just like journal
+		// recovery. Return that proof before requesting a replacement.
+		if len(r.RevokedKeys) > 0 {
+			return done
+		}
 		if r.Intent == save && o.Generation == Retained && o.Next != Rebuild {
 			return update
 		}
@@ -330,6 +342,13 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		}
 	}
 	return done
+}
+
+func (o *Outcome) requestSync() {
+	o.SyncPending = true
+	if o.Next == Maintain {
+		o.Next = Sync
+	}
 }
 
 func (c controller) heldError() error {

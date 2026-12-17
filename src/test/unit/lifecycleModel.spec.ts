@@ -105,18 +105,32 @@ test(
   }
 );
 
+test('does not rearm the early export fault after repair', async () => {
+  await checkSequence(
+    12,
+    ['save', 'restart', 'release', 'restart', 'save', 'restart'],
+    () => admissionFault({ resource: 'export', phase: 'early', seed: 12 })
+  );
+});
+
 test('reports an unreadable device separately from absence without leaking the error', async () => {
-  const run = checkSequence(12, ['save', 'restart', 'release'], async () => {
-    const driver = await admissionFault({
+  const actions = ['save', 'maintain', 'restart', 'release'] as const;
+  const setup = () =>
+    admissionFault({
       resource: 'export',
       phase: 'postDown',
       seed: 12,
     });
+  await checkSequence(12, actions, setup);
+  let injections = 0;
+  const run = checkSequence(12, actions, async () => {
+    const driver = await setup();
     return {
       ...driver,
       async step(action) {
         const observation = await driver.step(action);
-        if (observation.generation === null) {
+        if (action === 'restart' && observation.generation === null) {
+          injections++;
           throw new Error('PrivateKey = do-not-log');
         }
         return observation;
@@ -124,8 +138,9 @@ test('reports an unreadable device separately from absence without leaking the e
     };
   });
   await expect(run).rejects.toThrow(
-    /seed=12 guarantee=observe restart phase=postDown resource=export .*actual=unknown replay=save,restart$/
+    /seed=12 guarantee=observe restart phase=postDown resource=export .*actual=unknown replay=save,maintain,restart$/
   );
+  expect(injections).toBe(1);
   await expect(run).rejects.not.toThrow('do-not-log');
 });
 

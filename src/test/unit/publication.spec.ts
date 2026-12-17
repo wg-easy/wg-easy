@@ -1,8 +1,8 @@
 import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { createClient } from '@libsql/client';
-import { expect, test, onTestFinished } from 'vitest';
+import { createClient, LibsqlError } from '@libsql/client';
+import { expect, test, onTestFinished, vi } from 'vitest';
 
 import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 import { testKey } from '../helpers/wireguardKeys';
@@ -11,6 +11,37 @@ import { profileAddresses } from '../helpers/lifecycleModel';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { download, redeemOneTimeLink } from '#server/features/vpn/provisioning';
 import { roles } from '#shared/utils/permissions';
+import type { DatabaseStore } from '#db/store';
+import { InterfaceRepository } from '#db/repositories/interface/repository';
+
+// Keep the real writer locked until redemption has actually attempted BEGIN.
+async function waitingRedemption(store: DatabaseStore, token: string) {
+  const busy = Promise.withResolvers<undefined>();
+  const acquire = store.linkTransaction;
+  const attempt = acquire.bind(store);
+  store.linkTransaction = async (run) => {
+    try {
+      return await attempt(run);
+    } catch (error) {
+      if (error instanceof LibsqlError && error.code === 'SQLITE_BUSY') {
+        busy.resolve(undefined);
+      }
+      throw error;
+    }
+  };
+  try {
+    const redemption = redeemOneTimeLink(token);
+    await Promise.race([
+      busy.promise,
+      redemption.then(() => {
+        throw new Error('Redeemed before the writer committed');
+      }),
+    ]);
+    return { redemption };
+  } finally {
+    store.linkTransaction = acquire;
+  }
+}
 
 async function interrupted(crash?: 'activation' | 'commit', filtering = false) {
   const host = await simulatedHost('', { filtering });
@@ -423,15 +454,9 @@ test.each(['acknowledge', 'interrupt', 'edit'] as const)(
       });
       await checkSecondProfile('10.8.0.43');
       await checkWrites(0, 0);
-      const redemption = redeemOneTimeLink(token);
       // Redemption is a writer. It waits for the publication transaction,
       // but doesn't need to wait for the manager's acknowledgement.
-      await Promise.race([
-        redemption.then(() => {
-          throw new Error('Redeemed before commit');
-        }),
-        new Promise<void>((resolve) => setImmediate(resolve)),
-      ]);
+      const { redemption } = await waitingRedemption(store, token);
       commit.resolve(undefined);
       await Promise.race([committed.promise, restart]);
       expect(await observe()).toMatchObject({
@@ -500,7 +525,7 @@ test('a waiting redemption respects revocation before the writer releases SQLite
   const { redemption } = await store.transaction(async (tx) => {
     await tx.oneTimeLinks.delete(1);
     // Start redemption before committing the revocation.
-    return { redemption: redeemOneTimeLink(token) };
+    return waitingRedemption(store, token);
   });
   await expect(redemption).rejects.toMatchObject({ status: 404 });
 });
@@ -518,8 +543,7 @@ test('a separate SQLite writer can commit while a link waits, and the next save 
   const tx = await writer.transaction();
   try {
     await tx.execute("UPDATE clients_table SET name='After' WHERE id=1");
-    const redemption = redeemOneTimeLink(token);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    const { redemption } = await waitingRedemption(store, token);
     await tx.commit();
     expect((await redemption).filename).toBe('After.conf');
   } finally {
@@ -596,19 +620,12 @@ test.each(['before commit', 'before acknowledgement'] as const)(
 test.each(['managed', 'inherited'])(
   'revocation retires %s unpublished grants without reading publication settings',
   async (owner) => {
-    const { store, driver, teardown, observe } = await interrupted(
+    const { driver, teardown, observe } = await interrupted(
       owner === 'inherited' ? 'activation' : undefined
     );
-    const transaction = store.transaction;
-    let committed = false;
-    store.transaction = async (run) => {
-      if (committed) {
-        throw new Error('publication settings unavailable');
-      }
-      const result = await transaction(run);
-      committed = true;
-      return result;
-    };
+    const settings = vi
+      .spyOn(InterfaceRepository.prototype, 'get')
+      .mockRejectedValue(new Error('publication settings unavailable'));
     try {
       await lifecycle.commitClientAccess(
         { id: 1, role: roles.ADMIN },
@@ -619,7 +636,7 @@ test.each(['managed', 'inherited'])(
         'revoke'
       );
     } finally {
-      store.transaction = transaction;
+      settings.mockRestore();
     }
     expect(await teardown()).toEqual([
       { address: '10.8.0.42', peers: 0, configPeers: 0 },

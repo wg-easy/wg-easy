@@ -23,7 +23,7 @@ async function readLink(dir: string) {
 
 test("checks a global endpoint's zone against the selected replacement driver", async () => {
   await checkSequence(12, earlyConflict, async () => {
-    const { driver, control, store } = await simulatedHost('', {
+    const { driver, control, store, dir } = await simulatedHost('', {
       backend: 'userspace',
       rejectMessage: 'wg-absent09',
     });
@@ -38,6 +38,12 @@ test("checks a global endpoint's zone against the selected replacement driver", 
         if (action === 'save') {
           await store.clients.update(1, {
             serverEndpoint: '[2001:db8::1%wg-absent09]:51821',
+          });
+        }
+        if (action === 'restart' && !result.rejected) {
+          expect((await readLink(dir)).Device.Peers[0].Endpoint).toMatchObject({
+            IP: '2001:db8::1',
+            Port: 51821,
           });
         }
         return result;

@@ -358,9 +358,14 @@ describe('client list pagination', () => {
     });
     expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(20);
 
+    data.value = page(1, 1);
     request.resolve(undefined);
     await entering;
-    Object.assign(peer, { transferRx: 630, transferTx: 940 });
+    expect(store.clients![0]!).toMatchObject({
+      transferRx: 600,
+      transferTx: 900,
+    });
+    Object.assign(data.value.clients[0]!, { transferRx: 630, transferTx: 940 });
     await store.refresh({ updateCharts: true });
     expect(store.clients![0]!.transferRxSeries[0]?.data.slice(-2)).toEqual([
       20, 30,
