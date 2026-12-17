@@ -245,7 +245,13 @@ export async function update(
       data.userId === undefined || data.userId === existing.userId
         ? existing.userId
         : await resolveOwner(tx, actor, data.userId);
-    // TODO: Require admin approval for changes to serverAllowedIps because they affect host routing.
+    // serverAllowedIps feed peer AllowedIPs and host routes, so only administrators may change them.
+    if (
+      JSON.stringify(data.serverAllowedIps) !==
+      JSON.stringify(existing.serverAllowedIps)
+    ) {
+      authorize(actor, 'admin', 'any');
+    }
     assertClientEnabled(data.enabled, data.expiresAt);
     const addresses = assertClientAddresses(
       data,

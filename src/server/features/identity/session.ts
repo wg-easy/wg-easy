@@ -66,7 +66,7 @@ async function authenticate(
   await session.update({
     ...clearTransientState,
     userId: result.user.id,
-    sessionVersion: await identity.currentSessionVersion(result.user.id),
+    sessionVersion: result.sessionVersion,
   });
   SERVER_DEBUG(
     `New Session: ${session.id} for ${result.user.id} (${result.user.username})`
@@ -102,9 +102,7 @@ export async function completeSecondFactor(event: RequestEvent, code: string) {
     ...clearTransientState,
     userId: result.status === 'success' ? result.userId : undefined,
     sessionVersion:
-      result.status === 'success'
-        ? await identity.currentSessionVersion(result.userId)
-        : undefined,
+      result.status === 'success' ? result.sessionVersion : undefined,
   });
   return { status: result.status };
 }

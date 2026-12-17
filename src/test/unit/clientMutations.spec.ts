@@ -586,10 +586,19 @@ describe('client ownership', () => {
   const ipv6 = (suffix: number) => `fdcc:ad94:bacf:61a4::cafe:${suffix}`;
 
   test('a new client belongs to its creator by default', async () => {
+    await db.insert(schema.user).values({
+      id: 3,
+      username: 'user-3',
+      name: 'User 3',
+      role: 1,
+      totpVerified: false,
+      enabled: true,
+    });
+    getCurrentUser.mockResolvedValue({ id: 3, role: 1 });
     const { clientId } = await createClientRoute(
       clientEvent(1, { name: 'Mine', expiresAt: null })
     );
-    expect((await clients.get(clientId))?.userId).toBe(1);
+    expect((await clients.get(clientId))?.userId).toBe(3);
   });
 
   test('an administrator can create a client for another enabled user', async () => {

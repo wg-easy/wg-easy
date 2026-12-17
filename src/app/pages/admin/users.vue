@@ -125,7 +125,7 @@
                   :user="row"
                   trigger-class="icon-button"
                   :trigger-label="$t('admin.users.password.title')"
-                  @saved="refresh"
+                  @saved="afterCredentialReset(row)"
                 >
                   <KeyRoundIcon class="size-4" aria-hidden="true" />
                 </AdminUserPasswordDialog>
@@ -269,12 +269,33 @@ function setEnabled(row: AdminUser, enabled: boolean) {
   return _setEnabled({ id: row.id, enabled });
 }
 
+// A reset revokes the target's sessions. For the signed-in administrator that
+// includes the current one, so drop local state and return to sign-in.
+async function afterCredentialReset(row: AdminUser) {
+  if (isSelf(row)) {
+    authStore.userData = null;
+    await navigateTo('/login');
+    return;
+  }
+  await refresh();
+}
+
+let resetTarget: AdminUser | undefined;
 const _resetTotp = useSubmit(
   (id: number) => $fetch(`/api/admin/users/${id}/totp`, { method: 'delete' }),
-  { revert: () => refresh() }
+  {
+    revert: async (success) => {
+      if (success && resetTarget) {
+        await afterCredentialReset(resetTarget);
+      } else {
+        await refresh();
+      }
+    },
+  }
 );
 
 function resetTotp(row: AdminUser) {
+  resetTarget = row;
   return _resetTotp(row.id);
 }
 

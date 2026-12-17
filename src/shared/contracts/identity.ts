@@ -16,6 +16,8 @@ export type PendingLogin = {
   type: 'password' | 'oauth';
   userId: number;
   remember: boolean;
+  /** Session version observed when the first factor was accepted. */
+  sessionVersion: number;
   /** Milliseconds since the Unix epoch. */
   expires_at: number;
 };

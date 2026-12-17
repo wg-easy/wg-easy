@@ -1,5 +1,6 @@
 import { createError } from 'nuxt/server';
 
+import { WG_ENV } from '#server/utils/config';
 import { hashPassword } from '#server/utils/password';
 import { getDatabase } from '#db';
 import type { Repositories } from '#db/store';
@@ -47,6 +48,16 @@ async function assertAnotherAdmin(
   }
 }
 
+/**
+ * Re-checked inside each write transaction: the role captured at request
+ * entry may have been withdrawn by another administrator since.
+ */
+async function assertActorIsAdmin(users: Repositories['users'], actor: Actor) {
+  const current = await users.get(actor.id);
+  if (!current || !current.enabled || current.role !== roles.ADMIN) {
+    throw createError({ status: 403, statusText: 'Forbidden' });
+  }
+}
 async function assertUniqueEmail(
   users: Repositories['users'],
   email: string | null,
@@ -70,6 +81,7 @@ export async function create(actor: Actor, data: AdminUserCreateType) {
   authorize(actor, 'users', 'create');
   const password = data.password ? await hashPassword(data.password) : null;
   return getDatabase().transaction(async ({ users }) => {
+    await assertActorIsAdmin(users, actor);
     if (await users.getByUsername(data.username)) {
       throw conflict('Username is already in use');
     }
@@ -94,12 +106,22 @@ export async function update(
 ) {
   authorize(actor, 'users', 'update');
   await getDatabase().transaction(async ({ users }) => {
+    await assertActorIsAdmin(users, actor);
     const user = await requireUser(users, id);
     if (data.role !== user.role) {
       assertNotSelf(actor, id, 'change the role of');
       await assertAnotherAdmin(users, user);
     }
     await assertUniqueEmail(users, data.email, id);
+    // Keep at least one way to sign in: a password, an OAuth link, or an
+    // email that can be matched by OAuth provisioning.
+    if (
+      data.email === null &&
+      user.password === null &&
+      !(user.oauthProvider && user.oauthId)
+    ) {
+      throw conflict('The user would have no way to sign in');
+    }
     await users.update(id, data);
     // The role is read on every request, but a role change should still
     // end the user's sessions so stale clients re-authenticate.
@@ -112,6 +134,7 @@ export async function update(
 export async function setEnabled(actor: Actor, id: number, enabled: boolean) {
   authorize(actor, 'users', 'update');
   await getDatabase().transaction(async ({ users }) => {
+    await assertActorIsAdmin(users, actor);
     const user = await requireUser(users, id);
     if (user.enabled === enabled) {
       return;
@@ -135,6 +158,7 @@ export async function resetPassword(
   authorize(actor, 'users', 'update');
   const password = await hashPassword(newPassword);
   await getDatabase().transaction(async ({ users }) => {
+    await assertActorIsAdmin(users, actor);
     await requireUser(users, id);
     await users.update(id, { password });
     await users.revokeSessions(id);
@@ -144,6 +168,7 @@ export async function resetPassword(
 export async function resetTotp(actor: Actor, id: number) {
   authorize(actor, 'users', 'update');
   await getDatabase().transaction(async ({ users }) => {
+    await assertActorIsAdmin(users, actor);
     const user = await requireUser(users, id);
     if (!user.totpVerified) {
       throw conflict('TOTP is not enabled');
@@ -165,7 +190,15 @@ export async function remove(
   authorize(actor, 'users', 'delete');
   assertNotSelf(actor, id, 'delete');
   await getDatabase().transaction(async ({ users, general }) => {
+    await assertActorIsAdmin(users, actor);
     const user = await requireUser(users, id);
+    // Deleting the link would let the same identity register again as an
+    // administrator, so disabling is the only safe option here.
+    if (WG_ENV.OAUTH_AUTO_REGISTER && user.oauthProvider && user.oauthId) {
+      throw conflict(
+        'Users linked to an OAuth provider cannot be deleted while auto-registration is enabled. Disable the user instead.'
+      );
+    }
     await assertAnotherAdmin(users, user);
 
     const clientCount = await users.countClients(id);

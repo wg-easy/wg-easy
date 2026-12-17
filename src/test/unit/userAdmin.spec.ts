@@ -261,7 +261,8 @@ describe('administrator safeguards', () => {
 
   test('the last enabled administrator is always kept', async () => {
     // Simulates two administrators removing each other concurrently: the
-    // acting admin is no longer enabled by the time its request commits.
+    // acting admin is no longer enabled by the time its request commits,
+    // so the write is refused before it can touch the target.
     const id = await admin.create(adminActor, {
       ...newUser,
       role: roles.ADMIN,
@@ -270,13 +271,16 @@ describe('administrator safeguards', () => {
     const stale = { id, role: roles.ADMIN };
     await expect(
       admin.update(stale, 1, { name: 'A', email: null, role: roles.CLIENT })
-    ).rejects.toMatchObject({ status: 409 });
+    ).rejects.toMatchObject({ status: 403 });
     await expect(admin.setEnabled(stale, 1, false)).rejects.toMatchObject({
-      status: 409,
+      status: 403,
     });
     await expect(admin.remove(stale, 1, undefined)).rejects.toMatchObject({
-      status: 409,
+      status: 403,
     });
+    await expect(
+      admin.resetPassword(stale, 1, 'another-password')
+    ).rejects.toMatchObject({ status: 403 });
     expect(await fixture.store.users.countEnabledAdmins()).toBe(1);
   });
 });
@@ -297,7 +301,7 @@ describe('session revocation', () => {
     await expect(identity.sessionUser(id, 0)).rejects.toMatchObject({
       status: 401,
     });
-    expect(await identity.currentSessionVersion(id)).toBe(1);
+    expect((await fixture.store.users.get(id))?.sessionVersion).toBe(1);
   });
 
   test('password reset ends sessions and sets the new hash', async () => {
@@ -452,15 +456,38 @@ describe('user routes', () => {
       )
     );
     expect((await fixture.store.users.get(id))?.name).toBe('Robert');
-    await expect(
-      updateUser(
-        json(`http://localhost/api/admin/users/abc`, 'POST', {}, Number.NaN)
-      )
-    ).rejects.toMatchObject({ status: 400 });
+    const malformed = json(`http://localhost/api/admin/users/abc`, 'POST', {
+      name: 'Robert',
+      email: null,
+      role: roles.CLIENT,
+    });
+    malformed.context.params = { id: 'abc' };
+    await expect(updateUser(malformed)).rejects.toMatchObject({ status: 400 });
     await deleteUser(
       json(`http://localhost/api/admin/users/${id}`, 'DELETE', undefined, id)
     );
     expect(await fixture.store.users.get(id)).toBeUndefined();
+  });
+
+  test('delete route reassigns clients to the requested recipient', async () => {
+    const id = await admin.create(adminActor, newUser);
+    const other = await admin.create(adminActor, {
+      ...newUser,
+      username: 'carol',
+      email: 'carol@example.com',
+    });
+    await addClient(id);
+    await fixture.store.general.update({ userDeletePolicy: 'reassign' });
+    await deleteUser(
+      json(
+        `http://localhost/api/admin/users/${id}`,
+        'DELETE',
+        { reassignTo: other },
+        id
+      )
+    );
+    expect(await fixture.store.users.get(id)).toBeUndefined();
+    expect((await fixture.store.clients.get(1))?.userId).toBe(other);
   });
 
   test('routes reject non-administrators', async () => {

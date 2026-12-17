@@ -10,8 +10,11 @@ import type { AdminUserQueryType } from '#shared/contracts/user';
 import { roles } from '#shared/utils/permissions';
 
 // Escape LIKE wildcards so searching for `%` or `_` matches literally.
+// SQLite's lower() only folds ASCII, so fold the filter the same way and
+// leave other characters unchanged.
 function likePattern(filter: string) {
-  return `%${filter.toLowerCase().replace(/[\\%_]/g, '\\$&')}%`;
+  const folded = filter.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return `%${folded.replace(/[\\%_]/g, '\\$&')}%`;
 }
 
 export class UserRepository {

@@ -41,7 +41,7 @@
           {{ $t('common.actions.cancel') }}
         </BaseSecondaryButton>
       </DialogClose>
-      <BasePrimaryButton :disabled="!canSubmit" @click="submit">
+      <BasePrimaryButton :disabled="!canSubmit || pending" @click="submit">
         {{ $t('common.actions.save') }}
       </BasePrimaryButton>
     </template>
@@ -63,6 +63,11 @@ const emit = defineEmits<{ saved: [] }>();
 const MIN_PASSWORD = 12;
 
 const open = ref(false);
+// Synchronous in-flight guard, plus a counter identifying the current opening.
+let inFlight = false;
+const pending = ref(false);
+let openingId = 0;
+let submittedOpening = 0;
 const newPassword = ref('');
 const confirmPassword = ref('');
 
@@ -81,6 +86,7 @@ const canSubmit = computed(
 );
 
 function resetOnOpen(open: boolean) {
+  openingId++;
   if (open) {
     newPassword.value = '';
     confirmPassword.value = '';
@@ -99,14 +105,28 @@ const _submit = useSubmit(
   {
     revert: async (success) => {
       if (success) {
-        open.value = false;
+        // Close only if the dialog was not closed and reopened meanwhile.
+        if (submittedOpening === openingId) {
+          open.value = false;
+        }
         emit('saved');
       }
     },
   }
 );
 
-function submit() {
-  return _submit(undefined);
+async function submit() {
+  if (inFlight) {
+    return;
+  }
+  inFlight = true;
+  pending.value = true;
+  submittedOpening = openingId;
+  try {
+    await _submit(undefined);
+  } finally {
+    inFlight = false;
+    pending.value = false;
+  }
 }
 </script>
