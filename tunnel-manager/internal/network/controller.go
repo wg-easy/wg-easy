@@ -99,7 +99,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		if p != nil {
 			return nil, ErrInvalidReconcile
 		}
-		p = &continuation{ReconcileRequest: r, step: beginIntent, kind: m.generation(r.Name).base.kind}
+		p = &continuation{reconciliation: r.operation(), step: beginIntent, kind: m.generation(r.Name).base.kind}
 	}
 
 	c := m.controller(p.Name)
@@ -107,7 +107,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		e := m.execute(p, answer)
 		answer = nil
 		var next work
-		*c, next = c.decide(p.ReconcileRequest, e)
+		*c, next = c.decide(p.reconciliation, e)
 		if next == done {
 			if device := m.generation(p.Name).link.device; device != nil {
 				device.published.Store(c.serving && !c.last.InspectionHold && !e.unpublished)
@@ -130,10 +130,10 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 // Include the effects of a failed command. The controller needs the actual
 // baseline after teardown or restoration, even if the command returned an error.
 func (m *Manager) execute(p *continuation, r *dataResponse) event {
-	e := event{step: p.step, name: p.Name}
-	m.executing = &e
-	e.err = m.run(p, r, &e)
-	m.executing = nil
+	e := event{step: p.step}
+	p.current = &e
+	e.err = m.run(p, r)
+	p.current = nil
 	e.cancelled = m.sessionContext.Err() != nil
 	e.prepared, e.verified = p.prepared, p.verified
 	g := m.generation(p.Name)
@@ -145,8 +145,8 @@ func (m *Manager) execute(p *continuation, r *dataResponse) event {
 	return e
 }
 
-func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
-	name := p.Name
+func (m *Manager) run(p *continuation, r *dataResponse) error {
+	name, e := p.Name, p.current
 	switch p.step {
 	case beginIntent:
 		g := m.generation(name)
@@ -160,8 +160,7 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 		return err
 	case verifyHeld:
 		// Revocation can check a held generation without authorizing cleanup.
-		check := m.begin(name, recoverOperation, nil)
-		check.revoked = retiredKeys(p.RevokedKeys)
+		check := m.begin(p.reconciliation, recoverOperation, nil)
 		err := m.containInterruptedPreDown(m.controller(name).heldError())
 		check.finish(&err)
 		return err
@@ -179,16 +178,16 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 		e.published, err = m.acknowledge(name, a, r)
 		return err
 	case discardStart:
-		return m.Recover(name, false)
+		return m.recoverJournal(p.reconciliation, false)
 	case recoverJournal:
 		e.discardedProposal = p.unpublished
 		p.kind = ""
-		return m.Recover(name, p.Intent == restart, p.RevokedKeys...)
+		return m.recoverJournal(p.reconciliation, p.Intent == restart)
 	case activatePrepared:
 		return m.resumeActivation(p, r)
 	case restoreRejected:
 		if r.Grants != nil {
-			return m.RecoverServing(name, p.restorationInput(r.Grants.desiredConfig))
+			return m.recoverServing(p.reconciliation, r.Grants.desiredConfig)
 		}
 		fallthrough
 	case restrict, restrictInvalid, refresh, refreshRejected:
@@ -201,9 +200,9 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 	}
 	switch p.step {
 	case update, withdraw:
-		return m.applyServing(name, *r.Serving, p.RevokedKeys, p.step)
+		return m.applyServing(p.reconciliation, *r.Serving, p.step)
 	case restore:
-		return m.RecoverServing(name, p.restorationInput(r.Serving.desiredConfig))
+		return m.recoverServing(p.reconciliation, r.Serving.desiredConfig)
 	case cold, replace:
 		return m.prepareActivation(p, r)
 	}

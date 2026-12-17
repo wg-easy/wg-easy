@@ -19,16 +19,43 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
 	hooks.MaybeRunSupervisor()
+	if os.Getenv("WG_TEST_DENY_MOUNT") == "1" {
+		denyTestMounts()
+	}
 	os.Exit(m.Run())
+}
+
+// Namespace creation needs CAP_SYS_ADMIN. Stack this filter on Docker's existing
+// policy so tests cannot depend on mount(2) when the host lacks AppArmor.
+// TSYNC covers every Go runtime thread and their future children.
+func denyTestMounts() {
+	filter := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0}, // syscall number
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.SYS_MOUNT, Jf: 1},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+	}
+	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
+	tid, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&program)))
+	if errno != 0 {
+		fmt.Fprintln(os.Stderr, "deny mounts in network tests:", errno)
+		os.Exit(1)
+	}
+	if tid != 0 {
+		fmt.Fprintln(os.Stderr, "could not synchronize the mount filter on thread", tid)
+		os.Exit(1)
+	}
 }
 
 func TestRestoreWaitsForCurrentGrants(t *testing.T) {

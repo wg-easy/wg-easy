@@ -1,0 +1,146 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const root = resolve(import.meta.dirname, '..');
+const cwd = join(root, 'tunnel-manager');
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 1 || args[0] !== '--go-only')) {
+  throw new Error('Usage: node scripts/test-tunnel.mjs [--go-only]');
+}
+
+execFileSync('go', ['test', './...'], { cwd, stdio: 'inherit' });
+execFileSync(
+  'go',
+  [
+    'test',
+    '-tags=simhost',
+    './internal/api',
+    './internal/network',
+    './internal/supervisor',
+  ],
+  {
+    cwd,
+    stdio: 'inherit',
+  }
+);
+
+// Replay known regressions against the real tests. Go overlays leave the
+// checkout untouched. Require a passing control and a specific failed check.
+const mutations = [
+  {
+    file: 'network/reconcile.go',
+    from: 'return m.applyAccess(p.reconciliation, *grants)',
+    to: 'p.revoked = nil\n\t\treturn m.applyAccess(p.reconciliation, *grants)',
+    test: 'api/TestMaintenanceChecksRetiredKeysAcrossRestoration/grants',
+    diagnostic: 'accepted a retired key in grants',
+  },
+  {
+    file: 'network/decision.go',
+    from: 'return verifyHeld',
+    to: 'return skipIntent',
+    test: 'network/TestRemovalProofPrecedesStartupSnapshot/held',
+    diagnostic: 'expected step',
+  },
+  {
+    file: 'network/activation.go',
+    from: '\tif response.Snapshot != a.fingerprint {',
+    to: '\tif false {',
+    test: 'api/TestPreparedSnapshot/confirmed',
+    diagnostic: 'stale snapshot:',
+  },
+  {
+    file: 'simhost/host.go',
+    from: 'if err := apply(); err != nil {',
+    to: 'if err := Fault("after:"+name); err != nil { return err }\n\tif err := apply(); err != nil {',
+    test: 'api/TestAutomaticMTUAfterLostManualAck/automatic',
+    diagnostic: 'expected a manual write followed by rollback',
+  },
+];
+
+function checkTest({ test, diagnostic }, overlay) {
+  const [pkg, name, subtest] = test.split('/');
+  const run = spawnSync(
+    'go',
+    [
+      'test',
+      '-tags=simhost',
+      '-count=1',
+      '-json',
+      ...(overlay ? ['-overlay', overlay] : []),
+      '-run',
+      `^${name}$/^${subtest}$`,
+      `./internal/${pkg}`,
+    ],
+    { cwd, encoding: 'utf8' }
+  );
+  if (run.error) throw run.error;
+  const events = run.stdout
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const target = events.filter((event) => event.Test === `${name}/${subtest}`);
+  const expected = overlay ? 'fail' : 'pass';
+  if (
+    run.status !== (overlay ? 1 : 0) ||
+    target.at(-1)?.Action !== expected ||
+    (overlay && !target.some((event) => event.Output?.includes(diagnostic)))
+  ) {
+    process.stderr.write(run.stderr);
+    for (const event of events) {
+      if (event.Output) process.stderr.write(event.Output);
+    }
+    const reason = overlay
+      ? `on the mutation with "${diagnostic}"`
+      : 'on the original code';
+    throw new Error(`${test} must ${expected} ${reason}`);
+  }
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'wg-mutations-'));
+try {
+  for (const change of mutations) {
+    const file = join(cwd, 'internal', change.file);
+    const source = readFileSync(file, 'utf8');
+    if (source.split(change.from).length !== 2) {
+      throw new Error(
+        `Update the mutation for ${change.test}. Expected one match in ${change.file}`
+      );
+    }
+    const replacement = join(dir, 'mutant.go');
+    const overlay = join(dir, 'overlay.json');
+    writeFileSync(replacement, source.replace(change.from, change.to));
+    writeFileSync(
+      overlay,
+      JSON.stringify({ Replace: { [file]: replacement } })
+    );
+    checkTest(change);
+    checkTest(change, overlay);
+    console.log(`Detected mutation in ${change.file} with ${change.test}`);
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// CI runs the entire unit suite separately, including these scenarios.
+if (!args.length) {
+  execFileSync(
+    'pnpm',
+    [
+      'test:unit',
+      '--coverage.enabled=false',
+      'test/unit/lifecycleModel.spec.ts',
+      'test/unit/publication.spec.ts',
+      'test/unit/activation.spec.ts',
+      'test/unit/accessUpdate.spec.ts',
+      'test/unit/portAdmission.spec.ts',
+      'test/unit/gatewayAdmission.spec.ts',
+      'test/unit/filterAdmission.spec.ts',
+      'test/unit/clientMutations.spec.ts',
+      'test/unit/tunnelManager.spec.ts',
+    ],
+    { cwd: join(root, 'src'), stdio: 'inherit' }
+  );
+}

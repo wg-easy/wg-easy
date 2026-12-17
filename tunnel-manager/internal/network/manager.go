@@ -129,7 +129,6 @@ type Manager struct {
 	owner          state.Owner
 	generations    map[string]*generation
 	controllers    map[string]*controller
-	executing      *event        // Captures all attempts in the current serialized command.
 	pending        *continuation // Only the serialized lifecycle worker may suspend or resume an attempt.
 	crashes        chan error
 }

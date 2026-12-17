@@ -94,18 +94,22 @@ func begin(t *testing.T, call func(string, message) reply, intent, kind string) 
 	return requestToken(t, call("tunnel.reconcile", message{"name": "wg0", "intent": intent}), kind)
 }
 
-func startServing(t *testing.T, call func(string, message) reply, base message) {
+func proposeStart(t *testing.T, call func(string, message) reply, base message) reply {
 	t.Helper()
-	id := strings.Repeat("a", 64)
 	proposal := maps.Clone(base)
 	delete(proposal, "name")
-	proposal["fingerprint"] = id
-	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": begin(t, call, "boot", "cold"), "cold": proposal}})
+	proposal["fingerprint"] = strings.Repeat("a", 64)
+	return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": begin(t, call, "boot", "cold"), "cold": proposal}})
+}
+
+func startServing(t *testing.T, call func(string, message) reply, base message) {
+	t.Helper()
+	r := proposeStart(t, call, base)
 	var link struct{ Request struct{ Kind, Token string } }
 	if err := json.Unmarshal(r.Result, &link); err != nil || link.Request.Kind != "confirm" || link.Request.Token == "" {
 		t.Fatalf("direct startup: %s (%s)", r.Result, r.Error)
 	}
-	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": link.Request.Token, "operation": "start", "snapshot": id}})
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": link.Request.Token, "operation": "start", "snapshot": strings.Repeat("a", 64)}})
 	if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed {
 		t.Fatalf("startup: %+v", r)
 	}

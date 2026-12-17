@@ -102,12 +102,31 @@ func TestAutomaticMTUAfterLostManualAck(t *testing.T) {
 			if l, err := simhost.Read(); err != nil || l == nil || l.MTU != tc.want {
 				t.Fatalf("expected serving MTU %d before save: %v", tc.want, err)
 			}
+			log := filepath.Join(simhost.Dir, "effects")
+			if err := os.WriteFile(log, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 			s["mtu"] = 1300
 			if r := saveTransport(t, call, s, "after:mtu"); !strings.Contains(r.Error, "after:mtu") || !r.Outcome.Ready || r.Outcome.Next != network.Sync {
 				t.Fatalf("expected a lost acknowledgement: %+v", r)
 			}
 			if l, err := simhost.Read(); err != nil || l == nil || l.MTU != tc.want {
 				t.Fatalf("expected automatic MTU after losing both write acknowledgements: %v", err)
+			}
+			// A rejected write leaves the same final MTU as a successful rollback.
+			// Check both changes before the retry can mask a missing effect.
+			effects, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var writes []string
+			for line := range strings.SplitSeq(string(effects), "\n") {
+				if value, ok := strings.CutPrefix(line, "mtu "); ok {
+					writes = append(writes, value)
+				}
+			}
+			if !slices.Equal(writes, []string{"1300", strconv.Itoa(tc.want)}) {
+				t.Fatalf("expected a manual write followed by rollback to %d, got %v", tc.want, writes)
 			}
 			s["mtu"] = 0
 			if r := saveTransport(t, call, s, ""); r.Error != "" {

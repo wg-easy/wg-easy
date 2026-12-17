@@ -3,6 +3,8 @@
 package network
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,7 +17,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *preparedRestart) {
+func simulatedTunnel(t *testing.T) (*Manager, Startup) {
 	t.Helper()
 	dir := t.TempDir()
 	previous := simhost.Dir
@@ -27,12 +29,18 @@ func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *prepare
 			t.Error(err)
 		}
 	})
-	const name = "wg0"
 	input := Startup{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
 	}
+	return m, input
+}
+
+func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *preparedRestart) {
+	t.Helper()
+	const name = "wg0"
+	m, input := simulatedTunnel(t)
 	original, err := m.StartTunnel(name, vpn.WireGuard, input)
 	if err != nil {
 		t.Fatal(err)
@@ -95,5 +103,60 @@ func TestUnreadableJournalStillSuspendsWarmRestart(t *testing.T) {
 	}
 	if err := m.Recover(name, false); err != nil {
 		t.Fatalf("could not resume the repaired journal: %v", err)
+	}
+}
+
+// The caller owns the wire buffer. Reusing its slice while the worker waits
+// for SQLite must not change the targeted keys or authorize a retired grant.
+func TestReconciliationPinsRemovalTargets(t *testing.T) {
+	const name = "wg0"
+	const retired = "Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4="
+	m, input := simulatedTunnel(t)
+	StartPublishedForTest(t, m, name, vpn.WireGuard, input)
+	keys := []string{retired}
+	result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain, RevokedKeys: keys})
+	request, ok := result.(dataRequest)
+	if err != nil || !ok || request.Kind != requestServing {
+		t.Fatalf("expected serving settings request: %v (%v)", result, err)
+	}
+	keys[0] = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	input.Clients = []ClientSettings{{Client: firewall.Client{
+		ID: 1, PublicKey: retired, IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
+	}}}
+	answer := ReconcileRequest{Name: name, Intent: maintain, Resume: &dataResponse{
+		Token: request.Token, Serving: &savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard},
+	}}
+	replacement := answer
+	replacement.RevokedKeys = keys
+	if _, err := m.Reconcile(replacement); !errors.Is(err, ErrInvalidReconcile) {
+		t.Fatalf("resume replaced the removal targets: %v", err)
+	}
+	_, err = m.Reconcile(answer)
+	if !errors.Is(err, errRetiredGrant) || !errors.Is(err, ErrAccessPending) {
+		t.Fatalf("expected conflicting grant to be rejected: %v", err)
+	}
+	if o := m.Outcome(name); o.AccessConfirmed || o.AccessProof != nil || o.Ready {
+		t.Fatalf("retired grant was confirmed: %+v", o)
+	}
+	if link, err := simhost.Read(); err != nil || link == nil || link.Up || len(link.Device.Peers) != 0 {
+		t.Fatalf("expected suspended generation with no grants: %v", err)
+	}
+}
+
+// A legacy row may supply no usable WireGuard keys. The application still
+// needs a proof covering that exact empty set before it can retire the row.
+func TestLegacyRemovalWithoutValidKeys(t *testing.T) {
+	const name = "wg0"
+	m, _ := simulatedTunnel(t)
+	_, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain, RevokedKeys: []string{"legacy invalid"}})
+	sum := sha256.Sum256([]byte("removed\n"))
+	want := AccessProof{Kind: "removed", Fingerprint: hex.EncodeToString(sum[:])}
+	o := m.Outcome(name)
+	if err != nil || o.Terminal == nil || o.Generation != Absent || !o.AccessConfirmed || o.AccessProof == nil || *o.AccessProof != want {
+		t.Fatalf("expected proof for empty removal set: %+v (%v)", o, err)
+	}
+	result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain})
+	if req, ok := result.(dataRequest); err != nil || !ok || req.Kind != requestCold || m.Outcome(name).AccessProof != nil {
+		t.Fatalf("expected a fresh cold request without the old proof: %v (%v)", result, err)
 	}
 }

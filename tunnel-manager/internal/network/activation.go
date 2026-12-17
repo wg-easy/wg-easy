@@ -79,7 +79,7 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 	if warm {
 		s.ReplacementClients = r.Replacement.ReplacementClients
 	} else if v.AddressPlan == "" && len(v.ReplyFamilies) == 0 {
-		link, err := m.StartTunnel(p.Name, v.Kind, s)
+		link, err := m.startTunnel(p.reconciliation, v.Kind, s)
 		if err != nil {
 			return err
 		}
@@ -88,7 +88,7 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 		s.ResolveEndpoints = true
 	}
 
-	ticket, err := m.PrepareStart(p.Name, v.Kind, warm, p.Intent == restart, v.ReplyFamilies, s)
+	ticket, err := m.prepareStart(p.reconciliation, v.Kind, warm, v.ReplyFamilies, s)
 	if err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 		}
 		s.ResolveEndpoints = true
-		ticket, err = m.PrepareStart(p.Name, v.Kind, false, p.Intent == restart, v.ReplyFamilies, s)
+		ticket, err = m.prepareStart(p.reconciliation, v.Kind, false, v.ReplyFamilies, s)
 		if err != nil {
 			return err
 		}
@@ -119,12 +119,12 @@ func (m *Manager) resumeActivation(p *continuation, response *dataResponse) erro
 		}
 		// Successful teardown left no peers to update. Confirm absence again
 		// before reporting that the stale proposal grants no access.
-		check := m.begin(p.Name, activate, nil)
+		check := m.begin(p.reconciliation, activate, nil)
 		check.before = m.controller(p.Name).departed
 		check.finish(&err)
 		return err
 	}
-	link, err := m.Activate(p.Name, p.kind, a.ticket)
+	link, err := m.activate(p.reconciliation, p.kind, a.ticket)
 	if err != nil {
 		return err
 	}

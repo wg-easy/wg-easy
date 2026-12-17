@@ -82,12 +82,12 @@ const (
 	shutdownTeardown
 )
 
-// Recover also finds the previous generation when the saved interface name changed.
+// recoverJournal also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
-func (m *Manager) Recover(name string, manual bool, revokedKeys ...string) (err error) {
-	a := m.begin(name, recoverOperation, nil)
-	a.revoked = retiredKeys(revokedKeys)
-	if len(revokedKeys) > 0 {
+func (m *Manager) recoverJournal(r reconciliation, manual bool) (err error) {
+	name := r.Name
+	a := m.begin(r, recoverOperation, nil)
+	if r.revoked != nil {
 		// A prepared replacement predates this access change. In particular,
 		// its restoration path could still include the retired key.
 		m.generation(name).replacement.clear()

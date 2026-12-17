@@ -61,7 +61,7 @@ export async function admissionFault({
       WG_ENV.DISABLE_IPV6 = saved;
     });
   }
-  const { driver, dir, control, readDevice, observe } = await simulatedHost(
+  const { driver, dir, control, observeDevice, observe } = await simulatedHost(
     phase === 'preDown' ? command : '',
     {
       postDown: post ? command : '',
@@ -124,20 +124,11 @@ export async function admissionFault({
           (await lstat(join(dir, 'operator'))).ino
         );
       }
-      const present = await lstat(join(dir, 'link.json')).catch(
-        (error: NodeJS.ErrnoException) => {
-          if (error.code !== 'ENOENT') {
-            throw error;
-          }
-        }
-      );
-      const device = present
-        ? await readDevice()
-        : { generation: null, port: null, peers: [], gateways: [] };
+      const device = await observeDevice();
       if (resource === 'firewall') {
         for (const tool of ['iptables', 'ip6tables']) {
           const table = await readFile(join(dir, tool), 'utf8');
-          if (present) {
+          if (device.generation) {
             expect(table).toContain('-A INPUT -i wg0 -j WG_CLIENTS_wg0');
             expect(table).toContain('-A FORWARD -i wg0 -j WG_CLIENTS_wg0');
           } else {

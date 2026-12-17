@@ -150,7 +150,8 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 }
 
 // Keep the serving generation's listener and pools until an explicit restart.
-func (m *Manager) applyServing(name string, input savedSettings, revoked []string, step work) (err error) {
+func (m *Manager) applyServing(r reconciliation, input savedSettings, step work) (err error) {
+	name := r.Name
 	g := m.generation(name)
 	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
 		g.replacement.phase == awaitingActivation || g.restore != nil {
@@ -159,7 +160,7 @@ func (m *Manager) applyServing(name string, input savedSettings, revoked []strin
 	// Recovery can resume a preflight interrupted before teardown. Its
 	// grant set predates this save, even if the device update later fails.
 	g.replacement.clear()
-	a := m.beginUpdate(name, apply, input.desiredConfig, revoked)
+	a := m.beginUpdate(r, apply, input.desiredConfig)
 	defer a.finish(&err)
 	if g.base.rebuild || g.runtime.record == nil {
 		return ErrRebuildRequired
@@ -198,10 +199,11 @@ func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 	return u.pending
 }
 
-// RecoverServing resumes a fail-closed stop with the current grants. The
+// recoverServing resumes a fail-closed stop with the current grants. The
 // serving plan cannot carry a startup ticket or a replacement address plan.
-func (m *Manager) RecoverServing(name string, input Startup) (err error) {
-	a := m.beginApply(name, rebuild, input)
+func (m *Manager) recoverServing(r reconciliation, input desiredConfig) (err error) {
+	name := r.Name
+	a := m.beginUpdate(r, rebuild, input)
 	defer func() { a.finish(&err) }()
 	g := m.generation(name)
 	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
@@ -212,7 +214,7 @@ func (m *Manager) RecoverServing(name string, input Startup) (err error) {
 		if a.before == nil || a.observe() != Absent {
 			return ErrForeignLink
 		}
-		u, err := a.planSave(input.desired(), nil)
+		u, err := a.planSave(input, nil)
 		if err != nil {
 			return err
 		}
@@ -226,7 +228,7 @@ func (m *Manager) RecoverServing(name string, input Startup) (err error) {
 	if !base.rebuild || m.controller(name).last.InspectionHold {
 		return errors.New("no automatic serving recovery is available")
 	}
-	u, err := a.planSave(input.desired(), nil)
+	u, err := a.planSave(input, nil)
 	if err != nil {
 		return err
 	}

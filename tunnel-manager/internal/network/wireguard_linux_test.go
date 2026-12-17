@@ -154,7 +154,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 		// The test assigns its own link-local source. A second, generated
 		// address can win source selection once duplicate detection finishes.
 		if kind == vpn.WireGuard {
-			setNamespaceSysctl(t, "sys/net/ipv6/conf/"+lan+"/addr_gen_mode", "1")
+			runCommand(t, "ip", "link", "set", lan, "addrgenmode", "none")
 		}
 		if err := netlink.LinkSetUp(link); err != nil {
 			t.Fatal(err)

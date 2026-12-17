@@ -89,8 +89,15 @@ export async function simulatedHost(
     config.WG_KIND = 'wireguard';
   });
   config.WG_KIND = protocol;
-  const { dir, control, live, readDevice, crashBeforeReply, interruptStats } =
-    await simulatedManager(backend);
+  const {
+    dir,
+    control,
+    live,
+    readDevice,
+    observeDevice,
+    crashBeforeReply,
+    interruptStats,
+  } = await simulatedManager(backend);
   const url = 'file:' + join(dir, 'wg-easy.db');
   const { store } = await vpnDatabaseFixture(url);
   const observer = createClient({ url });
@@ -183,6 +190,16 @@ export async function simulatedHost(
     };
   };
   let rotations = 0;
+  const rotate = () => ({ publicKey: testKey(52 + rotations++) });
+  const failedWrites = {
+    beforeWrite: [
+      'before:peers',
+      () => ({ serverEndpoint: '198.51.100.1:51820' }),
+    ],
+    lostAck: ['after:peers', () => ({ serverAllowedIps: ['192.0.2.10/32'] })],
+    lostRotation: ['after:peers', rotate],
+    failSync: ['read-routes', () => ({ name: 'Updated' })],
+  } as const;
   const driver = {
     simulated: true,
     conflict: 'early' as const,
@@ -215,8 +232,24 @@ export async function simulatedHost(
           break;
         case 'rotate':
           await lifecycle.commitClient(admin, (tx) =>
-            tx.clients.update(1, { publicKey: testKey(52 + rotations++) })
+            tx.clients.update(1, rotate())
           );
+          break;
+        case 'lostRevoke':
+          // The model drives both recovery passes explicitly. Keep the
+          // background reconnect timer from racing the first observation.
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+          try {
+            await crashBeforeReply('"accessProof"', () =>
+              expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
+                status: 503,
+                data: { committed: true },
+              })
+            );
+            rejected = true;
+          } finally {
+            vi.useRealTimers();
+          }
           break;
         case 'armCheckpoint':
           await lifecycle.commit(
@@ -265,24 +298,14 @@ export async function simulatedHost(
         }
         case 'beforeWrite':
         case 'lostAck':
+        case 'lostRotation':
         case 'failSync': {
-          const fault = {
-            beforeWrite: 'before:peers',
-            lostAck: 'after:peers',
-            failSync: 'read-routes',
-          }[action];
+          const [fault, update] = failedWrites[action];
           await control('fault', fault);
           try {
             await expect(
               lifecycle.commitClient(admin, (tx) =>
-                tx.clients.update(
-                  1,
-                  action === 'failSync'
-                    ? { name: 'Updated' }
-                    : action === 'beforeWrite'
-                      ? { serverEndpoint: '198.51.100.1:51820' }
-                      : { serverAllowedIps: ['192.0.2.10/32'] }
-                )
+                tx.clients.update(1, update())
               )
             ).rejects.toThrow(fault);
             rejected = true;
@@ -320,6 +343,7 @@ export async function simulatedHost(
     live,
     observe,
     readDevice,
+    observeDevice,
     dir,
     store,
     crashBeforeReply,

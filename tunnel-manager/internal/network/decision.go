@@ -61,7 +61,6 @@ func (step work) input() requestKind {
 // receipt. Only the matching stage can advance activation.
 type event struct {
 	step                          work
-	name                          string
 	observations                  []observation
 	err                           error
 	interrupted, cancelled, ready bool
@@ -74,11 +73,11 @@ type event struct {
 	published                     *publishedActivation
 }
 
-func (r ReconcileRequest) first(c controller, interrupted bool) work {
+func (r reconciliation) first(c controller, interrupted bool) work {
 	o := c.last
 	switch {
 	case o.InspectionHold:
-		if len(r.RevokedKeys) > 0 {
+		if r.revoked != nil {
 			return verifyHeld
 		}
 		switch r.Intent {
@@ -92,7 +91,7 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 	case !c.serving || (r.Intent == maintain && o.Next == Recover && interrupted):
 		// Pending removals invalidate the grants behind a publication proof.
 		// Retire that generation before asking SQLite for any new snapshot.
-		if len(r.RevokedKeys) > 0 {
+		if r.revoked != nil {
 			return recoverJournal
 		}
 		if c.repair && r.Intent == maintain {
@@ -117,7 +116,7 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 		return replace
 	case r.Intent == revoke:
 		return withdraw
-	case r.Intent == maintain && o.Next == Maintain && len(r.RevokedKeys) == 0:
+	case r.Intent == maintain && o.Next == Maintain && r.revoked == nil:
 		return routes
 	default:
 		return update
@@ -126,7 +125,7 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 
 // decide is pure. c.last is the latest observation, which can describe a
 // successful effect even when this command also returned an error.
-func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
+func (c controller) decide(r reconciliation, e event) (controller, work) {
 	if e.step == beginIntent {
 		c.report, c.failure, c.last.Terminal = Report{}, nil, nil
 	}
@@ -166,7 +165,7 @@ func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
 }
 
 // Mutates only the local copy held by decide.
-func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
+func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	o := &c.last
 	// A prepared ticket can still leave restoration pending. Keep the
 	// previous baseline until a replacement has actually started.
@@ -217,7 +216,7 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
 		}
-		if e.step == refresh && len(r.RevokedKeys) > 0 {
+		if e.step == refresh && r.revoked != nil {
 			// A rebuild can omit a reassigned key until the application
 			// receives this removal proof. Fetch the full grants next time.
 			o.requestSync()
@@ -309,7 +308,7 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		c.serving, c.hold = false, nil
 		// Only a terminal proof can release retired keys for a new client.
 		// A cold snapshot in this intent would still reject their transfer.
-		if len(r.RevokedKeys) > 0 {
+		if r.revoked != nil {
 			if o.AccessConfirmed {
 				c.repair = false
 			}
@@ -324,7 +323,7 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 	case restrict:
 		// A departed serving link can prove removal just like journal
 		// recovery. Return that proof before requesting a replacement.
-		if len(r.RevokedKeys) > 0 {
+		if r.revoked != nil {
 			return done
 		}
 		if r.Intent == save && o.Generation == Retained && o.Next != Rebuild {

@@ -355,8 +355,8 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 				t.Fatalf("collision masked interrupted hook: %+v", o)
 			}
 			// A save can still request revocation while cleanup is blocked.
-			revocation := Startup{RevokedKeys: []string{"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
-			if err := m.ReconcileAccess(next, revocation, nil); !errors.Is(err, ErrAccessPending) {
+			const retired = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+			if err := m.ReconcileAccess(next, Startup{}, nil, retired); !errors.Is(err, ErrAccessPending) {
 				t.Fatalf("unverified removal: %v", err)
 			}
 			if o := m.Outcome(next); o.Generation != Unknown || o.AccessConfirmed || o.InspectionHold != interrupted {

@@ -90,10 +90,11 @@ func (r *replacement) activate(kind, ticket string) (startPlan, error) {
 	return a.startPlan, nil
 }
 
-// PrepareStart runs the checks and any down hooks before the caller
+// prepareStart runs the checks and any down hooks before the caller
 // re-reads SQLite. An empty ticket requests fresh cold preparation.
-func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []string, input Startup) (ticket string, err error) {
-	defer m.beginApply(name, prepare, input).finish(&err)
+func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, families []string, input Startup) (ticket string, err error) {
+	name := r.Name
+	defer m.beginUpdate(r, prepare, input.desired()).finish(&err)
 	if !validName(name) {
 		return "", errInvalidName
 	}
@@ -109,7 +110,7 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 		}
 		if proposal == nil {
 			// Resolve any interrupted journal before a fresh cold preparation.
-			return "", m.recover(name, manual, nil)
+			return "", m.recover(name, r.Intent == restart, nil)
 		}
 		// Invalidate only the proposal on a failed observation. Teardown
 		// rechecks the serving record before it deletes the link.
@@ -122,7 +123,7 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 			return "", err
 		}
 		proposal.refreshGrants = true
-		if err := m.recover(name, manual, proposal); err != nil {
+		if err := m.recover(name, r.Intent == restart, proposal); err != nil {
 			return "", err
 		}
 	} else if err := m.CheckStart(name, kind, families, input); err != nil {
@@ -135,15 +136,16 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 	return attempt.proposal.Ticket, nil
 }
 
-func (m *Manager) Activate(name, kind, ticket string) (link *Status, err error) {
-	a := m.begin(name, activate, nil)
+func (m *Manager) activate(r reconciliation, kind, ticket string) (link *Status, err error) {
+	name := r.Name
+	a := m.begin(r, activate, nil)
 	defer func() { a.finish(&err) }()
 	plan, err := m.generation(name).replacement.activate(kind, ticket)
 	if err != nil {
 		return nil, err
 	}
 	a.clients = plan.next.Clients
-	plan.awaitPublication = m.executing != nil
+	plan.awaitPublication = r.current != nil
 	return m.executeStart(name, kind, plan)
 }
 

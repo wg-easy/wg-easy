@@ -270,10 +270,10 @@ for (const backend of ['userspace', 'kernel'] as const) {
       await expectUnpublished();
       const bind = backend === 'userspace' ? 'configure' : 'raise';
       expect(
-        (await readFile(join(dir, 'attempts'), 'utf8')).trim().split('\n')
+        (await readFile(join(dir, 'attempts'), 'utf8')).match(/^bind .+$/gm)
       ).toEqual(['bind raise 51820', `bind ${bind} 51901`]);
       expect(
-        (await readFile(join(dir, 'effects'), 'utf8')).trim().split('\n')
+        (await readFile(join(dir, 'effects'), 'utf8')).match(/^bind .+$/gm)
       ).toEqual([
         'bind raise 51820',
         ...(when === 'after' ? [`bind ${bind} 51901`] : []),
