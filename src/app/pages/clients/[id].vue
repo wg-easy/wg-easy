@@ -24,6 +24,7 @@
               v-model="data.name"
               :label="$t('common.fields.name')"
             />
+            <ClientsOwnerSelect v-model="data.userId" />
             <FormSwitchField
               id="enabled"
               v-model="data.enabled"

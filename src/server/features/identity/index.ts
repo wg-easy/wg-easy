@@ -93,12 +93,27 @@ async function requireUser(id: number, users = getDatabase().users) {
   return user;
 }
 
-export async function sessionUser(id: number) {
+/**
+ * @param sessionVersion Version stored in the session cookie. When given, a
+ * mismatch means an administrator revoked the session.
+ */
+export async function sessionUser(id: number, sessionVersion?: number) {
   const user = await getDatabase().users.get(id);
   if (user && !user.enabled) {
     throw createError({ status: 403, statusText: 'User is disabled' });
   }
+  if (
+    user &&
+    sessionVersion !== undefined &&
+    user.sessionVersion !== sessionVersion
+  ) {
+    throw createError({ status: 401, statusText: 'Session revoked' });
+  }
   return user ? publicUser(user) : undefined;
+}
+
+export async function currentSessionVersion(id: number) {
+  return (await getDatabase().users.get(id))?.sessionVersion ?? 0;
 }
 
 export async function authenticateBasic(username: string, password: string) {

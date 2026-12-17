@@ -45,6 +45,7 @@ const route = useRoute();
 
 const menuItems = computed(() => [
   { id: 'general', name: t('admin.general.title') },
+  { id: 'users', name: t('admin.users.title') },
   { id: 'config', name: t('admin.config.title') },
   { id: 'interface', name: t('admin.interface.title') },
   { id: 'hooks', name: t('admin.hooks.title') },

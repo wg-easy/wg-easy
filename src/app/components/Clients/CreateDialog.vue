@@ -13,6 +13,7 @@
           v-model="name"
           :label="$t('clients.fields.name.label')"
         />
+        <ClientsOwnerSelect v-model="userId" />
         <FormDateField
           id="expiresAt"
           v-model="expiresAt"
@@ -68,6 +69,8 @@ import { $fetch } from '#imports';
 const name = ref<string>('');
 const publicKey = ref('');
 const expiresAt = ref<string | null>(null);
+const authStore = useAuthStore();
+const userId = ref<number | undefined>(authStore.userData?.id);
 const clientsStore = useClientsStore();
 
 const { t } = useI18n();
@@ -82,6 +85,7 @@ function resetOnOpen(open: boolean) {
   name.value = '';
   publicKey.value = '';
   expiresAt.value = null;
+  userId.value = authStore.userData?.id;
 }
 
 function createClient() {
@@ -89,6 +93,7 @@ function createClient() {
     name: name.value,
     publicKey: publicKey.value || undefined,
     expiresAt: expiresAt.value,
+    userId: userId.value,
   });
 }
 
