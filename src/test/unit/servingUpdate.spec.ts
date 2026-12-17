@@ -12,6 +12,12 @@ const endpoint = '198.51.100.1:51820';
 const site = '192.0.2.9/32';
 const capture = 'cp "$CONFIG_FILE" "$WG_TEST_HOST/served.conf"';
 
+async function installedDefaults(dir: string) {
+  return (
+    JSON.parse(await readFile(join(dir, 'link.json'), 'utf8')).Defaults ?? {}
+  );
+}
+
 async function partialUpdate() {
   const host = await simulatedHost('', { postDown: capture });
   const { driver, control, store, observe, live, dir } = host;
@@ -195,10 +201,8 @@ test('a staged gateway leaves site grants live and its withdrawal preserves a fa
 });
 
 test('moves a gateway on the serving table while another family and network wait', async () => {
-  const { driver, store, readDevice, observe, control } = await simulatedHost(
-    '',
-    { gateway: true, filtering: true }
-  );
+  const { driver, store, readDevice, observe, control, dir } =
+    await simulatedHost('', { gateway: true, filtering: true });
   const first = (await store.clients.get(1))!;
   const second = testKey(79);
   await lifecycle.commit(async (tx) => {
@@ -236,11 +240,14 @@ test('moves a gateway on the serving table while another family and network wait
   await control('default-table', '601');
   await move('601', ['0.0.0.0/0', '::/0']);
   expect(await readDevice()).toEqual(moved);
+  expect(await installedDefaults(dir)).toEqual({ '0.0.0.0/0': 600 });
   expect(await status()).toMatchObject({
     restartReason: expect.stringContaining('default routes'),
     pendingFields: ['port', 'device'],
     syncReason: undefined,
   });
+  await lifecycle.maintain();
+  expect(await installedDefaults(dir)).toEqual({ '0.0.0.0/0': 600 });
   await move('600', ['0.0.0.0/0']);
   expect(await status()).toMatchObject({
     restartReason: undefined,
@@ -249,11 +256,12 @@ test('moves a gateway on the serving table while another family and network wait
   });
   await lifecycle.maintain();
   expect(await readDevice()).toEqual(moved);
+  expect(await installedDefaults(dir)).toEqual({ '0.0.0.0/0': 600 });
   expect(await observe()).toEqual({ ...original, restartRequired: true });
 });
 
 test('Table=off leaves default grants live under operator routing', async () => {
-  const { driver, store, readDevice, observe } = await simulatedHost();
+  const { driver, store, readDevice, observe, dir } = await simulatedHost();
   const original = await observe();
   await lifecycle.commit(async (tx) => {
     await tx.interfaces.update({ routingTable: 'off' });
@@ -264,8 +272,10 @@ test('Table=off leaves default grants live under operator routing', async () => 
     peers: [`${driver.key} 0.0.0.0/0 10.8.0.42/32 ::/0 ${driver.ipv6}/128`],
   };
   expect(await readDevice()).toMatchObject(grants);
+  expect(await installedDefaults(dir)).toEqual({});
   await lifecycle.maintain();
   expect(await readDevice()).toMatchObject(grants);
+  expect(await installedDefaults(dir)).toEqual({});
   expect(await observe()).toEqual(original);
   await store.interfaces.update({ mtu: 1280.5 });
   expect(await driver.step('expire')).toMatchObject({
@@ -279,7 +289,11 @@ test('Table=off leaves default grants live under operator routing', async () => 
 test.each(['preDown', 'postDown'] as const)(
   '%s uses serving addresses while the public export keeps the saved pools after rejection',
   async (phase) => {
-    const block = capture + ' && echo 51901 > "$WG_TEST_HOST/occupied"';
+    const block = [
+      'if test -e "$WG_TEST_HOST/link.json"; then echo up; else echo absent; fi > "$WG_TEST_HOST/link-at-hook"',
+      capture,
+      'echo 51901 > "$WG_TEST_HOST/occupied"',
+    ].join(' && ');
     const { dir, driver, control, store, readDevice, observe } =
       await simulatedHost(phase === 'preDown' ? block : '', {
         postDown: phase === 'postDown' ? block : '',
@@ -311,6 +325,9 @@ test.each(['preDown', 'postDown'] as const)(
       },
     });
     const serving = await readDevice();
+    expect(await readFile(join(dir, 'link-at-hook'), 'utf8')).toBe(
+      retained ? 'up\n' : 'absent\n'
+    );
     expect(serving.generation.linkGroup === driver.original.linkGroup).toBe(
       retained
     );

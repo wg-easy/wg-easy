@@ -408,7 +408,7 @@ func BlockOwned(session, cleanupCtx context.Context, name string, ipv6 bool, id 
 	}
 	var err error
 	families := tables(name, ipv6)
-	for _, t := range families {
+	for i, t := range families {
 		batch := newFilterBatch()
 		chain, owner := t.chain(), anchor(id)
 		batch.rule("-D", owner, "-j", chain)
@@ -423,7 +423,7 @@ func BlockOwned(session, cleanupCtx context.Context, name string, ipv6 bool, id 
 			batch.rule("-I", parent, t.outboundGuard()...)
 		}
 		// A stuck helper for one family must leave time to block the other.
-		graceCtx, release := shutdown.WithGrace(session, cleanupCtx, shutdown.CleanupGrace/time.Duration(len(families)))
+		graceCtx, release := shutdown.Share(session, cleanupCtx, len(families)-i)
 		familyCtx, cancel := context.WithTimeout(graceCtx, 5*time.Second)
 		err = errors.Join(err, batch.restore(familyCtx, t))
 		cancel()
@@ -529,6 +529,29 @@ func (t table) removalBatch(listing filterListing, id uint64) *filterBatch {
 	return batch
 }
 
+// Exact matching is required to delete a rule. For an unverified chain,
+// additional matches on a tunnel jump still leave a cleanup obligation.
+func (t table) referencesTunnel(rules []string) bool {
+	for _, rule := range rules {
+		args := ruleArgs(rule)
+		input, target := false, false
+		for i := 0; i+1 < len(args); i++ {
+			switch args[i] {
+			case "-i":
+				input = args[i+1] == t.name
+			case "-j", "-g":
+				target = args[i+1] == t.chain()
+			case "--comment":
+				i++
+			}
+		}
+		if input && target {
+			return true
+		}
+	}
+	return false
+}
+
 func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	families := tables(name, ipv6)
 	for _, t := range families {
@@ -541,7 +564,7 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 				return fmt.Errorf("inspect and remove the legacy %s chain %s before retrying cleanup: the old journal cannot verify its owner", t.binary(), t.chain())
 			}
 			for _, parent := range parents {
-				if countRule(listing.rules[parent], t.jump()) > 0 {
+				if t.referencesTunnel(listing.rules[parent]) {
 					return fmt.Errorf("inspect the %s jump from %s to %s before retrying cleanup: chain ownership cannot be verified", t.binary(), parent, t.chain())
 				}
 			}
@@ -574,6 +597,11 @@ func CheckReply(ctx, cleanupCtx context.Context, family string) error {
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
 		_, err := t.run(ctx, action, chain)
+		// iptables exit 4 includes transient xtables lock contention. Retry
+		// only the chain we created, inside the original cleanup deadline.
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 4 && ctx.Err() == nil {
+			_, err = t.run(ctx, action, chain)
+		}
 		return withContextError(ctx, err)
 	}
 	cleanup := func(action string) error {

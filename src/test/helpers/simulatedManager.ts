@@ -9,6 +9,7 @@ import { afterAll, beforeAll, expect, onTestFinished, vi } from 'vitest';
 
 import type { Driver } from './lifecycleModel';
 
+import { getDatabaseIfReady } from '#db';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
 // Use the application's normal child process and JSON transport. Only the
@@ -44,15 +45,17 @@ export async function simulatedManager(backend = 'kernel') {
   vi.stubEnv('WG_TEST_HOST', dir);
   const control = (name: string, value = '') =>
     writeFile(join(dir, name), value);
-  await control('driver', backend);
-  await control('executable', 'daemon');
   onTestFinished(async () => {
     try {
-      await lifecycle.stop();
+      if (getDatabaseIfReady()) {
+        await lifecycle.stop();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
+  await control('driver', backend);
+  await control('executable', 'daemon');
   const readDevice = async (up = true) => {
     const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
     expect(link.Up).toBe(up);

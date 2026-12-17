@@ -89,11 +89,12 @@ func checkControlAlias(path string, inode os.FileInfo) error {
 	return nil
 }
 
-func checkInactiveSocket(path string, info os.FileInfo) error {
+func checkInactiveSocket(ctx context.Context, path string, info os.FileInfo) error {
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("unexpected file at %s", path)
 	}
-	conn, err := net.DialTimeout("unix", path, time.Second)
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err == nil {
 		return errors.Join(fmt.Errorf("userspace control socket %s is still active", path), conn.Close())
 	}

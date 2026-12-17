@@ -3,6 +3,7 @@
 package vpn
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,40 +15,45 @@ import (
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
-	rtnetlink "github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
-func (c Control) kernelStats(name string) (*DeviceStats, error) {
-	family, err := rtnetlink.GenlFamilyGet(c.Kind)
+func (c Control) kernelStats(ctx context.Context, name string) (*DeviceStats, error) {
+	conn, err := dialKernel(ctx)
 	if err != nil {
 		return nil, err
 	}
-	device, err := c.readKernelDevice(name, family.ID, uint8(family.Version), false)
+	defer releaseControl(conn, name)
+	family, err := conn.GetFamily(c.Kind)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.verifyKernelLink(""); err != nil {
+	device, err := c.readKernelDevice(ctx, name, family.ID, family.Version, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.verifyKernelLink(ctx, ""); err != nil {
 		return nil, err
 	}
 	return publicStats(device), nil
 }
 
 // Both reconciliation and statistics require a complete, generation-specific snapshot.
-func (c Control) readKernelDevice(name string, family uint16, version uint8, config bool) (*wgtypes.Device, error) {
+func (c Control) readKernelDevice(ctx context.Context, name string, family uint16, version uint8, config bool) (*wgtypes.Device, error) {
 	req := nl.NewNetlinkRequest(int(family), unix.NLM_F_DUMP)
 	req.AddRawData([]byte{unix.WG_CMD_GET_DEVICE, version, 0, 0})
 	req.AddRawData(nl.NewRtAttr(unix.WGDEVICE_A_IFINDEX, nl.Uint32Attr(uint32(c.Index))).Serialize())
 	// Execute inspects NLM_F_DUMP_INTR even on the terminal NLMSG_DONE.
-	return c.completeKernelDump(name, version, config, func() ([][]byte, error) {
-		return req.Execute(unix.NETLINK_GENERIC, family)
+	return c.completeKernelDump(ctx, name, version, config, func() ([][]byte, error) {
+		return netlinkctx.Execute(ctx, req, unix.NETLINK_GENERIC, family)
 	})
 }
 
 // An interrupted snapshot may contain valid-looking peers. Discard its fragments
 // before decoding any of the device settings or peer access rules.
-func (c Control) completeKernelDump(name string, version uint8, config bool, read func() ([][]byte, error)) (*wgtypes.Device, error) {
+func (c Control) completeKernelDump(ctx context.Context, name string, version uint8, config bool, read func() ([][]byte, error)) (*wgtypes.Device, error) {
 	var messages [][]byte
 	for attempt := 1; ; attempt++ {
 		var err error
@@ -61,11 +67,14 @@ func (c Control) completeKernelDump(name string, version uint8, config bool, rea
 	}
 	dump := kernelDump{version: version, config: config, device: newKernelDevice(c.Kind, uint32(version))}
 	for _, raw := range messages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var msg genetlink.Message
 		if err := msg.UnmarshalBinary(raw); err != nil {
 			return nil, err
 		}
-		if err := dump.decode(msg.Data); err != nil {
+		if err := dump.decode(ctx, msg.Data); err != nil {
 			return nil, err
 		}
 	}
@@ -109,7 +118,7 @@ type kernelDump struct {
 	config  bool // Statistics skip secrets, AllowedIPs and unused Amnezia settings.
 }
 
-func (dump *kernelDump) decode(data []byte) error {
+func (dump *kernelDump) decode(ctx context.Context, data []byte) error {
 	fields, err := netlink.NewAttributeDecoder(data)
 	if err != nil {
 		return err
@@ -138,7 +147,7 @@ func (dump *kernelDump) decode(data []byte) error {
 				d.S4 = int(fields.Uint16())
 			}
 		case unix.WGDEVICE_A_PEERS:
-			fields.Nested(dump.decodePeers)
+			fields.Nested(func(peers *netlink.AttributeDecoder) error { return dump.decodePeers(ctx, peers) })
 		default:
 			if dump.config && d.IsAmnezia {
 				if err := dump.decodeAmnezia(fields); err != nil {
@@ -160,10 +169,10 @@ func readKernelKey(key *wgtypes.Key) func([]byte) error {
 	}
 }
 
-func (dump *kernelDump) decodePeers(peers *netlink.AttributeDecoder) error {
+func (dump *kernelDump) decodePeers(ctx context.Context, peers *netlink.AttributeDecoder) error {
 	for peers.Next() {
 		peers.Nested(func(fields *netlink.AttributeDecoder) error {
-			p, err := dump.decodePeer(fields)
+			p, err := dump.decodePeer(ctx, fields)
 			if err != nil {
 				return err
 			}
@@ -180,14 +189,14 @@ func (dump *kernelDump) decodePeers(peers *netlink.AttributeDecoder) error {
 	return peers.Err()
 }
 
-func (dump *kernelDump) decodePeer(fields *netlink.AttributeDecoder) (wgtypes.Peer, error) {
+func (dump *kernelDump) decodePeer(ctx context.Context, fields *netlink.AttributeDecoder) (wgtypes.Peer, error) {
 	var p wgtypes.Peer
 	for fields.Next() {
 		switch fields.Type() {
 		case unix.WGPEER_A_PUBLIC_KEY:
 			fields.Do(readKernelKey(&p.PublicKey))
 		case unix.WGPEER_A_ENDPOINT:
-			endpoint, err := peerEndpoint(fields.Bytes())
+			endpoint, err := peerEndpoint(ctx, fields.Bytes())
 			if err != nil {
 				return p, err
 			}
@@ -262,7 +271,7 @@ func decodeAllowedIP(fields *netlink.AttributeDecoder, ip *net.IPNet) error {
 	return fields.Err()
 }
 
-func peerEndpoint(b []byte) (netip.AddrPort, error) {
+func peerEndpoint(ctx context.Context, b []byte) (netip.AddrPort, error) {
 	var addr netip.Addr
 	switch {
 	case len(b) == unix.SizeofSockaddrInet4 && binary.NativeEndian.Uint16(b) == unix.AF_INET:
@@ -271,8 +280,11 @@ func peerEndpoint(b []byte) (netip.AddrPort, error) {
 		addr = netip.AddrFrom16([16]byte(b[8:24]))
 		if index := binary.NativeEndian.Uint32(b[24:]); index != 0 {
 			zone := strconv.FormatUint(uint64(index), 10)
-			if iface, err := net.InterfaceByIndex(int(index)); err == nil {
-				zone = iface.Name
+			// net.InterfaceByIndex performs an uncancellable dump of all links.
+			if link, err := netlinkctx.Link(ctx, int(index), ""); err == nil {
+				zone = link.Attrs().Name
+			} else if ctx.Err() != nil {
+				return netip.AddrPort{}, ctx.Err()
 			}
 			addr = addr.WithZone(zone)
 		}

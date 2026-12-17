@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -19,7 +21,8 @@ import (
 // Keep the initial data request out of the final EOF diagnostics.
 type sessionOutput struct {
 	bytes.Buffer
-	token chan string
+	token   chan string
+	stopped chan struct{}
 }
 
 func (w *sessionOutput) Write(b []byte) (int, error) {
@@ -61,7 +64,14 @@ func (w *sessionOutput) send(input io.Writer, name, operation, kind string, s ne
 	if err := enc.Encode(map[string]any{"id": 2, "method": "tunnel.reconcile", "params": params}); err != nil {
 		return err
 	}
-	token := <-w.token
+	var token string
+	select {
+	case token = <-w.token:
+	case <-w.stopped:
+		return fmt.Errorf("session exited before %s request", operation)
+	case <-time.After(5 * time.Second):
+		return fmt.Errorf("timed out waiting for %s request", operation)
+	}
 	if token == "" {
 		return fmt.Errorf("no %s request", operation)
 	}
@@ -134,7 +144,7 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 			} else if step == "probe cleanup" {
 				params["replyFamilies"] = families
 			}
-			output := sessionOutput{token: make(chan string, 1)}
+			output := sessionOutput{token: make(chan string, 1), stopped: make(chan struct{})}
 			data, err := json.Marshal(params)
 			if err != nil {
 				t.Fatal(err)
@@ -143,8 +153,9 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 			eof := make(chan time.Time, 1)
 			go func() {
 				defer func() {
-					eof <- time.Now()
+					sent := time.Now()
 					sender.Close()
+					eof <- sent
 				}()
 				if method == "tunnel.reconcile" {
 					operation := map[string]string{"start": "cold", "apply": "serving", "gateway teardown": "recover"}[step]
@@ -166,10 +177,13 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 				t.Error("firewall command did not start")
 			}()
 
-			if err := api.Serve(input, &output, m); err != nil {
+			err = api.Serve(input, &output, m)
+			close(output.stopped)
+			sent := <-eof
+			if err != nil {
 				t.Fatal(err)
 			}
-			if elapsed := time.Since(<-eof); elapsed > 2*time.Second || !strings.Contains(output.String(), "context canceled") {
+			if elapsed := time.Since(sent); elapsed > 2*time.Second || !strings.Contains(output.String(), "context canceled") {
 				t.Errorf("request after EOF took %v and replied %s", elapsed, &output)
 			}
 			if err := m.Close(); err != nil {

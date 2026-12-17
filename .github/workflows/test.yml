@@ -65,17 +65,21 @@ jobs:
               -v "$RUNNER_TEMP/network.test:/network.test:ro" \
               wg-easy-e2e:local iptables-backend /network.test -test.v "$selector"
           }
-          mount_tests='^(TestColdConfigExportTarget|TestDownHookChangesDriver|TestPoolLocalRoutes|TestColdPoolWithMultipathUplinks|TestAutomaticMTUFallbackNexthops|TestRestartChecksGatewaySourceMark|TestRestartChecksNewLinkIPv6|TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone|TestRestartChecksUserspaceSocketMounts)$'
+          mount_tests='^(TestColdConfigExportTarget|TestDownHookChangesDriver|TestPoolLocalRoutes|TestColdPoolWithMultipathUplinks|TestNumericPoolUplinkSurvival|TestAutomaticMTUFallbackNexthops|TestRestartChecksGatewaySourceMark|TestRestartChecksNewLinkIPv6|TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone|TestRestartChecksUserspaceSocketMounts)$'
           network_test "-test.skip=$mount_tests"
           # These tests mount procfs or bind-mount test paths inside the container.
           network_test "-test.run=$mount_tests" --security-opt apparmor=unconfined
-      - name: Test WireGuard lifecycle and recovery without the kernel driver
+      - name: Test WireGuard and AmneziaWG lifecycle and recovery without kernel drivers
         env:
           E2E_WG_DRIVER: userspace
+          E2E_AWG_DRIVER: userspace
         run: |
           config=/etc/modprobe.d/wg-easy-e2e.conf
-          trap 'sudo rm -f "$config" && sudo modprobe wireguard' EXIT
-          echo 'install wireguard /bin/false' | sudo tee "$config" >/dev/null
+          restore_awg=false
+          if grep -q '^amneziawg ' /proc/modules; then restore_awg=true; fi
+          trap 'sudo rm -f "$config" && sudo modprobe wireguard; if "$restore_awg"; then sudo modprobe amneziawg; fi' EXIT
+          printf 'install %s /bin/false\n' wireguard amneziawg | sudo tee "$config" >/dev/null
+          if "$restore_awg"; then sudo modprobe -r amneziawg; fi
           sudo modprobe -r wireguard
           userspace_tests='^(TestDaemonReadiness|TestColdEndpointZonesMatchStartup|TestRecoverInterruptedReplacementProbe|TestReplacementProbeRecoversRefusedSocket|TestRestartRechecksUserspaceExecutable|TestRestartRequiresTUNCreation|TestActivationReleasesPartiallyCreatedTUN|TestAutomaticMTUUsesScopedEndpointUplink|TestRestartChecksScopedEndpointInterface|TestPoolUsesTransportEndpointScope|TestAutomaticSiteWithScopedEndpointPolicy|TestRestartChecksStagedListenPort|TestListenPortTakenAfterPreparation|TestReplacementPortOccupiedDuringDownHook|TestDeletionInvalidatesPortCheck)$'
           docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
@@ -83,7 +87,7 @@ jobs:
             --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
             -v "$RUNNER_TEMP/network.test:/network.test:ro" \
             wg-easy-e2e:local iptables-backend /network.test -test.v "-test.run=$userspace_tests"
-          pnpm test:e2e --grep '(^| )wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)|free staged port|an occupied port before PreDown|new subnet and port|blocks the port|port taken during|wins the bind|previous listen port'
+          pnpm test:e2e --grep '(^| )a?wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)|free staged port|an occupied port before PreDown|new subnet and port|blocks the port|port taken during|wins the bind|previous listen port'
       - name: Upload browser traces, screenshots and container logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

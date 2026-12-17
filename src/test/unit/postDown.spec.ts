@@ -172,3 +172,57 @@ test('a disable after a failed grant read preserves the previous network for res
   );
   await restartAndVerify(driver, []);
 });
+
+test.each([
+  { backend: 'kernel', failure: 'admission' },
+  { backend: 'userspace', failure: 'admission' },
+  { backend: 'kernel', failure: 'activation' },
+  { backend: 'userspace', failure: 'activation' },
+  { backend: 'kernel', failure: 'MTU' },
+])(
+  'retries a failed $backend restoration with fresh grants after a second $failure failure',
+  async ({ backend, failure }) => {
+    const { dir, driver, control, store, live, observe } = await simulatedHost(
+      '',
+      {
+        backend,
+        postDown: occupy + ' && echo before:bind > "$WG_TEST_HOST/fault"',
+      }
+    );
+    const original = await driver.step('save');
+    const originalTable = (await store.interfaces.get()).routingTable;
+    for (const attempt of [1, 2]) {
+      if (attempt === 2 && failure !== 'admission') {
+        await control('occupied');
+        if (failure === 'MTU') {
+          await store.interfaces.update({ routingTable: '100', mtu: 1300 });
+          await control('fault', 'after:mtu');
+        }
+      }
+      await expect(
+        lifecycle.restart(),
+        'attempt ' + attempt
+      ).rejects.toMatchObject({
+        outcome: {
+          generation: 'absent',
+          ready: false,
+          restorePending: true,
+          next: 'rebuild',
+        },
+      });
+    }
+    await store.clients.setEnabled([1], false);
+    await control('fault');
+    await lifecycle.maintain();
+    expect(await live()).toMatchObject({ port: 51820, peers: [] });
+    const journal = JSON.parse(
+      await readFile(join(dir, '.wg-easy/go-hooks-wg0'), 'utf8')
+    );
+    expect(journal.environment.table).toBe(originalTable);
+    expect(await observe()).toMatchObject(
+      unpublishedAfterDown(original.profile, true)
+    );
+    await control('occupied');
+    await restartAndVerify(driver, []);
+  }
+);

@@ -104,7 +104,7 @@ func (x *teardown) removeGateway() error {
 		return nil
 	}
 	save := func() error { return x.journal.Save(r, r.Phase) }
-	if err := r.Gateway.Remove(x.m.sessionContext, r.Name, save); err != nil {
+	if err := r.Gateway.Remove(x.m.cleanupContext, r.Name, save); err != nil {
 		return err
 	}
 	r.Gateway = nil

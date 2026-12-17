@@ -369,12 +369,12 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	// The kernel is already serving these routes, even if persisting their hints fails.
 	current.learned, current.routePlan = durable, desired
 	current.watchSites = desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
-	if g.base.kind != "" {
-		g.base.table = desired.table
-	}
 	r := g.runtime.record
 	if r == nil {
 		current.savedLearned = durable // Startup publishes these with its open journal.
+	} else {
+		// During activation the baseline may still belong to a pending restoration.
+		g.base.table = desired.table
 	}
 	if r != nil && !maps.Equal(durable, current.savedLearned) {
 		if err := m.rememberLearned(r, durable); err != nil {

@@ -52,7 +52,7 @@ E2E_NATIVE_IMAGE=wg-easy-e2e:native E2E_WG_DRIVER=kernel pnpm test:e2e handoff.s
 
 The two native tests run only with `E2E_NATIVE_IMAGE` set and a kernel WireGuard interface. They keep one network namespace across a clean upgrade and rollback, an interrupted native teardown and a failed native shutdown hook. A separate test installs the unmarked rules left by the shell-based development image in both IP families and checks the [documented cleanup](../advanced/migrate/from-15.5-to-15.6.md#wg-quick-and-awg-quick-development-image-cleanup).
 
-The two-peer traffic tests exercise WireGuard with a PreDown conflict and AmneziaWG with a PostDown conflict. They compare the serving interface, SQLite assignments, downloads, standalone CLI QR output and health after both rejections and a corrected retry. A restored server needs fresh peer handshakes. The test clients connect directly to the new listener because the test network has no public port forwarder.
+The gateway traffic tests exercise WireGuard with a PreDown conflict and AmneziaWG with a PostDown conflict. They compare the serving interface, SQLite assignments, downloads, standalone CLI QR output and health after both rejections and a corrected retry. After cutover, a third client sends traffic through the gateway peer to verify the default route. A restored server needs fresh peer handshakes. The test clients connect directly to the new listener because the test network has no public port forwarder.
 
 `E2E_WG_DRIVER` checks the driver Linux selected. To exercise userspace WireGuard, use a separate runner without kernel WireGuard. AmneziaWG uses its kernel driver when available and the bundled userspace daemon otherwise.
 

@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -51,7 +53,7 @@ func withTestJournal(t *testing.T, dir string, edit func(*state.HookJournal)) {
 		t.Fatal(err)
 	}
 	defer closeTestResource(t, &owner)
-	journal, err := owner.OpenHookJournal()
+	journal, err := owner.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

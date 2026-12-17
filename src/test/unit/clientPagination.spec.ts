@@ -1,6 +1,6 @@
 import { createPinia, disposePinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { computed, ref, type ComputedRef } from 'vue';
+import { computed, ref, toRaw, type ComputedRef } from 'vue';
 
 import { useClientsStore } from '../../app/stores/clients';
 import type { LocalClient } from '../../app/utils/client';
@@ -31,6 +31,11 @@ const refresh = vi.fn(async () => {});
 const bulkFetch = vi.fn();
 let params: ComputedRef<Query>;
 let pinia: ReturnType<typeof createPinia>;
+
+function chartHistory(client: LocalClient) {
+  const { transferRxSeries, transferTxSeries } = toRaw(client);
+  return structuredClone({ transferRxSeries, transferTxSeries });
+}
 
 function page(pageNumber = 1, total = 51, pageSize = 25): Page {
   const start = (pageNumber - 1) * pageSize;
@@ -282,8 +287,8 @@ describe('client list pagination', () => {
       data.value.clients[0]!.transferTx = 200 + sample * 3;
       await store.refresh({ updateCharts: true });
     }
-    const history = store.clients![0]!.transferRxSeries;
-    expect(history).toEqual([
+    const history = chartHistory(store.clients![0]!);
+    expect(history.transferRxSeries).toEqual([
       { name: 'Rx', data: Array.from({ length: 50 }, (_, i) => 11 + i * 2) },
     ]);
     expect(store.clients![0]!.transferTxSeries).toEqual([
@@ -291,9 +296,13 @@ describe('client list pagination', () => {
     ]);
 
     data.value!.clients[0]!.transferRx! += 100;
+    data.value!.clients[0]!.transferTx! += 50;
     await store.refresh();
     expect(store.clients![0]!.transferRxCurrent).toBe(100);
-    expect(store.clients![0]!.transferRxSeries).toEqual(history);
+    expect(store.clients![0]!).toMatchObject({
+      ...history,
+      transferTxCurrent: 50,
+    });
 
     data.value!.clients[0]!.transferRx! += 20;
     await store.refresh({ updateCharts: true });
@@ -315,8 +324,8 @@ describe('client list pagination', () => {
       transferRxCurrent: 0.5,
       transferTxCurrent: 10,
     });
-    const history = store.clients![0]!.transferRxSeries;
-    expect(history[0]?.data.at(-1)).toBe(0.5);
+    const history = chartHistory(store.clients![0]!);
+    expect(history.transferRxSeries[0]?.data.at(-1)).toBe(0.5);
 
     refresh.mockImplementationOnce(async () => {
       vi.setSystemTime(Date.now() + 250);
@@ -326,7 +335,7 @@ describe('client list pagination', () => {
     expect(store.clients![0]!).toMatchObject({
       transferRxCurrent: 20,
       transferTxCurrent: 40,
-      transferRxSeries: history,
+      ...history,
     });
   });
 

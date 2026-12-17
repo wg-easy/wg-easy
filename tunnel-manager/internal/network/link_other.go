@@ -20,6 +20,13 @@ func (m *Manager) observePoolBroadcast(string, []netip.Prefix) func() { return f
 
 func (m *Manager) watchHookRoutes(string) func() { return func() {} }
 
+func lookupContext(_ context.Context, index int, name string) (*Status, error) {
+	if index != 0 {
+		return lookupIndex(index)
+	}
+	return lookup(name)
+}
+
 func lookup(string) (*Status, error)   { return nil, errLinuxRequired }
 func lookupIndex(int) (*Status, error) { return nil, errLinuxRequired }
 func (*Manager) checkReplacementDriver(context.Context, *state.HookRecord, *vpn.AmneziaSettings) (*restartDriver, error) {
@@ -28,21 +35,23 @@ func (*Manager) checkReplacementDriver(context.Context, *state.HookRecord, *vpn.
 func create(context.Context, string, string, string, uint32, *restartDriver, chan<- error) (*supervisor.Process, error) {
 	return nil, errLinuxRequired
 }
-func recoverLegacyStagedLink(string, string) error       { return errLinuxRequired }
-func recoverSockets(string, string) error                { return errLinuxRequired }
-func checkSocketSlots(string, string, vpn.Control) error { return errLinuxRequired }
+func recoverLegacyStagedLink(context.Context, string, string) error { return errLinuxRequired }
+func recoverSockets(string, string) error                           { return errLinuxRequired }
+func checkSocketSlots(string, string, vpn.Control) error            { return errLinuxRequired }
 func (*Manager) checkSocketPublication(*state.HookRecord, *restartDriver, bool) error {
 	return errLinuxRequired
 }
 func (*Manager) suspendGeneration(string, *state.HookRecord) error { return errLinuxRequired }
 func (*Manager) bringUp(*Status) error                             { return errLinuxRequired }
 func (*Manager) setMTU(*Status, int) error                         { return errLinuxRequired }
-func removeCheckedLink(string, func() (*Status, error)) error      { return errLinuxRequired }
+func removeCheckedLink(context.Context, string, func() (*Status, error)) error {
+	return errLinuxRequired
+}
 
-func verifyGateways(int, []netip.Prefix) error            { return errLinuxRequired }
-func ensureAddress(int, netip.Prefix) error               { return errLinuxRequired }
-func readDisableIPv6(string) (string, error)              { return "", errLinuxRequired }
-func (*restartDriver) recheck(*vpn.AmneziaSettings) error { return errLinuxRequired }
+func verifyGateways(context.Context, int, []netip.Prefix) error { return errLinuxRequired }
+func ensureAddress(context.Context, int, netip.Prefix) error    { return errLinuxRequired }
+func readDisableIPv6(string) (string, error)                    { return "", errLinuxRequired }
+func (*restartDriver) recheck(*vpn.AmneziaSettings) error       { return errLinuxRequired }
 func newLinkDriver(string, *vpn.AmneziaSettings) (*restartDriver, error) {
 	return nil, errLinuxRequired
 }

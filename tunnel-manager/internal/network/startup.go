@@ -33,7 +33,7 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (link *Status, e
 	if err != nil {
 		return nil, err
 	}
-	return m.executeStart(name, kind, startPlan{next: s, routes: routes})
+	return m.executeStart(name, kind, startPlan{next: s, routes: routes, awaitPublication: m.executing != nil})
 }
 
 // A startup owns all transient resources between create and publication.
@@ -113,10 +113,13 @@ func (x *startup) restoreEndpoints() error {
 	}
 	m.generation(name).link.learned = x.routes.learned
 	record := &state.HookRecord{
-		Name:      name,
-		Index:     m.generation(name).link.index,
-		LinkGroup: m.generation(name).link.group,
-		Namespace: namespace,
+		// A crash or failed verification after configuring peers must not
+		// expose those grants to PreDown, even before a proof exists.
+		Unpublished: x.awaitPublication,
+		Name:        name,
+		Index:       m.generation(name).link.index,
+		LinkGroup:   m.generation(name).link.group,
+		Namespace:   namespace,
 		Env: hooks.Environment{
 			Table:       s.RoutingTable,
 			MTU:         s.MTU,
@@ -277,13 +280,12 @@ func (x *startup) publish() error {
 	if err := releasePostUpGuard(x.ctx, x.journal, x.record); err != nil {
 		return err
 	}
-	// Verify every start, including restoration. Only a renumber needs
-	// a durable checkpoint for publication after a lost reply.
+	// Verify every start, including restoration, before it can serve.
 	if err := x.confirmActivation(); err != nil {
 		return err
 	}
 	link.AddressPlan = x.record.AddressPlan
-	g.base = base
+	g.base, g.restore = base, nil
 	g.runtime.pendingRoutes = x.pendingRoutes != nil
 	x.m.setReady(x.name, true)
 	x.link = link

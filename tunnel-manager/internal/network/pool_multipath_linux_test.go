@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -10,6 +12,7 @@ import (
 )
 
 func TestColdPoolWithMultipathUplinks(t *testing.T) {
+	t.Run("scoped compact site", testScopedMultipathSite)
 	for _, family := range []struct{ flag, endpoint, subnet1, subnet2, via1, via2 string }{
 		{"-4", "10.8.0.77", "192.0.2.1/24", "198.51.100.1/24", "192.0.2.2", "198.51.100.2"},
 		{"-6", "fd08::77", "fd11::1/64", "fd12::1/64", "fd11::2", "fd12::2"},
@@ -136,5 +139,33 @@ func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
 	}
 	if got := runCommand(t, "ip", "route", "get", endpoint, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan") {
 		t.Fatalf("remembered endpoint route: %s", got)
+	}
+}
+
+func testScopedMultipathSite(t *testing.T) {
+	enterNetworkNamespace(t)
+	setNamespaceSysctl(t, "sys/net/ipv4/nexthop_compat_mode", "0")
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "2001:db8:11::1/64", "dev", "wan", "nodad")
+	runCommand(t, "ip", "nexthop", "add", "id", "1", "via", "2001:db8:11::2", "dev", "wan")
+	runCommand(t, "ip", "nexthop", "add", "id", "2", "via", "2001:db8:11::3", "dev", "wan")
+	runCommand(t, "ip", "nexthop", "add", "id", "3", "group", "1/2")
+	const name, site = "wg-ecmp-scope", "2001:db8:5::/64"
+	runCommand(t, "ip", "-6", "route", "add", "2001:db8:5::99/128", "nhid", "3")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU, s.RoutingTable = 1400, "auto"
+	s.Clients = testClients(testKey(t), site)
+	s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%wan]:51821")
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.PendingRoutes != nil {
+		t.Fatal(link.PendingRoutes)
+	}
+	if got := runCommand(t, "ip", "-6", "route", "show", "exact", site); !strings.Contains(got, "dev "+name) {
+		t.Fatalf("missing site behind scoped ECMP route: %s", got)
 	}
 }

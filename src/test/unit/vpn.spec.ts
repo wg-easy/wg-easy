@@ -250,6 +250,7 @@ describe('VPN operations', () => {
     for (let i = 0; i < 2; i++) {
       await vpn.start();
       expect(await store.interfaces.get()).toMatchObject(headers);
+      expect(manager.cold).toHaveBeenCalledTimes(i + 1);
       expect(manager.cold.mock.lastCall?.[0].device.amnezia).toMatchObject({
         H1: '0',
         H2: '6',

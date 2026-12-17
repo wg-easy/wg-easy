@@ -19,7 +19,7 @@ test.describe('IPv4-only startup', () => {
     const endpoint = '10.91.0.99';
     await post('/api/admin/hooks', {
       preUp: '',
-      postUp: `ip route replace ${endpoint}/32 dev eth0`,
+      postUp: `pool=$(ip -4 -o address show dev %i to 10.91.0.0/24) && test -z "$pool" && ip route replace ${endpoint}/32 dev eth0`,
       preDown: '',
       postDown: '',
     });

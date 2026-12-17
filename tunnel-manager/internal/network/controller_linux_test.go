@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (

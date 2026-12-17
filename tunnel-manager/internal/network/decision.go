@@ -64,7 +64,7 @@ type event struct {
 	name                          string
 	observations                  []observation
 	err                           error
-	interrupted, cancelled        bool
+	interrupted, cancelled, ready bool
 	invalid, readFailed           bool
 	discardedProposal             bool // Journal recovery began with a pending allocation.
 	unpublished, preDownCompleted bool
@@ -89,6 +89,11 @@ func (r ReconcileRequest) first(c controller, interrupted bool) work {
 			return exportHeld
 		}
 	case !c.serving:
+		// Pending removals invalidate the grants behind a publication proof.
+		// Retire that generation before asking SQLite for any new snapshot.
+		if len(r.RevokedKeys) > 0 {
+			return recoverJournal
+		}
 		if c.repair && r.Intent == maintain {
 			return skipIntent
 		}
@@ -167,9 +172,16 @@ func (c controller) decide(r ReconcileRequest, e event) (controller, work) {
 // Mutates only the local copy held by decide.
 func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 	o := &c.last
+	// A prepared ticket can still leave restoration pending. Keep the
+	// previous baseline until a replacement has actually started.
+	if e.prepared != nil || e.step == activatePrepared {
+		c.serving = o.RestorePending
+	}
 	switch e.step {
 	case beginIntent:
 		return r.first(*c, e.interrupted)
+	case routes:
+		o.Ready = e.ready
 	case update:
 		if e.err == nil || OnlyPendingRestart(e.err) || errors.Is(e.err, ErrPendingTransport) {
 			c.transportPending = errors.Is(e.err, ErrPendingTransport)
@@ -291,6 +303,11 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 		return recoverJournal
 	case recoverJournal:
 		c.serving, c.hold = false, nil
+		// Revocation can remove the last invalid peer. Let maintenance
+		// revalidate once, independently of the completed removal.
+		if r.Intent == revoke && o.AccessConfirmed {
+			c.repair = false
+		}
 		// A save can invalidate a pending allocation. Finish cleanup and
 		// leave a new start to a separate retry.
 		if r.Intent != revoke && !(r.Intent == save && e.discardedProposal) {
@@ -298,11 +315,13 @@ func (c *controller) next(r ReconcileRequest, e event, before Outcome) work {
 			return cold
 		}
 	case restrict:
+		if r.Intent == save && o.Generation == Retained && o.Next != Rebuild {
+			return update
+		}
 		if r.Intent == restart || r.Intent == boot || (r.Intent == maintain && o.Generation == Absent) {
 			return replace
 		}
 	case cold, replace, activatePrepared:
-		c.serving = false
 		if e.prepared != nil {
 			return activatePrepared
 		}

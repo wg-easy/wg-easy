@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
 import { createError } from 'nuxt/server';
+import { createDebug } from 'obug';
 
 import { PeerAccess, type PeerIdentity, type Revocation } from './peerAccess';
 import { isExpired, type Actor } from './policies';
@@ -60,6 +61,7 @@ type Host = {
   timer?: ReturnType<typeof setTimeout>;
 };
 const hosts = new WeakMap<DatabaseStore, Host>();
+const queueDebug = createDebug('VPN:queue');
 const closing = new WeakMap<DatabaseStore, Promise<void>>();
 let pending: Promise<unknown> = Promise.resolve();
 
@@ -144,20 +146,25 @@ export function interfaceStatus(saved: InterfaceType) {
   };
 }
 
+type CommitMode = 'peer' | 'restart' | 'live';
+
 /** Each caller waits for its own update; a failure must not block later updates. */
 async function enqueue<T>(
   operation: () => Promise<T>,
-  allowQueuedRead = false
+  kind?: CommitMode | 'read'
 ) {
   const database = getDatabase();
   assertOpen(database);
   const result = pending.then(() => {
-    if (!allowQueuedRead) {
+    if (kind !== 'read') {
       assertOpen(database);
     }
     return operation();
   });
   pending = result.catch(() => {});
+  if (kind) {
+    queueDebug('Queued %s operation', kind);
+  }
   return result;
 }
 
@@ -372,7 +379,12 @@ async function currentFingerprint(database: DatabaseStore) {
 async function publishStartedPlan(
   database: DatabaseStore,
   manager: Manager,
-  { addressPlan, publishedFingerprint }: Parameters<Snapshots['publish']>[0]
+  name: string,
+  {
+    token,
+    addressPlan,
+    publishedFingerprint,
+  }: Parameters<Snapshots['publish']>[0]
 ) {
   function assertActive() {
     assertOpen(database);
@@ -403,6 +415,10 @@ async function publishStartedPlan(
     await renumberClients(tx, saved.clients, changes, assertActive);
     // A trigger can rewrite another peer even if every UPDATE affected a row.
     assertSameSnapshot(next, await readSettings(tx));
+    assertActive();
+    // The device can change while SQLite waits for its writer or runs triggers.
+    // The worker still owns this continuation until the commit is acknowledged.
+    await manager.verifyPublication(name, token, addressPlan);
     assertActive();
     return next;
   });
@@ -474,7 +490,7 @@ function snapshots(
     assertOpen: () => assertOpen(database),
     fingerprint: () => currentFingerprint(database),
     async publish(plan) {
-      const saved = await publishStartedPlan(database, manager, plan);
+      const saved = await publishStartedPlan(database, manager, name, plan);
       if (!saved) {
         return 'stale';
       }
@@ -745,7 +761,7 @@ class ReplyCheck extends Error {
 // Generate keys and perform other external effects outside this callback.
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: 'restart' | 'peer' | 'live',
+  mode?: CommitMode,
   actor?: Actor
 ) {
   let changed = false;
@@ -827,7 +843,7 @@ export function commit<T>(
       );
     }
     return result;
-  }, allowQueuedRead).catch((error: unknown) => {
+  }, mode ?? 'read').catch((error: unknown) => {
     if (changed && phase === 'apply' && closing.has(getDatabase())) {
       throw shutdownAfterCommit();
     }

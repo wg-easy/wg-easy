@@ -111,12 +111,12 @@ func (m *Manager) suspendPendingAccess(name string) error {
 }
 
 func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
-	err := m.suspendGeneration(name, nil)
+	err := m.suspendGeneration(name, r)
 	if err != nil && r.Filtering && !errors.Is(err, ErrForeignLink) {
 		// The firewall outlives a failed userspace daemon. Its private anchor
 		// can still close traffic when the primary name is absent. A renamed
 		// link and a replacement at its old primary name are separate devices.
-		named, lookupErr := lookup(name)
+		named, lookupErr := lookupContext(m.cleanupContext, 0, name)
 		if lookupErr != nil {
 			return errors.Join(err, lookupErr)
 		}
@@ -136,7 +136,7 @@ func (m *Manager) applyAccess(name string, input grantSnapshot, revoked []string
 	g := m.generation(name)
 	// Discard any proposal that could still grant the old keys. A pending
 	// restoration contains only the previous network and needs fresh grants.
-	g.replacement = replacement{restore: g.replacement.restore}
+	g.replacement.clear()
 	if g.runtime.record == nil {
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
@@ -257,7 +257,7 @@ func (m *Manager) recordFiltering(r *state.HookRecord, enabled bool) error {
 	if r.Filtering == enabled {
 		return nil
 	}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}

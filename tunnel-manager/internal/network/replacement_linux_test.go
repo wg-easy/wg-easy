@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -198,8 +200,14 @@ func TestStartVerifiesUnfilteredDevice(t *testing.T) {
 			case "link":
 				s.Hooks.PostUp = "ip link set %i down"
 			}
+			marker := filepath.Join(t.TempDir(), "changed")
+			t.Setenv("POST_UP_MARKER", marker)
+			s.Hooks.PostUp += ` && touch "$POST_UP_MARKER"`
 			if _, err := m.StartTunnel(name, "wireguard", s); err == nil || m.Ready(t.Context(), name) {
 				t.Fatalf("accepted modified %s after PostUp: %v", effect, err)
+			}
+			if _, err := os.Stat(marker); err != nil {
+				t.Fatal("PostUp never changed the device:", err)
 			}
 			s.Hooks.PostUp = ""
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil || !m.Ready(t.Context(), name) {
@@ -229,8 +237,8 @@ func TestActivationRequiresPlannedPeerAddresses(t *testing.T) {
 		_, err = m.Activate(name, "wireguard", ticket)
 		return err
 	}
-	if err := activate(); err == nil {
-		t.Fatal("confirmed replacement despite PostUp changing the peer address")
+	if err := activate(); err == nil || !strings.Contains(err.Error(), "peer grants differ") {
+		t.Fatalf("expected peer verification to reject the changed address, got %v", err)
 	}
 	if plan, err := m.StartedPlan(name); err != nil || plan != nil || m.Ready(t.Context(), name) {
 		t.Fatalf("failed activation confirmed addresses: %+v (%v)", plan, err)

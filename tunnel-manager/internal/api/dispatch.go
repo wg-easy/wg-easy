@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
@@ -62,11 +65,14 @@ func unverified(op network.Operation) *network.Outcome {
 	return &network.Outcome{Operation: op, Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
 }
 
-const maxQueuedReads = 8
+const (
+	maxQueuedReads = 8
+	readGrace      = 250 * time.Millisecond
+)
 
 // Hooks, statistics dumps and readiness probes have independent workers. Only this
 // dispatcher writes stdout, so replies can complete in either order.
-func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request, replies <-chan completedRequest, output *json.Encoder, crashes <-chan error) error {
+func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request, replies <-chan completedRequest, stream io.Writer, crashes <-chan error) error {
 	lifecycle := requestQueue{jobs: commands}
 	peerStats := requestQueue{jobs: stats, busyError: "peer statistics are busy"}
 	readiness := requestQueue{jobs: probes, busyError: "tunnel readiness is busy"}
@@ -80,14 +86,60 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 			return &lifecycle
 		}
 	}
+	// Serialize before handing bytes to the writer. Neither a blocked write
+	// nor an abandoned stream can retain a reference to manager state.
+	var queued bytes.Buffer
+	output := json.NewEncoder(&queued)
+	var writing <-chan error
+	var stalled <-chan time.Time
+	defer func() {
+		if writing != nil {
+			if w, ok := stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
+				_ = w.SetWriteDeadline(time.Now())
+			}
+		}
+	}()
 	outstanding := 0
-	for inputs != nil || outstanding > 0 {
+	for inputs != nil || outstanding > 0 || writing != nil || queued.Len() != 0 {
+		if writing == nil && queued.Len() != 0 {
+			data := queued.Bytes()
+			queued = bytes.Buffer{}
+			finished := make(chan error, 1)
+			writing = finished
+			go func() {
+				n, err := stream.Write(data)
+				if err == nil && n != len(data) {
+					err = io.ErrShortWrite
+				}
+				finished <- err
+			}()
+		}
 		sendCommand, command := lifecycle.next()
 		sendStats, poll := peerStats.next()
 		sendProbe, probe := readiness.next()
+		if writing != nil {
+			// Preserve delivery order and avoid starting another operation
+			// before noticing a broken pipe. Still observe EOF and crashes.
+			sendCommand, sendStats, sendProbe = nil, nil, nil
+			if inputs == nil && stalled == nil {
+				// A prompt device can still have a slow reply reader. Leave
+				// the majority of the eight-second budget for teardown.
+				stalled = time.After(3 * time.Second)
+			}
+		}
 		select {
 		case err := <-crashes:
 			return err
+		case <-stalled:
+			return context.DeadlineExceeded
+		case err := <-writing:
+			writing = nil
+			if err != nil {
+				return err
+			}
+			if queued.Len() == 0 {
+				stalled = nil
+			}
 		case r := <-inputs:
 			if r.err == io.EOF {
 				inputs = nil

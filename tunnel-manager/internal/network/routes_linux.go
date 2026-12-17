@@ -147,7 +147,12 @@ func (m *Manager) filterServingRoutes(p *routePlan, r *state.HookRecord, verifie
 }
 
 func (t routeTable) readFor(link *linkBatch) (routeSnapshot, error) {
-	live, err := t.read(link.index, false)
+	var hops nexthopDump
+	if t.id == mainTable {
+		// Scoped site endpoints can rely on a compact multipath uplink.
+		hops = sync.OnceValues(readNexthops)
+	}
+	live, err := t.readRoutes(link.index, false, hops)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +406,7 @@ func (s routeSnapshot) numericTunnelPrefix(addr netip.Addr, wanted map[netip.Pre
 		for _, route := range s[prefix] {
 			// A matching IPv6 source prefix wins over an otherwise
 			// identical destination-only route before metric comparison.
-			if !route.otherSocket && (!wanted[prefix] || route.sourceSpecific || route.metric <= metric) {
+			if !route.otherSocket && !route.skipped && (!wanted[prefix] || route.sourceSpecific || route.metric <= metric) {
 				return netip.Prefix{}
 			}
 		}
@@ -575,7 +580,7 @@ func (p *routePlan) checkLearnedSites(index int, paths routeEndpoints, hookRoute
 		if table.id != unix.RT_TABLE_MAIN {
 			continue
 		}
-		live, err := table.readAfterTeardown(index, hookRoutes, false)
+		live, err := table.readAfterTeardown(index, hookRoutes, paths.listenPort != 0)
 		if err != nil {
 			return err
 		}

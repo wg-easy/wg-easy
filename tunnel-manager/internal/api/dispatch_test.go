@@ -24,7 +24,7 @@ func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 		var output bytes.Buffer
 		finished := make(chan error, 1)
 		go func() {
-			finished <- dispatch(input, commands, stats, probes, replies, json.NewEncoder(&output), nil)
+			finished <- dispatch(input, commands, stats, probes, replies, &output, nil)
 		}()
 
 		start := <-commands
@@ -62,7 +62,7 @@ func testBusyReader(t *testing.T, busyMethod string) {
 	finished := make(chan error, 1)
 	var output bytes.Buffer
 	go func() {
-		finished <- dispatch(input, commands, stats, probes, replies, json.NewEncoder(&output), nil)
+		finished <- dispatch(input, commands, stats, probes, replies, &output, nil)
 	}()
 	busy, other, otherMethod, busyError := stats, probes, readyMethod, "peer statistics are busy"
 	if busyMethod == readyMethod {
@@ -130,7 +130,7 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 	var output bytes.Buffer
 	// No command worker is available before EOF. The dispatcher must
 	// drain accepted requests without executing any of them.
-	if err := dispatch(input, nil, nil, nil, nil, json.NewEncoder(&output), nil); err != nil {
+	if err := dispatch(input, nil, nil, nil, nil, &output, nil); err != nil {
 		t.Fatal(err)
 	}
 	decoder := json.NewDecoder(&output)

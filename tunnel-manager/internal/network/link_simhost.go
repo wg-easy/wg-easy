@@ -21,6 +21,13 @@ func networkNamespace() (string, error) { return "simulated", nil }
 
 func newLinkGroup() uint32 { return simhost.NextGroup() }
 
+func lookupContext(_ context.Context, index int, name string) (*Status, error) {
+	if index != 0 {
+		return lookupIndex(index)
+	}
+	return lookup(name)
+}
+
 func lookup(name string) (*Status, error) {
 	if err := simhost.Fault("lookup"); err != nil {
 		return nil, err
@@ -90,7 +97,7 @@ func create(_ context.Context, name, kind, control string, group uint32, driver 
 	return nil, l.Write()
 }
 
-func removeCheckedLink(_ string, inspect func() (*Status, error)) error {
+func removeCheckedLink(_ context.Context, _ string, inspect func() (*Status, error)) error {
 	l, err := inspect()
 	if err != nil || l == nil {
 		return err
@@ -122,7 +129,7 @@ func (*Manager) bringUp(s *Status) error {
 }
 
 func (m *Manager) suspendGeneration(name string, r *state.HookRecord) error {
-	status, err := m.status(name, r)
+	status, err := m.status(m.cleanupContext, name, r)
 	if err != nil || status == nil {
 		return err
 	}
@@ -145,7 +152,7 @@ func (m *Manager) suspendGeneration(name string, r *state.HookRecord) error {
 	return l.Write()
 }
 
-func ensureAddress(index int, p netip.Prefix) error {
+func ensureAddress(_ context.Context, index int, p netip.Prefix) error {
 	l, err := linkAt(index)
 	if err != nil {
 		return err
@@ -156,7 +163,10 @@ func ensureAddress(index int, p netip.Prefix) error {
 	return l.Write()
 }
 
-func verifyGateways(index int, p []netip.Prefix) error {
+func verifyGateways(ctx context.Context, index int, p []netip.Prefix) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := simhost.Fault("read-addresses"); err != nil {
 		return err
 	}
@@ -196,7 +206,7 @@ func newLinkDriver(kind string, _ *vpn.AmneziaSettings) (*restartDriver, error) 
 
 func (*Manager) observePoolBroadcast(string, []netip.Prefix) func() { return func() {} }
 func (*Manager) watchHookRoutes(string) func()                      { return func() {} }
-func recoverLegacyStagedLink(string, string) error                  { return nil }
+func recoverLegacyStagedLink(context.Context, string, string) error { return nil }
 func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
 func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState, _ routeEndpoints) (error, error) {
 	if err := simhost.Fault("read-routes"); err != nil {
@@ -241,7 +251,10 @@ func nexthopsRemovedWithLink(int) (map[uint32]bool, error) { return nil, nil }
 func (*routePlan) checkLearnedSites(int, routeEndpoints, hookRouteChanges) error {
 	return nil
 }
-func (*Manager) checkLiveEndpoints(context.Context, string, tunnelConfig) error { return nil }
+func (paths routeEndpoints) checkPoolEndpoint(index int, addresses []netip.Prefix, ep netip.AddrPort) error {
+	paths.endpoints = []netip.AddrPort{ep}
+	return paths.checkStartedPools(index, addresses)
+}
 
 func (*Manager) setMTU(link *Status, mtu int) error {
 	l, err := linkAt(link.Index)
@@ -252,5 +265,8 @@ func (*Manager) setMTU(link *Status, mtu int) error {
 		return err
 	}
 	l.MTU = mtu
-	return l.Write()
+	if err := l.Write(); err != nil {
+		return err
+	}
+	return simhost.Fault("after:mtu")
 }

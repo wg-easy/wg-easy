@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -13,6 +15,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
 func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
@@ -43,7 +46,7 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 			t.Error(err)
 		}
 	}()
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +74,7 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 	}
 	session, disconnect := context.WithCancel(parent)
 	defer disconnect()
+	disconnected := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -83,6 +87,7 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 			if _, err := io.ReadFull(conn, req[:]); err == nil && string(req[:]) == "get=1\n\n" {
 				if first {
 					disconnect()
+					close(disconnected)
 					_, _ = io.Copy(io.Discard, conn)
 				} else {
 					_, _ = io.WriteString(conn, "errno=0\n\n")
@@ -99,6 +104,11 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 	start := time.Now()
 	err = m.Recover(name, false)
 	end()
+	select {
+	case <-disconnected:
+	default:
+		t.Fatal("probe returned before the server observed the request and disconnected")
+	}
 	if !errors.Is(err, wantErr) || time.Since(start) >= limit {
 		t.Errorf("stalled protocol probe took %s and returned %v", time.Since(start), err)
 	}
@@ -122,5 +132,58 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 	}
 	if r, err := j.Read(name); err != nil || r != nil {
 		t.Fatalf("journal after teardown = %v, %v", r, err)
+	}
+}
+
+func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
+	EnterNetworkNamespace(t)
+	m := NewManager(t.TempDir())
+	name := "wgc" + rand.Text()[:10]
+	tun := &netlink.Tuntap{Name: name, Mode: netlink.TUNTAP_MODE_TUN}
+	if err := netlink.LinkAdd(tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetGroup(tun, 17); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := networkNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.HookRecord{Name: name, Index: tun.Index, Namespace: ns, LinkGroup: 17, Owner: rand.Text()}
+	public := filepath.Join("/var/run/wireguard", name+".sock")
+	if err := os.MkdirAll(filepath.Dir(public), 0755); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	private := vpn.UserspaceSocketPath(vpn.WireGuard, ":"+socketID(record.Owner, name)[1:])
+	if err := os.Link(public, private); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(private)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = withRecordedDevice(canceled, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
+		t.Fatal("started a device operation after its budget expired")
+		return nil, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("initial ownership check: %v", err)
+	}
+
+	// The operation succeeds, but the inherited daemon stops responding
+	// during the final ownership probe. Keep the manager's cleanup time.
+	step, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	stats, err := withRecordedDevice(step, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
+		return &vpn.DeviceStats{}, nil
+	})
+	if stats != nil || !errors.Is(err, context.DeadlineExceeded) || m.cleanupContext.Err() != nil {
+		t.Fatalf("final ownership check: %v, %v", stats, err)
 	}
 }

@@ -24,11 +24,12 @@ import (
 )
 
 type request struct {
-	reconcile network.ReconcileRequest
-	rejected  bool
-	ID        uint64    `json:"id"`
-	Method    string    `json:"method"`
-	Params    saveProbe `json:"params"`
+	reconcile   network.ReconcileRequest
+	verifyToken string
+	rejected    bool
+	ID          uint64    `json:"id"`
+	Method      string    `json:"method"`
+	Params      saveProbe `json:"params"`
 }
 
 // Only the inputs to save-time checks cross this boundary. In particular,
@@ -74,6 +75,7 @@ type response struct {
 const peerStatsMethod = "tunnel.peerStats"
 const readyMethod = "tunnel.ready"
 const reconcileMethod = "tunnel.reconcile"
+const verifyMethod = "tunnel.verifyPublication"
 
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
 	op, run := req.lifecycle()
@@ -81,7 +83,7 @@ func handle(ctx context.Context, req *request, manager *network.Manager) respons
 	var err error
 	// Read workers never consult the session's mutable continuation.
 	read := req.Method == peerStatsMethod || req.Method == readyMethod || req.Method == "ping"
-	if !read && req.Method != reconcileMethod && manager.AwaitingResponse() {
+	if !read && req.Method != reconcileMethod && req.Method != verifyMethod && manager.AwaitingResponse() {
 		err = network.ErrInvalidReconcile
 	} else if run != nil {
 		result, err = run(manager)
@@ -134,6 +136,11 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 	case readyMethod:
 		return manager.ServingReady(ctx, p.Name), nil
 
+	case verifyMethod:
+		if req.rejected {
+			return nil, network.ErrInvalidReconcile
+		}
+		return manager.VerifyPublication(p.Name, req.verifyToken)
 	case "tunnel.check":
 		if req.rejected {
 			return nil, errors.New("invalid tunnel check")
@@ -197,6 +204,17 @@ func decodeRequest(line []byte) *request {
 	}
 	if req.Method == "tunnel.check" {
 		req.rejected = jsonv2.Unmarshal(line, req, jsonv2.RejectUnknownMembers(true)) != nil
+	} else if req.Method == verifyMethod {
+		var probe struct {
+			ID     uint64 `json:"id"`
+			Method string `json:"method"`
+			Params struct {
+				Name  string `json:"name"`
+				Token string `json:"token"`
+			} `json:"params"`
+		}
+		req.rejected = jsonv2.Unmarshal(line, &probe, jsonv2.RejectUnknownMembers(true)) != nil
+		req.verifyToken = probe.Params.Token
 	} else if req.Method == reconcileMethod {
 		var command struct {
 			ID     uint64                   `json:"id"`
@@ -278,14 +296,14 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		// EOF drains one accepted poll per reader. Give responsive devices time
 		// to reply while keeping stalled reads within the shutdown budget.
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(readGrace):
 			cancelReads()
 		case <-done:
 		}
 	}()
 	finished := make(chan error, 1)
 	go func() {
-		finished <- dispatch(inputs, commands, stats, probes, replies, json.NewEncoder(output), manager.Crashes())
+		finished <- dispatch(inputs, commands, stats, probes, replies, output, manager.Crashes())
 		cancelSession() // A failed reply or daemon exit ends the session even with stdin open.
 		cancelReads()
 		close(done)

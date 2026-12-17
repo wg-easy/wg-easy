@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -226,12 +228,17 @@ func testFilterPolicyAfterPreparation(t *testing.T, fault string) {
 set -e
 rules=$(cat)
 echo "$rules" | "$REAL_RESTORE" "$@"
+for arg do
+    if [ "$arg" = --test ]; then exit 0; fi
+done
 case "$REMOVE_RULE:$rules" in
     "outbound guard:"*"-I OUTPUT -o wg-filter-late"*)
         ip6tables -D OUTPUT -o wg-filter-late -m comment --comment "wg-easy rebuild wg-filter-late" -j DROP ;;
     "client jump:"*"-I FORWARD -i wg-filter-late -j WG_CLIENTS_wg-filter-late"*)
         ip6tables -D FORWARD -i wg-filter-late -j WG_CLIENTS_wg-filter-late ;;
+    *) exit 0 ;;
 esac
+: > "$0.removed"
 `
 	if err := os.WriteFile(filepath.Join(dir, "ip6tables-restore"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
@@ -240,6 +247,9 @@ esac
 	t.Setenv("PATH", dir+":"+path)
 	if _, err := m.Activate(name, vpn.WireGuard, ticket); err == nil || !strings.Contains(err.Error(), "ip6tables") {
 		t.Fatalf("activation with missing IPv6 policy: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ip6tables-restore.removed")); err != nil {
+		t.Fatal("failed to remove the committed IPv6 rule:", err)
 	}
 	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("hook ran with incomplete policy")

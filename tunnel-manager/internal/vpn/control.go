@@ -22,7 +22,7 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 			return c.socket().request(ctx, userspaceConfig(cfg), nil)
 		}}, nil
 	}
-	return c.openKernel(name)
+	return c.openKernel(ctx, name)
 }
 
 func (c Control) Stats(ctx context.Context, name string) (*DeviceStats, error) {
@@ -30,7 +30,7 @@ func (c Control) Stats(ctx context.Context, name string) (*DeviceStats, error) {
 		return nil, err
 	}
 	if !c.Userspace {
-		return c.kernelStats(name)
+		return c.kernelStats(ctx, name)
 	}
 	dump, err := c.socket().readDevice(ctx, c, false)
 	if err != nil {

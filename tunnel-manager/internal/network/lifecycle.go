@@ -164,7 +164,7 @@ func (a *attempt) observe() Generation {
 	if r == nil {
 		if a.before != nil {
 			// Check the index too. An absent name can hide a renamed link.
-			link, same, err := m.linkForTeardown(a.before)
+			link, same, err := m.linkForTeardown(m.cleanupContext, a.before)
 			if err == nil && same && link == nil {
 				return Absent
 			}
@@ -173,7 +173,7 @@ func (a *attempt) observe() Generation {
 		}
 		return Unknown
 	}
-	link, same, err := m.linkForTeardown(r)
+	link, same, err := m.linkForTeardown(m.cleanupContext, r)
 	if err == nil && same && link == nil {
 		return Absent
 	}
@@ -299,7 +299,7 @@ func (a attempt) finish(err *error) {
 	f := observation{
 		operation: a.operation, generation: generation, confirmed: confirmed, proof: proof,
 		ready:          generation.survived() && a.m.Ready(a.m.sessionContext, a.name),
-		restorePending: g.replacement.restore != nil,
+		restorePending: g.restore != nil,
 		err:            *err, staged: a.staged, retryLive: a.retryLive, restoring: a.restoring,
 		preDownCompleted: g.runtime.preDownCompleted, pendingRoutes: g.runtime.pendingRoutes,
 		rebuild: g.base.rebuild,

@@ -63,11 +63,12 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 }
 
 type liveRoute struct {
-	index           int    // Outgoing interface for a single-path route.
+	index           int    // Outgoing interface common to all usable paths.
 	removedWithLink bool   // Linux removes this route when unregistering the old link.
 	nextHopID       uint32 // A compact nexthop-object route whose devices need a separate lookup.
 	metric          uint32
 	otherSocket     bool // Its TOS or source prefix excludes the initial UDP lookup.
+	skipped         bool // A unicast lookup skips every surviving nexthop.
 	sourceSpecific  bool
 	direct          bool // Unicast through this link without a gateway.
 	managed         bool // Matches every attribute of a route wg-easy installs.

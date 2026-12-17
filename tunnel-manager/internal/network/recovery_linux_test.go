@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -233,7 +235,7 @@ func TestHeldTunnelGone(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			j, err := m.owner.OpenHookJournal()
+			j, err := m.owner.OpenHookJournal(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +320,7 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			if _, err := m.owner.Claim(); err != nil {
 				t.Fatal(err)
 			}
-			j, err := m.owner.OpenHookJournal()
+			j, err := m.owner.OpenHookJournal(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -423,7 +425,7 @@ func TestRecoverLinkCreationIntent(t *testing.T) {
 			if _, err := m.owner.Claim(); err != nil {
 				t.Fatal(err)
 			}
-			j, err := m.owner.OpenHookJournal()
+			j, err := m.owner.OpenHookJournal(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -494,7 +496,7 @@ func TestRecoverMismatchedRecordedKind(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +617,7 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				}
 			}
 			swapped := false
-			err := removeCheckedLink(link.Name, func() (*Status, error) {
+			err := removeCheckedLink(t.Context(), link.Name, func() (*Status, error) {
 				if !swapped && when == "before inspection" {
 					swap()
 				}
@@ -651,7 +653,7 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := link.Attrs().Name
-		err := removeCheckedLink(name, func() (*Status, error) {
+		err := removeCheckedLink(t.Context(), name, func() (*Status, error) {
 			seen, err := lookup(name)
 			if err != nil || seen == nil || len(seen.altNames) != 0 {
 				t.Fatalf("changed foreign link during inspection: %+v (%v)", seen, err)
@@ -666,7 +668,7 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 
 func testLinkBatch(link netlink.Link) *linkBatch {
 	device := &peerDevice{link: *linkStatus(link)}
-	return &linkBatch{index: device.link.Index, inspect: device.currentLink}
+	return &linkBatch{index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(context.Background()) }}
 }
 
 func TestRouteReplacementAfterSnapshot(t *testing.T) {

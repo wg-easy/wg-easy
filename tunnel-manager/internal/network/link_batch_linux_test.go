@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -48,7 +50,7 @@ func TestAddressBatchChecksGeneration(t *testing.T) {
 				return slices.ContainsFunc(addrs, func(a netlink.Addr) bool { return a.IPNet.String() == prefix.String() })
 			}
 			batch := changeBatchMarker(t, dev, func() bool { return has(first) })
-			if err := batch.ensureAddresses(dev.Name, tc.want); !errors.Is(err, ErrForeignLink) {
+			if err := batch.ensureAddresses(t.Context(), dev.Name, tc.want); !errors.Is(err, ErrForeignLink) {
 				t.Fatalf("address batch after marker changed: %v", err)
 			}
 			if !has(first) || has(second) {

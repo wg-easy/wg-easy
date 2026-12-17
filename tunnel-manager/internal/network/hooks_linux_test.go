@@ -1,8 +1,9 @@
+//go:build !simhost
+
 package network_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,31 @@ func TestRestoreWaitsForCurrentGrants(t *testing.T) {
 	}
 	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
 		t.Fatalf("restored wrong port: %s", port)
+	}
+}
+
+func TestReplacementAfterPreDownRemovesLink(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	t.Setenv("WG_TEST_DOWN_LOG", filepath.Join(dir, "post"))
+	const name = "wg-self-delete"
+	m := testManager(t, dir)
+	s := testStartup(t)
+	s.Hooks.PreDown = "ip link delete dev %i"
+	s.Hooks.PostDown = `echo done >> "$WG_TEST_DOWN_LOG"`
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort++
+	s.Hooks = hooks.Commands{}
+	if err := replace(m, name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(os.Getenv("WG_TEST_DOWN_LOG")); err != nil || string(data) != "done\n" {
+		t.Fatalf("PostDown after link removal: %q, %v", data, err)
+	}
+	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51821" {
+		t.Fatalf("replacement port = %s", port)
 	}
 }
 
@@ -553,6 +579,16 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 	}
 }
 
+func breakHookInterpreter(t *testing.T, dir string) func() {
+	t.Helper()
+	path := os.Getenv("PATH")
+	if err := os.WriteFile(filepath.Join(dir, "bash"), []byte("invalid executable"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+path)
+	return func() { t.Setenv("PATH", path) }
+}
+
 func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 	for _, phase := range []string{"PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
@@ -570,9 +606,8 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			defer m.BeginSession(ctx)()
+			// Even PostDown's cleanup grace cannot launch a missing interpreter.
+			restore := breakHookInterpreter(t, dir)
 			if err := m.Recover(name, false); !errors.Is(err, hooks.ErrNotStarted) {
 				t.Fatalf("expected pending %s: %v", phase, err)
 			}
@@ -587,6 +622,7 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 			if !errors.Is(err, hooks.ErrNotStarted) {
 				t.Fatalf("close with pending %s: %v", phase, err)
 			}
+			restore()
 			fresh := testManager(t, dir)
 			for range 2 {
 				if err := fresh.Recover(name, false); err != nil {
@@ -1080,7 +1116,7 @@ func TestConfiguredHookOrder(t *testing.T) {
 [[ $(ip -o link show dev %i) == *'state DOWN'* ]];
 [[ $(wg show %i public-key) == "(none)" ]];
 cmd echo pre >> "$CONFIG_FILE.log"`,
-		PostUp:   `[[ $(wg show %i public-key) != "(none)" ]]; wg set %i fwmark 0xca6c; get_fwmark mark; [[ $mark == 51820 ]]; echo up >> "$CONFIG_FILE.log"`,
+		PostUp:   `key=$(wg show %i public-key); [[ -n $key && $key != "(none)" ]]; wg set %i fwmark 0xca6c; get_fwmark mark; [[ $mark == 51820 ]]; echo up >> "$CONFIG_FILE.log"`,
 		PreDown:  "[[ $DISABLE_IPV6 == true && $MTU == 1400 ]]; get_fwmark mark; [[ $mark == 51820 ]] # verify the original mark\r\necho down >> \"$CONFIG_FILE.log\"",
 		PostDown: `if get_fwmark mark; then exit 1; fi; echo removed >> "$CONFIG_FILE.log"`,
 	}

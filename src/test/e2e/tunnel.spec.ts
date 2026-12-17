@@ -120,8 +120,9 @@ test('keeps peers online with an automatic default while maintenance retries a s
   test.slow(); // Wait for the real maintenance timer.
   const healthy = await create('Healthy peer');
   const gateway = await create('Site gateway');
+  const peer = await json(gateway);
   await post(gateway, {
-    ...(await json(gateway)),
+    ...peer,
     serverAllowedIps: ['0.0.0.0/0', siteSubnet],
   });
   const hookLog = '/tmp/site-conflict-hooks';
@@ -137,14 +138,25 @@ test('keeps peers online with an automatic default while maintenance retries a s
   expect(restart.status()).toBe(409);
   expect((await restart.json()).message).toContain(siteSubnet);
   expect((await request.get('/api/health')).status()).toBe(204);
-  expect((await json('/api/admin/interface')).restartRequired).toBe(false);
+  expect(await json('/api/admin/interface')).toMatchObject({
+    restartRequired: false,
+    syncReason: expect.stringContaining(siteSubnet),
+  });
+  const expectGateway = async () => {
+    const grants = (await app.show('allowed-ips'))
+      .split('\n')
+      .map((line) => line.split(/[\s,]+/))
+      .find(([key]) => key === peer.publicKey);
+    expect(grants).toContain('0.0.0.0/0');
+    expect(
+      await app.execServer(['ip', 'route', 'get', '203.0.113.1'])
+    ).toContain('dev wg0');
+  };
 
   const siteRoute = () =>
     app.execServer(['ip', 'route', 'show', 'exact', siteSubnet]);
   expect(await siteRoute()).toContain('dev eth0');
-  expect(await app.execServer(['ip', 'route', 'get', '203.0.113.1'])).toContain(
-    'dev wg0'
-  );
+  await expectGateway();
   const ifindex = await app.read('/sys/class/net/wg0/ifindex');
   expect(await app.read(hookLog)).toBe('PostUp');
   await app.connectClient(await download(healthy));
@@ -154,9 +166,10 @@ test('keeps peers online with an automatic default while maintenance retries a s
   await expect
     .poll(siteRoute, { timeout: 75_000, intervals: [1000] })
     .toContain('dev wg0');
-  expect(await app.execServer(['ip', 'route', 'get', '203.0.113.1'])).toContain(
-    'dev wg0'
-  );
+  await expectGateway();
+  await expect
+    .poll(async () => (await json('/api/admin/interface')).syncReason)
+    .toBeUndefined();
   expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(ifindex);
   expect(await app.read(hookLog)).toBe('PostUp');
   expect(await app.pingFromClient('10.8.0.1')).toBe(true);

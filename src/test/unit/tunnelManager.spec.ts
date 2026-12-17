@@ -34,10 +34,10 @@ async function fileBackedVpn() {
   return { ...fixture, observer, addresses };
 }
 
-test(
-  'shutdown interrupts a startup hook and drains queued work without reconnecting',
+test.each(['queue', 'HTTP'])(
+  'shutdown interrupts a startup hook and waits for both drains when %s finishes first',
   { timeout: 15_000 },
-  async () => {
+  async (first) => {
     const { store, manager, addresses } = await fileBackedVpn();
     await store.clients.update(1, { ipv4Address: '10.8.0.42' });
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -71,22 +71,30 @@ test(
       'shutting down'
     );
     const httpDrained = Promise.withResolvers<undefined>();
-    const stopped = lifecycle.stop(httpDrained.promise);
     const onStopped = vi.fn();
-    void stopped.then(onStopped);
-    expect(manager.close).toHaveBeenCalledOnce();
-    await startup;
-    await reading.promise;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(onStopped).not.toHaveBeenCalled();
-    await expect(lifecycle.restart()).rejects.toThrow('shutting down');
-    finishRead.resolve(undefined);
-    await queuedRead;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(onStopped).not.toHaveBeenCalled();
-    await expect(lifecycle.restart()).rejects.toThrow('shutting down');
-    httpDrained.resolve(undefined);
-    await Promise.all([stopped, queuedRestart, rejectedWrite]);
+    const stopped = lifecycle.stop(httpDrained.promise).then(onStopped);
+    const work = [startup, stopped, queuedRead, queuedRestart, rejectedWrite];
+    try {
+      expect(manager.close).toHaveBeenCalledOnce();
+      await startup;
+      await reading.promise;
+      await manager.close.mock.results[0]!.value;
+      if (first === 'queue') {
+        finishRead.resolve(undefined);
+        await Promise.all([queuedRead, queuedRestart, rejectedWrite]);
+      } else {
+        httpDrained.resolve(undefined);
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(onStopped).not.toHaveBeenCalled();
+      await expect(lifecycle.restart()).rejects.toThrow('shutting down');
+    } finally {
+      finishRead.resolve(undefined);
+      httpDrained.resolve(undefined);
+      await Promise.allSettled(work);
+    }
+    await Promise.all(work);
+    expect(onStopped).toHaveBeenCalledOnce();
     expect(queuedMutation).not.toHaveBeenCalled();
     expect(await addresses()).toEqual(['10.8.0.42']);
     expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
@@ -267,6 +275,52 @@ const wireOutcome = {
   inspectionHold: false,
   next: 'recover',
 };
+
+const cancelled = {
+  error: 'tunnel manager is closing',
+  status: 503,
+  outcome: {
+    ...wireOutcome,
+    terminal: undefined,
+    intent: 'boot',
+    operation: 'reconcile',
+    generation: 'unknown',
+    accessConfirmed: false,
+  },
+};
+
+test('EOF cancellation rejects queued work without interrupting teardown at the request deadline', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wg-cancel-'));
+  const executable = join(dir, 'manager.mjs');
+  await writeFile(
+    executable,
+    `#!${process.execPath}
+import { createInterface } from 'node:readline';
+let id;
+for await (const line of createInterface({ input: process.stdin })) {
+  id = JSON.parse(line).id;
+}
+console.log(JSON.stringify({ id, ...${JSON.stringify(cancelled)} }));
+`,
+    { mode: 0o700 }
+  );
+  const manager = ipc.startTunnelManager(executable);
+  onTestFinished(async () => {
+    vi.useRealTimers();
+    await manager.close().catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const result = manager
+    .exchange('wg0', { intent: 'boot' })
+    .catch((error: unknown) => error);
+  vi.advanceTimersByTime(299_999);
+  const stopped = manager.close();
+  vi.advanceTimersByTime(2);
+  await stopped;
+  expect(await result).toMatchObject({ status: 503, message: cancelled.error });
+  expect(await result).not.toHaveProperty('outcome');
+});
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'wg-manager-'));
@@ -669,6 +723,7 @@ test.each([
 );
 
 test.each([
+  cancelled,
   { result: true, outcome: { ...wireOutcome, intent: 'save' } },
   {
     result: true,
@@ -979,6 +1034,25 @@ test.each(['peer', 'interface'])(
   }
 );
 
+test('reports an invalid endpoint together with a failed restriction', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  await store.clients.update(1, { serverEndpoint: 'no-port' });
+  manager.reply.mockImplementation(async ({ result }) => {
+    if (result !== true && 'kind' in result && result.kind === 'grants') {
+      vi.spyOn(store, 'transaction').mockRejectedValueOnce(
+        new Error('read failed')
+      );
+    }
+  });
+  const diagnostic =
+    /invalid endpoint\ntunnel peer access is pending reconciliation/;
+  await expect(lifecycle.restart()).rejects.toThrow(diagnostic);
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+  ).toMatch(diagnostic);
+});
+
 test('shutdown rolls back expiry before live reconciliation', async () => {
   const { store, manager, observer } = await fileBackedVpn();
   await lifecycle.start();
@@ -1190,6 +1264,24 @@ test('saves individual peer repairs while the tunnel is down', async () => {
   );
   expect(manager.cold).toHaveBeenCalledOnce();
 });
+
+test.each(['disable', 'delete'] as const)(
+  'maintenance retries a cold start after %s removes the last invalid peer',
+  async (action) => {
+    const { store, manager } = await vpnFixture();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await store.clients.update(1, { serverEndpoint: 'broken' });
+    await lifecycle.start();
+    await lifecycle.maintain();
+    expect(manager.cold).not.toHaveBeenCalled();
+    await clients.apply(admin, 1, action);
+    expect(manager.cold).not.toHaveBeenCalled();
+    await lifecycle.maintain();
+    expect(manager.cold).toHaveBeenCalledOnce();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+    expect((await manager.live()).peers).toEqual([]);
+  }
+);
 
 test.each(['disable', 'delete'])(
   'returns a committed %s while another peer prevents startup',

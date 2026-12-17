@@ -21,6 +21,12 @@ const savedFields = {
 const updateSchemas = {
   wireguard: clientUpdateSchemas.wireguard.extend(savedFields),
   amneziawg: clientUpdateSchemas.amneziawg.safeExtend(savedFields),
+  // Older versions accepted a fractional Jc. The authorized row must
+  // match before the validator allows a form to echo it unchanged.
+  savedAmnezia: clientUpdateSchemas.amneziawg.safeExtend({
+    ...savedFields,
+    jC: z.number().min(1).max(128).nullable(),
+  }),
 };
 const changedExpiry = clientUpdateSchemas.wireguard.pick({ expiresAt: true });
 const changedRoutes = clientUpdateSchemas.wireguard.pick({ allowedIps: true });

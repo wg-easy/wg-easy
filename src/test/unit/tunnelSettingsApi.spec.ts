@@ -230,6 +230,25 @@ test.each(['wireguard', 'amneziawg'] as const)(
   }
 );
 
+test('allows an unchanged fractional client Jc but rejects a new or stale fractional value', async () => {
+  const store = await settingsFixture('amneziawg');
+  await store.clients.update(1, { jC: 7.5 });
+  const form = { ...(await store.clients.getPublic(1)), name: 'Renamed' };
+  await updateClient(post('client/1', form));
+  expect(await store.clients.getPublic(1)).toMatchObject({
+    name: 'Renamed',
+    jC: 7.5,
+  });
+  await expect(
+    updateClient(post('client/1', { ...form, jC: 8.5 }))
+  ).rejects.toMatchObject({ status: 400 });
+  await updateClient(post('client/1', { ...form, jC: 7 }));
+  await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
+    status: 400,
+  });
+  expect((await store.clients.getPublic(1))?.jC).toBe(7);
+});
+
 test('allows an active AmneziaWG interface to retain legacy values while changing other fields', async () => {
   const store = await settingsFixture('amneziawg');
   await store.interfaces.update({ jC: 0, h1: '0' });

@@ -15,7 +15,7 @@ type Request = Exclude<ReconcileReply['result'], true>;
 type Answer<K extends string> = Extract<DataResponse, Record<K, unknown>>[K];
 type Publication = Pick<
   Extract<Request, { kind: 'publish' }>,
-  'addressPlan' | 'publishedFingerprint'
+  'token' | 'addressPlan' | 'publishedFingerprint'
 >;
 
 // Each callback owns one short SQLite transaction. Only publish can commit
@@ -31,11 +31,13 @@ export type Snapshots = {
   publish(plan: Publication): Promise<'committed' | 'stale'>;
 };
 
+const invalidSettings = 'Invalid saved tunnel settings.';
+
 // A validation rejection authorizes a fallback grant read. An unavailable
 // SQLite database does not establish that the saved settings need repair.
 export class InvalidSnapshot extends Error {
   constructor(cause: unknown) {
-    super('Invalid saved tunnel settings.', { cause });
+    super(invalidSettings, { cause });
   }
 }
 
@@ -150,7 +152,7 @@ function failedAnswer(
     token,
     invalid,
     failure: invalid
-      ? 'Invalid saved tunnel settings.'
+      ? invalidSettings
       : 'Could not read the saved tunnel settings.',
   };
 }
@@ -207,6 +209,15 @@ export async function reconcileTunnel(
         ? terminalOutcome.safeParse(cause.outcome).data
         : undefined;
     access.finish(outcome, false);
+    // Keep the validation status, but include any subsequent failure applying
+    // fallback grants. A successful restriction adds no diagnostic.
+    if (
+      localFailure instanceof Error &&
+      cause instanceof Error &&
+      cause.message.startsWith(invalidSettings + '\n')
+    ) {
+      localFailure.message += cause.message.slice(invalidSettings.length);
+    }
     const error =
       localFailure instanceof Error
         ? Object.assign(localFailure, { outcome })

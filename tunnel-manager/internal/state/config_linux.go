@@ -166,18 +166,17 @@ func inodeFlags(file *os.File, mode os.FileMode) (uint32, error) {
 	}
 	// An O_PATH handle pins the inode but cannot issue ioctls.
 	reader, err := os.OpenFile(fdPath(file), os.O_RDONLY|unix.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EAGAIN) {
-		// Replacing the directory entry does not require opening its contents.
-		return 0, nil
-	}
+	// Only reach this fallback when statx could not settle both flags.
+	// A refused or blocked open leaves replacement eligibility unknown.
 	if err != nil {
 		return 0, err
 	}
 	defer closeDirectory(reader)
 	flags, err := unix.IoctlGetUint32(int(reader.Fd()), unix.FS_IOC_GETFLAGS)
 	switch err {
-	case unix.ENOTTY, unix.EOPNOTSUPP, unix.ENOSYS, unix.EINVAL, unix.EPERM, unix.EACCES:
-		// This filesystem or container profile does not expose inode flags.
+	case unix.ENOTTY, unix.EOPNOTSUPP:
+		// The filesystem has no inode flags interface. Permission failures
+		// on filesystems supporting it must still block teardown.
 		return 0, nil
 	}
 	return flags, err

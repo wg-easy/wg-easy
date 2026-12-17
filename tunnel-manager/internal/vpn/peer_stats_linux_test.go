@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package vpn
 
 import (
@@ -36,7 +38,7 @@ func TestMultipartPeerStatsKeepFirstCounters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := dump.decodePeers(decoder); err != nil {
+		if err := dump.decodePeers(t.Context(), decoder); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -59,7 +61,7 @@ func TestInterruptedPeerDump(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			control := Control{Name: "wg0", Index: 42, Kind: WireGuard}
-			snapshot, err := control.completeKernelDump(control.Name, 1, true, func() ([][]byte, error) {
+			snapshot, err := control.completeKernelDump(t.Context(), control.Name, 1, true, func() ([][]byte, error) {
 				if calls == len(tc.replies) {
 					t.Fatal("unexpected dump retry")
 				}

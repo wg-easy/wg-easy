@@ -3,19 +3,16 @@
 package network
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
-	"slices"
 	"strconv"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
 
@@ -157,36 +154,4 @@ func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (
 		return socketRoute{}, errors.New("route has no outgoing interface")
 	}
 	return route, nil
-}
-
-// A live update keeps learned endpoints when a saved address cannot be used.
-// ProposedEndpoints records each failure on its peer for the subsequent apply.
-func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig) error {
-	checkPools := len(s.addresses) > 0 && slices.ContainsFunc(s.peers, func(p vpn.Peer) bool { return p.Endpoint != nil })
-	if !checkPools && s.automaticPadding() == 0 {
-		return nil
-	}
-	control, err := m.WireGuardControl(name)
-	if err != nil {
-		return err
-	}
-	if s.automaticPadding() > 0 {
-		control.ResolveEndpoints(ctx, s.peers)
-	}
-	device, err := m.readDeviceStats(ctx, name)
-	if err != nil {
-		return err
-	}
-	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.generation(name).runtime.daemon != nil}
-	peerCount := len(s.peers)
-	if s.peers == nil {
-		// A device-only save keeps every peer.
-		paths.endpoints = device.Endpoints()
-		peerCount = len(device.Peers)
-	} else {
-		paths.endpoints, _ = control.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
-			return paths.checkPoolEndpoint(m.generation(name).link.index, s.addresses, ep)
-		})
-	}
-	return s.checkPadding(name, paths, peerCount, m.generation(name).base.autoMTU)
 }

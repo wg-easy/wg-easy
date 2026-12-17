@@ -230,6 +230,13 @@ for (const source of baselines) {
         const hashes = JSON.parse(
           await readFile(join(fixtures, source + '.json'), 'utf8')
         );
+        // Check the seeded profiles five minutes before the fixture links expire.
+        const clock = vi
+          .spyOn(Date, 'now')
+          .mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+        onTestFinished(() => {
+          clock.mockRestore();
+        });
         for (const id of [1, 2]) {
           const expected = hashes[[id, ipv6, kind === 'amneziawg'].join('-')];
           for (const result of [

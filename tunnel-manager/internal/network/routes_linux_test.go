@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -522,8 +524,9 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 
 // Replace the snapshot under a former name, using the IPv4-mapped
 // spelling of the new observation to exercise the actual socket family.
-func moveRoamingSnapshot(path string) string {
-	return fmt.Sprintf(`mv %q %q && sed -i 's/192\.0\.2\.9/[::ffff:198.51.100.99]/' %q`, path, path+"-old", path+"-old")
+func moveRoamingSnapshot(t *testing.T, path string) string {
+	t.Setenv("WG_TEST_SNAPSHOT", path)
+	return `mv "$WG_TEST_SNAPSHOT" "$WG_TEST_SNAPSHOT-old" && sed -i 's/192\.0\.2\.9/[::ffff:198.51.100.99]/' "$WG_TEST_SNAPSHOT-old"`
 }
 
 func TestSilentRestartUsesFresherJournal(t *testing.T) {
@@ -540,7 +543,7 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			}
 			runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "192.0.2.9:51821")
 			journal := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
-			move := moveRoamingSnapshot(journal)
+			move := moveRoamingSnapshot(t, journal)
 			s.Hooks.PostDown = "true"
 			if phase == "PreDown" {
 				s.Hooks.PreDown = move
@@ -589,7 +592,7 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 	s.Clients = testClients(testKey(t))
 	key := s.Clients[0].PublicKey
 	// A snapshot under a former name becomes eligible after teardown.
-	s.Hooks.PostDown = moveRoamingSnapshot(journal)
+	s.Hooks.PostDown = moveRoamingSnapshot(t, journal)
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@
 package supervisor
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -87,7 +88,7 @@ func inspectSockets(name, kind, control string, serving vpn.Control, remove bool
 			return err
 		}
 		if serving.SocketInode == nil || !os.SameFile(info, serving.SocketInode) {
-			if err := checkInactiveSocket(path, info); err != nil {
+			if err := checkInactiveSocket(context.Background(), path, info); err != nil {
 				return err
 			}
 		}

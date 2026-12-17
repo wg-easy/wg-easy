@@ -63,7 +63,7 @@ export function scenarios(length: 'short' | 'long') {
       }
     }
   }
-  if (length === 'short' && (!seedFilter || phaseFilter === 'early')) {
+  if (length === 'short') {
     cases.push({
       resource: 'listener',
       phase: 'early',
@@ -651,7 +651,13 @@ export async function checkSequence(
       const shorter = await setup()
         .then((fresh) => replay(candidate, fresh))
         .catch(() => undefined);
-      if (shorter && shorter.guarantee === failure.guarantee) {
+      if (
+        shorter &&
+        shorter.guarantee === first.guarantee &&
+        shorter.actions.at(-1) === first.actions.at(-1) &&
+        isDeepStrictEqual(shorter.expected, first.expected) &&
+        isDeepStrictEqual(shorter.actual, first.actual)
+      ) {
         failure = shorter;
         i = 0;
       }

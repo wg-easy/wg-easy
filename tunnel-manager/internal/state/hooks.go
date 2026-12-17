@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,8 @@ const (
 
 type HookRecord struct {
 	Name string `json:"name"`
+	// Set before applying grants and cleared on publication.
+	Unpublished bool `json:"unpublished,omitempty"`
 	// Written only after the replacement has finished startup. HookReady
 	// alone means PostUp completed and the down hooks are armed.
 	AddressPlan  string         `json:"addressPlan,omitempty"`
@@ -80,8 +83,8 @@ func closeDirectory(dir io.Closer) {
 	}
 }
 
-func (o *Owner) OpenHookJournal() (*HookJournal, error) {
-	return o.OpenRecoveryJournal(false)
+func (o *Owner) OpenHookJournal(ctx context.Context) (*HookJournal, error) {
+	return o.OpenRecoveryJournal(ctx, false)
 }
 
 func (o *Owner) openJournal() (*HookJournal, error) {
@@ -121,13 +124,13 @@ func (o *Owner) InterruptedPreDown() ([]*HookRecord, error) {
 	return records, nil
 }
 
-func (o *Owner) OpenRecoveryJournal(acknowledge bool) (*HookJournal, error) {
+func (o *Owner) OpenRecoveryJournal(ctx context.Context, acknowledge bool) (*HookJournal, error) {
 	j, err := o.openJournal()
 	if err != nil {
 		return nil, err
 	}
 	// A previous manager can die while its supervisor is reaping the hook.
-	if err := hooks.WaitForHook(j.File, acknowledge); err != nil {
+	if err := hooks.WaitForHook(ctx, j.File, acknowledge); err != nil {
 		return nil, errors.Join(err, j.Close())
 	}
 	return j, nil

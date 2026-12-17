@@ -82,19 +82,19 @@ export async function simulatedHost(
   // Shrinking a mismatch can create another fixture within this test.
   if (running) {
     await lifecycle.stop();
+    running = false;
   }
-  running = true;
+  onTestFinished(() => {
+    running = false;
+    config.WG_KIND = 'wireguard';
+  });
   config.WG_KIND = protocol;
   const { dir, control, live, readDevice, crashBeforeReply, interruptStats } =
     await simulatedManager(backend);
   const url = 'file:' + join(dir, 'wg-easy.db');
   const { store } = await vpnDatabaseFixture(url);
   const observer = createClient({ url });
-  onTestFinished(() => {
-    running = false;
-    config.WG_KIND = 'wireguard';
-    observer.close();
-  });
+  onTestFinished(() => observer.close());
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   const peer = (await store.clients.get(1))!;
   const assignments = await watchAssignments(observer);
@@ -141,6 +141,7 @@ export async function simulatedHost(
   }
   await lifecycle.start();
   expect(await lifecycle.tunnelReady()).toBe(true);
+  running = true;
   const { generation: original } = await live();
   await lifecycle.commit(
     (tx) => tx.hooks.update({ preDown: '', postDown: '' }),
