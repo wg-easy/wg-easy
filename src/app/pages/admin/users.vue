@@ -280,13 +280,16 @@ async function afterCredentialReset(row: AdminUser) {
   await refresh();
 }
 
-let resetTarget: AdminUser | undefined;
+// The fetcher returns its own target, so overlapping requests never share state.
 const _resetTotp = useSubmit(
-  (id: number) => $fetch(`/api/admin/users/${id}/totp`, { method: 'delete' }),
+  async (row: AdminUser) => {
+    await $fetch(`/api/admin/users/${row.id}/totp`, { method: 'delete' });
+    return row;
+  },
   {
-    revert: async (success) => {
-      if (success && resetTarget) {
-        await afterCredentialReset(resetTarget);
+    revert: async (success, target) => {
+      if (success && target) {
+        await afterCredentialReset(target);
       } else {
         await refresh();
       }
@@ -295,8 +298,7 @@ const _resetTotp = useSubmit(
 );
 
 function resetTotp(row: AdminUser) {
-  resetTarget = row;
-  return _resetTotp(row.id);
+  return _resetTotp(row);
 }
 
 const _remove = useSubmit(

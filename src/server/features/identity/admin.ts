@@ -192,11 +192,14 @@ export async function remove(
   await getDatabase().transaction(async ({ users, general }) => {
     await assertActorIsAdmin(users, actor);
     const user = await requireUser(users, id);
-    // Deleting the link would let the same identity register again as an
-    // administrator, so disabling is the only safe option here.
-    if (WG_ENV.OAUTH_AUTO_REGISTER && user.oauthProvider && user.oauthId) {
+    // Deleting the account would let the same OAuth identity or email register
+    // again as an administrator, so disabling is the only safe option here.
+    if (
+      WG_ENV.OAUTH_AUTO_REGISTER &&
+      ((user.oauthProvider && user.oauthId) || user.email)
+    ) {
       throw conflict(
-        'Users linked to an OAuth provider cannot be deleted while auto-registration is enabled. Disable the user instead.'
+        'Users with an OAuth link or an email cannot be deleted while auto-registration is enabled. Disable the user instead.'
       );
     }
     await assertAnotherAdmin(users, user);

@@ -17,7 +17,6 @@
 
 <script lang="ts" setup>
 import type { AdminUserPage } from '#shared/contracts/identity';
-import { $fetch } from '#imports';
 
 const owner = defineModel<number>();
 
@@ -30,10 +29,12 @@ const canAssign = computed(
 // Only administrators can list users, so other roles never send this request.
 // The API caps a page at 100 users, so fetch every page.
 const PAGE_SIZE = 100;
+// Forwards the request's cookies during SSR; a bare $fetch would not.
+const requestFetch = useRequestFetch();
 async function loadUsers() {
   const users: AdminUserPage['users'] = [];
   for (let page = 1; ; page++) {
-    const result = await $fetch<AdminUserPage>('/api/admin/users', {
+    const result = await requestFetch<AdminUserPage>('/api/admin/users', {
       query: { pageSize: PAGE_SIZE, sortBy: 'name', page },
     });
     users.push(...result.users);

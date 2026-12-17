@@ -248,7 +248,7 @@ export async function completeSecondFactor(
     }
     // A reset after the first factor was accepted invalidates the pending login.
     if (user.sessionVersion !== login.sessionVersion) {
-      throw createError({ status: 401, statusText: 'Session revoked' });
+      return { status: 'PENDING_LOGIN_REVOKED' as const };
     }
     return {
       status: 'success' as const,
