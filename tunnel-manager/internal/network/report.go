@@ -25,11 +25,11 @@ type servingNetwork struct {
 // grants after down hooks cannot turn a restart into a successful live save.
 func (r *Report) follow(next work) {
 	switch next {
-	case inspectJournal, recoverJournal, cold, replace, verifyHeld, exportHeld:
+	case inspectJournal, recoverJournal, cold, replace, exportHeld:
 		r.Scope = "startup"
 	case update, restore:
 		r.Scope = "live"
-	case withdraw, restrict:
+	case withdraw, restrict, verifyHeld:
 		r.Scope = "access"
 	case routes:
 		r.Scope = "routes"

@@ -1,5 +1,27 @@
-import { expect, test } from './fixtures';
+import { type App, expect, test } from './fixtures';
 import { restartScenario } from './restartScenario';
+
+async function supportsS4(app: App) {
+  const [link] = JSON.parse(await app.shell('ip -d -j link show wg0'));
+  if (link.linkinfo?.info_kind !== 'amneziawg') {
+    return true;
+  }
+  // Check a separate kernel link. Older netlink versions ignore S4.
+  const supported = await app.shell(`
+    ip link add dev awg-probe type amneziawg
+    trap 'ip link del awg-probe' EXIT
+    awg set awg-probe s4 64 || true
+    awg showconf awg-probe
+  `);
+  return /^S4 = 64$/m.test(supported);
+}
+
+async function requireS4(app: App) {
+  test.skip(
+    !(await supportsS4(app)),
+    'The installed kernel driver lacks S4 support'
+  );
+}
 
 test.describe('AmneziaWG padding', () => {
   test.use({ backend: 'awg', ipv6: true });
@@ -11,20 +33,7 @@ test.describe('AmneziaWG padding', () => {
       api,
     }) => {
       const iface = '/api/admin/interface';
-      const [link] = JSON.parse(await app.shell('ip -d -j link show wg0'));
-      if (link.linkinfo?.info_kind === 'amneziawg') {
-        // Check a separate kernel link. Older netlink versions ignore S4.
-        const supported = await app.shell(`
-          ip link add dev awg-probe type amneziawg
-          trap 'ip link del awg-probe' EXIT
-          awg set awg-probe s4 64 || true
-          awg showconf awg-probe
-        `);
-        test.skip(
-          !/^S4 = 64$/m.test(supported),
-          'The installed kernel driver lacks S4 support'
-        );
-      }
+      await requireS4(app);
       const response = await request.post(iface, {
         headers: api.headers,
         data: { ...(await api.json(iface)), mtu: null, s4: 64 },
@@ -74,12 +83,32 @@ test.describe('AmneziaWG padding', () => {
     });
   }
 
+  test('rejects S4 on an older AmneziaWG kernel driver', async ({
+    app,
+    request,
+    api,
+  }) => {
+    test.skip(await supportsS4(app), 'The installed driver supports S4');
+    const iface = '/api/admin/interface';
+    const before = await api.json(iface);
+    const response = await request.post(iface, {
+      headers: api.headers,
+      data: { ...before, mtu: null, s4: 64 },
+    });
+    expect(response.status()).toBe(422);
+    expect((await response.json()).message).toContain(
+      'S3 and S4 require AmneziaWG 2.0 or newer'
+    );
+    expect((await api.json(iface)).s4).toBe(before.s4);
+  });
+
   test('keeps the serving profile when padding exceeds the path MTU', async ({
     app,
     request,
     api: { create, download, json, headers },
   }) => {
     const iface = '/api/admin/interface';
+    await requireS4(app);
     const before = await json(iface);
     const peer = await create('Padding witness');
     const profile = await download(peer);
@@ -93,17 +122,7 @@ test.describe('AmneziaWG padding', () => {
       data: { ...before, mtu: null, s4: 200 },
     });
     expect(response.status()).toBe(422);
-    const [link] = JSON.parse(
-      await app.execServer(['ip', '-d', '-j', 'link', 'show', 'wg0'])
-    );
-    const message = (await response.json()).message;
-    if (link.linkinfo?.info_kind === 'amneziawg') {
-      expect(message).toMatch(
-        /below the IPv6 minimum|S3 and S4 require AmneziaWG 2\.0 or newer/
-      );
-    } else {
-      expect(message).toContain('below the IPv6 minimum');
-    }
+    expect((await response.json()).message).toContain('below the IPv6 minimum');
     expect(await json(iface)).toMatchObject({ s4: before.s4, mtu: before.mtu });
     expect(await download(peer)).toBe(profile);
     expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);

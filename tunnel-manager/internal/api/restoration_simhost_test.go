@@ -13,10 +13,8 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 )
 
-func waitForPostDown(t *testing.T) (*simhost.Link, func() reply) {
+func waitForPostDown(t *testing.T, call func(string, message) reply) (*simhost.Link, func() reply) {
 	t.Helper()
-	m := simulatedManager(t)
-	call, _ := session(t, m)
 	base := message{"name": "wg0", "kind": "wireguard",
 		"device":       message{"privateKey": "Hx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8=", "listenPort": 51820},
 		"network":      message{"ipv4Cidr": "10.8.0.0/24", "ipv6Cidr": "fd08::/64"},
@@ -45,7 +43,8 @@ func waitForPostDown(t *testing.T) (*simhost.Link, func() reply) {
 }
 
 func TestRestorationRechecksDepartedGeneration(t *testing.T) {
-	link, resume := waitForPostDown(t)
+	call, _ := session(t, simulatedManager(t))
+	link, resume := waitForPostDown(t, call)
 	// The requested name remains free. Its old index and marker are visible
 	// under a new name by the time the application answers the grant request.
 	link.Device.Name = "renamed"
@@ -63,7 +62,8 @@ func TestRestorationRechecksDepartedGeneration(t *testing.T) {
 }
 
 func TestRestorationChecksThePreviousPortBeforeCreatingALink(t *testing.T) {
-	_, resume := waitForPostDown(t)
+	call, _ := session(t, simulatedManager(t))
+	_, resume := waitForPostDown(t, call)
 	// The competing listener moves while waiting for current permissions.
 	if err := os.WriteFile(filepath.Join(simhost.Dir, "occupied"), []byte("51820"), 0600); err != nil {
 		t.Fatal(err)
@@ -75,5 +75,56 @@ func TestRestorationChecksThePreviousPortBeforeCreatingALink(t *testing.T) {
 	groups, err := os.ReadFile(filepath.Join(simhost.Dir, "groups"))
 	if err != nil || len(groups) != 1 {
 		t.Fatalf("created a second generation despite an occupied port: %q (%v)", groups, err)
+	}
+}
+
+func TestMaintenanceChecksRetiredKeysAcrossRestoration(t *testing.T) {
+	for _, conflict := range []string{"rebuild", "grants", "none"} {
+		t.Run(conflict, func(t *testing.T) {
+			call, _ := session(t, simulatedManager(t))
+			_, resume := waitForPostDown(t, call)
+			occupied := filepath.Join(simhost.Dir, "occupied")
+			if err := os.WriteFile(occupied, []byte("51820"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if r := resume(); !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
+				t.Fatalf("expected a pending restoration: %+v", r)
+			}
+			if err := os.Remove(occupied); err != nil {
+				t.Fatal(err)
+			}
+			base := servingSettings()
+			delete(base, "name")
+			peers := base["clients"].([]message)
+			retired := peers[0]["publicKey"].(string)
+			r := call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "revokedKeys": []string{retired}})
+			for _, step := range []string{"rebuild", "grants"} {
+				token := requestToken(t, r, step)
+				base["clients"] = []message{}
+				if step == conflict {
+					base["clients"] = peers
+				}
+				field := "serving"
+				if step == "grants" {
+					field = "grants"
+				}
+				r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "resume": message{"token": token, field: base}})
+				if step == conflict {
+					if !strings.Contains(r.Error, "pending removal") {
+						t.Fatalf("accepted a retired key in %s: %+v", step, r)
+					}
+					break
+				}
+			}
+			if conflict == "none" {
+				if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed {
+					t.Fatalf("fresh restoration failed: %+v", r)
+				}
+				expectProof(t, r, "removed", retired)
+			}
+			if link, err := simhost.Read(); err != nil || link != nil && len(link.Device.Peers) != 0 {
+				t.Fatalf("unexpected peers after restoration: %v", err)
+			}
+		})
 	}
 }

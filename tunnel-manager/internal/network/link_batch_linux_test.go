@@ -3,13 +3,106 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
+	"golang.org/x/sys/unix"
 )
+
+func lookup(name string) (*Status, error) {
+	return lookupContext(context.Background(), 0, name)
+}
+
+func lookupIndex(index int) (*Status, error) {
+	return lookupContext(context.Background(), index, "")
+}
+
+func TestCanceledUpdateReleasesLinkTag(t *testing.T) {
+	t.Run("session", func(t *testing.T) { checkCanceledUpdate(t, false, false) })
+	t.Run("during shutdown", func(t *testing.T) { checkCanceledUpdate(t, true, false) })
+	t.Run("peer withdrawal", func(t *testing.T) { checkCanceledUpdate(t, true, true) })
+}
+
+func checkCanceledUpdate(t *testing.T, duringShutdown, withdrawal bool) {
+	EnterNetworkNamespace(t)
+	dev := &netlink.Dummy{Name: "wg-tag"}
+	if err := netlink.LinkAdd(dev); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if duringShutdown {
+		session := ctx
+		var release context.CancelFunc
+		ctx, release = shutdown.WithGrace(session, t.Context(), shutdown.CleanupGrace)
+		defer release()
+		if withdrawal {
+			// withdrawRecordedPeers leaves half the grace for suspension.
+			ctx, release = shutdown.Share(session, ctx, 2)
+			defer release()
+		}
+	}
+	inspect := func(work context.Context) (*Status, error) {
+		link, err := lookupContext(work, 0, dev.Name)
+		if err != nil || link == nil || len(link.altNames) != 1 {
+			t.Fatalf("temporary tag: %+v, %v", link, err)
+		}
+		cancel()
+		<-work.Done()
+		return link, nil
+	}
+	err := changeTaggedLink(ctx, linkStatus(dev), inspect, unix.RTM_SETLINK, func(*nl.NetlinkRequest, *nl.IfInfomsg) {}, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("update after cancellation: %v", err)
+	}
+	if link, err := lookup(dev.Name); err != nil || link == nil || len(link.altNames) != 0 {
+		t.Fatalf("tag survived cancellation: %+v (%v)", link, err)
+	}
+}
+
+func TestCanceledCreateLeavesNoLink(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	const name = "wg-cancel"
+	driver := &restartDriver{kind: "wireguard"}
+	if _, err := newLinkDriver(ctx, driver.kind, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("driver selection after cancellation: %v", err)
+	}
+	if err := addKernelLink(ctx, name, driver.kind, 42); !errors.Is(err, context.Canceled) {
+		t.Errorf("kernel link add after cancellation: %v", err)
+	}
+	if _, err := create(ctx, name, driver.kind, "", 42, driver, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("creation after cancellation: %v", err)
+	}
+	if link, err := lookup(name); err != nil || link != nil {
+		t.Fatalf("link after canceled creation: %+v (%v)", link, err)
+	}
+}
+
+func TestKernelFamilyCapabilities(t *testing.T) {
+	// The controller is present even when both VPN drivers run in userspace.
+	const kind = "nlctrl"
+	family, err := netlink.GenlFamilyGet(kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, maxAttr, err := kernelFamily(t.Context(), kind)
+	if err != nil || version != family.Version || maxAttr != family.MaxAttr {
+		t.Fatalf("family version=%d maxAttr=%d (%v), want %d and %d", version, maxAttr, err, family.Version, family.MaxAttr)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := kernelFamily(ctx, kind); !errors.Is(err, context.Canceled) {
+		t.Fatalf("family lookup after cancellation: %v", err)
+	}
+}
 
 // Change only the generation marker after the first prefix changes. The
 // interface remains available so the test can inspect every later prefix.
@@ -88,7 +181,7 @@ func TestRouteBatchChecksGeneration(t *testing.T) {
 			}
 			has := func(prefix netip.Prefix) bool {
 				t.Helper()
-				live, err := table.read(dev.Index, false)
+				live, err := table.read(t.Context(), dev.Index, false)
 				if err != nil {
 					t.Fatal(err)
 				}

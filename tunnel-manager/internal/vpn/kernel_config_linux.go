@@ -14,6 +14,7 @@ import (
 	"github.com/mdlayher/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/linktag"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"golang.org/x/sys/unix"
 )
 
@@ -53,7 +54,7 @@ func ClearTaggedKernelPeers(ctx context.Context, kind, tag string) (err error) {
 	if err != nil {
 		return err
 	}
-	return setKernelBatch(conn.Conn, family, tag, wgtypes.Config{ReplacePeers: true})
+	return setKernelBatch(ctx, conn.Conn, family, tag, wgtypes.Config{ReplacePeers: true})
 }
 
 func (c Control) openKernel(ctx context.Context, name string) (*Device, error) {
@@ -96,27 +97,31 @@ func (c Control) verifyKernelLink(ctx context.Context, tag string) error {
 // WG_CMD_SET_DEVICE accepts a single selector. The operation's alternate name
 // stays with the verified link across a rename and disappears with the link.
 func (c Control) configureKernel(ctx context.Context, conn *genetlink.Conn, family genetlink.Family, cfg wgtypes.Config) (err error) {
-	tag, err := linktag.Attach(ctx, c.Index, c.Name)
+	ctx, cleanup, release := shutdown.ReserveCleanup(ctx)
+	defer release()
+	tag, err := linktag.Attach(ctx, cleanup, c.Index, c.Name)
 	if errors.Is(err, unix.ENODEV) {
 		return errors.Join(errDeviceChanged, err)
 	}
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, linktag.Remove(ctx, tag)) }()
+	defer func() { err = errors.Join(err, linktag.Remove(cleanup, tag)) }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	for batch := range kernelBatches(cfg) {
 		if err := c.verifyKernelLink(ctx, tag); err != nil {
 			return err
 		}
-		if err := setKernelBatch(conn, family, tag, batch); err != nil {
+		if err := setKernelBatch(ctx, conn, family, tag, batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func setKernelBatch(conn *genetlink.Conn, family genetlink.Family, tag string, cfg wgtypes.Config) error {
-	data, err := kernelConfigAttrs(tag, family.Version, cfg)
+func setKernelBatch(ctx context.Context, conn *genetlink.Conn, family genetlink.Family, tag string, cfg wgtypes.Config) error {
+	data, err := kernelConfigAttrs(ctx, tag, family.Version, cfg)
 	if err != nil {
 		return err
 	}
@@ -127,7 +132,7 @@ func setKernelBatch(conn *genetlink.Conn, family genetlink.Family, tag string, c
 	return err
 }
 
-func kernelConfigAttrs(tag string, version uint8, cfg wgtypes.Config) ([]byte, error) {
+func kernelConfigAttrs(ctx context.Context, tag string, version uint8, cfg wgtypes.Config) ([]byte, error) {
 	attrs := netlink.NewAttributeEncoder()
 	attrs.String(unix.WGDEVICE_A_IFNAME, tag)
 	if cfg.PrivateKey != nil {
@@ -149,7 +154,7 @@ func kernelConfigAttrs(tag string, version uint8, cfg wgtypes.Config) ([]byte, e
 		attrs.Nested(unix.WGDEVICE_A_PEERS, func(peers *netlink.AttributeEncoder) error {
 			for i, peer := range cfg.Peers {
 				peers.Nested(uint16(i), func(p *netlink.AttributeEncoder) error {
-					return encodeKernelPeer(p, version, peer)
+					return encodeKernelPeer(ctx, p, version, peer)
 				})
 			}
 			return nil

@@ -15,6 +15,17 @@ import (
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
 
+func TestCanceledEndpointScope(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, zone := range []string{"1", "eth0"} {
+		addr := netip.MustParseAddr("fe80::1").WithZone(zone)
+		if err := (Control{}).CheckEndpointZone(ctx, addr, ""); !errors.Is(err, context.Canceled) {
+			t.Errorf("scope lookup for %s ignored cancellation: %v", addr, err)
+		}
+	}
+}
+
 func TestResolveEndpointUsesResolverOrder(t *testing.T) {
 	v4 := netip.MustParseAddr("192.0.2.1")
 	v6 := netip.MustParseAddr("2001:db8::1")
@@ -155,7 +166,7 @@ func TestScopedEndpointChanges(t *testing.T) {
 		peers := []Peer{{Endpoint: &tc.endpoint}}
 		(Control{}).ResolveEndpoints(t.Context(), peers)
 		want := desiredPeer{key: live.PublicKey, endpoint: &peers[0], live: &live}
-		update, changed, err := want.changes()
+		update, changed, err := want.changes(t.Context())
 		if err != nil || changed != tc.changed || (update.Endpoint != nil) != tc.changed {
 			t.Errorf("endpoint %q: changed %t, update %v, error %v", tc.endpoint, changed, update.Endpoint, err)
 		}
@@ -196,12 +207,12 @@ func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 		t.Fatalf("preflight endpoints = %v, error %v", paths, err)
 	}
 	peer := desiredPeer{key: wgtypes.Key{1}, endpoint: &peers[0]}
-	update, _, err := peer.changes()
+	update, _, err := peer.changes(t.Context())
 	if err != nil || update.Endpoint == nil || update.Endpoint.AddrPort() != want {
 		t.Fatalf("peer update endpoint = %v, error %v", update.Endpoint, err)
 	}
 	peer.live = &wgtypes.Peer{PublicKey: peer.key, Endpoint: &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 51820}}
-	if _, changed, err := peer.changes(); err != nil || changed {
+	if _, changed, err := peer.changes(t.Context()); err != nil || changed {
 		t.Fatalf("matching live IPv4 endpoint requested an update: changed %t, error %v", changed, err)
 	}
 }
@@ -234,7 +245,7 @@ func TestProposedEndpointPathFailure(t *testing.T) {
 		t.Fatalf("preflight returned %v, %v", paths, err)
 	}
 	p := desiredPeer{key: key, endpoint: &peers[0], live: &wgtypes.Peer{PublicKey: key}}
-	update, _, err := p.changes()
+	update, _, err := p.changes(t.Context())
 	if update.Endpoint != nil || !errors.Is(err, blocked) || strings.Contains(err.Error(), "resolve endpoint") {
 		t.Fatalf("peer update returned %v, %v", update.Endpoint, err)
 	}
@@ -257,7 +268,7 @@ func TestPeerUpdatesAfterEndpointFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	device.control.ResolveEndpoints(t.Context(), peers)
-	batch, err := desired.peerUpdates()
+	batch, err := desired.peerUpdates(t.Context())
 	if !errors.Is(err, lookupErr) || !strings.Contains(err.Error(), retained.String()) || !strings.Contains(err.Error(), missing.String()) {
 		t.Fatalf("expected endpoint errors for both peers, got %v", err)
 	}
@@ -303,7 +314,7 @@ func TestProposedEndpointsUseApplyDNSResult(t *testing.T) {
 	})
 	for i := range peers {
 		p := desiredPeer{endpoint: &peers[i]}
-		if update, _, err := p.changes(); i == 0 && err == nil || i != 0 && (err != nil || update.Endpoint == nil) {
+		if update, _, err := p.changes(t.Context()); i == 0 && err == nil || i != 0 && (err != nil || update.Endpoint == nil) {
 			t.Fatalf("peer %d did not reuse its endpoint resolution: %+v (%v)", i, update, err)
 		}
 	}

@@ -338,15 +338,21 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
-		reset, applyErr := vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, func(device *vpn.Device) error {
-			if err := m.checkLiveEndpoints(ctx, r.Name, s); err != nil {
-				return err
-			}
-			if device.IsAmnezia && u.transport == applyTransportAndMTU && (s.MTU == 0 || device.S4 != s.transportPadding()) {
+		checks := &vpn.LiveDeviceChecks{
+			BeforeDevice: func(device *vpn.Device, restart bool) error {
+				target, err := m.checkLiveEndpoints(ctx, r.Name, s, restart)
+				if err != nil || restart || !device.IsAmnezia || u.transport != applyTransportAndMTU {
+					return err
+				}
 				previousPadding = new(device.PaddingSettings())
-			}
-			return nil
-		})
+				if device.S4 < s.transportPadding() {
+					return m.lowerMTU(r.Name, target)
+				}
+				return nil
+			},
+			BeforePaddingIncrease: func() error { return m.preparePaddingIncrease(ctx, r.Name, s) },
+		}
+		reset, applyErr := vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, checks)
 		if reset {
 			u.stageTransportReset()
 		}
@@ -414,7 +420,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	base := m.generation(r.Name).base
 	var mtuErr error
 	if deviceApplied {
-		base.autoMTU, mtuErr = m.configureMTU(r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
+		base.autoMTU, mtuErr = m.configureMTU(m.sessionContext, r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
 		if mtuErr == nil {
 			base.mtu, base.amnezia = s.MTU, s.Device.Amnezia
 			m.generation(r.Name).base = base
@@ -423,8 +429,8 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	}
 	// A rejected device write can leave the old padding in place. In
 	// particular, raising a manual MTU could exceed that transport's limit.
-	if previousPadding != nil {
-		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, *previousPadding); rollbackErr != nil {
+	if previousPadding != nil || mtuErr != nil {
+		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, previousPadding); rollbackErr != nil {
 			// A forced stop runs the armed hooks before reconcileLive can
 			// publish its snapshot. Include any verified peer and site edits.
 			var exportErr error
@@ -437,7 +443,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 			if deviceApplied {
 				base.amnezia = s.Device.Amnezia
 			}
-			if base.amnezia != nil {
+			if previousPadding != nil && base.amnezia != nil {
 				base.amnezia = new(base.amnezia.WithPadding(*previousPadding))
 			}
 			m.generation(r.Name).base = base

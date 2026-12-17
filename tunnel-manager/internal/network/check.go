@@ -112,7 +112,8 @@ func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
 	}
 	ctx, cancel := m.operationContext(m.lifetime(r.Name))
 	defer cancel()
-	return m.checkLiveEndpoints(ctx, r.Name, s)
+	_, err := m.checkLiveEndpoints(ctx, r.Name, s, false)
+	return err
 }
 
 func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, families []string, input Startup, prepare bool) (*preparedRestart, error) {
@@ -178,18 +179,30 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	return proposal, nil
 }
 
+func (link *managedLink) hintsSaved(peers map[wgtypes.Key]netip.AddrPort) bool {
+	return !link.hintsUncertain && maps.Equal(peers, link.savedLearned)
+}
+
 func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}
 	defer j.Release()
-	if err := saveLearned(j, record, peers); err != nil {
+	link := &m.generation(record.Name).link
+	err = saveLearned(j, record, peers)
+	if err == nil && link.hintsUncertain && len(peers) == 0 {
+		// A previous removal can be visible but still need a directory sync.
+		err = j.Sync()
+	}
+	link.hintsUncertain = err != nil
+	if err != nil {
+		link.savedLearned = nil
 		return err
 	}
 	// A prepared replacement can be abandoned before the serving link stops.
 	// Its next live save must compare against what preflight actually wrote.
-	m.generation(record.Name).link.savedLearned = maps.Clone(peers)
+	link.savedLearned = maps.Clone(peers)
 	return nil
 }
 

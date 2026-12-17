@@ -4,6 +4,7 @@ package network
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -33,14 +34,14 @@ func (t routeTable) metric() uint32 {
 
 // Check defaults against the routes that survive deletion of the old link.
 // A hook can put routes in any table, including ones wg-easy does not own.
-func (p *routePlan) checkNumericDefaults(index int) error {
+func (p *routePlan) checkNumericDefaults(ctx context.Context, index int) error {
 	var removedNexthops map[uint32]bool
 	for _, table := range p.entries.sortedTables() {
 		prefix := table.defaultPrefix()
 		if !p.entries[table][prefix] {
 			continue
 		}
-		live, err := table.read(index, false)
+		live, err := table.read(ctx, index, false)
 		if err != nil {
 			return fmt.Errorf("read routing table %d: %w", table.id, err)
 		}
@@ -51,7 +52,7 @@ func (p *routePlan) checkNumericDefaults(index int) error {
 			}
 			if index != 0 && entry.nextHopID != 0 {
 				if removedNexthops == nil {
-					removedNexthops, err = nexthopsRemovedWithLink(index)
+					removedNexthops, err = nexthopsRemovedWithLink(ctx, index)
 					if err != nil {
 						return fmt.Errorf("read nexthops for table %d: %w", table.id, err)
 					}

@@ -173,8 +173,13 @@ describe('device-held private keys', () => {
         generate
       );
       expect(
-        manager.serving.mock.lastCall?.[0].clients.map((p) => p.publicKey)
-      ).toContain(firstKey);
+        manager.serving.mock.lastCall?.[0].clients.find(
+          (p) => p.id === clientId
+        )
+      ).toMatchObject({
+        publicKey: firstKey,
+        preSharedKey: generate ? presharedKey : null,
+      });
       const token = await issueLink(clientId);
       expect(await provisioning.redeemOneTimeLink(token)).toEqual(download);
       await expect(qrCode(event(String(clientId)))).rejects.toMatchObject({

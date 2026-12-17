@@ -49,7 +49,7 @@ func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
 		t.Fatalf("got %d batches", len(batches))
 	}
 	for i, batch := range batches {
-		data, err := kernelConfigAttrs(tag, 1, batch)
+		data, err := kernelConfigAttrs(t.Context(), tag, 1, batch)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestKernelAmneziaWireVersions(t *testing.T) {
 		Peers: []wgtypes.PeerConfig{{PublicKey: wgtypes.Key{2}, PersistentKeepaliveInterval: new(5 * time.Second)}},
 	}
 	for version := uint8(1); version <= 3; version++ {
-		data, err := kernelConfigAttrs("test-kernel-tag", version, cfg)
+		data, err := kernelConfigAttrs(t.Context(), "test-kernel-tag", version, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

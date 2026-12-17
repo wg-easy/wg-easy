@@ -1,10 +1,13 @@
 package policy
 
 import (
+	"context"
 	"errors"
+	"io"
 	"math"
 
-	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -54,7 +57,7 @@ func availableMark(preferred uint32, rules []rule) (uint32, error) {
 	return 0, ErrMark
 }
 
-func unusedTable(preferred uint32, supported []int, rules []rule, removingIndex int) (uint32, error) {
+func unusedTable(ctx context.Context, preferred uint32, supported []int, rules []rule, removingIndex int) (uint32, error) {
 	used := map[uint32]bool{0: true, unix.RT_TABLE_DEFAULT: true, unix.RT_TABLE_MAIN: true, unix.RT_TABLE_LOCAL: true}
 	for _, r := range rules {
 		used[r.table] = true
@@ -65,10 +68,14 @@ func unusedTable(preferred uint32, supported []int, rules []rule, removingIndex 
 		}
 		occupied := false
 		for _, family := range supported {
-			err := netlink.RouteListFilteredIter(family, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-				occupied = removingIndex == 0 || route.LinkIndex != removingIndex
-				return !occupied
+			var parseErr error
+			err := netlinkctx.WalkRouteTable(ctx, uint8(family), table, func(data []byte) bool {
+				occupied, parseErr = occupiesTable(data, family, table, removingIndex)
+				return !occupied && parseErr == nil
 			})
+			if parseErr != nil {
+				return 0, parseErr
+			}
 			if err != nil && !errors.Is(err, unix.ENOENT) {
 				return 0, err
 			}
@@ -80,4 +87,36 @@ func unusedTable(preferred uint32, supported []int, rules []rule, removingIndex 
 			return table, nil
 		}
 	}
+}
+
+// A route without an explicit output device cannot be assumed to disappear
+// with the old interface. Check the table attribute even on filtered dumps.
+func occupiesTable(data []byte, family int, table uint32, removingIndex int) (bool, error) {
+	if len(data) < unix.SizeofRtMsg {
+		return false, io.ErrUnexpectedEOF
+	}
+	msg := nl.DeserializeRtMsg(data)
+	if int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
+		return false, nil
+	}
+	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
+	if err != nil {
+		return false, err
+	}
+	id, index := uint32(msg.Table), 0
+	for _, attr := range attrs {
+		if attr.Attr.Type != unix.RTA_TABLE && attr.Attr.Type != unix.RTA_OIF {
+			continue
+		}
+		if len(attr.Value) != 4 {
+			return false, io.ErrUnexpectedEOF
+		}
+		value := nl.NativeEndian().Uint32(attr.Value)
+		if attr.Attr.Type == unix.RTA_TABLE {
+			id = value
+		} else {
+			index = int(value)
+		}
+	}
+	return id == table && (removingIndex == 0 || index != removingIndex), nil
 }

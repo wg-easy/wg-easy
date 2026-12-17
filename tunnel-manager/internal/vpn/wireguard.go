@@ -21,11 +21,17 @@ type Controller interface {
 // device settings were checked. Other peers may already match the snapshot.
 var ErrPartialPeerUpdate = errors.New("could not reconcile all WireGuard peers")
 
+// LiveDeviceChecks prepares the link after revocation and verifies the paths
+// the driver actually retained before increasing transport padding.
+type LiveDeviceChecks struct {
+	BeforeDevice          func(device *Device, restart bool) error
+	BeforePaddingIncrease func() error
+}
+
 // ApplySaved reconciles the complete saved snapshot. A backend setting that
-// requires a fresh link requests a restart after the peer updates finish. The
-// first callback guards source ownership before any write. The second checks
-// the proposed device settings after revoked peers have been removed.
-func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checkDevice func(*Device) error) (restart bool, err error) {
+// requires a fresh link requests a restart after the peer updates finish.
+// The peer callback guards source ownership before any write.
+func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checks *LiveDeviceChecks) (restart bool, err error) {
 	if peers == nil {
 		return false, errors.New("peers must be an array")
 	}
@@ -38,23 +44,48 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err != nil {
 		return false, err
 	}
-	restart, err = d.applyDevice(ctx, settings, desired, checkDevice)
+	cfg, restart, err := d.deviceChanges(settings, desired)
 	if err != nil {
 		return false, err
 	}
+	var transport *wgtypes.Config
+	if checks != nil {
+		if err := checks.BeforeDevice(d, restart); err != nil {
+			return false, err
+		}
+		if cfg.S4 != nil && *cfg.S4 > d.S4 {
+			// A new endpoint can support padding that would exceed the old
+			// path even at the IPv6 minimum. Move peers at the lower padding.
+			// Change the key first in case a peer uses the old device key.
+			transport = new(cfg)
+			transport.PrivateKey, transport.ListenPort = nil, nil
+			cfg = wgtypes.Config{PrivateKey: cfg.PrivateKey, ListenPort: cfg.ListenPort}
+		}
+	}
+	if err := d.configureDevice(ctx, cfg); err != nil {
+		return false, err
+	}
 	d.control.ResolveEndpoints(ctx, peers)
-	if err := d.applyPeers(desired); err != nil {
-		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, err)
+	peerErr := d.applyPeers(ctx, desired)
+	if transport != nil {
+		if err := checks.BeforePaddingIncrease(); err != nil {
+			return false, errors.Join(err, peerErr)
+		}
+		if err := d.configureDevice(ctx, *transport); err != nil {
+			return false, errors.Join(err, peerErr)
+		}
+	}
+	if peerErr != nil {
+		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, peerErr)
 	}
 	return restart, nil
 }
 
-func (d *Device) applyDevice(ctx context.Context, settings DeviceSettings, desired *desiredPeerSet, checkDevice func(*Device) error) (restart bool, err error) {
+func (d *Device) deviceChanges(settings DeviceSettings, desired *desiredPeerSet) (cfg wgtypes.Config, restart bool, err error) {
 	private, public, err := settings.validate(desired)
 	if err != nil {
-		return false, err
+		return cfg, false, err
 	}
-	var cfg wgtypes.Config
 	if d.PublicKey != public {
 		cfg.PrivateKey = &private
 	}
@@ -65,48 +96,44 @@ func (d *Device) applyDevice(ctx context.Context, settings DeviceSettings, desir
 	if d.IsAmnezia {
 		awg := effective(settings.Amnezia, AmneziaSettings{})
 		restart, err = d.savedAmneziaChanges(awg, &cfg)
-		if err != nil {
-			return false, err
-		}
 	} else if settings.Amnezia != nil {
-		return false, errPlainWireGuard
+		return cfg, false, errPlainWireGuard
 	}
-	if checkDevice != nil {
-		if err := checkDevice(d); err != nil {
-			return false, err
-		}
-	}
+	return cfg, restart, err
+}
+
+func (d *Device) configureDevice(ctx context.Context, cfg wgtypes.Config) error {
 	// All fields in the zero wgtypes.Config leave the device untouched.
 	if !reflect.ValueOf(cfg).IsZero() {
 		if err := d.configure(cfg); err != nil {
-			return false, fmt.Errorf("configure WireGuard device: %w", err)
+			return fmt.Errorf("configure WireGuard device: %w", err)
 		}
 		// A smaller S4 may authorize a larger link MTU. Confirm the
 		// effective transport before treating this as a completed write.
 		if cfg.S4 != nil && *cfg.S4 != d.S4 {
 			live, err := d.control.Stats(ctx, d.Name)
 			if err != nil {
-				return false, fmt.Errorf("verify transport padding: %w", err)
+				return fmt.Errorf("verify transport padding: %w", err)
 			}
 			if live.TransportPadding != *cfg.S4 {
-				return false, errors.New("driver did not apply the requested transport padding")
+				return errors.New("driver did not apply the requested transport padding")
 			}
 		}
 	}
-	return restart, nil
+	return nil
 }
 
-func (d *Device) applyPeers(desired *desiredPeerSet) error {
-	batch, endpointErr := desired.peerUpdates()
+func (d *Device) applyPeers(ctx context.Context, desired *desiredPeerSet) error {
+	batch, endpointErr := desired.peerUpdates(ctx)
 	return errors.Join(endpointErr, d.configurePeerBatch(batch))
 }
 
-func (desired *desiredPeerSet) peerUpdates() ([]wgtypes.PeerConfig, error) {
+func (desired *desiredPeerSet) peerUpdates(ctx context.Context) ([]wgtypes.PeerConfig, error) {
 	var failures []error
 	var batch []wgtypes.PeerConfig
 	for i := range desired.ordered {
 		want := &desired.ordered[i]
-		update, changed, err := want.changes()
+		update, changed, err := want.changes(ctx)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("peer %s: %w", want.key, err))
 		}
@@ -210,7 +237,7 @@ func (p *desiredPeer) accessChanges() (wgtypes.PeerConfig, bool) {
 	return update, p.live == nil || update.PresharedKey != nil || update.ReplaceAllowedIPs
 }
 
-func (p *desiredPeer) changes() (wgtypes.PeerConfig, bool, error) {
+func (p *desiredPeer) changes(ctx context.Context) (wgtypes.PeerConfig, bool, error) {
 	update, changed := p.accessChanges()
 	if p.endpoint != nil {
 		endpoint, err := p.endpoint.resolved.addr, p.endpoint.resolved.err
@@ -219,7 +246,7 @@ func (p *desiredPeer) changes() (wgtypes.PeerConfig, bool, error) {
 			// peer must wait for a usable endpoint.
 			return update, p.live != nil && changed, err
 		}
-		if p.live == nil || !sameEndpoint(p.live.Endpoint, endpoint) {
+		if p.live == nil || !sameEndpoint(ctx, p.live.Endpoint, endpoint) {
 			update.Endpoint = net.UDPAddrFromAddrPort(endpoint)
 			changed = true
 		}

@@ -96,6 +96,20 @@ func (m *Manager) Recover(name string, manual bool, revokedKeys ...string) (err 
 	return m.recover(name, manual, nil)
 }
 
+// An interrupted PreDown can leave an inherited link serving without a
+// runtime record. Retry containment against the journaled identity only.
+// The supervisor hold still prevents teardown and proof of removal.
+func (m *Manager) containInterruptedPreDown(cause error) error {
+	if !errors.Is(cause, hooks.ErrUnconfirmedGroup) {
+		return cause
+	}
+	records, err := m.owner.InterruptedPreDown()
+	for _, record := range records {
+		err = errors.Join(err, m.suspendGeneration(record.Name, record))
+	}
+	return errors.Join(cause, err)
+}
+
 func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err error) {
 	beforeTeardown := m.generation(name).replacement.resume() != nil
 	defer func() {
@@ -110,19 +124,15 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 		return err
 	}
 	j, err := m.owner.OpenRecoveryJournal(m.sessionContext, manual)
-	if errors.Is(err, hooks.ErrUnconfirmedGroup) {
-		// A supervisor can die with its kernel tunnel still serving. Reading
-		// its identity permits suspension while the hook journal stays held.
-		records, readErr := m.owner.InterruptedPreDown()
-		for _, record := range records {
-			readErr = errors.Join(readErr, m.suspendGeneration(record.Name, record))
-		}
-		return errors.Join(err, readErr)
-	}
 	if err != nil {
-		return err
+		return m.containInterruptedPreDown(err)
 	}
 	defer j.Release()
+	// A temporary capability probe is independent of the serving policy.
+	// A locked table must not prevent peer withdrawal or hook recovery.
+	if _, err := m.recoverReplyProbe(m.sessionContext); err != nil {
+		slog.Warn("retry routed reply probe cleanup", "error", err)
+	}
 	legacy, err := j.LegacyHookPending()
 	if err != nil {
 		return err
@@ -346,17 +356,30 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestar
 		return err
 	}
 	if len(peers) > 0 {
+		serving := &m.generation(r.Name).link
 		if hints == nil {
 			hints = make(map[string]netip.AddrPort)
 		}
-		for _, peer := range peers {
+		for i := range peers {
+			peer := &peers[i]
+			key := peer.PublicKey.String()
 			if peer.Endpoint != nil {
-				hints[peer.PublicKey.String()] = *peer.Endpoint
+				hints[key] = *peer.Endpoint
+			} else if addr, ok := hints[key]; ok {
+				// A silent peer can have a newer observation under a former name.
+				peer.Endpoint = new(netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()))
+			} else if addr, ok := serving.learned[peer.PublicKey]; ok {
+				// The proposal's journal can omit a still-serving passive peer.
+				peer.Endpoint = &addr
 			}
 		}
 		// If recovery is interrupted, the original journal must still point
 		// to the latest observation even when its link has since disappeared.
 		if len(hints) > 0 {
+			// A rejected replacement can retain this link after PreDown.
+			// Keep its passive hints current for maintenance and shutdown.
+			serving.hintsUncertain = true
+			serving.retainPassiveHints(peers)
 			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
 				return err
 			}
@@ -391,6 +414,7 @@ func (m *Manager) Stop(name string) error {
 // An unreadable journal cannot authorize touching a prior generation. If this
 // process already verified the running link, keep it down until repair.
 func (m *Manager) journalFailure(name string, cause error) error {
+	m.unpublishForTeardown(name)
 	if m.generation(name).link.index == 0 {
 		return cause
 	}
@@ -441,15 +465,12 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	if err != nil {
 		return err
 	}
-	// Once teardown starts, retries recover from the journal. The live stats
-	// and saved settings used for preflight may already have been removed.
-	m.setReady(name, false)
-	if runtime := &m.generation(name).runtime; runtime.record != nil {
-		if runtime.record.Filtering {
-			runtime.stoppingFilter = runtime.record
-		}
-		runtime.record = nil
-		m.generation(name).replacement.clear()
+	m.generation(name).replacement.clear()
+	// A replacement must verify the old link before relinquishing its
+	// serving record. An interrupted lookup then retries full admission.
+	// Shutdown and fail-closed stops withdraw readiness immediately.
+	if proposal == nil {
+		m.unpublishForTeardown(name)
 	}
 	journal, err := m.owner.OpenHookJournal(m.cleanupContext)
 	if err != nil {
@@ -474,6 +495,9 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 	}
 	if record == nil {
+		if proposal != nil {
+			return m.journalFailure(name, fmt.Errorf("missing teardown journal for %s", name))
+		}
 		if mode == resumeRecordedTeardown && !m.generation(name).tracked() {
 			return nil
 		}
@@ -512,6 +536,9 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 		return err
 	}
+	if proposal != nil {
+		m.unpublishForTeardown(name)
+	}
 	manual := mode == manualTeardown || mode == manualOtherNameTeardown
 	if !sameNamespace {
 		if !manual {
@@ -523,7 +550,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		if mode == manualTeardown {
 			// This is also the requested name for startup. A journal from
 			// elsewhere cannot establish ownership of a local collision.
-			if local, err := lookup(name); err != nil {
+			if local, err := lookupContext(m.cleanupContext, 0, name); err != nil {
 				return err
 			} else if local != nil {
 				return fmt.Errorf("%s: %w", name, ErrForeignLink)
@@ -575,6 +602,16 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		return journal.Remove(name)
 	}
 	return steps.teardown(x)
+}
+
+// From here on, only the journal can identify the remaining cleanup.
+func (m *Manager) unpublishForTeardown(name string) {
+	m.setReady(name, false)
+	runtime := &m.generation(name).runtime
+	if runtime.record != nil && runtime.record.Filtering {
+		runtime.stoppingFilter = runtime.record
+	}
+	runtime.record = nil
 }
 
 func (x *teardown) guard() error {
@@ -840,7 +877,7 @@ func (m *Manager) untrackedTunnelGone(name string, requireHold bool) bool {
 	if !complete {
 		return false
 	}
-	if link, err := lookup(name); err != nil || link != nil {
+	if link, err := lookupContext(m.sessionContext, 0, name); err != nil || link != nil {
 		return false
 	}
 	if r == nil {
@@ -851,12 +888,12 @@ func (m *Manager) untrackedTunnelGone(name string, requireHold bool) bool {
 		return false
 	}
 	if r.Name != name {
-		if link, err := lookup(r.Name); err != nil || link != nil {
+		if link, err := lookupContext(m.sessionContext, 0, r.Name); err != nil || link != nil {
 			return false
 		}
 	}
 	// A rename can leave both the saved and recorded names free.
-	link, err := lookupIndex(r.Index)
+	link, err := lookupContext(m.sessionContext, r.Index, "")
 	return err == nil && link == nil
 }
 
@@ -1015,6 +1052,13 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 	s, err := input.startConfig(name)
 	if err != nil {
 		return err
+	}
+	// A failed PreDown can leave PostDown waiting for firewall cleanup.
+	// Keep its generation's configuration before advancing the public file.
+	if r.HasDownHooks() {
+		if err := j.PreserveDownConfig(name); err != nil {
+			return err
+		}
 	}
 	return m.owner.WriteConfig(name, s.config)
 }

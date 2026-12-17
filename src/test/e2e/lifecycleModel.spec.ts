@@ -7,7 +7,13 @@ import {
 } from '../helpers/lifecycleModel';
 
 import { expect, test } from './fixtures';
-import { gateways, generation, restartScenario } from './restartScenario';
+import {
+  gateways,
+  generation,
+  releasePort,
+  restartScenario,
+  startPortHolder,
+} from './restartScenario';
 
 const iface = '/api/admin/interface';
 
@@ -25,9 +31,7 @@ for (const model of scenarios('short')) {
         routingTable: '600',
       });
     } else {
-      await app.shell(
-        '(ip link add wg-holder type wireguard || wireguard-go wg-holder) && ip link set wg-holder up'
-      );
+      await startPortHolder(app);
     }
     const scenario = await restartScenario(app, api, request);
     const saved = await api.json(iface);
@@ -37,7 +41,7 @@ for (const model of scenarios('short')) {
     const release = () =>
       gateway
         ? app.shell('ip -4 route del default dev lo table 600')
-        : app.execServer(['wg', 'set', 'wg-holder', 'listen-port', '0']);
+        : app.shell(releasePort);
     const defaults = async () =>
       (await app.shell('ip -4 route show table all exact default'))
         .split('\n')
@@ -97,7 +101,7 @@ for (const model of scenarios('short')) {
             case 'save':
               await scenario.stageNetwork();
               if (gateway) {
-                await api.post(client, {
+                await scenario.editClient({
                   ...(await api.json(client)),
                   serverAllowedIps: ['0.0.0.0/0'],
                 });

@@ -178,12 +178,36 @@ func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
 
 	// The operation succeeds, but the inherited daemon stops responding
 	// during the final ownership probe. Keep the manager's cleanup time.
-	step, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	step, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer stop()
+	probed := make(chan bool, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			probed <- false
+			return
+		}
+		defer conn.Close()
+		var req [7]byte
+		_, err = io.ReadFull(conn, req[:])
+		probed <- err == nil && string(req[:]) == "get=1\n\n"
+		// Let cancellation interrupt the client read, not a server EOF.
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	used := false
 	stats, err := withRecordedDevice(step, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
+		used = true
 		return &vpn.DeviceStats{}, nil
 	})
-	if stats != nil || !errors.Is(err, context.DeadlineExceeded) || m.cleanupContext.Err() != nil {
+	if !used || stats != nil || !errors.Is(err, context.DeadlineExceeded) || m.cleanupContext.Err() != nil {
 		t.Fatalf("final ownership check: %v, %v", stats, err)
+	}
+	select {
+	case ok := <-probed:
+		if !ok {
+			t.Fatal("missing ownership request")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("step expired before the final ownership probe")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,10 +56,14 @@ func (t table) run(ctx context.Context, args ...string) (string, error) {
 	return command(ctx, t.binary(), "", args...)
 }
 
+// xtables escapes quotes and backslashes in comments with a backslash.
+// Translate those two escapes to the quoting understood by encoding/csv.
+var ruleEscapes = strings.NewReplacer(`\\`, `\`, `\"`, `""`)
+
 // Only compare rules in our fixed format. Foreign rules still occupy a
 // position, even if their quoted arguments use syntax we don't recognize.
 func ruleArgs(line string) []string {
-	r := csv.NewReader(strings.NewReader(line))
+	r := csv.NewReader(strings.NewReader(ruleEscapes.Replace(line)))
 	r.Comma = ' '
 	args, err := r.Read()
 	if err != nil {
@@ -341,14 +346,18 @@ func (t table) attached(lines []string) bool {
 	return found
 }
 
-// A batch updates one family's filter table in a single iptables-restore transaction.
+// Each batch targets a single table in one iptables-restore transaction.
 type filterBatch struct {
 	text strings.Builder
 }
 
 func newFilterBatch() *filterBatch {
+	return newTableBatch("filter")
+}
+
+func newTableBatch(name string) *filterBatch {
 	b := new(filterBatch)
-	b.text.WriteString("*filter\n")
+	fmt.Fprintf(&b.text, "*%s\n", name)
 	return b
 }
 
@@ -534,11 +543,20 @@ func (t table) removalBatch(listing filterListing, id uint64) *filterBatch {
 func (t table) referencesTunnel(rules []string) bool {
 	for _, rule := range rules {
 		args := ruleArgs(rule)
-		input, target := false, false
+		if args == nil && (strings.HasSuffix(rule, "-j "+t.chain()) || strings.HasSuffix(rule, "-g "+t.chain())) {
+			// A foreign match we cannot parse cannot prove the jump harmless.
+			return true
+		}
+		// With no input selector the jump also applies to the tunnel.
+		input, target := true, false
 		for i := 0; i+1 < len(args); i++ {
 			switch args[i] {
 			case "-i":
-				input = args[i+1] == t.name
+				pattern := args[i+1]
+				input = pattern == t.name || (strings.HasSuffix(pattern, "+") && strings.HasPrefix(t.name, strings.TrimSuffix(pattern, "+")))
+				if i > 0 && args[i-1] == "!" {
+					input = !input
+				}
 			case "-j", "-g":
 				target = args[i+1] == t.chain()
 			case "--comment":
@@ -578,7 +596,34 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 	return removeGuards(ctx, families)
 }
 
-func CheckReply(ctx, cleanupCtx context.Context, family string) error {
+var probeName = regexp.MustCompile("^WG_CT_[A-Z2-7]{16}$")
+
+func replyMatch() []string {
+	return []string{"-m", "conntrack", "--ctstate", "ESTABLISHED", "--ctdir", "REPLY", "-j", "ACCEPT"}
+}
+
+// Recover only the recorded random chain. Delete the exact match and the
+// chain together so an operator's new rule or reference cancels both.
+func RecoverReply(ctx context.Context, family, chain string) error {
+	if !probeName.MatchString(chain) || (family != "IPv4" && family != "IPv6") {
+		return errors.New("invalid routed reply cleanup record")
+	}
+	t := table{ipv6: family == "IPv6"}
+	listing, err := t.list(ctx)
+	if err != nil || !listing.declared[chain] {
+		return err
+	}
+	batch := newFilterBatch()
+	if len(listing.rules[chain]) > 0 {
+		batch.rule("-D", chain, replyMatch()...)
+	}
+	batch.rule("-X", chain)
+	return batch.restore(ctx, t)
+}
+
+// Record the exact cleanup obligation before creating the chain. Even a
+// disconnect followed by a failed journal write must leave a retry possible.
+func CheckReply(ctx, cleanupCtx context.Context, family string, record func(string) error) error {
 	if family != "IPv4" && family != "IPv6" {
 		return fmt.Errorf("invalid routed reply family %q", family)
 	}
@@ -587,6 +632,16 @@ func CheckReply(ctx, cleanupCtx context.Context, family string) error {
 	}
 	t := table{ipv6: family == "IPv6"}
 	chain := "WG_CT_" + rand.Text()[:16]
+	listing, err := t.list(ctx)
+	if err != nil {
+		return err
+	}
+	if listing.declared[chain] {
+		return fmt.Errorf("probe chain %s is already in use", chain)
+	}
+	if err := record(chain); err != nil {
+		return err
+	}
 	withContextError := func(ctx context.Context, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			return errors.Join(err, ctxErr)
@@ -620,13 +675,18 @@ func CheckReply(ctx, cleanupCtx context.Context, family string) error {
 		// collision alone.
 		exit, exited := errors.AsType[*exec.ExitError](err)
 		if (exited && exit.ExitCode() == -1) || errors.Is(err, ctx.Err()) || errors.Is(err, exec.ErrWaitDelay) {
-			err = errors.Join(err, cleanup("-X"))
+			if deleteErr := cleanup("-X"); deleteErr != nil {
+				return withContextError(ctx, errors.Join(err, deleteErr))
+			}
 		}
-		return withContextError(ctx, err)
+		return withContextError(ctx, errors.Join(err, record("")))
 	}
-	_, matchErr := t.run(ctx, "-A", chain, "-m", "conntrack", "--ctstate", "ESTABLISHED", "--ctdir", "REPLY", "-j", "ACCEPT")
+	_, matchErr := t.run(ctx, append([]string{"-A", chain}, replyMatch()...)...)
 	flushErr := cleanup("-F")
 	deleteErr := cleanup("-X")
+	if deleteErr == nil {
+		deleteErr = record("")
+	}
 	if err := withContextError(ctx, errors.Join(matchErr, flushErr, deleteErr)); err != nil {
 		return fmt.Errorf("could not verify %s conntrack support with %s: %w", family, t.binary(), err)
 	}

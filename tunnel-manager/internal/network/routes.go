@@ -213,6 +213,7 @@ func (p *routePlan) routesFor(gateway *policy.Gateway) (routeState, error) {
 type routeEndpoints struct {
 	replacementRoutes        *routePlan // Routes the proposed generation will add after assigning its pools.
 	departingGateway         *policy.Gateway
+	departingIndex           int    // Only a replacement preflight can lose the endpoint's zone.
 	futureInterface          string // A cold check can precede creation of a named endpoint zone.
 	noLowerBroadcast         bool
 	endpoints                []netip.AddrPort
@@ -252,6 +253,12 @@ func inheritEndpoints(device *vpn.DeviceStats, learned map[wgtypes.Key]netip.Add
 
 // A future startup may use a different pool or site. Retain the last transport
 // for every passive peer until it is removed or gets a configured endpoint.
+func (link *managedLink) retainPassiveHints(peers []vpn.PeerStat) {
+	if link.routePlan != nil {
+		link.learned = link.routePlan.durableHints(peers)
+	}
+}
+
 func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.AddrPort {
 	hints := make(map[wgtypes.Key]netip.AddrPort)
 	for _, peer := range peers {
@@ -289,7 +296,7 @@ const shutdownHintTimeout = 250 * time.Millisecond
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	r := m.generation(name).runtime.record
-	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && len(link.savedLearned) == 0) {
+	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && link.hintsSaved(nil)) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(m.sessionContext, shutdownHintTimeout)
@@ -309,7 +316,7 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 			hints[peer.PublicKey] = *peer.Endpoint
 		}
 	}
-	if maps.Equal(hints, link.savedLearned) {
+	if link.hintsSaved(hints) {
 		return nil
 	}
 	return m.rememberLearned(r, hints)
@@ -376,7 +383,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		// During activation the baseline may still belong to a pending restoration.
 		g.base.table = desired.table
 	}
-	if r != nil && !maps.Equal(durable, current.savedLearned) {
+	if r != nil && !current.hintsSaved(durable) {
 		if err := m.rememberLearned(r, durable); err != nil {
 			return pending, err
 		}
@@ -395,7 +402,7 @@ func (x *startup) reconcileRoutes(device *vpn.DeviceStats) error {
 		}
 	}
 	if len(x.deferred) > 0 {
-		if err := checkPoolRoutes(x.record.Index, x.deferred, paths, false, hookRouteChanges{}); err != nil {
+		if err := checkPoolRoutes(x.ctx, x.record.Index, x.deferred, paths, false, hookRouteChanges{}); err != nil {
 			return err
 		}
 		if err := x.m.EnsureAddresses(x.name, x.deferred); err != nil {
@@ -407,5 +414,5 @@ func (x *startup) reconcileRoutes(device *vpn.DeviceStats) error {
 	if err != nil {
 		return err
 	}
-	return paths.checkStartedPools(x.record.Index, x.next.addresses)
+	return paths.checkStartedPools(x.ctx, x.record.Index, x.next.addresses)
 }

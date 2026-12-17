@@ -43,7 +43,7 @@ jobs:
         working-directory: tunnel-manager
         run: |
           go test ./...
-          go test -tags=simhost ./internal/api
+          go test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/state.test" ./internal/state
           for filter in '' '~statx'; do
             sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \

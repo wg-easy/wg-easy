@@ -42,6 +42,76 @@ func TestDecideIntent(t *testing.T) {
 	}
 }
 
+func TestMaintenanceWithPendingRemoval(t *testing.T) {
+	r := ReconcileRequest{Intent: maintain, RevokedKeys: []string{"retired"}}
+	for _, test := range []struct {
+		action      Action
+		interrupted bool
+		want        work
+	}{
+		{Maintain, false, update},
+		{Sync, false, update},
+		{Rebuild, false, restore},
+		{Recover, false, restrict},
+		{Recover, true, recoverJournal},
+		{Hold, false, verifyHeld},
+	} {
+		c := controller{serving: true, last: Outcome{Next: test.action, InspectionHold: test.action == Hold}}
+		if _, got := c.decide(r, event{step: beginIntent, interrupted: test.interrupted}); got != test.want {
+			t.Errorf("%s interrupted=%t: got %d, want %d", test.action, test.interrupted, got, test.want)
+		}
+	}
+
+	// A cold start can be waiting for corrected settings when the worker
+	// learns of a pending removal. Recovery still needs to run and retry.
+	c := controller{repair: true, last: Outcome{Next: Recover}}
+	for range 2 {
+		start, step := c.decide(r, event{step: beginIntent})
+		if step != recoverJournal {
+			t.Fatalf("repair blocked removal: %d", step)
+		}
+		err := errors.New("failed lookup")
+		c, step = start.decide(r, event{step: step, err: err, observations: []observation{
+			{operation: recoverOperation, generation: Unknown, err: err},
+		}})
+		if step != done || c.last.AccessConfirmed || c.last.AccessProof != nil || c.failure == nil {
+			t.Fatalf("failed lookup acknowledged removal: %+v", c.last)
+		}
+	}
+}
+
+func TestRemovalProofPrecedesStartupSnapshot(t *testing.T) {
+	for _, test := range []struct {
+		step work
+		op   Operation
+	}{
+		{recoverJournal, recoverOperation},
+		{restrict, access},
+	} {
+		c := controller{serving: test.step == restrict, repair: test.step == recoverJournal, last: Outcome{Next: Recover}}
+		r := ReconcileRequest{Intent: maintain, RevokedKeys: []string{"retired"}}
+		c, step := c.decide(r, event{step: beginIntent})
+		if step != test.step {
+			t.Fatalf("expected step %d before removal, got %d", test.step, step)
+		}
+		proof := &AccessProof{Kind: "removed", Fingerprint: "proof"}
+		c, step = c.decide(r, event{step: step, observations: []observation{
+			{operation: test.op, generation: Absent, confirmed: true, proof: proof},
+		}})
+		if step != done || c.last.Terminal == nil || c.last.Terminal.Scope != "access" || !c.last.AccessConfirmed || c.last.AccessProof != proof {
+			t.Fatalf("%s lost proof before startup: step %d, outcome %+v", test.op, step, c.last)
+		}
+		c, step = c.decide(ReconcileRequest{Intent: maintain}, event{step: beginIntent})
+		want := inspectJournal
+		if test.step == restrict {
+			want = restrict
+		}
+		if step != want || c.last.AccessProof != nil {
+			t.Fatalf("maintenance failed to resume recovery after removal: step %d, outcome %+v", step, c.last)
+		}
+	}
+}
+
 func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 	r := ReconcileRequest{Intent: revoke, RevokedKeys: []string{"retired"}}
 	before := Outcome{Next: Sync, RestartRequired: true, RestartCause: Transport, SyncPending: true}

@@ -48,7 +48,7 @@ for (const blocker of [
       }
       const original = await scenario.stage(phase, blocker.occupy);
       const sites = ['0.0.0.0/0', '::/0'];
-      await api.post(scenario.client, {
+      await scenario.editClient({
         ...(await api.json(scenario.client)),
         serverAllowedIps: sites,
         firewallIps: ['192.0.2.42', '2001:db8::42'],
@@ -129,7 +129,7 @@ test('retains the IPv6 gateway when PreDown introduces a competing rule at its p
   const rules = () => app.shell('ip -6 rule show pref 32765');
   const gateway = await rules();
   expect(gateway).toMatch(/not from all fwmark .* lookup/);
-  await api.post(scenario.client, { ...peer, serverAllowedIps: [] });
+  await scenario.editClient({ ...peer, serverAllowedIps: [] });
   await scenario.stageNetwork();
   await scenario.expectRejectedTwice('preDown', original, async () => {
     expect((await api.json(iface)).restartReason).toContain(
@@ -163,16 +163,26 @@ test('keeps the original gateway until fresh recovery can withdraw its firewall 
   );
   const scenario = await restartScenario(app, api, request);
   const peer = await api.json(scenario.client);
+  const rules = () => app.shell('ip -4 rule show');
+  const routes = () =>
+    app.shell('ip -4 route show table all exact default dev wg0');
+  const baseline = await rules();
   await api.post(scenario.client, { ...peer, serverAllowedIps: ['0.0.0.0/0'] });
   const connmark = '/usr/lib/xtables/libxt_connmark.so';
   const original = await scenario.arm(
     'preDown',
     `mv ${connmark} /tmp/connmark.so`
   );
-  await api.post(scenario.client, { ...peer, serverAllowedIps: [] });
+  const gateway = { routes: await routes(), rules: await rules() };
+  expect(gateway.routes).toContain('default');
+  expect(gateway.rules).toMatch(/not from all fwmark .* lookup/);
+  expect(gateway.rules).toContain('suppress_prefixlength 0');
+  await scenario.editClient({ ...peer, serverAllowedIps: [] });
   await scenario.stageNetwork();
   await scenario.expectRejected({ ready: false });
   expect(await scenario.expectPreviousNetwork()).toEqual(original);
+  expect(await routes()).toBe(gateway.routes);
+  expect(await rules()).toBe(gateway.rules);
 
   await app.stopProcess('KILL');
   await app.startProcess();
@@ -194,6 +204,8 @@ test('keeps the original gateway until fresh recovery can withdraw its firewall 
   await app.shell(`mv /tmp/connmark.so ${connmark}`);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(original);
+  expect(await routes()).toBe('');
+  expect(await rules()).toBe(baseline);
 });
 
 test('rejects a gateway when PostUp removes a verified mark rule', async ({
@@ -209,7 +221,7 @@ test('rejects a gateway when PostUp removes a verified mark rule', async ({
   const scenario = await restartScenario(app, api, request);
   const original = await scenario.stage('preDown', 'true');
   const sites = ['::/0'];
-  await api.post(scenario.client, {
+  await scenario.editClient({
     ...(await api.json(scenario.client)),
     serverAllowedIps: sites,
   });

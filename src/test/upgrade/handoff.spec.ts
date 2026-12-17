@@ -344,8 +344,11 @@ test('a second manager waits for the volume owner to stop before handoff', async
     expect(await readDevice()).toEqual(serving);
     expect(await assignments()).toEqual(before);
   } finally {
-    await vpn.stop();
-    setDatabase(store);
+    try {
+      await vpn.stop();
+    } finally {
+      setDatabase(store);
+    }
   }
   expect(await vpn.tunnelReady()).toBe(true);
   await vpn.stop();

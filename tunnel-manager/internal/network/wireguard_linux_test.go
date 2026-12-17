@@ -675,8 +675,8 @@ func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
 			}
 		}
 	})
-	if _, err := m.PrepareRestart(name, nil, s); err == nil {
-		t.Fatal("probed a candidate over a live socket")
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), private+" is still active") {
+		t.Fatalf("expected live probe socket rejection: %v", err)
 	}
 	if info, err := os.Lstat(private); err != nil || !os.SameFile(inode, info) {
 		t.Fatalf("lost foreign socket: %v", err)
@@ -687,11 +687,14 @@ func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
 
 	// The same generated slot becomes recoverable when its listener exits.
 	closeTestResource(t, listener)
-	ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
-	if err != nil {
+	proposal, err := m.PrepareRestart(name, nil, s)
+	if err != nil || proposal == nil {
 		t.Fatalf("replacement with a refused probe socket: %v", err)
 	}
-	if _, err := m.Activate(name, kind, ticket); err != nil {
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
 		t.Fatal(err)
 	}
 	if live, err := m.Status(probe); err != nil || live != nil {
@@ -948,10 +951,31 @@ kill -KILL "$PPID"`
 			t.Errorf("changed unverified peer set: %s", peers)
 		}
 	}
+	fresh := testManager(t, dir)
+	if err := network.BootHeldForTest(t, fresh, name, vpn.WireGuard, s); !errors.Is(err, hooks.ErrUnconfirmedGroup) || !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("expected a held boot with an unverified control socket: %v", err)
+	}
+	retry := func(up bool) {
+		t.Helper()
+		_, err := fresh.Reconcile(network.ReconcileRequest{Name: name, Intent: "maintain", RevokedKeys: []string{s.Clients[0].PublicKey}})
+		outcome := fresh.Outcome(name)
+		if !errors.Is(err, hooks.ErrUnconfirmedGroup) || !outcome.InspectionHold || outcome.AccessConfirmed || outcome.AccessProof != nil {
+			t.Fatalf("pending removal acknowledged the hold or claimed proof: %+v (%v)", outcome, err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil || link.Attrs().Index != before.Attrs().Index || link.Attrs().Group != before.Attrs().Group || (link.Attrs().Flags&net.FlagUp != 0) != up {
+			t.Fatalf("expected inherited generation up=%t after held retry: %+v (%v)", up, link, err)
+		}
+	}
+	retry(true)
+	if peers := runCommand(t, "wg", "show", name, "peers"); peers != s.Clients[0].PublicKey {
+		t.Fatalf("held retry changed the unverified peer set: %s", peers)
+	}
 	if err := os.Rename(private+".original", private); err != nil {
 		t.Fatal(err)
 	}
-	fresh := testManager(t, dir)
+	// Socket repair permits suspension. Teardown still requires acknowledgement.
+	retry(false)
 	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrHookHold) {
 		t.Fatalf("lost interrupted PreDown: %v", err)
 	}

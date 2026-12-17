@@ -3,15 +3,17 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"syscall"
 
 	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"golang.org/x/sys/unix"
 )
@@ -23,36 +25,21 @@ const rtaNextHopID = 30 // Linux RTA_NH_ID, absent from x/sys/unix.
 // and an operator's replacement cannot be mistaken for one we installed.
 // The endpoint policy check also needs to see conditional routes that might
 // return a learned peer's traffic to the main table.
-func (t routeTable) read(index int, forEndpointPolicy bool) (routeSnapshot, error) {
-	return t.readRoutes(index, forEndpointPolicy, nil)
+func (t routeTable) read(ctx context.Context, index int, forEndpointPolicy bool) (routeSnapshot, error) {
+	return t.readRoutes(ctx, index, forEndpointPolicy, nil)
 }
 
 type nexthopDump func() (map[uint32][]routeHop, error)
 
-func (t routeTable) readRoutes(index int, forEndpointPolicy bool, poolNexthops nexthopDump) (routeSnapshot, error) {
-	sock, err := nl.Subscribe(unix.NETLINK_ROUTE)
-	if err != nil {
-		return nil, err
-	}
-	defer sock.Close()
-	if err := sock.SetSendTimeout(&nl.SocketTimeoutTv); err != nil {
-		return nil, err
-	}
-	if err := sock.SetReceiveTimeout(&nl.SocketTimeoutTv); err != nil {
-		return nil, err
-	}
-	// Older kernels ignore table filters on non-strict dumps. record also
-	// checks the table, so the same request works without the socket option.
-	_ = unix.SetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK, 1)
-	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
-	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
-	req.AddData(&nl.RtMsg{Family: t.family()})
-	req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(t.id)))
+func onceNexthops(ctx context.Context) nexthopDump {
+	return sync.OnceValues(func() (map[uint32][]routeHop, error) { return readNexthops(ctx) })
+}
 
+func (t routeTable) readRoutes(ctx context.Context, index int, forEndpointPolicy bool, poolNexthops nexthopDump) (routeSnapshot, error) {
 	live := make(routeSnapshot)
 	var parseErr error
-	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
-		parseErr = live.record(data, t, index, forEndpointPolicy, poolNexthops)
+	err := netlinkctx.WalkRouteTable(ctx, t.family(), t.id, func(data []byte) bool {
+		parseErr = live.record(ctx, data, t, index, forEndpointPolicy, poolNexthops)
 		return parseErr == nil
 	})
 	if errors.Is(err, unix.ENOENT) {
@@ -63,10 +50,10 @@ func (t routeTable) readRoutes(index int, forEndpointPolicy bool, poolNexthops n
 
 // Drain notifications without waiting. An overflow, truncated datagram or busy
 // producer falls back to ordinary dumps for the rest of this withdrawal batch.
-func (t routeTable) collectRouteChanges(watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
+func (t routeTable) collectRouteChanges(ctx context.Context, watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
 	return readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
 		updated := make(routeSnapshot)
-		if err := updated.record(msg.Data, t, index, true, nil); err != nil {
+		if err := updated.record(ctx, msg.Data, t, index, true, nil); err != nil {
 			return false
 		}
 		for prefix := range updated {
@@ -96,7 +83,7 @@ func (m *Manager) watchHookRoutes(name string) func() {
 				return false
 			}
 			table := routeTable{unix.RT_TABLE_MAIN, msg.Data[0] == unix.AF_INET6}
-			return added.record(msg.Data, table, link.index, true, nil) == nil
+			return added.record(m.sessionContext, msg.Data, table, link.index, true, nil) == nil
 		})
 		link.hookRoutes.unknown = link.hookRoutes.unknown || !complete
 		if len(added) != 0 && link.hookRoutes.changed == nil {
@@ -137,7 +124,7 @@ func readRouteChanges(watch *nl.NetlinkSocket, visit func(syscall.NetlinkMessage
 	return false
 }
 
-func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpointPolicy bool, poolNexthops nexthopDump) error {
+func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, linkIndex int, forEndpointPolicy bool, poolNexthops nexthopDump) error {
 	if len(data) < unix.SizeofRtMsg {
 		return io.ErrUnexpectedEOF
 	}
@@ -256,7 +243,7 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 		route.nextHopID = 0
 	}
 	if poolNexthops != nil && msg.Type == unix.RTN_UNICAST {
-		if err := route.inspectHops(hops, linkIndex, msg); err != nil {
+		if err := route.inspectHops(ctx, hops, linkIndex, msg); err != nil {
 			return err
 		}
 	} else {
@@ -279,7 +266,7 @@ func removedWithLink(hops []routeHop, index int, anyHop bool) bool {
 
 // A carrier-down route can still win the lookup when Linux is configured
 // to use it. It cannot prove reachability. Keep those facts separate.
-func (r *liveRoute) inspectHops(hops []routeHop, linkIndex int, msg *nl.RtMsg) error {
+func (r *liveRoute) inspectHops(ctx context.Context, hops []routeHop, linkIndex int, msg *nl.RtMsg) error {
 	r.skipped = true
 	for _, hop := range hops {
 		if hop.index == linkIndex && linkIndex != 0 {
@@ -291,11 +278,11 @@ func (r *liveRoute) inspectHops(hops []routeHop, linkIndex int, msg *nl.RtMsg) e
 			continue
 		}
 		if flags&unix.RTNH_F_LINKDOWN != 0 && hop.index != 0 {
-			link, err := net.InterfaceByIndex(hop.index)
+			link, err := netlinkctx.Link(ctx, hop.index, "")
 			if err != nil {
 				return err
 			}
-			usable, err := usableRouteHop(int(msg.Family), link.Name, flags)
+			usable, err := usableRouteHop(int(msg.Family), link.Attrs().Name, flags)
 			if err != nil {
 				return err
 			}
@@ -352,8 +339,8 @@ func walkMultipath(data []byte, visit func(routeHop)) error {
 
 // With nexthop_compat_mode disabled, the route carries only its nexthop ID.
 // A group is removed along with the link only if it loses every member.
-func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
-	objects, err := readNexthops()
+func nexthopsRemovedWithLink(ctx context.Context, index int) (map[uint32]bool, error) {
+	objects, err := readNexthops(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -364,10 +351,10 @@ func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
 	return removed, nil
 }
 
-func readNexthops() (map[uint32][]routeHop, error) {
+func readNexthops(ctx context.Context) (map[uint32][]routeHop, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETNEXTHOP, unix.NLM_F_DUMP)
 	req.AddRawData(make([]byte, unix.SizeofNhmsg))
-	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWNEXTHOP)
+	messages, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWNEXTHOP)
 	if err != nil {
 		return nil, err
 	}

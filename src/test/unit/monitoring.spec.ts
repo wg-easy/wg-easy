@@ -5,7 +5,7 @@ import { vpnFixture } from '../helpers/vpn';
 import { resetCryptoMocks } from '../helpers/crypto';
 import { requestEvent } from '../helpers/request';
 
-import { start } from '#server/features/vpn/lifecycle';
+import { start, stop, tunnelReady } from '#server/features/vpn/lifecycle';
 import jsonMetrics from '#server/routes/metrics/json.get';
 import prometheusMetrics from '#server/routes/metrics/prometheus.get';
 
@@ -38,6 +38,21 @@ test('uses the same counts and peer status for both monitoring formats', async (
     ipv4Address: '10.8.0.3',
     ipv6Address: 'fd00::3',
   });
+  await store.clients.insert({
+    ...(await store.clients.get(2))!,
+    id: 3,
+    name: 'Online',
+    publicKey: testKey(33),
+    ipv4Address: '10.8.0.4',
+    ipv6Address: 'fd00::4',
+  });
+  const online = {
+    publicKey: testKey(33),
+    endpoint: '192.0.2.3:50003',
+    latestHandshakeAt: new Date(now - 12_000),
+    transferRx: 56,
+    transferTx: 78,
+  };
   const peer = {
     publicKey: testKey(31),
     endpoint: '192.0.2.1:50000',
@@ -47,15 +62,22 @@ test('uses the same counts and peer status for both monitoring formats', async (
   };
   manager.peerStats.mockResolvedValue([
     peer,
+    online,
     { ...peer, publicKey: 'unknown', transferTx: 999 },
   ]);
 
   const json = await jsonMetrics(requestEvent('http://localhost/metrics/json'));
   expect(json).toMatchObject({
-    wireguard_configured_peers: 2,
-    wireguard_enabled_peers: 1,
-    wireguard_connected_peers: 1,
+    wireguard_configured_peers: 3,
+    wireguard_enabled_peers: 2,
+    wireguard_connected_peers: 2,
+    wireguard_stats_available: 1,
   });
+  expect(
+    json.clients.find(
+      (client) => client.enabled && client.publicKey === online.publicKey
+    )
+  ).toMatchObject(online);
   expect(
     json.clients.find((client) => client.publicKey === testKey(31))
   ).toMatchObject({
@@ -78,9 +100,18 @@ test('uses the same counts and peer status for both monitoring formats', async (
   const event = requestEvent('http://localhost/metrics/prometheus');
   const text = await prometheusMetrics(event);
   expect(event.res.headers.get('content-type')).toBe('text/plain');
-  expect(text).toContain('wireguard_configured_peers{interface="wg0"} 2');
-  expect(text).toContain('wireguard_enabled_peers{interface="wg0"} 1');
-  expect(text).toContain('wireguard_connected_peers{interface="wg0"} 1');
+  expect(text).toContain('wireguard_configured_peers{interface="wg0"} 3');
+  expect(text).toContain('wireguard_enabled_peers{interface="wg0"} 2');
+  expect(text).toContain('wireguard_connected_peers{interface="wg0"} 2');
+  expect(text).toContain('wireguard_stats_available{interface="wg0"} 1');
+  expect(text).toMatch(/wireguard_sent_bytes\{[^\n]+name="Online"\} 78/);
+  expect(text).toMatch(/wireguard_received_bytes\{[^\n]+name="Online"\} 56/);
+  expect(text).toMatch(
+    /wireguard_latest_handshake_seconds\{[^\n]+name="Online"\} 12/
+  );
+  expect(text).toContain(
+    'wireguard_peer_endpoint_info{interface="wg0",name="Online",endpoint="192.0.2.3:50003"} 1'
+  );
   expect(text).toContain(String.raw`name="home\\office\n\"peer\""`);
   expect(text).toMatch(/wireguard_sent_bytes\{[^\n]+\} 34/);
   expect(text).toMatch(/wireguard_received_bytes\{[^\n]+\} 12/);
@@ -104,6 +135,7 @@ test('renders empty monitoring output without inventing peers', async () => {
     wireguard_configured_peers: 0,
     wireguard_enabled_peers: 0,
     wireguard_connected_peers: 0,
+    wireguard_stats_available: 1,
     clients: [],
   });
   const text = await prometheusMetrics(
@@ -112,6 +144,57 @@ test('renders empty monitoring output without inventing peers', async () => {
   expect(text).toContain('wireguard_configured_peers{interface="wg0"} 0');
   expect(text).not.toMatch(/^wireguard_sent_bytes\{/m);
 });
+
+test('a late readiness reply cannot mark a stopped manager healthy', async () => {
+  const { manager } = await fixture();
+  const reply = Promise.withResolvers<boolean>();
+  manager.ready.mockReturnValueOnce(reply.promise);
+  const ready = tunnelReady();
+  expect(manager.ready).toHaveBeenCalledWith('wg0');
+  const stopped = stop();
+  reply.resolve(true);
+  expect(await ready).toBe(false);
+  await stopped;
+});
+
+test.each(['failed read', 'absent manager'])(
+  'keeps saved metrics available (%s)',
+  async (failure) => {
+    const { manager } = await fixture();
+    if (failure === 'absent manager') {
+      await stop();
+    } else {
+      manager.peerStats.mockRejectedValue(new Error('no device'));
+    }
+    const json = await jsonMetrics(
+      requestEvent('http://localhost/metrics/json')
+    );
+    expect(json).toMatchObject({
+      wireguard_configured_peers: 1,
+      wireguard_enabled_peers: 1,
+      wireguard_connected_peers: null,
+      wireguard_stats_available: 0,
+      clients: [
+        {
+          name: 'Client',
+          transferRx: null,
+          transferTx: null,
+          latestHandshakeAt: null,
+          endpoint: null,
+        },
+      ],
+    });
+    const text = await prometheusMetrics(
+      requestEvent('http://localhost/metrics/prometheus')
+    );
+    expect(text).toContain('wireguard_configured_peers{interface="wg0"} 1');
+    expect(text).toContain('wireguard_enabled_peers{interface="wg0"} 1');
+    expect(text).toContain('wireguard_stats_available{interface="wg0"} 0');
+    expect(text).not.toMatch(
+      /^wireguard_(connected|sent|received|latest|peer)_/m
+    );
+  }
+);
 
 test.each([
   ['json', jsonMetrics],

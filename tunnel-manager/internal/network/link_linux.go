@@ -18,19 +18,12 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/linktag"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
-
-func lookup(name string) (*Status, error) {
-	return lookupContext(context.Background(), 0, name)
-}
-
-func lookupIndex(index int) (*Status, error) {
-	return lookupContext(context.Background(), index, "")
-}
 
 func lookupContext(ctx context.Context, index int, name string) (*Status, error) {
 	link, err := netlinkctx.Link(ctx, index, name)
@@ -66,7 +59,7 @@ func recoverLegacyStagedLink(ctx context.Context, owner, name string) error {
 	temporary := socketID(owner, name)
 	tag := "wg-easy-go-" + owner + "-" + name
 	hash := sha256.Sum256([]byte(tag))
-	return removeCheckedLink(ctx, temporary, func() (*Status, error) {
+	return removeCheckedLink(ctx, temporary, func(ctx context.Context) (*Status, error) {
 		link, err := lookupContext(ctx, 0, temporary)
 		if err != nil || link == nil {
 			return nil, err
@@ -79,14 +72,14 @@ func recoverLegacyStagedLink(ctx context.Context, owner, name string) error {
 	})
 }
 
-func checkAlternateNames() error {
+func checkAlternateNames(ctx context.Context) error {
 	// With no properties to set this is a capability check on loopback.
 	// Older kernels can still remove a userspace TUN by closing its fd.
 	probe := nl.NewNetlinkRequest(unix.RTM_NEWLINKPROP, unix.NLM_F_ACK)
 	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
 	msg.Index = 1 // LOOPBACK_IFINDEX
 	probe.AddData(msg)
-	if _, err := probe.Execute(unix.NETLINK_ROUTE, 0); err != nil {
+	if _, err := netlinkctx.Execute(ctx, probe, unix.NETLINK_ROUTE, 0); err != nil {
 		return fmt.Errorf("check support for interface alternate names: %w", err)
 	}
 	return nil
@@ -148,21 +141,53 @@ func checkUserspaceDriver(kind string) (os.FileInfo, error) {
 	return binary, checkTUNAccess()
 }
 
-func newLinkDriver(kind string, settings *vpn.AmneziaSettings) (*restartDriver, error) {
+// A family lookup requests the kernel module and reports which AmneziaWG
+// attributes it supports. The high-level genetlink client omits MaxAttr.
+func kernelFamily(ctx context.Context, kind string) (version, maxAttr uint32, err error) {
+	req := nl.NewNetlinkRequest(nl.GENL_ID_CTRL, 0)
+	req.AddData(&nl.Genlmsg{Command: nl.GENL_CTRL_CMD_GETFAMILY, Version: nl.GENL_CTRL_VERSION})
+	req.AddData(nl.NewRtAttr(nl.GENL_CTRL_ATTR_FAMILY_NAME, nl.ZeroTerminated(kind)))
+	replies, err := netlinkctx.Execute(ctx, req, unix.NETLINK_GENERIC, nl.GENL_ID_CTRL)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(replies) != 1 || len(replies[0]) < nl.SizeofGenlmsg {
+		return 0, 0, errors.New("invalid generic netlink family response")
+	}
+	attrs, err := nl.ParseRouteAttr(replies[0][nl.SizeofGenlmsg:])
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, attr := range attrs {
+		if attr.Attr.Type != nl.GENL_CTRL_ATTR_VERSION && attr.Attr.Type != nl.GENL_CTRL_ATTR_MAXATTR {
+			continue
+		}
+		if len(attr.Value) != 4 {
+			return 0, 0, errors.New("invalid generic netlink family attribute")
+		}
+		if attr.Attr.Type == nl.GENL_CTRL_ATTR_VERSION {
+			version = nl.NativeEndian().Uint32(attr.Value)
+		} else {
+			maxAttr = nl.NativeEndian().Uint32(attr.Value)
+		}
+	}
+	return version, maxAttr, nil
+}
+
+func newLinkDriver(ctx context.Context, kind string, settings *vpn.AmneziaSettings) (*restartDriver, error) {
 	if !vpn.ValidKind(kind) {
 		return nil, errors.New("unsupported tunnel kind")
 	}
-	kernelErr := checkAlternateNames()
+	kernelErr := checkAlternateNames(ctx)
 	if kernelErr == nil {
-		// Looking up the named family also requests an available kernel module.
-		var family *netlink.GenlFamily
-		family, kernelErr = netlink.GenlFamilyGet(kind)
+		var version, maxAttr uint32
+		version, maxAttr, kernelErr = kernelFamily(ctx, kind)
 		if kernelErr == nil {
 			if settings != nil {
 				if kind != vpn.AmneziaWG {
 					return nil, errors.New("AmneziaWG settings require an amneziawg interface")
 				}
-				if err := vpn.CheckNewKernelAmnezia(*settings, family.Version, family.MaxAttr); err != nil {
+				if err := vpn.CheckNewKernelAmnezia(*settings, version, maxAttr); err != nil {
 					return nil, err
 				}
 			}
@@ -170,6 +195,9 @@ func newLinkDriver(kind string, settings *vpn.AmneziaSettings) (*restartDriver, 
 		}
 	} else if !errors.Is(kernelErr, unix.EOPNOTSUPP) {
 		return nil, kernelErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	binary, err := checkUserspaceDriver(kind)
 	if err != nil {
@@ -185,7 +213,7 @@ func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecor
 		// The serving kernel link keeps its module loaded.
 		return &restartDriver{kind: kind}, m.checkAmnezia(ctx, r.Name, settings)
 	}
-	driver, err := newLinkDriver(kind, settings)
+	driver, err := newLinkDriver(ctx, kind, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -197,16 +225,16 @@ func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecor
 	}
 	// A changed executable can speak a different packet grammar. Probe the
 	// candidate on a separate, unconfigured, fd-owned TUN while the old one serves.
-	return driver, probeUserspaceReplacement(ctx, m.cleanupContext, replacementProbeName(socketID(r.Owner, r.Name)), kind, settings)
+	return driver, driver.probeReplacement(ctx, m.cleanupContext, replacementProbeName(socketID(r.Owner, r.Name)), settings)
 }
 
-func probeUserspaceReplacement(ctx, cleanupCtx context.Context, name, kind string, settings *vpn.AmneziaSettings) (err error) {
+func (d *restartDriver) probeReplacement(ctx, cleanupCtx context.Context, name string, settings *vpn.AmneziaSettings) (err error) {
 	// A changed executable needs the probe socket now, before any down
 	// hook or normal teardown can reclaim a previous probe's aliases.
-	if err := supervisor.Recover(name, kind, name); err != nil {
+	if err := supervisor.Recover(name, d.kind, name); err != nil {
 		return err
 	}
-	process, err := createUserspace(ctx, name, kind, name, 0, nil)
+	process, err := d.createUserspace(ctx, name, name, 0, nil)
 	if err != nil {
 		return err
 	}
@@ -214,27 +242,35 @@ func probeUserspaceReplacement(ctx, cleanupCtx context.Context, name, kind strin
 	if settings == nil {
 		return nil
 	}
-	d, err := process.Control().Open(ctx, name)
+	device, err := process.Control().Open(ctx, name)
 	if err != nil {
 		return err
 	}
-	defer d.Release()
-	return d.ProbeAmnezia(*settings)
+	defer device.Release()
+	return device.ProbeAmnezia(*settings)
+}
+
+// LinkAdd also performs a separate, uncancellable name lookup. The manager
+// verifies the generation itself after the creation acknowledgement.
+func addKernelLink(ctx context.Context, name, kind string, group uint32) error {
+	req := nl.NewNetlinkRequest(unix.RTM_NEWLINK, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	req.AddData(nl.NewRtAttr(unix.IFLA_IFNAME, nl.ZeroTerminated(name)))
+	req.AddData(nl.NewRtAttr(unix.IFLA_GROUP, nl.Uint32Attr(group)))
+	info := nl.NewRtAttr(unix.IFLA_LINKINFO, nil)
+	info.AddRtAttr(nl.IFLA_INFO_KIND, nl.NonZeroTerminated(kind))
+	req.AddData(info)
+	_, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 func create(ctx context.Context, name, kind, control string, group uint32, driver *restartDriver, crashes chan<- error) (*supervisor.Process, error) {
 	if driver != nil && driver.executable != nil {
-		if err := driver.checkExecutable(); err != nil {
-			return nil, err
-		}
-		return createUserspace(ctx, name, kind, control, group, crashes)
+		return driver.createUserspace(ctx, name, control, group, crashes)
 	}
-	probeErr := checkAlternateNames()
+	probeErr := checkAlternateNames(ctx)
 	if probeErr == nil {
-		attrs := netlink.NewLinkAttrs()
-		attrs.Name, attrs.Group = name, group
-		link := &netlink.GenericLink{LinkAttrs: attrs, LinkType: kind}
-		if err := netlink.LinkAdd(link); driver != nil || !errors.Is(err, unix.EOPNOTSUPP) {
+		if err := addKernelLink(ctx, name, kind, group); driver != nil || !errors.Is(err, unix.EOPNOTSUPP) {
 			if errors.Is(err, unix.EEXIST) {
 				return nil, ErrLinkExists
 			}
@@ -243,14 +279,47 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 	} else if driver != nil || !errors.Is(probeErr, unix.EOPNOTSUPP) {
 		return nil, probeErr
 	}
-	process, err := createUserspace(ctx, name, kind, control, group, crashes)
+	process, err := (&restartDriver{kind: kind}).createUserspace(ctx, name, control, group, crashes)
 	if err != nil && errors.Is(probeErr, unix.EOPNOTSUPP) {
 		return nil, fmt.Errorf("kernel lacks interface alternate names; userspace tunnel needs /dev/net/tun: %w", err)
 	}
 	return process, err
 }
 
-func createUserspace(ctx context.Context, name, kind, control string, group uint32, crashes chan<- error) (*supervisor.Process, error) {
+// Pin the inode before touching the TUN. Both probes and real starts execute
+// the descriptor we checked, even if an upgrade replaces the path meanwhile.
+func (d *restartDriver) openExecutable() (*os.File, error) {
+	executable := supervisor.Executable(d.kind)
+	path, err := exec.LookPath(executable)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(fd), executable)
+	if d.executable != nil {
+		info, err := file.Stat()
+		if err == nil {
+			err = d.verifyExecutable(info)
+		}
+		if err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+	}
+	return file, nil
+}
+
+func (d *restartDriver) createUserspace(ctx context.Context, name, control string, group uint32, crashes chan<- error) (*supervisor.Process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	binary, err := d.openExecutable()
+	if err != nil {
+		return nil, err
+	}
+	defer binary.Close()
 	tun, err := openTUN(name)
 	if err != nil {
 		return nil, err
@@ -261,14 +330,19 @@ func createUserspace(ctx context.Context, name, kind, control string, group uint
 			slog.Warn("close manager TUN descriptor", "interface", name, "error", err)
 		}
 	}()
-	link, err := netlink.LinkByName(name)
+	link, err := netlinkctx.Link(ctx, 0, name)
 	if err != nil {
 		return nil, err
 	}
-	if err := netlink.LinkSetGroup(link, int(group)); err != nil {
+	req := nl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(link.Attrs().Index)
+	req.AddData(msg)
+	req.AddData(nl.NewRtAttr(unix.IFLA_GROUP, nl.Uint32Attr(group)))
+	if _, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, 0); err != nil {
 		return nil, err
 	}
-	return supervisor.Start(ctx, name, kind, control, tun, crashes)
+	return supervisor.Start(ctx, name, d.kind, control, tun, binary, crashes)
 }
 
 func (m *Manager) setMTU(link *Status, mtu int) error {
@@ -284,12 +358,12 @@ func (m *Manager) bringUp(link *Status) error {
 }
 
 func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.IfInfomsg)) error {
-	inspect := func() (*Status, error) { return m.activeLink(link.Name) }
+	inspect := func(ctx context.Context) (*Status, error) { return m.activeLinkContext(ctx, link.Name) }
 	err := changeTaggedLink(m.sessionContext, link, inspect, unix.RTM_SETLINK, update, false)
 	if errors.Is(err, unix.EOPNOTSUPP) && m.generation(link.Name).runtime.daemon != nil {
 		// Old kernels have no alternate names. The supervised daemon owns
 		// the nonpersistent TUN descriptor for the lifetime of this link.
-		if _, err := inspect(); err != nil {
+		if _, err := inspect(m.sessionContext); err != nil {
 			return err
 		}
 		req := nl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
@@ -305,7 +379,7 @@ func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.I
 // Select the candidate by name and attach a one-use tag in one kernel
 // operation, before inspecting its ownership. This also covers old links
 // whose reserved name and VPN kind are the only evidence we have.
-func removeCheckedLink(ctx context.Context, name string, inspect func() (*Status, error)) (err error) {
+func removeCheckedLink(ctx context.Context, name string, inspect func(context.Context) (*Status, error)) (err error) {
 	candidate, err := lookupContext(ctx, 0, name)
 	if err != nil {
 		return err
@@ -313,7 +387,7 @@ func removeCheckedLink(ctx context.Context, name string, inspect func() (*Status
 	if candidate == nil || candidate.Name != name || !vpn.ValidKind(candidate.Kind) {
 		// Only a TUN from a recognized local VPN generation is eligible. Let the
 		// journal distinguish an absent link from a rename or a collision.
-		current, err := inspect()
+		current, err := inspect(ctx)
 		if err != nil || current == nil {
 			return err
 		}
@@ -326,18 +400,20 @@ func removeCheckedLink(ctx context.Context, name string, inspect func() (*Status
 
 // Kernel backends support alternate names. Recheck the generation after
 // tagging and select only the tag for the final DOWN or DELETE operation.
-func changeTaggedLink(ctx context.Context, candidate *Status, inspect func() (*Status, error), op int, update func(*nl.NetlinkRequest, *nl.IfInfomsg), clearPeers bool) (err error) {
+func changeTaggedLink(ctx context.Context, candidate *Status, inspect func(context.Context) (*Status, error), op int, update func(*nl.NetlinkRequest, *nl.IfInfomsg), clearPeers bool) (err error) {
+	ctx, cleanupCtx, release := shutdown.ReserveCleanup(ctx)
+	defer release()
 	name := candidate.Name
 	var index int
 	if op == unix.RTM_SETLINK {
 		index = candidate.Index // Follow the tracked link across a concurrent rename.
 	}
-	tag, err := linktag.Attach(ctx, index, name)
+	tag, err := linktag.Attach(ctx, cleanupCtx, index, name)
 	if err != nil {
 		if ctx.Err() != nil {
 			return err
 		}
-		current, inspectErr := inspect()
+		current, inspectErr := inspect(ctx)
 		if inspectErr != nil || current == nil {
 			return inspectErr
 		}
@@ -346,12 +422,12 @@ func changeTaggedLink(ctx context.Context, candidate *Status, inspect func() (*S
 	deleted := false
 	defer func() {
 		if !deleted {
-			if cleanup := linktag.Remove(ctx, tag); cleanup != nil {
+			if cleanup := linktag.Remove(cleanupCtx, tag); cleanup != nil {
 				err = errors.Join(err, cleanup)
 			}
 		}
 	}()
-	checked, err := inspect()
+	checked, err := inspect(ctx)
 	if err != nil || checked == nil {
 		return err
 	}
@@ -385,7 +461,7 @@ func changeTaggedLink(ctx context.Context, candidate *Status, inspect func() (*S
 	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EINVAL) {
 		// Older kernels return EINVAL for a missing alternate name. Check
 		// whether the link vanished, changed, or rejected deletion itself.
-		current, inspectErr := inspect()
+		current, inspectErr := inspect(ctx)
 		if inspectErr != nil || current == nil {
 			return inspectErr
 		}
@@ -425,8 +501,8 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 	}
 	daemon := m.generation(name).runtime.daemon
 	var verifySocket func() error
-	inspect := func() (*Status, error) {
-		current, err := lookupContext(m.cleanupContext, record.Index, "")
+	inspect := func(ctx context.Context) (*Status, error) {
+		current, err := lookupContext(ctx, record.Index, "")
 		if err != nil || current == nil {
 			return nil, err
 		}
@@ -446,7 +522,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 			if daemon != nil {
 				kind = daemon.Kind
 			} else {
-				kind, err = vpn.UserspaceKind(m.cleanupContext, current.Name)
+				kind, err = vpn.UserspaceKind(ctx, current.Name)
 				if err != nil {
 					return nil, err
 				}
@@ -472,7 +548,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		return current, nil
 	}
 	retirePeers := retireInterruptedPeers(record)
-	link, err := inspect()
+	link, err := inspect(m.cleanupContext)
 	if err == nil && link != nil {
 		if retirePeers && link.Kind == "tuntap" && daemon != nil {
 			// Its private TUN descriptor owns this generation and its peer set.

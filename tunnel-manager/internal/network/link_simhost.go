@@ -22,36 +22,18 @@ func networkNamespace() (string, error) { return "simulated", nil }
 func newLinkGroup() uint32 { return simhost.NextGroup() }
 
 func lookupContext(_ context.Context, index int, name string) (*Status, error) {
-	if index != 0 {
-		return lookupIndex(index)
-	}
-	return lookup(name)
-}
-
-func lookup(name string) (*Status, error) {
 	if err := simhost.Fault("lookup"); err != nil {
 		return nil, err
 	}
 	l, err := simhost.Read()
-	if err != nil || l == nil || l.Device.Name != name {
+	if err != nil || l == nil || (index != 0 && l.Index != index) || (index == 0 && l.Device.Name != name) {
 		return nil, err
 	}
 	kind := l.Protocol
 	if l.Device.Type == wgtypes.Userspace {
 		kind = "tuntap"
 	}
-	return &Status{Name: name, Kind: kind, Index: l.Index, group: l.Group, Up: l.Up, MTU: l.MTU}, nil
-}
-
-func lookupIndex(index int) (*Status, error) {
-	if err := simhost.Fault("lookup"); err != nil {
-		return nil, err
-	}
-	l, err := simhost.Read()
-	if err != nil || l == nil || l.Index != index {
-		return nil, err
-	}
-	return lookup(l.Device.Name)
+	return &Status{Name: l.Device.Name, Kind: kind, Index: l.Index, group: l.Group, Up: l.Up, MTU: l.MTU}, nil
 }
 
 func CheckListenPort(name string, port uint16) error {
@@ -71,10 +53,10 @@ func CheckListenPort(name string, port uint16) error {
 	return nil
 }
 
-func create(_ context.Context, name, kind, control string, group uint32, driver *restartDriver, _ chan<- error) (*supervisor.Process, error) {
+func create(ctx context.Context, name, kind, control string, group uint32, driver *restartDriver, _ chan<- error) (*supervisor.Process, error) {
 	if driver == nil {
 		var err error
-		driver, err = newLinkDriver(kind, nil)
+		driver, err = newLinkDriver(ctx, kind, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -97,8 +79,8 @@ func create(_ context.Context, name, kind, control string, group uint32, driver 
 	return nil, l.Write()
 }
 
-func removeCheckedLink(_ context.Context, _ string, inspect func() (*Status, error)) error {
-	l, err := inspect()
+func removeCheckedLink(ctx context.Context, _ string, inspect func(context.Context) (*Status, error)) error {
+	l, err := inspect(ctx)
 	if err != nil || l == nil {
 		return err
 	}
@@ -182,14 +164,17 @@ func verifyGateways(ctx context.Context, index int, p []netip.Prefix) error {
 	return nil
 }
 
-func (*Manager) checkReplacementDriver(_ context.Context, r *state.HookRecord, _ *vpn.AmneziaSettings) (*restartDriver, error) {
-	return newLinkDriver(recordedKind(r), nil)
+func (*Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecord, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+	return newLinkDriver(ctx, recordedKind(r), nil)
 }
 
 func userspaceExecutable(string) (os.FileInfo, error) { return simhost.Executable() }
 func checkTUNAccess() error                           { return simhost.Fault("tun") }
 
-func newLinkDriver(kind string, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+func newLinkDriver(ctx context.Context, kind string, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	driver := &restartDriver{kind: kind}
 	userspace, err := simhost.Userspace()
 	if err != nil || !userspace {
@@ -212,7 +197,7 @@ func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState
 	if err := simhost.Fault("read-routes"); err != nil {
 		return nil, err
 	}
-	if err := p.checkNumericDefaults(0); err != nil {
+	if err := p.checkNumericDefaults(link.ctx, 0); err != nil {
 		return nil, err
 	}
 	// Defaults installed through the tunnel disappear with that link.
@@ -238,7 +223,7 @@ func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwn
 
 // A metric-zero default on the operator's uplink survives tunnel removal.
 // The production admission check decides whether this blocks the proposal.
-func (t routeTable) read(_ int, _ bool) (routeSnapshot, error) {
+func (t routeTable) read(ctx context.Context, _ int, _ bool) (routeSnapshot, error) {
 	id, err := simhost.DefaultTable()
 	if err != nil || id == 0 || t.ipv6 || id != t.id {
 		return nil, err
@@ -246,14 +231,14 @@ func (t routeTable) read(_ int, _ bool) (routeSnapshot, error) {
 	return routeSnapshot{defaultIPv4: {{metric: 0, offTunnel: true}}}, nil
 }
 
-func nexthopsRemovedWithLink(int) (map[uint32]bool, error) { return nil, nil }
+func nexthopsRemovedWithLink(context.Context, int) (map[uint32]bool, error) { return nil, nil }
 
-func (*routePlan) checkLearnedSites(int, routeEndpoints, hookRouteChanges) error {
+func (*routePlan) checkLearnedSites(context.Context, int, routeEndpoints, hookRouteChanges) error {
 	return nil
 }
-func (paths routeEndpoints) checkPoolEndpoint(index int, addresses []netip.Prefix, ep netip.AddrPort) error {
+func (paths routeEndpoints) checkPoolEndpoint(ctx context.Context, index int, addresses []netip.Prefix, ep netip.AddrPort) error {
 	paths.endpoints = []netip.AddrPort{ep}
-	return paths.checkStartedPools(index, addresses)
+	return paths.checkStartedPools(ctx, index, addresses)
 }
 
 func (*Manager) setMTU(link *Status, mtu int) error {

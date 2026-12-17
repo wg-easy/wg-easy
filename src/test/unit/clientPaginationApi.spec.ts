@@ -562,8 +562,8 @@ describe('paginated client API', () => {
         .where(eq(schema.client.id, 1));
       await db
         .update(schema.client)
-        .set({ ipv4Address: '10.8.0.003' })
-        .where(eq(schema.client.id, 2));
+        .set({ ipv4Address: '10.8.0.020' })
+        .where(eq(schema.client.id, 19));
       const { clients: rows, total } = await request(
         `?sortBy=ipv4Address&sort=${sort}&pageSize=100`
       );

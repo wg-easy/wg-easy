@@ -481,13 +481,20 @@ func TestShutdownRemembersNewlyLearnedEndpoint(t *testing.T) {
 }
 
 func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
+	t.Run("keep new endpoint", func(t *testing.T) { rejectedRoamingRestart(t, false) })
+	t.Run("return to original endpoint", func(t *testing.T) { rejectedRoamingRestart(t, true) })
+}
+
+func rejectedRoamingRestart(t *testing.T, roamBack bool) {
+	t.Helper()
 	enterNetworkNamespace(t)
 	const name = "wg-down-roam"
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
 	key := s.Clients[0].PublicKey
 	s.Hooks.PreDown = "wg set %i peer " + key + " endpoint 198.51.100.99:51821"
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
+	m := testManager(t, dir)
 	original, err := m.StartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
@@ -503,6 +510,22 @@ func TestReplacementChecksPeerRoamingDuringPreDown(t *testing.T) {
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || m.Ready(t.Context(), name) || got.Index != original.Index {
 		t.Fatalf("rejected replacement lost the serving link: %+v (%v)", got, err)
+	}
+	if roamBack {
+		journal := filepath.Join(dir, ".wg-easy", "go-learned-"+name)
+		assertSaved := func(endpoint string) {
+			t.Helper()
+			if data, err := os.ReadFile(journal); err != nil || !strings.Contains(string(data), endpoint) {
+				t.Fatalf("missing saved endpoint %s after roaming: %v", endpoint, err)
+			}
+		}
+		assertSaved("198.51.100.99:51821")
+		runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertSaved("192.0.2.9:51821")
+		return
 	}
 	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("retry forgot the roamed endpoint: %v", err)
@@ -538,6 +561,9 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			m := testManager(t, dir)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
+			s.Clients = append(s.Clients, network.ClientSettings{
+				ID: 2, PublicKey: testKey(t).PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3",
+			})
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
@@ -561,10 +587,14 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			if phase == "admission" {
 				runCommand(t, "sh", "-c", move)
 			}
+			// A second peer's live observation forces a journal write even
+			// if the silent peer's cached address appears unchanged.
+			runCommand(t, "wg", "set", name, "peer", s.Clients[1].PublicKey, "endpoint", "192.0.2.10:51821")
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
 			s.Network.IPv4CIDR = "198.51.100.0/24"
-			s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
+			s.ReplacementClients = []network.ClientSettings{s.Clients[0], s.Clients[1]}
 			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+			s.ReplacementClients[1].IPv4Address = "198.51.100.3"
 			if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
 				t.Fatalf("cached hint masked a newer observation: %v", err)
 			}
@@ -573,6 +603,19 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			}
 			if m.Ready(t.Context(), name) != (phase == "admission") {
 				t.Fatalf("unexpected readiness after rejection at %s", phase)
+			}
+			// A silent device cannot correct a stale cache. Maintenance and
+			// shutdown must keep the observation that blocked the replacement.
+			if err := m.MaintainRoutes(name); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			m = testManager(t, dir)
+			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
+			if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
+				t.Fatalf("cold retry lost the newer observation: %v", err)
 			}
 		})
 	}

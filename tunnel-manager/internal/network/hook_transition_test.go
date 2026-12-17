@@ -82,12 +82,19 @@ func TestHookTransitionFaults(t *testing.T) {
 				// directory still cannot sync, recovery must remain pending.
 				if fault.renamed {
 					err := g.resumeCheckpoint(&disk, func(*state.HookRecord, state.HookPhase) error { return failure }, func() error { return failure })
-					if !errors.Is(err, failure) {
+					if !errors.Is(err, failure) || g.checkpoint == nil {
 						t.Fatalf("advanced after failed directory sync: %v", err)
 					}
 				}
-				if err := g.resumeCheckpoint(&disk, save, func() error { return nil }); err != nil {
+				synced := false
+				if err := g.resumeCheckpoint(&disk, save, func() error {
+					synced = true
+					return nil
+				}); err != nil {
 					t.Fatal(err)
+				}
+				if (fault.renamed && fault.failAt == 2 && !synced) || g.checkpoint != nil {
+					t.Fatalf("checkpoint retry: directory synced=%t, checkpoint pending=%t", synced, g.checkpoint != nil)
 				}
 				if fault.launchErr == hooks.ErrUnconfirmedGroup {
 					if disk.Phase != step.hook || ran != 1 {

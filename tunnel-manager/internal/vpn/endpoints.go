@@ -115,7 +115,7 @@ func (c Control) CheckStartEndpoints(ctx context.Context, peers []Peer, newInter
 		}
 		addr, err := peer.endpointAddress(hosts)
 		if err == nil {
-			err = c.CheckEndpointZone(addr.Addr(), newInterface)
+			err = c.CheckEndpointZone(ctx, addr.Addr(), newInterface)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("peer %s: %w", peer.PublicKey, err)
@@ -201,32 +201,29 @@ func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
 			p.resolved = &endpointResolution{addr, err}
 		}
 		if p.resolved.err == nil {
-			p.resolved.err = c.CheckEndpointZone(p.resolved.addr.Addr(), "")
+			p.resolved.err = c.CheckEndpointZone(ctx, p.resolved.addr.Addr(), "")
 		}
 	}
 }
 
 // CheckEndpointZone checks the scope the driver will use. A cold preflight
 // may supply the name of the interface that startup creates before resolving peers.
-func (c Control) CheckEndpointZone(addr netip.Addr, newInterface string) error {
+func (c Control) CheckEndpointZone(ctx context.Context, addr netip.Addr, newInterface string) error {
 	zone := addr.Zone()
 	// Userspace sends global IPv6 traffic using the host route, even when
 	// the saved endpoint names an interface that has since disappeared.
 	if zone == "" || c.Userspace && !iputil.RequiresIPv6Scope(addr) {
 		return nil
 	}
-	index, parseErr := strconv.ParseUint(zone, 10, 32)
-	var err error
-	switch {
-	case parseErr == nil && index == 0:
-		return nil
-	case parseErr == nil:
-		_, err = net.InterfaceByIndex(int(index))
-	case zone != newInterface:
-		_, err = net.InterfaceByName(zone)
-	}
-	if err != nil {
-		return fmt.Errorf("resolve endpoint: IPv6 zone %q: %w", zone, err)
+	// A numeric zone always selects by index, even for a numeric name.
+	if _, err := strconv.ParseUint(zone, 10, 32); err == nil || zone != newInterface {
+		index, err := iputil.ZoneIndex(ctx, zone)
+		if err != nil {
+			return fmt.Errorf("resolve endpoint: IPv6 zone %q: %w", zone, err)
+		}
+		if index == 0 {
+			return nil
+		}
 	}
 	if c.Userspace && c.Kind == AmneziaWG {
 		return errors.New("userspace AmneziaWG cannot send to this IPv6 interface zone. Use a routable peer endpoint")
@@ -294,7 +291,7 @@ func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, erro
 	return netip.AddrPortFrom(addr.Unmap(), port), nil
 }
 
-func sameEndpoint(live *net.UDPAddr, want netip.AddrPort) bool {
+func sameEndpoint(ctx context.Context, live *net.UDPAddr, want netip.AddrPort) bool {
 	if live == nil || live.Port != int(want.Port()) || !live.IP.Equal(want.Addr().AsSlice()) {
 		return false
 	}
@@ -302,10 +299,10 @@ func sameEndpoint(live *net.UDPAddr, want netip.AddrPort) bool {
 	if live.Zone == zone {
 		return true
 	}
-	left, err := iputil.ZoneIndex(live.Zone)
+	left, err := iputil.ZoneIndex(ctx, live.Zone)
 	if err != nil {
 		return false
 	}
-	right, err := iputil.ZoneIndex(zone)
+	right, err := iputil.ZoneIndex(ctx, zone)
 	return err == nil && left == right
 }

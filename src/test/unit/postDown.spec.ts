@@ -179,7 +179,7 @@ test.each([
   { backend: 'kernel', failure: 'activation' },
   { backend: 'userspace', failure: 'activation' },
   { backend: 'kernel', failure: 'MTU' },
-])(
+] as const)(
   'retries a failed $backend restoration with fresh grants after a second $failure failure',
   async ({ backend, failure }) => {
     const { dir, driver, control, store, live, observe } = await simulatedHost(
@@ -191,6 +191,11 @@ test.each([
     );
     const original = await driver.step('save');
     const originalTable = (await store.interfaces.get()).routingTable;
+    const reasons = {
+      admission: 'check listen port',
+      activation: 'before:bind',
+      MTU: 'after:mtu',
+    };
     for (const attempt of [1, 2]) {
       if (attempt === 2 && failure !== 'admission') {
         await control('occupied');
@@ -203,6 +208,9 @@ test.each([
         lifecycle.restart(),
         'attempt ' + attempt
       ).rejects.toMatchObject({
+        message: expect.stringContaining(
+          attempt === 1 ? 'listen port' : reasons[failure]
+        ),
         outcome: {
           generation: 'absent',
           ready: false,
@@ -210,6 +218,20 @@ test.each([
           next: 'rebuild',
         },
       });
+      await expect(readFile(join(dir, 'link.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(await observe()).toMatchObject(
+        unpublishedAfterDown(original.profile)
+      );
+      if (attempt === 2 && failure === 'activation') {
+        // The first restoration failed on 51820. Only a fresh activation
+        // reaches the staged listener.
+        const bind = backend === 'kernel' ? 'raise' : 'configure';
+        expect(await readFile(join(dir, 'attempts'), 'utf8')).toContain(
+          `bind ${bind} 51901\n`
+        );
+      }
     }
     await store.clients.setEnabled([1], false);
     await control('fault');

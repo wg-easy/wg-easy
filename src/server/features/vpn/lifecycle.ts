@@ -216,16 +216,19 @@ function connection(database: DatabaseStore) {
 export async function tunnelReady() {
   const database = getDatabaseIfReady();
   const host = database && hosts.get(database);
-  if (!host?.state.current || !host.state.ready) {
+  if (!database || !host?.manager || !host.state.current || !host.state.ready) {
     return false;
   }
   const manager = host.manager;
   return (
-    (await manager?.ready(WG_ENV.WG_INTERFACE).catch(() => false)) ?? false
+    (await manager.ready(WG_ENV.WG_INTERFACE).catch(() => false)) &&
+    hosts.get(database) === host &&
+    host.manager === manager &&
+    host.state.ready
   );
 }
 
-export function peerStats(name: string) {
+export async function peerStats(name: string) {
   const manager = hosts.get(getDatabase())?.manager;
   if (!manager) {
     throw new Error('Tunnel manager is unavailable');
@@ -293,9 +296,19 @@ async function checkReplies(
 // A failed transfer can leave an earlier key assigned to a different
 // client in SQLite. A rebuild must not silently activate that assignment.
 // An explicit re-enable of the same client is a new grant.
-function currentSettings(host: Host, saved: Saved, now?: number) {
+function currentSettings(
+  host: Host,
+  saved: Saved,
+  { now, deferTransfers }: { now?: number; deferTransfers?: boolean } = {}
+) {
   const settings = tunnelSettings(saved, options(), now);
   const conflict = host.access.pendingTransfer();
+  if (conflict && deferTransfers) {
+    // A suspended link cannot prove removal. Restore the serving network
+    // without disputed keys, then sync their new grants after verification.
+    settings.clients = settings.clients.filter((peer) => !conflict(peer));
+    return settings;
+  }
   const peer = conflict && settings.clients.find(conflict);
   if (peer) {
     throw createError({
@@ -451,8 +464,9 @@ function snapshots(
   host: Host,
   manager: Manager,
   name: string,
-  committed?: Saved
+  intent: Intent
 ) {
+  const committed = intent.kind === 'save' ? intent.committed : undefined;
   let candidate: Saved | undefined;
   async function proposal() {
     const saved = await database.transaction(readSettings);
@@ -469,7 +483,7 @@ function snapshots(
       }
       const now = Date.now();
       const { changes, next, ...fingerprints } = planStartupAddresses(saved);
-      const proposed = currentSettings(host, next, now);
+      const proposed = currentSettings(host, next, { now });
       candidate = next;
       return {
         saved,
@@ -505,14 +519,18 @@ function snapshots(
       const saved = await database.transaction(readSettings);
       return settingsFor(name, tunnelSettings(saved, options()));
     },
-    async serving() {
+    async serving(kind) {
       // Only a live update can reuse rows just committed by this operation.
       const saved =
         candidate ?? committed ?? (await database.transaction(readSettings));
       forgetReplacedProposal(host, saved.network);
       candidate = saved;
       try {
-        return settingsFor(name, currentSettings(host, saved));
+        const deferTransfers = kind === 'rebuild' && intent.kind === 'maintain';
+        return settingsFor(
+          name,
+          currentSettings(host, saved, { deferTransfers })
+        );
       } catch (error) {
         throw new InvalidSnapshot(error);
       }
@@ -525,7 +543,7 @@ function snapshots(
       const { saved, now, changes, proposed, plan } = await proposal();
       try {
         const current = changes.size
-          ? currentSettings(host, saved, now)
+          ? currentSettings(host, saved, { now })
           : proposed;
         return {
           ...settingsFor(name, current),
@@ -546,16 +564,15 @@ async function reconcile(
 ) {
   const { host, manager } = connection(database);
   const name = WG_ENV.WG_INTERFACE;
-  const committed = intent.kind === 'save' ? intent.committed : undefined;
   const access = host.access.begin(intent);
-  const data = snapshots(database, host, manager, name, committed);
+  const data = snapshots(database, host, manager, name, intent);
   const { outcome, error } = await reconcileTunnel(
     manager,
     name,
     {
       intent: intent.kind,
       revokedKeys: access.revokedKeys,
-      unchanged: intent.kind === 'save' && !committed,
+      unchanged: intent.kind === 'save' && !intent.committed,
     },
     data.source,
     access
@@ -572,6 +589,7 @@ async function reconcile(
     throw error ?? new Error('Tunnel manager exited during reconciliation');
   }
 
+  const wasHeld = host.state.phase === 'held';
   host.state = afterOutcome(host.state, outcome, data.candidate());
   const { scope, state, pendingRoutes, restartReason } = outcome.terminal;
   if (scope === 'idle') {
@@ -602,6 +620,17 @@ async function reconcile(
   if (error) {
     const { message } = error;
     const held = state === 'held';
+    // A removal retry can append a transient lookup failure to the hook
+    // error. The pending removal has its own notice and lifetime.
+    if (
+      held &&
+      wasHeld &&
+      access.revokedKeys?.length &&
+      !outcome.accessConfirmed &&
+      host.failure
+    ) {
+      throw error;
+    }
     const routing = outcome.restartCause === 'routing' && !held;
     // Startup and live failures have independent lifetimes.
     if (startup || held || routing) {

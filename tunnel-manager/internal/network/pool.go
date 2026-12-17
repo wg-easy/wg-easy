@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"net/netip"
 	"slices"
 	"strings"
@@ -38,9 +39,9 @@ func (paths routeEndpoints) socketEndpoints(endpoints []netip.AddrPort) []netip.
 
 // Assigning a gateway also installs its connected prefix in the main table,
 // independently of the routing table configured for peer AllowedIPs.
-func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool, hookRoutes hookRouteChanges) error {
+func checkPoolRoutes(ctx context.Context, index int, addresses []netip.Prefix, paths routeEndpoints, forwardingMayChange bool, hookRoutes hookRouteChanges) error {
 	paths.endpoints = paths.socketEndpoints(paths.endpoints)
-	if err := paths.checkZones(index); err != nil {
+	if err := paths.checkZones(ctx); err != nil {
 		return err
 	}
 	for _, gateway := range addresses {
@@ -55,7 +56,7 @@ func checkPoolRoutes(index int, addresses []netip.Prefix, paths routeEndpoints, 
 		if len(covered.endpoints) == 0 {
 			continue
 		}
-		if err := checkCoveredPool(index, gateway, covered, forwardingMayChange, hookRoutes); err != nil {
+		if err := checkCoveredPool(ctx, index, gateway, covered, forwardingMayChange, hookRoutes); err != nil {
 			return err
 		}
 	}

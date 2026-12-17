@@ -76,15 +76,29 @@ for (const [field, invalid, message] of [
     }
     const ifindex = await app.read('/sys/class/net/wg0/ifindex');
 
-    // Start the disable request with the failing peer already saved in SQLite.
-    await app.execServer([
-      'node',
-      '-e',
-      `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-       db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
-      invalid,
-      String(saved.id),
-    ]);
+    const syncReason = async () =>
+      (await json('/api/admin/interface')).syncReason;
+    let pending;
+    if (message === 'resolve endpoint') {
+      // Only a live save resolves DNS. Withdrawal must retain its failure.
+      const failed = await request.post(broken, {
+        headers,
+        data: { ...saved, serverEndpoint: invalid },
+      });
+      expect(failed.status()).toBe(500);
+      pending = await syncReason();
+      expect(pending).toContain(message);
+    } else {
+      // Simulate malformed legacy data that the current API rejects.
+      await app.execServer([
+        'node',
+        '-e',
+        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
+         db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
+        invalid,
+        String(saved.id),
+      ]);
+    }
     const result = await request.post(revoke + '/disable', { headers });
     expect(await result.json()).toMatchObject({ success: true });
     expect(result.ok()).toBe(true);
@@ -108,7 +122,9 @@ for (const [field, invalid, message] of [
         .filter((line) => line.startsWith('Endpoint = '));
       expect(endpoints).toEqual([`Endpoint = ${invalid}`]);
     }
-    expect((await json('/api/admin/interface')).syncReason).toContain(message);
+    expect(await syncReason()).toEqual(
+      pending ?? expect.stringContaining(message)
+    );
 
     await post(broken, saved);
     expect((await app.peers()).sort()).toEqual(expectedKeys);

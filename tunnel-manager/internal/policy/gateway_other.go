@@ -10,7 +10,7 @@ import (
 
 var errLinux = errors.New("automatic default routes require Linux")
 
-func (Families) Prepare(uint32, bool, *Gateway, int) (*Gateway, []RoutingRule, error) {
+func (Families) Prepare(context.Context, uint32, bool, *Gateway, int) (*Gateway, []RoutingRule, error) {
 	return nil, nil, errLinux
 }
 func (*Gateway) CheckFirewall(context.Context, string, uint16, []netip.Prefix) error { return errLinux }

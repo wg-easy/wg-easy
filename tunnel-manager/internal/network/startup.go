@@ -189,7 +189,7 @@ func (x *startup) installRoutes() error {
 		return err
 	}
 	// Endpoint MTU detection uses the routes and socket mark installed above.
-	x.autoMTU, err = x.m.configureMTU(x.name, s.MTU, s.DisableIPv6, nil)
+	x.autoMTU, err = x.m.configureMTU(x.ctx, x.name, s.MTU, s.DisableIPv6, nil)
 	return err
 }
 
@@ -238,13 +238,15 @@ func (x *startup) verify() error {
 	if err := x.reconcileRoutes(device); err != nil || !postUp {
 		return err
 	}
-	if x.mtuBeforeHook != 0 {
+	if x.next.MTU != 0 {
+		err = x.m.SetMTU(x.name, x.next.MTU)
+	} else {
 		// A site conflict can be retried on a serving link. An unusable
 		// transport path must fail activation before address publication.
-		x.autoMTU, err = x.m.refreshPostUpMTU(x.name, x.next.DisableIPv6, x.mtuBeforeHook)
-		if err != nil {
-			return err
-		}
+		x.autoMTU, err = x.m.refreshPostUpMTU(x.ctx, x.name, x.next.DisableIPv6, x.mtuBeforeHook)
+	}
+	if err != nil {
+		return err
 	}
 	return x.installFilter()
 }

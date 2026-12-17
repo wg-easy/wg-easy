@@ -11,11 +11,11 @@ To test and build it from the repository root, run
 ```sh
 cd tunnel-manager
 go test ./...
-go test -tags=simhost ./internal/api
+go test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
 go build -o tunnel-manager ./cmd/manager
 ```
 
-The tagged API tests exercise reconciliation requests against a simulated host. The network tests create real VPN interfaces in isolated Linux networks. They need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`. The CI workflow shows how to run them in Docker. [CI commands](../.github/workflows/test.yml)
+The tagged tests exercise reconciliation, teardown and daemon cleanup against a simulated host. The Linux network tests create real VPN interfaces in isolated networks. They need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`. The CI workflow shows how to run them in Docker. [CI commands](../.github/workflows/test.yml)
 
 The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. The manager checks the running driver, routes, ports, and firewall capabilities on the host.
 
@@ -123,13 +123,17 @@ Run these checks from the repository root. The [replay guide](../docs/content/co
 
 ```sh
 go -C tunnel-manager test ./...
-go -C tunnel-manager test -tags=simhost ./internal/api
+go -C tunnel-manager test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
 cd src
 pnpm test:unit test/unit/lifecycleModel.spec.ts test/unit/portAdmission.spec.ts test/unit/publication.spec.ts test/unit/tunnelManager.spec.ts test/unit/accessUpdate.spec.ts test/unit/clientMutations.spec.ts
 pnpm test:e2e test/e2e/lifecycleModel.spec.ts
 ```
 
-Keep a minimal failing replay for each broken guarantee. If a probe succeeds and the resource changes afterwards, check the actual operation and the recovery outcome. A new preflight check is useful only when the failure was observable before the first consumer. Document interference outside the ownership contract and test the nearest supported case. Close the review once the affected guarantees pass and the remaining limits are explicit.
+Keep a minimal failing replay for each broken guarantee. Prove that the fault fired at the intended step, then inspect the host and database immediately after failure, before maintenance can repair them. Repeat the same operation after removing the fault. For example, a busy SQLite writer test should observe `SQLITE_BUSY` before releasing the writer. A failed restart should check that the original route, listener and grants survived and count every address write, even if it repeated the previous value.
+
+For changes to grant handling, exercise a pending removal on a healthy generation, under a hold, during restoration and after a worker disconnect. The same retired keys must reach each write. When recovery proves absence, return the proof before requesting a fresh startup snapshot. The application can then clear the pending keys before the next maintenance pass.
+
+If a probe succeeds and the resource changes afterwards, check the actual operation and the recovery outcome. A new preflight check is useful only when the failure was observable before the first consumer. Document interference outside the ownership contract and test the nearest supported case.
 
 ## Custom deployments
 

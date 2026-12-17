@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -17,20 +18,27 @@ func (d *restartDriver) checkExecutable() error {
 	if err != nil {
 		return err
 	}
+	return d.verifyExecutable(binary)
+}
+
+func (d *restartDriver) verifyExecutable(binary os.FileInfo) error {
 	if !os.SameFile(binary, d.executable) || binary.Size() != d.executable.Size() || !binary.ModTime().Equal(d.executable.ModTime()) {
 		return fmt.Errorf("userspace %s executable changed after restart preflight", d.kind)
 	}
 	return nil
 }
 
-func (d *restartDriver) recheck(settings *vpn.AmneziaSettings) error {
+func (d *restartDriver) recheck(ctx context.Context, settings *vpn.AmneziaSettings) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if d.executable != nil {
 		if err := d.checkExecutable(); err != nil {
 			return err
 		}
 		return checkTUNAccess()
 	}
-	driver, err := newLinkDriver(d.kind, settings)
+	driver, err := newLinkDriver(ctx, d.kind, settings)
 	if err != nil {
 		return err
 	}

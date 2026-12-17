@@ -5,7 +5,7 @@ import { LibsqlError } from '@libsql/client';
 import { createError } from 'nuxt/server';
 
 import { authorizeClient, isExpired, type Actor } from './policies';
-import { generateClientConfig } from './configuration';
+import { generateClientConfig, InvalidClientHook } from './configuration';
 
 import { WG_ENV } from '#server/utils/config';
 import { getDatabase } from '#db';
@@ -51,14 +51,22 @@ function configuration(client: Profile) {
     throw new Error('User config not found');
   }
   const isTemplate = !client.privateKey;
-  return {
-    ...filenames(client.name, client.id, isTemplate),
-    isTemplate,
-    contents: generateClientConfig(network, defaults, client, {
+  try {
+    const contents = generateClientConfig(network, defaults, client, {
       enableIpv6: !WG_ENV.DISABLE_IPV6,
       amnezia: WG_ENV.WG_KIND === 'amneziawg',
-    }),
-  };
+    });
+    return {
+      ...filenames(client.name, client.id, isTemplate),
+      isTemplate,
+      contents,
+    };
+  } catch (error) {
+    if (error instanceof InvalidClientHook) {
+      throw createError({ status: 422, message: error.message });
+    }
+    throw error;
+  }
 }
 
 export async function download(actor: Actor, clientId: number) {

@@ -21,7 +21,7 @@ func Executable(kind string) string {
 	return cmp.Or(os.Getenv("WG_QUICK_USERSPACE_IMPLEMENTATION"), kind+"-go")
 }
 
-func Start(ctx context.Context, name, kind, control string, tun *os.File, crashes chan<- error) (*Process, error) {
+func Start(ctx context.Context, name, kind, control string, tun, binary *os.File, crashes chan<- error) (*Process, error) {
 	staging, private, public := socketPaths(name, kind, control)
 	listener, err := openControlSocket(staging, private, public)
 	if err != nil {
@@ -37,11 +37,7 @@ func Start(ctx context.Context, name, kind, control string, tun *os.File, crashe
 	if err := listener.Close(); err != nil {
 		return nil, errors.Join(err, fd.Close(), cleanup())
 	}
-	cmd := exec.Command(Executable(kind), "-f", name)
-	cmd.Env = append(os.Environ(), "WG_TUN_FD=3", "WG_UAPI_FD=4", "WG_PROCESS_FOREGROUND=1")
-	cmd.ExtraFiles = []*os.File{tun, fd}
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd := daemonCommand(name, tun, fd, binary)
 	if err := cmd.Start(); err != nil {
 		return nil, errors.Join(err, fd.Close(), cleanup())
 	}
@@ -69,6 +65,18 @@ func Start(ctx context.Context, name, kind, control string, tun *os.File, crashe
 	return p, nil
 }
 
+func daemonCommand(name string, tun, socket, binary *os.File) *exec.Cmd {
+	// ExtraFiles maps the checked executable to fd 5 in the child. Keep
+	// the original argv[0] for daemons that select behavior by basename.
+	cmd := exec.Command("/proc/self/fd/5", "-f", name)
+	cmd.Args[0] = binary.Name()
+	cmd.Env = append(os.Environ(), "WG_TUN_FD=3", "WG_UAPI_FD=4", "WG_PROCESS_FOREGROUND=1")
+	cmd.ExtraFiles = []*os.File{tun, socket, binary}
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return cmd
+}
+
 func (p *Process) watch(crashes chan<- error, cancel context.CancelFunc) {
 	err := p.handle.cmd.Wait()
 	unexpected := !p.handle.stopping.Load()
@@ -82,7 +90,7 @@ func (p *Process) watch(crashes chan<- error, cancel context.CancelFunc) {
 		err = errors.New("unexpected exit")
 	}
 	select {
-	case crashes <- fmt.Errorf("%s: %w", p.handle.cmd.Path, err):
+	case crashes <- fmt.Errorf("%s: %w", p.handle.cmd.Args[0], err):
 	default: // One failure already requested a full teardown.
 	}
 }

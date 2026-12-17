@@ -308,6 +308,9 @@ describe('client mutation sequencing', () => {
       await expect(restart()).rejects.toMatchObject({
         outcome: { generation: 'absent', inspectionHold: true },
       });
+      const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
+      const hold = (await status()).restartReason;
+      expect(hold).toContain('PreUp');
       if (!confirmed) {
         await manager.control('fault', 'lookup');
       }
@@ -321,10 +324,24 @@ describe('client mutation sequencing', () => {
         });
       }
       expect(await clients.get(1)).toBeUndefined();
-      await manager.control('fault');
       expect(manager.begin.mock.lastCall?.[0]).toMatchObject({
         intent: 'revoke',
         revokedKeys: [testKey(31)],
+      });
+      if (!confirmed) {
+        await expect(maintain()).rejects.toThrow('pending reconciliation');
+        expect((await status()).syncReason).toContain('removal is pending');
+        await manager.control('fault');
+        await maintain();
+        expect(manager.reply.mock.lastCall?.[0].outcome).toMatchObject({
+          accessConfirmed: true,
+          accessProof: { kind: 'removed' },
+          inspectionHold: true,
+        });
+      }
+      expect(await status()).toMatchObject({
+        restartReason: hold,
+        syncReason: undefined,
       });
       expect(manager.cold).toHaveBeenCalledOnce();
     }
@@ -560,13 +577,20 @@ describe('client mutation sequencing', () => {
 
   test('treats a deleted legacy spelling as the same key reported by the device', async () => {
     const key = testKey(33);
+    await createClientRoute(
+      clientEvent(1, { name: 'Unaffected', expiresAt: null })
+    );
+    const original = await manager.live();
+    const retained = original.peers.find((p) =>
+      p.startsWith(keyPair.publicKey)
+    );
+    const reassigned = original.peers.find((p) => p.startsWith(key));
+    await getDatabase().interfaces.update({ port: 51901 });
     // A legacy row collides with client 3. Its live key cannot confirm removal.
     await clients.update(1, { publicKey: key.replace(/E=$/, 'F=') });
-    manager.servingReply.mockRejectedValueOnce(
-      new Error('Lost peer update reply')
-    );
     await expect(request('delete', [1, 2])).rejects.toMatchObject({
       status: 503,
+      cause: { outcome: { accessConfirmed: false, next: 'rebuild' } },
       data: { committed: true, result: 2 },
     });
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
@@ -574,6 +598,50 @@ describe('client mutation sequencing', () => {
       testKey(31),
       testKey(32),
     ]);
+    // Rebuild on the serving port without the disputed grant. The next
+    // maintenance pass can use client 3's assignment after proof of removal.
+    await maintain();
+    expect(manager.reply.mock.lastCall?.[0].outcome).toMatchObject({
+      generation: 'restored',
+      accessConfirmed: true,
+      accessProof: { kind: 'removed' },
+      next: 'sync',
+    });
+    const restored = await manager.live();
+    expect(restored).toMatchObject({ port: original.port, peers: [retained] });
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
+    const synced = await manager.live();
+    expect(synced.generation).toEqual(restored.generation);
+    expect(synced.peers.sort()).toEqual([retained, reassigned].sort());
+  });
+
+  test('proves a lost deletion before cold startup grants the key to another client', async () => {
+    await manager.crashBeforeReply('"accessProof"', () =>
+      expect(deleteClient(clientEvent())).rejects.toMatchObject({
+        status: 503,
+        data: { committed: true },
+      })
+    );
+    expect(await clients.get(1)).toBeUndefined();
+    await clients.update(2, { publicKey: testKey(31) });
+    manager.cold.mockClear();
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([testKey(31)]);
+    expect(manager.reply.mock.lastCall?.[0].outcome).toMatchObject({
+      generation: 'absent',
+      accessConfirmed: true,
+      accessProof: { kind: 'removed' },
+    });
+    expect(manager.cold).not.toHaveBeenCalled();
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
+    expect(await tunnelReady()).toBe(true);
+    const assigned = (await clients.get(2))!;
+    expect(assigned.publicKey).toBe(testKey(31));
+    expect((await manager.live()).peers).toContain(
+      `${testKey(31)} ${assigned.ipv4Address}/32 ${assigned.ipv6Address}/128`
+    );
   });
 
   test.each([

@@ -156,7 +156,11 @@ for (const backend of ['wg', 'awg'] as const) {
       const handshakes = async () =>
         (await app.show('latest-handshakes')).split('\n').sort();
       const before = await handshakes();
-      await routes([v4, '198.51.100.0/24']);
+      const site = '198.51.100.0/24';
+      await routes([v4, site]);
+      expect(
+        await app.shell(`ip -4 route show table 200 exact ${site}`)
+      ).toContain('dev wg0');
       await traffic('200');
       expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(index);
       expect(await handshakes()).toEqual(before);

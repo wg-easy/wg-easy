@@ -100,23 +100,29 @@ func (m *Manager) requestData(p *continuation, request dataRequest) dataRequest 
 	return request
 }
 
+// A snapshot can change during restoration. The original intent still
+// determines which keys must stay absent through every grant write.
+func (p *continuation) restorationInput(settings desiredConfig) Startup {
+	input := settings.startup()
+	input.RevokedKeys = p.RevokedKeys
+	return input
+}
+
 func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error {
 	grants := response.Grants
-	if grants != nil && (p.step == restrict || p.step == restrictInvalid) {
-		return m.applyAccess(p.Name, *grants, p.RevokedKeys)
-	}
 	check := m.begin(p.Name, access, nil)
 	var err error
 	switch {
 	case grants == nil:
 		err = fmt.Errorf("%w: %s", ErrAccessPending, response.Failure)
-	case check.observe() != Retained:
+	case p.step != restrict && p.step != restrictInvalid && check.observe() != Retained:
 		// SQLite was released while the hook ran, and the worker released
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)
 	default:
-		return m.applyAccess(p.Name, *grants, nil)
+		return m.applyAccess(p.Name, *grants, p.RevokedKeys)
 	}
+	check.revoked = retiredKeys(p.RevokedKeys)
 	check.finish(&err)
 	return err
 }

@@ -106,6 +106,13 @@ export const test = base.extend<{
           ? 'recovery'
           : '';
       const server = profile ? 'wg-easy-recovery' : 'wg-easy';
+      function assertRestartable() {
+        if (native) {
+          throw new Error(
+            'Use stopNative() and startNative() to restart the native application.'
+          );
+        }
+      }
       // Fixture teardown can be skipped when startup is interrupted.
       const marker = `${runDir}/${project}`;
       await writeFile(marker, '');
@@ -243,6 +250,7 @@ export const test = base.extend<{
           },
           logs: () => compose(['logs', '--no-color', server]),
           recreateContainer: async () => {
+            assertRestartable();
             await compose(['up', '-d', '--force-recreate', server]);
             if (keepNamespace) {
               await startProcess();
@@ -289,6 +297,7 @@ ${backend}-quick up wg0`,
             }
           },
           restart: async () => {
+            assertRestartable();
             await compose(['restart', server]);
             if (keepNamespace) {
               await startProcess();

@@ -1,24 +1,27 @@
 package iputil
 
 import (
-	"net"
+	"context"
 	"net/netip"
 	"strconv"
 )
 
 // ZoneIndex resolves the numeric or named scope of an IPv6 address.
-func ZoneIndex(zone string) (uint32, error) {
+func ZoneIndex(ctx context.Context, zone string) (uint32, error) {
 	if zone == "" {
 		return 0, nil
 	}
-	if i, err := strconv.ParseUint(zone, 10, 32); err == nil {
-		return uint32(i), nil
-	}
-	iface, err := net.InterfaceByName(zone)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	return uint32(iface.Index), nil
+	i, err := strconv.ParseUint(zone, 10, 32)
+	if err != nil {
+		return zoneIndex(ctx, 0, zone)
+	}
+	if i == 0 {
+		return 0, nil
+	}
+	return zoneIndex(ctx, int(i), "")
 }
 
 // RequiresIPv6Scope reports whether a UDP destination uses an interface zone.

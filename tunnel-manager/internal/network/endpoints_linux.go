@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,26 +27,23 @@ type socketRoute struct {
 
 // A regular UDP lookup selects a single ECMP nexthop. Local and anycast
 // replies can name lo, so identify their owner from the matched FIB entry.
-func (paths routeEndpoints) endpointEgress(ep netip.AddrPort) (socketRoute, error) {
-	route, err := paths.lookupRoute(ep, 0)
+func (paths routeEndpoints) endpointEgress(ctx context.Context, ep netip.AddrPort) (socketRoute, error) {
+	route, err := paths.lookupRoute(ctx, ep, 0)
 	if err == nil && route.localDelivery {
-		return paths.lookupRoute(ep, unix.RTM_F_FIB_MATCH)
+		return paths.lookupRoute(ctx, ep, unix.RTM_F_FIB_MATCH)
 	}
 	return route, err
 }
 
 // Endpoint zones use primary interface names or numeric indices. Distinguish a
 // vanished uplink from failure to inspect the namespace during a restart.
-func endpointZoneLink(zone string) (netlink.Link, error) {
+func endpointZoneLink(ctx context.Context, zone string) (netlink.Link, error) {
 	index, parseErr := strconv.ParseUint(zone, 10, 32)
-	var link netlink.Link
-	var err error
-	if parseErr == nil {
-		link, err = netlink.LinkByIndex(int(index))
-	} else {
-		link, err = netlink.LinkByName(zone)
+	if parseErr != nil {
+		index = 0
 	}
-	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
+	link, err := netlinkctx.Link(ctx, int(index), zone)
+	if errors.Is(err, unix.ENODEV) {
 		return nil, fmt.Errorf("IPv6 zone %q is unavailable: %w", zone, ErrRouteConflict)
 	}
 	if err != nil {
@@ -56,13 +55,27 @@ func endpointZoneLink(zone string) (netlink.Link, error) {
 	return link, nil
 }
 
+func endpointZoneIndex(ctx context.Context, zone string) (uint32, error) {
+	if zone == "" {
+		return 0, nil
+	}
+	if index, err := strconv.ParseUint(zone, 10, 32); err == nil {
+		return uint32(index), nil
+	}
+	link, err := endpointZoneLink(ctx, zone)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(link.Attrs().Index), nil
+}
+
 // A global destination scoped to a VRF uses its dynamic table but clears
 // the output-interface constraint before Linux consults its policy rules.
-func endpointScope(addr netip.Addr) (index int, vrf uint32, err error) {
+func endpointScope(ctx context.Context, addr netip.Addr) (index int, vrf uint32, err error) {
 	if addr.Zone() == "" {
 		return 0, 0, nil
 	}
-	link, err := endpointZoneLink(addr.Zone())
+	link, err := endpointZoneLink(ctx, addr.Zone())
 	if err != nil {
 		return 0, 0, err
 	}
@@ -74,12 +87,12 @@ func endpointScope(addr netip.Addr) (index int, vrf uint32, err error) {
 
 // Include the WireGuard UDP socket selectors so policy routing resolves the
 // same underlay as an encrypted packet, including for a learned endpoint.
-func (paths routeEndpoints) lookup(endpoint netip.AddrPort, flags uint32) socketRoute {
-	route, _ := paths.lookupRoute(endpoint, flags)
+func (paths routeEndpoints) lookup(ctx context.Context, endpoint netip.AddrPort, flags uint32) socketRoute {
+	route, _ := paths.lookupRoute(ctx, endpoint, flags)
 	return route
 }
 
-func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (socketRoute, error) {
+func (paths routeEndpoints) lookupRoute(ctx context.Context, endpoint netip.AddrPort, flags uint32) (socketRoute, error) {
 	ip, family := endpoint.Addr().AsSlice(), unix.AF_INET
 	if endpoint.Addr().Is6() {
 		family = unix.AF_INET6
@@ -98,13 +111,13 @@ func (paths routeEndpoints) lookupRoute(endpoint netip.AddrPort, flags uint32) (
 		req.AddData(nl.NewRtAttr(unix.RTA_DPORT, binary.BigEndian.AppendUint16(nil, endpoint.Port())))
 	}
 	if zone := paths.socketAddress(endpoint.Addr()).Zone(); zone != "" {
-		scope, err := iputil.ZoneIndex(zone)
+		scope, err := endpointZoneIndex(ctx, zone)
 		if err != nil {
 			return socketRoute{}, err
 		}
 		req.AddData(nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(scope)))
 	}
-	messages, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
+	messages, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
 	if err != nil {
 		return socketRoute{}, err
 	}

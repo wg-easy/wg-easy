@@ -4,6 +4,7 @@ package network_test
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -63,7 +64,7 @@ func TestRevocationChecksEarlierKeyBytes(t *testing.T) {
 func TestRevocationNeedsFreshDeviceRead(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
-	const name = "wg-read-access"
+	name := "wgr" + rand.Text()[:10]
 	s := testStartup(t)
 	s.Firewall.Enabled = new(true)
 	s.Clients = testClients(testKey(t))
@@ -114,7 +115,7 @@ func TestRevocationNeedsFreshDeviceRead(t *testing.T) {
 func TestPartialUnfilteredPeerWriteSuspendsUnreachableDevice(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
-	const name = "wg-part-access"
+	name := "wgp" + rand.Text()[:10]
 	s := testStartup(t) // Table=off with no per-client firewall.
 	s.MTU = 1400
 	s.Clients = testClients(testKey(t), "192.0.2.0/24")
@@ -383,7 +384,7 @@ func TestPreflightChecksFilterRulesBeforeTheirFirstUse(t *testing.T) {
 
 func TestRejectedRestartRetriesGuardedAccess(t *testing.T) {
 	enterNetworkNamespace(t)
-	const name = "wg-guard-retry"
+	name := "wgg" + rand.Text()[:10]
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.Firewall.Enabled = new(true)
@@ -816,9 +817,14 @@ func TestFilteredPeerUpdates(t *testing.T) {
 	}
 	// Fail after the IPv4 chain has already been replaced.
 	bad := cfg
+	bad.Clients = []firewall.Client{{ID: 1, Name: "changed", IPv4Address: "10.8.0.2", FirewallIPs: []string{"192.0.2.7"}}}
 	bad.IPv6CIDR = "invalid"
 	if err := m.UpdatePeers(name, &bad, apply); err == nil {
 		t.Fatal("accepted invalid IPv6 filtering")
+	}
+	const permission = "-s 10.8.0.2/32 -d 192.0.2.7/32"
+	if got := runCommand(t, "iptables", "-S", "WG_CLIENTS_"+name); !strings.Contains(got, permission) {
+		t.Fatalf("IPv4 policy unchanged before IPv6 failed: %s", got)
 	}
 	check(true)
 	if err := m.UpdatePeers(name, &cfg, func(beforePeers func(bool) error) error {
@@ -833,6 +839,9 @@ func TestFilteredPeerUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(false)
+	if got := runCommand(t, "iptables", "-S", "WG_CLIENTS_"+name); strings.Contains(got, permission) {
+		t.Fatalf("retry retained the interrupted IPv4 policy: %s", got)
+	}
 	if err := m.UpdatePeers(name, &firewall.Config{Enabled: new(false)}, apply); err != nil {
 		t.Fatal(err)
 	}
