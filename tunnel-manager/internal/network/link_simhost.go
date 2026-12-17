@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strconv"
 	"syscall"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -76,7 +77,7 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 		l.Device.Type = wgtypes.Userspace
 		return supervisor.StartSimulated(&l, control, driver.executable)
 	}
-	return nil, l.Write()
+	return nil, simhost.Effect("create", name, l.Write)
 }
 
 func removeCheckedLink(ctx context.Context, _ string, inspect func(context.Context) (*Status, error)) error {
@@ -139,10 +140,11 @@ func ensureAddress(_ context.Context, index int, p netip.Prefix) error {
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(l.Addresses, p) {
-		l.Addresses = append(l.Addresses, p)
+	if slices.Contains(l.Addresses, p) {
+		return nil
 	}
-	return l.Write()
+	l.Addresses = append(l.Addresses, p)
+	return simhost.Effect("address", p.String(), l.Write)
 }
 
 func verifyGateways(ctx context.Context, index int, p []netip.Prefix) error {
@@ -250,8 +252,5 @@ func (*Manager) setMTU(link *Status, mtu int) error {
 		return err
 	}
 	l.MTU = mtu
-	if err := l.Write(); err != nil {
-		return err
-	}
-	return simhost.Fault("after:mtu")
+	return simhost.Effect("mtu", strconv.Itoa(mtu), l.Write)
 }

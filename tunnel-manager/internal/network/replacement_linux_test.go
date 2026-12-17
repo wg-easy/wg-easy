@@ -102,9 +102,9 @@ func TestRevocationAfterTeardown(t *testing.T) {
 	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); err != nil {
 		t.Fatal(err)
 	}
-	s.RevokedKeys = []string{s.Clients[0].PublicKey}
+	keys := []string{s.Clients[0].PublicKey}
 	s.Clients = []network.ClientSettings{}
-	if err := m.ReconcileAccess(name, s, nil); err != nil {
+	if err := m.ReconcileAccess(name, s, nil, keys...); err != nil {
 		t.Fatal(err)
 	}
 	if o := m.Outcome(name); !o.AccessConfirmed || o.Generation != network.Absent || o.Next != network.Recover {
@@ -112,7 +112,7 @@ func TestRevocationAfterTeardown(t *testing.T) {
 	}
 	runCommand(t, "ip", "link", "add", name, "type", "dummy")
 	runCommand(t, "ip", "link", "set", name, "up")
-	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, network.ErrAccessPending) || !errors.Is(err, network.ErrForeignLink) {
+	if err := m.ReconcileAccess(name, s, nil, keys...); !errors.Is(err, network.ErrAccessPending) || !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("foreign replacement: %v", err)
 	}
 	if o := m.Outcome(name); o.AccessConfirmed || o.Generation != network.Unknown {

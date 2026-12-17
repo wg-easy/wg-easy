@@ -120,22 +120,22 @@ func (m *Manager) Outcome(name string) Outcome {
 }
 
 type attempt struct {
+	reconciliation
 	m         *Manager
-	name      string
 	operation Operation
 	before    *state.HookRecord
 	staged    bool
 	retryLive bool
 	restoring bool
 	clients   []ClientSettings
-	revoked   map[wgtypes.Key]bool
 	device    *vpn.DeviceStats
 }
 
-func (m *Manager) begin(name string, op Operation, clients []ClientSettings) attempt {
-	a := attempt{m: m, name: name, operation: op, clients: clients}
-	if r := m.generation(name).runtime.record; r != nil {
-		before := *r
+func (m *Manager) begin(r reconciliation, op Operation, clients []ClientSettings) attempt {
+	name := r.Name
+	a := attempt{m: m, reconciliation: r, operation: op, clients: clients}
+	if record := m.generation(name).runtime.record; record != nil {
+		before := *record
 		a.before = &before
 	} else if op == access {
 		a.before = m.controller(name).departed
@@ -143,19 +143,14 @@ func (m *Manager) begin(name string, op Operation, clients []ClientSettings) att
 	return a
 }
 
-func (m *Manager) beginApply(name string, op Operation, input Startup) attempt {
-	return m.beginUpdate(name, op, input.desired(), input.RevokedKeys)
-}
-
-func (m *Manager) beginUpdate(name string, op Operation, input desiredConfig, revoked []string) attempt {
-	a := m.begin(name, op, input.Clients)
-	a.revoked = retiredKeys(revoked)
-	a.staged = input.stagesNetwork(m.generation(name).base)
+func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfig) attempt {
+	a := m.begin(r, op, input.Clients)
+	a.staged = input.stagesNetwork(m.generation(r.Name).base)
 	return a
 }
 
 func (a *attempt) observe() Generation {
-	m, name := a.m, a.name
+	m, name := a.m, a.Name
 	if !validName(name) || !m.owner.Held() {
 		return Unknown
 	}
@@ -204,13 +199,17 @@ func (a *attempt) observe() Generation {
 	return Restored
 }
 
+// nil means ordinary reconciliation. A non-nil empty set still requires
+// a removal proof when all supplied keys were invalid legacy text.
+type removalTargets map[wgtypes.Key]bool
+
 // Compare key bytes. Historical rows can spell the same key with different
 // base64 padding bits. Invalid text cannot be a device key.
-func retiredKeys(public []string) map[wgtypes.Key]bool {
+func retiredKeys(public []string) removalTargets {
 	if len(public) == 0 {
 		return nil
 	}
-	retired := make(map[wgtypes.Key]bool, len(public))
+	retired := make(removalTargets, len(public))
 	for _, text := range public {
 		if key, err := wgtypes.ParseKey(text); err == nil {
 			retired[key] = true
@@ -225,7 +224,7 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 	if generation == Absent {
 		if a.revoked != nil {
 			if errors.Is(err, ErrHookHold) {
-				return a.m.HeldTunnelGone(a.name)
+				return a.m.HeldTunnelGone(a.Name)
 			}
 			if a.operation == recoverOperation {
 				// Recovery checks all journaled names, including a previous
@@ -271,10 +270,10 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 }
 
 func (a attempt) finish(err *error) {
-	c := a.m.controller(a.name)
+	c := a.m.controller(a.Name)
 	generation := a.observe()
 	confirmed, proof := a.accessProof(generation, *err)
-	g := a.m.generation(a.name)
+	g := a.m.generation(a.Name)
 	if g.runtime.record != nil {
 		c.departed = nil
 	} else if generation == Absent && a.before != nil {
@@ -287,8 +286,8 @@ func (a attempt) finish(err *error) {
 		// A guard or a down link can contain access, but neither proves
 		// peer removal. Keep the journal for a retry on the serving network.
 		if g.link.index != 0 {
-			a.m.setReady(a.name, false)
-			suspendErr := a.m.suspendPendingAccess(a.name)
+			a.m.setReady(a.Name, false)
+			suspendErr := a.m.suspendPendingAccess(a.Name)
 			*err = errors.Join(*err, suspendErr)
 			if suspendErr == nil && g.base.kind != "" {
 				g.base.rebuild = true
@@ -298,13 +297,13 @@ func (a attempt) finish(err *error) {
 	}
 	f := observation{
 		operation: a.operation, generation: generation, confirmed: confirmed, proof: proof,
-		ready:          generation.survived() && a.m.Ready(a.m.sessionContext, a.name),
+		ready:          generation.survived() && a.m.Ready(a.m.sessionContext, a.Name),
 		restorePending: g.restore != nil,
 		err:            *err, staged: a.staged, retryLive: a.retryLive, restoring: a.restoring,
 		preDownCompleted: g.runtime.preDownCompleted, pendingRoutes: g.runtime.pendingRoutes,
 		rebuild: g.base.rebuild,
 	}
-	if e := a.m.executing; e != nil && e.name == a.name {
+	if e := a.current; e != nil {
 		// Journal recovery may itself withdraw grants. Report both attempts,
 		// including partial effects, before the next command is chosen.
 		e.observations = append(e.observations, f)

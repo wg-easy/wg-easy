@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strconv"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
@@ -108,6 +109,7 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 		if len(cfg.Peers) > 0 && (l.Up || cfg.Peers[0].Remove) {
 			return simhost.Effect("peers", name, l.Write)
 		}
-		return l.Write()
+		// Initial grants on a down kernel interface precede the bind.
+		return simhost.Effect("configure", name+" "+strconv.Itoa(len(d.Peers)), l.Write)
 	}}, nil
 }

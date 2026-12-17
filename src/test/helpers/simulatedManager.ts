@@ -1,5 +1,12 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile, readFile, unlink } from 'node:fs/promises';
+import {
+  lstat,
+  mkdtemp,
+  rm,
+  writeFile,
+  readFile,
+  unlink,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,6 +99,20 @@ export async function simulatedManager(backend = 'kernel') {
     const { generation, peers, port } = await readDevice(up);
     return { generation, peers, port };
   };
+  // Only an absent link record establishes absence. An unreadable record
+  // or a failed assertion must remain a failed observation.
+  const observeDevice = async (up = true) => {
+    const present = await lstat(join(dir, 'link.json')).catch(
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') {
+          throw error;
+        }
+      }
+    );
+    return present
+      ? readDevice(up)
+      : { generation: null, port: null, peers: [], gateways: [] };
+  };
   async function crashBeforeReply(
     pattern: string,
     trigger: () => Promise<unknown> = () =>
@@ -107,6 +128,11 @@ export async function simulatedManager(backend = 'kernel') {
           expect.any(Error)
         )
       );
+      await expect(
+        readFile(join(dir, 'crash-before-reply'))
+      ).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
     } finally {
       exited.mockRestore();
     }
@@ -123,5 +149,13 @@ export async function simulatedManager(backend = 'kernel') {
       return generation;
     }
   }
-  return { dir, control, live, readDevice, crashBeforeReply, interruptStats };
+  return {
+    dir,
+    control,
+    live,
+    readDevice,
+    observeDevice,
+    crashBeforeReply,
+    interruptStats,
+  };
 }

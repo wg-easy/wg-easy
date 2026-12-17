@@ -30,6 +30,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: src/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: Test tunnel recovery and check that regressions fail
+        run: node ../scripts/test-tunnel.mjs --go-only
       - run: pnpm test:unit
       - run: pnpm test:upgrade
       - run: pnpm test:e2e:typecheck
@@ -42,8 +44,6 @@ jobs:
       - name: Test the Go tunnel manager in isolated Linux network namespaces
         working-directory: tunnel-manager
         run: |
-          go test ./...
-          go test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/state.test" ./internal/state
           for filter in '' '~statx'; do
             sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \
@@ -55,20 +55,7 @@ jobs:
             -p AmbientCapabilities=CAP_CHOWN -p CapabilityBoundingSet=CAP_CHOWN -p PrivateTmp=yes \
             -p 'SystemCallFilter=~faccessat2' -p SystemCallErrorNumber=ENOSYS -E WG_TEST_STICKY_EXPORT=1 \
             "$RUNNER_TEMP/state.test" -test.v -test.run='^TestConfigExport(DirectoryAccess|StickyDirectory)$'
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/network.test" ./internal/network
-          network_test() {
-            local selector=$1
-            shift
-            docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN "$@" \
-              -e E2E_WG_DRIVER=kernel \
-              --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-              -v "$RUNNER_TEMP/network.test:/network.test:ro" \
-              wg-easy-e2e:local iptables-backend /network.test -test.v "$selector"
-          }
-          mount_tests='^(TestColdConfigExportTarget|TestDownHookChangesDriver|TestPoolLocalRoutes|TestColdPoolWithMultipathUplinks|TestNumericPoolUplinkSurvival|TestAutomaticMTUFallbackNexthops|TestRestartChecksGatewaySourceMark|TestRestartChecksNewLinkIPv6|TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone|TestRestartChecksUserspaceSocketMounts)$'
-          network_test "-test.skip=$mount_tests"
-          # These tests mount procfs or bind-mount test paths inside the container.
-          network_test "-test.run=$mount_tests" --security-opt apparmor=unconfined
+          bash ../scripts/test-network.sh
       - name: Test WireGuard and AmneziaWG lifecycle and recovery without kernel drivers
         env:
           E2E_WG_DRIVER: userspace
@@ -81,12 +68,7 @@ jobs:
           printf 'install %s /bin/false\n' wireguard amneziawg | sudo tee "$config" >/dev/null
           if "$restore_awg"; then sudo modprobe -r amneziawg; fi
           sudo modprobe -r wireguard
-          userspace_tests='^(TestDaemonReadiness|TestColdEndpointZonesMatchStartup|TestRecoverInterruptedReplacementProbe|TestReplacementProbeRecoversRefusedSocket|TestRestartRechecksUserspaceExecutable|TestRestartRequiresTUNCreation|TestActivationReleasesPartiallyCreatedTUN|TestAutomaticMTUUsesScopedEndpointUplink|TestRestartChecksScopedEndpointInterface|TestPoolUsesTransportEndpointScope|TestAutomaticSiteWithScopedEndpointPolicy|TestRestartChecksStagedListenPort|TestListenPortTakenAfterPreparation|TestReplacementPortOccupiedDuringDownHook|TestDeletionInvalidatesPortCheck)$'
-          docker run --rm --network none --cap-add NET_ADMIN --cap-add SYS_ADMIN \
-            -e E2E_WG_DRIVER \
-            --device /dev/net/tun --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-            -v "$RUNNER_TEMP/network.test:/network.test:ro" \
-            wg-easy-e2e:local iptables-backend /network.test -test.v "-test.run=$userspace_tests"
+          bash ../scripts/test-network.sh
           pnpm test:e2e --grep '(^| )a?wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)|free staged port|an occupied port before PreDown|new subnet and port|blocks the port|port taken during|wins the bind|previous listen port'
       - name: Upload browser traces, screenshots and container logs
         if: always()

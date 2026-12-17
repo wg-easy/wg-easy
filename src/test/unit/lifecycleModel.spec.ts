@@ -8,7 +8,7 @@ import {
   checkSequence,
   scenarios,
   sequence,
-  type Driver,
+  type ModelDriver,
   type Scenario,
 } from '../helpers/lifecycleModel';
 import { simulatedHost } from '../helpers/simulatedHost';
@@ -19,7 +19,7 @@ async function adapter(
   phase: Scenario['phase'],
   resource: Scenario['resource'] = 'listener',
   seed = 12
-): Promise<Driver> {
+): Promise<ModelDriver> {
   const gateway = resource === 'gateway';
   // Sample the four protocol/driver combinations without multiplying the
   // number of cases. Short packaged histories keep the packaged defaults.
@@ -29,7 +29,7 @@ async function adapter(
   const occupy = gateway
     ? 'echo 600 > "$WG_TEST_HOST/default-table"'
     : 'echo 51901 > "$WG_TEST_HOST/occupied"';
-  const { driver, control, dir } = await simulatedHost(
+  const { driver, control, dir, observeDevice } = await simulatedHost(
     phase === 'preDown' ? occupy : '',
     {
       postDown: phase === 'postDown' ? occupy : '',
@@ -46,7 +46,15 @@ async function adapter(
     if (phase === 'early') {
       await control('occupied', '51901');
     }
-    return model;
+    return {
+      ...model,
+      async step(action) {
+        return {
+          ...(await driver.act(action)),
+          ...(await observeDevice(action !== 'checkpoint')),
+        };
+      },
+    };
   }
   await control('default-table', phase === 'early' ? '600' : '');
   const read = (file: string) => readFile(join(dir, file), 'utf8');
@@ -85,7 +93,7 @@ test(
     ] as const;
     const run = (corrupt: boolean) =>
       checkSequence(42, actions, async () => {
-        const driver: Driver = await adapter('preDown');
+        const driver = await adapter('preDown');
         return {
           ...driver,
           async step(action) {
@@ -156,7 +164,7 @@ test.each(['generation', 'profile', 'publications'])(
           const observation = await driver.step(action);
           if (action === 'restart') {
             if (guarantee === 'generation') {
-              observation.generation.protocol = 'amneziawg';
+              observation.generation!.protocol = 'amneziawg';
             } else if (guarantee === 'profile') {
               observation.profile = ['Address = 10.91.0.2/32'];
             } else {

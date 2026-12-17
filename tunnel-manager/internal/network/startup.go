@@ -19,8 +19,9 @@ func (m *Manager) lifetime(name string) context.Context {
 	return context.Background()
 }
 
-func (m *Manager) StartTunnel(name, kind string, input Startup) (link *Status, err error) {
-	defer m.begin(name, start, input.Clients).finish(&err)
+func (m *Manager) startTunnel(r reconciliation, kind string, input Startup) (link *Status, err error) {
+	name := r.Name
+	defer m.begin(r, start, input.Clients).finish(&err)
 	m.generation(name).replacement.clear()
 	if input.AddressPlan != "" {
 		return nil, errors.New("an address plan requires a prepared startup ticket")
@@ -33,7 +34,7 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (link *Status, e
 	if err != nil {
 		return nil, err
 	}
-	return m.executeStart(name, kind, startPlan{next: s, routes: routes, awaitPublication: m.executing != nil})
+	return m.executeStart(name, kind, startPlan{next: s, routes: routes, awaitPublication: r.current != nil})
 }
 
 // A startup owns all transient resources between create and publication.

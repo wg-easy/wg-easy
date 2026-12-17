@@ -181,6 +181,21 @@ func Fault(name string) error {
 	if err != nil {
 		return err
 	}
+	// A sweep targets one attempt in a successful trace. Cleanup can then
+	// use the same resource without triggering the fault a second time.
+	if index, ok := strings.CutPrefix(fault, name+"@"); ok {
+		attempts, err := control("attempts")
+		if err != nil {
+			return err
+		}
+		if index == strconv.Itoa(1+strings.Count(attempts, "\n")) {
+			// Separate the completed writes before the fault from cleanup.
+			if err := trace("effects", "fault", fault); err != nil {
+				return err
+			}
+			return errors.New("simulated failure: " + fault)
+		}
+	}
 	if fault == name {
 		return errors.New("simulated failure: " + name)
 	}

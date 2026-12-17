@@ -130,8 +130,9 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 
 // An access update can change grants and filtering, never the transport,
 // routes or network. A target key may predate the latest saved rotation.
-func (m *Manager) applyAccess(name string, input grantSnapshot, revoked []string) (err error) {
-	a := m.beginUpdate(name, access, input.desiredConfig, revoked)
+func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error) {
+	name := r.Name
+	a := m.beginUpdate(r, access, input.desiredConfig)
 	defer a.finish(&err)
 	g := m.generation(name)
 	// Discard any proposal that could still grant the old keys. A pending

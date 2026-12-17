@@ -16,6 +16,21 @@ type ReconcileRequest struct {
 	Resume      *dataResponse `json:"resume"`
 }
 
+// A reconciliation owns the original intent through all SQLite reads. The
+// scheduler and every host attempt share the same canonical removal targets.
+// A new snapshot can change grants, never which keys must stay absent.
+type reconciliation struct {
+	Name      string
+	Intent    Intent
+	Unchanged bool
+	revoked   removalTargets
+	current   *event // Receives host observations only while this command runs.
+}
+
+func (r ReconcileRequest) operation() reconciliation {
+	return reconciliation{Name: r.Name, Intent: r.Intent, Unchanged: r.Unchanged, revoked: retiredKeys(r.RevokedKeys)}
+}
+
 // Only a startup proposal can authorize renumbering.
 type savedSettings struct {
 	desiredConfig
@@ -73,7 +88,7 @@ type dataRequest struct {
 }
 
 type continuation struct {
-	ReconcileRequest
+	reconciliation
 	step work
 
 	unpublished bool
@@ -100,17 +115,9 @@ func (m *Manager) requestData(p *continuation, request dataRequest) dataRequest 
 	return request
 }
 
-// A snapshot can change during restoration. The original intent still
-// determines which keys must stay absent through every grant write.
-func (p *continuation) restorationInput(settings desiredConfig) Startup {
-	input := settings.startup()
-	input.RevokedKeys = p.RevokedKeys
-	return input
-}
-
 func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error {
 	grants := response.Grants
-	check := m.begin(p.Name, access, nil)
+	check := m.begin(p.reconciliation, access, nil)
 	var err error
 	switch {
 	case grants == nil:
@@ -120,9 +127,8 @@ func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)
 	default:
-		return m.applyAccess(p.Name, *grants, p.RevokedKeys)
+		return m.applyAccess(p.reconciliation, *grants)
 	}
-	check.revoked = retiredKeys(p.RevokedKeys)
 	check.finish(&err)
 	return err
 }

@@ -15,7 +15,7 @@ go test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
 go build -o tunnel-manager ./cmd/manager
 ```
 
-The tagged tests exercise reconciliation, teardown and daemon cleanup against a simulated host. The Linux network tests create real VPN interfaces in isolated networks. They need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`. The CI workflow shows how to run them in Docker. [CI commands](../.github/workflows/test.yml)
+The tagged tests exercise reconciliation, teardown and daemon cleanup against a simulated host. Before pushing a lifecycle change, run [the local checks](#reviewing-a-lifecycle-change). The separate [Linux network tests](../scripts/test-network.sh) create real VPN interfaces in isolated networks. They need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`.
 
 The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. The manager checks the running driver, routes, ports, and firewall capabilities on the host.
 
@@ -79,7 +79,9 @@ Readiness, access confirmation, pending live work, restart requirements and insp
 
 For an explicit revocation, [the withdrawal path](internal/network/apply.go) sends only retained peers and their recomputed grants to the device. It uses the serving routing table and retains the current endpoint policy. A removed host address can reveal a site prefix on another peer. [The simulator test](internal/api/serving_simhost_test.go) checks the resulting peer and firewall rules while an unrelated endpoint edit waits for maintenance. The full saved snapshot is still needed for exports and for recovery with current hook templates.
 
-[TypeScript](../src/server/features/vpn/peerAccess.ts) includes earlier keys from incomplete rotations. Go checks those keys against a fresh peer observation on the verified generation or confirms that the relevant tunnel is gone. A down link or failed observation cannot prove removal. An unrelated export or route error can coexist with confirmed removal.
+[TypeScript](../src/server/features/vpn/peerAccess.ts) includes earlier keys from incomplete rotations. When accepting the intent, [Go](internal/network/reconcile.go) decodes the removal targets once. Each host operation receives that same set, including after a rebuild or a second grant read. An empty set from invalid legacy keys still requires a proof. Settings and continuation replies cannot change the targets.
+
+Go checks those keys against a fresh peer observation on the verified generation or confirms that the relevant tunnel is gone. A down link or failed observation cannot prove removal. An unrelated export or route error can coexist with confirmed removal.
 
 Only a terminal reply can carry an [access proof](internal/network/access_proof.go). The `removed` fingerprint covers the exact keys targeted for removal. The `peers` fingerprint covers the complete set of observed public keys. Both hash the scope and sorted canonical keys. The application compares the proof with the keys it sent before retiring pending work. Missing or mismatched evidence leaves that work pending. The startup check still uses `accessConfirmed`, and address publication separately verifies the journal, gateway prefixes and device configuration.
 
@@ -119,15 +121,17 @@ Start with the invariant the change could break. Record the saved input, the run
 | Peer access | Disable a rotated key with another live change pending. Check exact removal evidence, retained transport, masked site ownership and the subsequent live retry. |
 | Observation or host failure | Fail before the effect, after a partial effect and during verification. Check the reported generation and next action. An inconclusive read cannot prove absence. |
 
-Run these checks from the repository root. The [replay guide](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures) lists the simulated resources and supported Linux cases.
+After installing dependencies in `src`, run the portable checks from the repository root.
 
 ```sh
-go -C tunnel-manager test ./...
-go -C tunnel-manager test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
-cd src
-pnpm test:unit test/unit/lifecycleModel.spec.ts test/unit/portAdmission.spec.ts test/unit/publication.spec.ts test/unit/tunnelManager.spec.ts test/unit/accessUpdate.spec.ts test/unit/clientMutations.spec.ts
-pnpm test:e2e test/e2e/lifecycleModel.spec.ts
+node scripts/test-tunnel.mjs
 ```
+
+This runs Go tests, simulator tests, targeted mutation checks and the application lifecycle tests. CI uses `--go-only` because it runs the full application suite separately. The [mutation checks](../scripts/test-tunnel.mjs) first require a passing test, then compile a known regression using a temporary Go overlay. The same test must fail at the intended assertion. When refactoring a matched expression, update the corresponding mutation to keep testing the same behavior.
+
+The [startup sweep](internal/api/effects_simhost_test.go) records a successful filtered start with a default route. It injects a failure before and after each recorded write, checks cleanup before any retry and starts again. Use `simhost.Effect` for new simulated writes so the sweep can discover them. Trace only nonsecret details.
+
+For changes to the Linux driver or host interactions, run `pnpm test:e2e test/e2e/lifecycleModel.spec.ts` in `src`, then `bash scripts/test-network.sh` from the repository root using the image it built. The [replay guide](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures) lists the simulated resources and supported Linux cases.
 
 Keep a minimal failing replay for each broken guarantee. Prove that the fault fired at the intended step, then inspect the host and database immediately after failure, before maintenance can repair them. Repeat the same operation after removing the fault. For example, a busy SQLite writer test should observe `SQLITE_BUSY` before releasing the writer. A failed restart should check that the original route, listener and grants survived and count every address write, even if it repeated the previous value.
 

@@ -38,9 +38,9 @@ func TestRevocationChecksEarlierKeyBytes(t *testing.T) {
 	old := s.Clients[0].PublicKey
 	last := strings.IndexByte(alphabet, old[len(old)-2])
 	legacy := old[:len(old)-2] + string(alphabet[last+1]) + "="
-	s.RevokedKeys = []string{testKey(t).PublicKey().String(), legacy}
+	keys := []string{testKey(t).PublicKey().String(), legacy}
 	s.Clients[0].ID = 2
-	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, network.ErrAccessPending) {
+	if err := m.ReconcileAccess(name, s, nil, keys...); !errors.Is(err, network.ErrAccessPending) {
 		t.Fatalf("ambiguous key reuse: %v", err)
 	}
 	if o := m.Outcome(name); o.AccessConfirmed || o.Ready || !o.SyncPending || o.Next != network.Rebuild {
@@ -50,7 +50,7 @@ func TestRevocationChecksEarlierKeyBytes(t *testing.T) {
 		t.Fatalf("unverified generation was not suspended: %+v (%v)", link, err)
 	}
 	s.Clients[0].PublicKey = testKey(t).PublicKey().String()
-	if err := m.RecoverServing(name, s); err != nil {
+	if err := m.RecoverServing(name, s, keys...); err != nil {
 		t.Fatal(err)
 	}
 	if o := m.Outcome(name); !o.AccessConfirmed || !o.Ready || o.Generation != network.Restored {
@@ -86,9 +86,9 @@ func TestRevocationNeedsFreshDeviceRead(t *testing.T) {
 	if err := os.Rename(private, private+".owned"); err != nil {
 		t.Fatal(err)
 	}
-	s.RevokedKeys = []string{s.Clients[0].PublicKey}
+	keys := []string{s.Clients[0].PublicKey}
 	s.Clients = []network.ClientSettings{}
-	err = m.ApplySettings(name, s)
+	err = m.ApplySettings(name, s, keys...)
 	if renameErr := os.Rename(private+".owned", private); renameErr != nil {
 		t.Fatal(renameErr)
 	}
@@ -101,7 +101,7 @@ func TestRevocationNeedsFreshDeviceRead(t *testing.T) {
 	if link, err := m.Status(name); err != nil || link == nil || link.Up {
 		t.Fatalf("unverified generation was not suspended: %+v (%v)", link, err)
 	}
-	if err := m.RecoverServing(name, s); err != nil {
+	if err := m.RecoverServing(name, s, keys...); err != nil {
 		t.Fatal(err)
 	}
 	if o := m.Outcome(name); !o.AccessConfirmed || !o.Ready || o.Generation != network.Restored {

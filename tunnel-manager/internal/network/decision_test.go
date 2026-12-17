@@ -29,9 +29,9 @@ func TestDecideIntent(t *testing.T) {
 					Next: test.action, InspectionHold: test.action == Hold, RestartRequired: staged,
 					AccessProof: &AccessProof{}, AccessConfirmed: true,
 				}}
-				r := ReconcileRequest{Intent: intent}
+				r := reconciliation{Intent: intent}
 				if intent == revoke {
-					r.RevokedKeys = []string{"retired"}
+					r.revoked = removalTargets{{1}: true}
 				}
 				after, got := c.decide(r, event{step: beginIntent, interrupted: test.interrupted})
 				if got != test.want[i] || after.last.AccessProof != nil || c.last.AccessProof == nil {
@@ -43,7 +43,7 @@ func TestDecideIntent(t *testing.T) {
 }
 
 func TestMaintenanceWithPendingRemoval(t *testing.T) {
-	r := ReconcileRequest{Intent: maintain, RevokedKeys: []string{"retired"}}
+	r := reconciliation{Intent: maintain, revoked: removalTargets{{1}: true}}
 	for _, test := range []struct {
 		action      Action
 		interrupted bool
@@ -80,40 +80,49 @@ func TestMaintenanceWithPendingRemoval(t *testing.T) {
 	}
 }
 
+// A removal proof must reach the application before another snapshot can
+// reassign the retired key. The next intent must still honor any hold.
 func TestRemovalProofPrecedesStartupSnapshot(t *testing.T) {
 	for _, test := range []struct {
-		step work
-		op   Operation
+		name        string
+		before      controller
+		interrupted bool
+		check, next work
 	}{
-		{recoverJournal, recoverOperation},
-		{restrict, access},
+		{"cold repair", controller{repair: true, last: Outcome{Next: Recover}}, false, recoverJournal, inspectJournal},
+		{"departed", controller{serving: true, last: Outcome{Next: Recover}}, false, restrict, restrict},
+		{"interrupted", controller{serving: true, last: Outcome{Next: Recover}}, true, recoverJournal, inspectJournal},
+		{"held", controller{last: Outcome{Next: Hold, InspectionHold: true}}, true, verifyHeld, skipIntent},
 	} {
-		c := controller{serving: test.step == restrict, repair: test.step == recoverJournal, last: Outcome{Next: Recover}}
-		r := ReconcileRequest{Intent: maintain, RevokedKeys: []string{"retired"}}
-		c, step := c.decide(r, event{step: beginIntent})
-		if step != test.step {
-			t.Fatalf("expected step %d before removal, got %d", test.step, step)
-		}
-		proof := &AccessProof{Kind: "removed", Fingerprint: "proof"}
-		c, step = c.decide(r, event{step: step, observations: []observation{
-			{operation: test.op, generation: Absent, confirmed: true, proof: proof},
-		}})
-		if step != done || c.last.Terminal == nil || c.last.Terminal.Scope != "access" || !c.last.AccessConfirmed || c.last.AccessProof != proof {
-			t.Fatalf("%s lost proof before startup: step %d, outcome %+v", test.op, step, c.last)
-		}
-		c, step = c.decide(ReconcileRequest{Intent: maintain}, event{step: beginIntent})
-		want := inspectJournal
-		if test.step == restrict {
-			want = restrict
-		}
-		if step != want || c.last.AccessProof != nil {
-			t.Fatalf("maintenance failed to resume recovery after removal: step %d, outcome %+v", step, c.last)
-		}
+		t.Run(test.name, func(t *testing.T) {
+			r := reconciliation{Intent: maintain, revoked: removalTargets{{1}: true}}
+			c, step := test.before.decide(r, event{step: beginIntent, interrupted: test.interrupted})
+			if step != test.check {
+				t.Fatalf("expected step %d before removal, got %d", test.check, step)
+			}
+			proof := &AccessProof{Kind: "removed", Fingerprint: "proof"}
+			f := observation{operation: recoverOperation, generation: Absent, confirmed: true, proof: proof}
+			if step == restrict {
+				f.operation = access
+			}
+			if step == verifyHeld {
+				f.err = ErrHookHold
+			}
+			c, step = c.decide(r, event{step: step, err: f.err, observations: []observation{f}})
+			if step != done || c.failure != nil || c.last.Terminal == nil || c.last.Terminal.Scope != "access" ||
+				!c.last.AccessConfirmed || c.last.AccessProof != proof || c.last.InspectionHold != test.before.last.InspectionHold {
+				t.Fatalf("lost removal proof or independent hold: step %d, outcome %+v, error %v", step, c.last, c.failure)
+			}
+			c, step = c.decide(reconciliation{Intent: maintain}, event{step: beginIntent})
+			if step != test.next || c.last.AccessProof != nil {
+				t.Fatalf("expected step %d after removal without reusing proof, got %d, outcome %+v", test.next, step, c.last)
+			}
+		})
 	}
 }
 
 func TestWithdrawalPreservesIndependentWork(t *testing.T) {
-	r := ReconcileRequest{Intent: revoke, RevokedKeys: []string{"retired"}}
+	r := reconciliation{Intent: revoke, revoked: removalTargets{{1}: true}}
 	before := Outcome{Next: Sync, RestartRequired: true, RestartCause: Transport, SyncPending: true}
 	c := controller{serving: true, last: before}
 	c, step := c.decide(r, event{step: beginIntent})
@@ -126,7 +135,7 @@ func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 	if step != done || !c.last.AccessConfirmed || c.last.Next != Sync || !c.last.SyncPending || !c.last.RestartRequired || c.last.RestartCause != Transport {
 		t.Fatalf("withdrawal lost pending work: %+v", c.last)
 	}
-	if _, step := c.decide(ReconcileRequest{Intent: maintain}, event{step: beginIntent}); step != update {
+	if _, step := c.decide(reconciliation{Intent: maintain}, event{step: beginIntent}); step != update {
 		t.Fatal("maintenance did not retry the independent live update")
 	}
 }
@@ -134,7 +143,7 @@ func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 // A successful host operation, publication and journal recovery are three
 // different observations. Only a managed acknowledgement permits reuse.
 func TestDecidePublication(t *testing.T) {
-	r := ReconcileRequest{Intent: restart}
+	r := reconciliation{Intent: restart}
 	c := controller{serving: true}
 	c, next := c.decide(r, event{step: replace, prepared: &preparedActivation{ticket: "ticket"}})
 	if next != activatePrepared || c.serving {
@@ -157,13 +166,13 @@ func TestDecidePublication(t *testing.T) {
 	}
 
 	for _, intent := range []Intent{maintain, revoke} {
-		r := ReconcileRequest{Intent: intent, RevokedKeys: []string{"retired"}}
+		r := reconciliation{Intent: intent, revoked: removalTargets{{1}: true}}
 		if _, next := failed.decide(r, event{step: beginIntent}); next != recoverJournal {
 			t.Fatalf("%s attempted publication before withdrawing retired grants", intent)
 		}
 	}
 	for _, intent := range []Intent{boot, save, restart, maintain} {
-		r := ReconcileRequest{Intent: intent}
+		r := reconciliation{Intent: intent}
 		for _, managed := range []bool{false, true} {
 			for _, committed := range []bool{false, true} {
 				c, next := failed.decide(r, event{step: beginIntent})
@@ -206,13 +215,13 @@ func TestActivationRequiresThePreparedAllocation(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := NewManager(t.TempDir())
-			p := &continuation{ReconcileRequest: ReconcileRequest{Name: "wg0"}, kind: "wireguard"}
+			p := &continuation{reconciliation: reconciliation{Name: "wg0"}, kind: "wireguard"}
 			c := m.controller(p.Name)
 			c.last = Outcome{Operation: activate, Generation: Started, Ready: true, AccessConfirmed: true}
 			m.generation(p.Name).runtime.record = &state.HookRecord{AddressPlan: test.recorded, AddressProof: test.proof}
 			link := &Status{Name: p.Name, Kind: p.kind, Up: true, Owned: true, AddressPlan: test.live}
 			err := m.verifyStart(p, link, activate, activationSnapshot{addressPlan: "expected"})
-			after, next := c.decide(ReconcileRequest{Intent: restart}, event{step: activatePrepared, err: err, verified: p.verified})
+			after, next := c.decide(reconciliation{Intent: restart}, event{step: activatePrepared, err: err, verified: p.verified})
 			if err == nil || p.verified != nil || next != done || after.last.Ready || after.last.Next != Recover {
 				t.Fatalf("mismatched allocation advanced startup: %+v (%v)", after.last, err)
 			}
@@ -221,7 +230,7 @@ func TestActivationRequiresThePreparedAllocation(t *testing.T) {
 }
 
 func TestDecideRejectedRestart(t *testing.T) {
-	r := ReconcileRequest{Intent: restart}
+	r := reconciliation{Intent: restart}
 	for _, test := range []struct {
 		generation     Generation
 		ready, restore bool

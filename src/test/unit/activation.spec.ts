@@ -37,6 +37,8 @@ test.each([
         preDown: `node -e 'const fs=require("node:fs"),root=process.env.WG_TEST_HOST; fs.writeFileSync(root+"/retired", JSON.stringify(JSON.parse(fs.readFileSync(root+"/link.json")).Device.Peers ?? []))'`,
       });
     }
+    const before = await readFile(join(dir, 'effects'), 'utf8');
+    expect(before).toContain('bind raise 51820\n');
     await expect(lifecycle.restart()).rejects.toMatchObject({
       status: 409,
       outcome: {
@@ -64,9 +66,7 @@ test.each([
       await store.hooks.update({ postUp: '', preDown: '' });
     } else {
       // The prepared startup ticket must never be spent.
-      expect(await readFile(join(dir, 'effects'), 'utf8')).toBe(
-        'bind raise 51820\n'
-      );
+      expect(await readFile(join(dir, 'effects'), 'utf8')).toBe(before);
     }
     const address = renumber ? '10.91.0.2' : '10.8.0.42';
     const retry = await driver.step('restart');

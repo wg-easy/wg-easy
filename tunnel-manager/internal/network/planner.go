@@ -69,7 +69,7 @@ func (a attempt) planSave(input desiredConfig, rejected map[int]PeerExport) (sav
 	if err != nil {
 		return savePlan{}, err
 	}
-	return a.m.generation(a.name).planUpdate(a.name, saved)
+	return a.m.generation(a.Name).planUpdate(a.Name, saved)
 }
 
 func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, error) {

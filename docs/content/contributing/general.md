@@ -31,14 +31,13 @@ pnpm test:e2e
 The tests build the app and clean up their containers and data afterward.
 To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
-From the repository root, run the Go tests and the simulated host API tests.
+Before pushing a tunnel change, run the portable checks from the repository root. This runs the Go suite, simulator, mutation checks and focused application tests. The mutation checks compile temporary versions of the Go code with known regressions and verify that the tests detect them. Your working tree stays unchanged.
 
 ```sh
-go -C tunnel-manager test ./...
-go -C tunnel-manager test -tags=simhost ./internal/api
+node scripts/test-tunnel.mjs
 ```
 
-The Linux network tests need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isolated VPN interfaces. CI runs these tests on pull requests.
+For the Linux network tests, run `bash scripts/test-network.sh` from the repository root after `pnpm test:e2e` builds the image. Set `E2E_IMAGE` to use another local build. The script compiles the current network tests for the image architecture. It requires a Linux Docker host with WireGuard, `/dev/net/tun` and seccomp support. The containers use `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isolated VPN interfaces. Only the group that needs private mounts runs with mount access. CI repeats selected cases on a host with both kernel drivers disabled.
 
 ### Testing a packaged upgrade and rollback
 
@@ -81,6 +80,7 @@ On failure, the test reports the first violated guarantee and the shortest seque
 
 ```sh
 WG_LIFECYCLE_SEED=12 WG_LIFECYCLE_PHASE=preDown WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,restart,disable pnpm test:unit test/unit/lifecycleModel.spec.ts
+WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=preDown WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,restart,release,restart,restage,lostRotation,lostRevoke,maintain,maintain,enable pnpm test:unit test/unit/lifecycleModel.spec.ts
 WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=postDown WG_LIFECYCLE_RESOURCE=export WG_LIFECYCLE_REPLAY=save,restart,restart,release,interrupt pnpm test:unit test/unit/lifecycleModel.spec.ts
 WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=preDown WG_LIFECYCLE_RESOURCE=gateway WG_LIFECYCLE_REPLAY=save,failSync,restart,maintain,rotate,restage,restart,release,interrupt,expire,enable pnpm test:unit test/unit/lifecycleModel.spec.ts
 WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=postDown WG_LIFECYCLE_RESOURCE=gateway WG_LIFECYCLE_REPLAY=save,restart,restart,release,interrupt pnpm test:e2e lifecycleModel.spec.ts
@@ -94,11 +94,12 @@ WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,fai
 
 Both adapters support `save`, `restart`, `release` and `interrupt`. Listener replays also support `disable` and `enable`. On the simulator, keep the gateway peer enabled until correction so the proposed default remains in conflict. The simulator also supports `restage`, `rotate`, `expire` and `maintain`. Six longer listener sequences per hook use the Go worker built with `-tags=simhost` to exercise these failures.
 
-| Actions                                                                                   | What to check                                                                                                                         |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `beforeWrite,maintain`                                                                    | The endpoint changes only on retry.                                                                                                   |
-| `lostAck,maintain`                                                                        | The device already has the new site grant when the write reports an error.                                                            |
-| `armCheckpoint,restart,checkpoint,maintain` or `armCheckpoint,restart,checkpoint,restart` | A later generation runs PreDown once. Maintenance or an explicit restart retries the failed journal write without repeating the hook. |
+| Actions                                                                                   | What to check                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `beforeWrite,maintain`                                                                    | The endpoint changes only on retry.                                                                                                                              |
+| `lostAck,maintain`                                                                        | The device already has the new site grant when the write reports an error.                                                                                       |
+| `lostRotation,lostRevoke,maintain,maintain,enable`                                        | After a lost rotation acknowledgement and a lost removal reply, the first retry proves absence. The second can publish. Re-enabling grants only the current key. |
+| `armCheckpoint,restart,checkpoint,maintain` or `armCheckpoint,restart,checkpoint,restart` | A later generation runs PreDown once. Maintenance or an explicit restart retries the failed journal write without repeating the hook.                            |
 
 Keep a reduced regression with the seed and actions. Replay the corresponding scenario on Linux with the packaged application for driver, kernel and ownership checks.
 

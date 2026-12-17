@@ -713,7 +713,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Clients = s.Clients[:1]
-			s.RevokedKeys = []string{revoked.PublicKey, testKey(t).PublicKey().String()}
+			keys := []string{revoked.PublicKey, testKey(t).PublicKey().String()}
 			key = testKey(t)
 			bad := testClients(key, unresolved)[0]
 			bad.ID, bad.IPv4Address, bad.ServerEndpoint = 2, "10.8.0.3", new("unavailable.invalid:51820")
@@ -729,7 +729,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Clients[0].ServerEndpoint = new("retained.invalid:51820")
 			for _, table := range []string{"100", "200"} {
 				s.RoutingTable = table
-				err := m.ApplySettings(name, s)
+				err := m.ApplySettings(name, s, keys...)
 				if err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 					t.Fatalf("expected a peer DNS failure: %v", err)
 				}
@@ -786,7 +786,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			// A saved hostname is required on a fresh link, even when this
 			// generation still knows the peer's previous endpoint.
 			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
-			if err := m.ApplySettings(name, s); err != nil {
+			if err := m.ApplySettings(name, s, keys...); err != nil {
 				t.Fatal(err)
 			}
 			before, err := m.Status(name)

@@ -17,6 +17,8 @@ const allActions = [
   'release',
   'beforeWrite',
   'lostAck',
+  'lostRotation',
+  'lostRevoke',
   'armCheckpoint',
   'checkpoint',
 ] as const;
@@ -187,6 +189,12 @@ export function sequence(
       'lostAck',
       'maintain',
       'expire',
+      'enable',
+      'restage',
+      seed % 2 ? 'lostRotation' : 'rotate',
+      'lostRevoke',
+      'maintain',
+      'maintain',
       'enable'
     );
     const checkpoint = roll(24);
@@ -350,18 +358,22 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
   let gatewayActive = false;
   let mtu = 1440;
   for (const [index, action] of actions.entries()) {
-    const restart =
+    // A worker can exit after withdrawing the peer but before returning
+    // proof. The first maintenance pass must deliver that proof alone.
+    const lostRemoval = action === 'lostRevoke';
+    const restart: boolean =
       action === 'restart' ||
       action === 'interrupt' ||
-      (action === 'maintain' && actions[index - 1] === 'checkpoint');
+      (action === 'maintain' &&
+        (actions[index - 1] === 'checkpoint' || (absent && released)));
     if (action === 'save' || action === 'restage') {
       saved = networks[action];
     }
     const admitted = released || conflict !== 'early';
     const pinned = resource === 'dns' && conflict !== 'early' && !ran;
-    const blocked = restart && !released && !pinned;
+    const blocked: boolean = restart && !released && !pinned;
     const restored = blocked && !ran && conflict === 'postDown' && !shared;
-    if (action === 'rotate') {
+    if (action === 'rotate' || action === 'lostRotation') {
       key = Buffer.alloc(32, 52 + rotations++).toString('base64');
     }
     if (action === 'maintain' && actions[index - 1] === 'beforeWrite') {
@@ -373,7 +385,9 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     if (action === 'checkpoint') {
       checkpointRuns++;
     }
-    const failed = ['failSync', 'beforeWrite', 'lostAck'].includes(action);
+    const failed =
+      lostRemoval ||
+      ['failSync', 'beforeWrite', 'lostAck', 'lostRotation'].includes(action);
     if (failed) {
       syncPending = true;
     } else if (
@@ -390,7 +404,12 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     if (action === 'release') {
       released = true;
     }
-    if (restart) {
+    if (lostRemoval) {
+      enabled = false;
+      retryPending = true;
+    } else if (actions[index - 1] === 'lostRevoke') {
+      absent = true;
+    } else if (restart) {
       retryPending = blocked;
     }
     if (restart && admitted) {
@@ -431,9 +450,13 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     if (site) {
       allowed.push(site);
     }
-    // The interrupted checkpoint case uses an unfiltered kernel link.
-    // Suspension must retire peers even while their grants remain enabled.
-    const hasPeer = !absent && enabled && action !== 'checkpoint';
+    // Both suspension on an interrupted checkpoint and a rotation stopped
+    // after removing the old key leave a saved grant with no live peer.
+    const hasPeer =
+      !absent &&
+      enabled &&
+      action !== 'checkpoint' &&
+      action !== 'lostRotation';
     const expected = {
       address,
       ...(driver.simulated ? { enabled, savedKey: key } : {}),
@@ -462,6 +485,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
           : 'same',
       ready:
         !absent &&
+        !lostRemoval &&
         action !== 'checkpoint' &&
         (!ran ||
           active !== networks.original ||
@@ -533,6 +557,8 @@ function valid(
     armCheckpoint: 'restart',
     beforeWrite: 'maintain',
     lostAck: 'maintain',
+    lostRotation: 'lostRevoke',
+    lostRevoke: 'maintain',
   };
   let enabled = true;
   for (const [i, action] of actions.entries()) {
@@ -549,7 +575,16 @@ function valid(
     ) {
       return false;
     }
-    if (action === 'disable' || action === 'expire') {
+    if (
+      (action === 'lostRevoke' || action === 'lostRotation') &&
+      (!enabled || resource !== 'listener')
+    ) {
+      return false;
+    }
+    if (actions[i - 2] === 'lostRevoke' && action !== 'maintain') {
+      return false;
+    }
+    if (['disable', 'expire', 'lostRevoke'].includes(action)) {
       enabled = false;
     }
     if (action === 'enable') {
