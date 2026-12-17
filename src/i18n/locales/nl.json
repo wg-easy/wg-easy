@@ -16,11 +16,13 @@
       "create": "Aanmaken",
       "save": "Opslaan",
       "revert": "Terugzetten",
-      "add": "Toevoegen"
+      "add": "Toevoegen",
+      "reorder": "Slepen om te rangschikken of gebruik de pijltjestoetsen omhoog en omlaag",
+      "retry": "Opnieuw proberen"
     },
     "yes": "Ja",
     "no": "Nee",
-    "loading": "Laden...",
+    "loading": "Laden…",
     "update": {
       "available": "Er is een update beschikbaar!",
       "action": "Bijwerken"
@@ -47,14 +49,18 @@
       "nullNoItems": "Geen items. Globale configuratie gebruiken",
       "nullNotSet": "Niet ingeschakeld",
       "set": "Ingeschakeld",
-      "unset": "Uitschakelen"
+      "unset": "Uitschakelen",
+      "chooseOption": "Kies een optie"
     },
     "clipboard": {
       "notSupported": "Kopiëren wordt niet ondersteund",
       "copied": "Gekopieerd!",
       "failed": "Kopiëren is mislukt",
       "copy": "Kopiëren"
-    }
+    },
+    "documentation": "Documentatie",
+    "selectLanguage": "Taal selecteren",
+    "skipToContent": "Overslaan naar inhoud"
   },
   "auth": {
     "logout": "Uitloggen",
@@ -76,7 +82,9 @@
         "required": "Twee-factor-authenticatie is vereist",
         "invalid": "Twee-factor-authenticatiecode is fout"
       },
-      "expired": "Login verlopen. Probeer het opnieuw"
+      "expired": "Login verlopen. Probeer het opnieuw",
+      "title": "Welkom terug",
+      "description": "Meld u aan om uw privénetwerk te beheren."
     }
   },
   "account": {
@@ -84,7 +92,7 @@
     "password": {
       "current": "Huidig wachtwoord",
       "update": "Wachtwoord bijwerken",
-      "add": "Add Password"
+      "add": "Wachtwoord toevoegen"
     },
     "twoFactor": {
       "enable": {
@@ -110,6 +118,7 @@
     "welcomeDescription": "U hebt de gemakkelijkste manier gevonden om WireGuard op elke Linux-host te installeren en te beheren",
     "existingSetup": "Heeft u een bestaande installatie?",
     "createAdminDescription": "Voer eerst een beheerdersgebruikersnaam en een sterk veilig wachtwoord in. Deze gegevens worden gebruikt om in te loggen op uw Admin-paneel.",
+    "enablePasswordSignIn": "Om de eerste beheerder aan te maken en in te loggen, stelt u DISABLE_PASSWORD_AUTH=false in en maakt u de container opnieuw aan met de bijgewerkte instelling. Na de installatie kunt u het inloggen met een wachtwoord opnieuw uitschakelen zodra u de OAuth-login van uw beheerder hebt gekoppeld en getest.",
     "setupConfigDescription": "Voer alstublieft de host- en poortinformatie in. Dit wordt gebruikt voor de clientconfiguratie bij het instellen van WireGuard op hun apparaten.",
     "setupMigrationDescription": "Geef het back-upbestand op als u de gegevens van uw vorige wg-easy-versie naar uw nieuwe installatie wilt overzetten.",
     "upload": "Uploaden",
@@ -117,7 +126,8 @@
     "createAccount": "Account aanmaken",
     "successful": "Installatie succesvol",
     "hostDescription": "Publieke hostnaam waarmee clients verbinding maken",
-    "portDescription": "Publieke UDP-poort waarop clients verbinding maken en waarop WireGuard luistert"
+    "portDescription": "Publieke UDP-poort waarop clients verbinding maken en waarop WireGuard luistert",
+    "title": "Aan de slag"
   },
   "clients": {
     "title": "Clients",
@@ -127,9 +137,18 @@
       "new": "Nieuw",
       "sort": "Sortering",
       "newClient": "Nieuwe client",
-      "search": "Clients zoeken..."
+      "search": "Clients zoeken…",
+      "total": "clients",
+      "title": "Uw clients",
+      "autoRefresh": "Automatisch bijgewerkt",
+      "connectionIssue": "Verbinding verbroken",
+      "loadError": "Kan uw cliënten niet vernieuwen. Controleer uw internetverbinding en probeer het opnieuw.",
+      "hint": "Download een configuratie of scan een QR-code om een apparaat te verbinden. Eenmalige links stellen u in staat om configuraties veilig te delen.",
+      "noResults": "Geen cliënts komen overeen met uw zoekopdracht of filters.",
+      "clearSearch": "Zoekopdracht wissen"
     },
     "create": {
+      "publicKeyHint": "Voer de openbare sleutel van het apparaat in of laat het leeg om een sleutelparen te genereren.",
       "action": "Client aanmaken",
       "success": "Client aangemaakt",
       "title": "Nieuwe client"
@@ -181,9 +200,53 @@
       "lastSeen": "Laatst gezien op {date}",
       "disable": "Client uitschakelen",
       "enable": "Client inschakelen",
-      "notConnected": "Client niet verbonden"
+      "notConnected": "Client niet verbonden",
+      "disabled": "Uitgeschakeld",
+      "online": "Online",
+      "offline": "Offline"
+    },
+    "keys": {
+      "title": "Sleutels",
+      "publicKey": "Openbare sleutel",
+      "preSharedKey": "Vooraf gedeelde sleutel",
+      "preSharedKeySet": "Geconfigueerd",
+      "preSharedKeyNone": "Niet geconfigueerd",
+      "actions": {
+        "addPreSharedKey": {
+          "label": "Vooraf gedeelde sleutel toevoegen",
+          "description": "Vooraf gedeelde sleutel genereren voor {name}?"
+        },
+        "rotatePreSharedKey": {
+          "label": "Vooraf gedeelde sleutel roteren",
+          "description": "Nieuwe Vooraf gedeelde sleutel genereren voor {name}?"
+        },
+        "removePreSharedKey": {
+          "label": "Vooraf gedeelde sleutel verwijderen",
+          "description": "Vooraf gedeelde sleutel verwijderen voor {name}?"
+        },
+        "rotateKeyPair": {
+          "label": "Sleutelpaar roteren",
+          "description": "Nieuw sleutelpaar genereren voor {name}?"
+        },
+        "replacePublicKey": {
+          "label": "Openbare sleutel vervangen",
+          "description": "Openbare sleutel vervangen voor {name}? De oude sleutel verliest zijn toegang."
+        },
+        "useDeviceKey": {
+          "label": "Apparaatsleutel gebruiken",
+          "description": "Privésleutel voor {name} uit wg-easy verwijderen? Houd de huidige openbare sleutel om verbonden te blijven. Downloads zullen sjablonen zijn en bestaande eenmalige links zullen verlopen."
+        },
+        "useManagedKey": {
+          "label": "Sleutel beheren in wg-easy",
+          "description": "Nieuw sleutelpaar genereren voor {name}? Installeer de nieuwe configuratie om opnieuw verbinding te maken. Bestaande eenmalige links zullen verlopen."
+        }
+      },
+      "updated": "Sleutels bijgewerkt"
     },
     "configuration": {
+      "template": "Configuratiesjabloon",
+      "viewTemplate": "Configuratiesjabloon weergeven",
+      "downloadTemplate": "Configuratiesjabloon downloaden",
       "oneTimeLink": "Korte eenmalige link genereren",
       "noPrivateKey": "Deze client heeft geen bekende privésleutel. Kan de configuratie niet aanmaken.",
       "showQrCode": "QR-code weergeven",
@@ -195,12 +258,91 @@
     },
     "traffic": {
       "totalDownload": "Totaal gedownload: {total}",
-      "totalUpload": "Totaal geüpload: {total}"
+      "totalUpload": "Totaal geüpload: {total}",
+      "download": "Downloaden",
+      "upload": "Uploaden"
     },
     "hooks": {
       "title": "Hooks",
       "description": "Hooks functioneren alleen met wg-quick",
       "fieldDescription": "Alleen voor wg-quick. Anders leeg laten"
+    },
+    "bulk": {
+      "title": "Bulkacties",
+      "done": "Klaar met selecteren",
+      "selectPage": "Deze pagina selecteren",
+      "selectClient": "{name} selecteren",
+      "selected": "{count} geselecteerd",
+      "clearSelection": "Selectie wissen",
+      "actions": {
+        "enable": {
+          "label": "Selectie inschakelen",
+          "title": "{count} geselecteerde clients inschakelen?",
+          "description": "De geselecteerde clients mogen verbinding maken met de VPN. Verlopen clients moeten eerst hun vervaldatums laten bijwerken.",
+          "success": "{count} clients ingeschakeld."
+        },
+        "disable": {
+          "label": "Selectie uitschakelen",
+          "title": "{count} geselecteerde clients uitschakelen?",
+          "description": "De geselecteerde klanten zullen hun VPN-toegang verliezen. U kunt deze later opnieuw inschakelen.",
+          "success": "{count} clients uitgeschakeld."
+        },
+        "delete": {
+          "label": "Selectie verwijderen",
+          "title": "{count} geselecteerde clients verwijderen?",
+          "description": "Deze clients zullen de VPN-toegang en hun configuraties en eenmalige links permanent verliezen. Dit kan niet ongedaan worden gemaakt.",
+          "success": "{count} clients verwijderd."
+        }
+      },
+      "applying": "Wijzigingen toepassen op geselecteerde clients…",
+      "failed": "Kan de bulkactie niet uitvoeren. Ververs de lijst en probeer het opnieuw."
+    },
+    "description": "Uw apparaten. Uw netwerk. Veilig verbonden.",
+    "pagination": {
+      "label": "Paginering van de lijst met clients",
+      "range": "{start}–{end} van {total} clients weergeven",
+      "previous": "Vorige",
+      "next": "Volgende",
+      "pageOf": "Pagina {page} van {total}",
+      "perPage": "Per pagina"
+    },
+    "sort": {
+      "ascending": "Sortering: naam A-Z",
+      "descending": "Sorterig: naam Z-A",
+      "label": "Sorteren op",
+      "options": {
+        "nameAsc": "Naam: A–Z",
+        "nameDesc": "Naam: Z–A",
+        "newest": "Nieuwste eerst",
+        "oldest": "Oudste eerst",
+        "addressAsc": "IPv4-adres: laag-hoog",
+        "addressDesc": "IPv4-adres: hoog-laag",
+        "expiryAsc": "Verloopdatum: snelste eerst",
+        "expiryDesc": "Verloopdatum: laatste eerst"
+      }
+    },
+    "edit": "{name} bewerken",
+    "filters": {
+      "status": {
+        "label": "Status",
+        "options": {
+          "all": "Alle statussen",
+          "enabled": "Ingeschakeld",
+          "disabled": "Uitgeschakeld",
+          "online": "Online",
+          "offline": "Offline"
+        }
+      },
+      "expiry": {
+        "label": "Verloopdatum",
+        "options": {
+          "all": "Elke verloopdatum",
+          "permanent": "Verloopt nooit",
+          "expiring": "Verloopt binnen 7 dagen",
+          "expired": "Verlopen"
+        }
+      },
+      "clear": "Filters wissen"
     }
   },
   "admin": {
@@ -211,7 +353,7 @@
         "label": "Sessie verlopen",
         "description": "Sessieduur voor Onthoud mij (sec.)"
       },
-      "metrics": "Metrics",
+      "metrics": "Metriek",
       "metricsPassword": {
         "label": "Wachtwoord",
         "description": "Bearer-wachtwoord voor het metrics-eindpunt (wachtwoord of argon2-hash)"
@@ -246,6 +388,10 @@
       "persistentKeepalive": {
         "description": "Interval in seconden om keepalives naar de server te sturen. 0 = uitgeschakeld (alleen voor nieuwe clients)"
       },
+      "generatePreSharedKey": {
+        "label": "Vooraf gedeelde sleutels genereren",
+        "description": "Automatisch vooraf gedeelde sleutels genereren voor nieuwe clients"
+      },
       "suggest": {
         "label": "Voorstellen",
         "description": "Kies een IP-adres of hostnaam voor het veld Host"
@@ -274,6 +420,7 @@
         "description": "WireGuard-interface opnieuw starten"
       },
       "restartWarn": "Weet u zeker dat u de interface wilt herstarten? Dit zal alle clients loskoppelen.",
+      "restartRequired": "Opnieuw starten vereist",
       "restartSuccess": "Interface opnieuw gestart",
       "firewall": "Traffic-filtering",
       "firewallEnabled": {
@@ -284,7 +431,9 @@
     "hooks": {
       "title": "Hooks"
     },
-    "introduction": "Welkom bij het Admin-paneel.\n\nHier kunt u de algemene instellingen, de configuratie, de interface-instellingen en de hooks beheren.\n\nBegin met het kiezen van een van de secties in de zijbalk."
+    "introduction": "Welkom bij het Admin-paneel.\n\nHier kunt u de algemene instellingen, de configuratie, de interface-instellingen en de hooks beheren.\n\nBegin met het kiezen van een van de secties in de zijbalk.",
+    "description": "Uw netwerk configurreen en uw server beheren.",
+    "overview": "Overzicht"
   },
   "wireguard": {
     "fields": {
@@ -422,8 +571,10 @@
     },
     "client": {
       "id": "Client-ID",
+      "publicKey": "Voer een geldige, niet-nul 32-bytes WireGuard-publieke sleutel in base64 in.",
       "name": "Naam",
       "expiresAt": "Verloopt op",
+      "expiresAtInvalid": "De verloopdatum moet een geldige datum zijn (JJJJ-MM-DD) of een ISO-tijdstempel met een tijdzone.",
       "address4": "IPv4-adres",
       "address6": "IPv6-adres",
       "serverAllowedIps": "Toegestane IP's van de server",
@@ -464,12 +615,16 @@
     "hook": "Hook",
     "enabled": "Ingeschakeld",
     "mtu": "MTU",
+    "mtuInteger": "MTU moet een geheel getal zijn",
+    "ipv6Mtu": "MTU moet minstens 1280 zijn wanneer IPv6 is ingeschakeld",
     "port": "Poort",
+    "portInteger": "Poort moet een geheel getal zijn",
     "persistentKeepalive": "Aanhoudende verbinding",
     "address": "IP-adres",
     "dns": "DNS",
     "allowedIps": "Toegestane IP's",
     "allowedIpsInvalid": "Elke invoer van toegestane IP's moet één enkel IP-adres of CIDR zijn",
+    "endpointInvalid": "Gebruik een hostnaam of IPv4-adres gevolgd door :poort, of [IPv6]:poort (1–65535)",
     "file": "Bestand"
   }
 }
