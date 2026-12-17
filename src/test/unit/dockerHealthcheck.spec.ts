@@ -63,14 +63,20 @@ test(
   'times out a listener that never replies',
   { timeout: 10_000 },
   async () => {
-    const server = createServer(() => {});
+    const paths: (string | undefined)[] = [];
+    const server = createServer((request) => {
+      paths.push(request.url);
+    });
     await listen(server);
+    const started = performance.now();
     await expect(
       probe({
         HOST: '127.0.0.1',
         PORT: String((server.address() as AddressInfo).port),
       })
     ).rejects.toMatchObject({ code: 1, killed: false });
+    expect(paths).toEqual(['/api/health']);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(3800);
   }
 );
 

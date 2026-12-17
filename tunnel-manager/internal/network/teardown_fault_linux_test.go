@@ -1,6 +1,9 @@
+//go:build !simhost
+
 package network
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -127,7 +130,7 @@ func TestTeardownStepFailures(t *testing.T) {
 
 func testTeardownFailure(t *testing.T, index int, path, when string) {
 	EnterNetworkNamespace(t)
-	const name = "wg-teardown"
+	name := "wgt" + rand.Text()[:10] // Socket directories are shared across network namespaces.
 	const key = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	dir := t.TempDir()
 	m := NewManager(dir)
@@ -143,7 +146,8 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 		m = NewManager(dir)
 	}
 	log := filepath.Join(dir, "effects")
-	cmd := func(phase string) string { return fmt.Sprintf("echo %s >> %q", phase, log) }
+	t.Setenv("WG_TEST_HOOK_LOG", log)
+	cmd := func(phase string) string { return fmt.Sprintf(`echo %s >> "$WG_TEST_HOOK_LOG"`, phase) }
 	input := Startup{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},

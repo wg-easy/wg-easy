@@ -26,30 +26,37 @@ func (m *Manager) setReady(name string, ready bool) {
 // Ready requires completed startup, released packet guards, a responsive daemon
 // for userspace tunnels, and an up link of the same generation.
 func (m *Manager) Ready(ctx context.Context, name string) bool {
-	return m.ready(ctx, name, false)
+	ready, _ := m.checkReady(ctx, name, false)
+	return ready
 }
 
 // ServingReady is the public health probe. The controller must also be able
 // to verify a new or recovered device before asking SQLite to publish it.
 func (m *Manager) ServingReady(ctx context.Context, name string) bool {
-	return m.ready(ctx, name, true)
+	ready, _ := m.checkReady(ctx, name, true)
+	return ready
 }
 
-func (m *Manager) ready(ctx context.Context, name string, published bool) bool {
+func (m *Manager) checkReady(ctx context.Context, name string, published bool) (bool, error) {
 	generation, ok := m.peerDevices.Load(name)
 	if !ok {
-		return false
+		return false, nil
 	}
 	device := generation.(*peerDevice)
 	if !device.ready.Load() || (published && !device.published.Load()) {
-		return false
+		return false, nil
 	}
-	if device.daemon != nil && (device.daemon.Lifetime().Err() != nil || !device.control().UserspaceReady(ctx)) {
-		return false
+	if device.daemon != nil {
+		if device.daemon.Lifetime().Err() != nil {
+			return false, nil
+		}
+		if !device.control().UserspaceReady(ctx) {
+			return false, fmt.Errorf("could not confirm userspace readiness for %s", name)
+		}
 	}
-	link, err := device.currentLink()
+	link, err := device.currentLink(ctx)
 	current, ok := m.peerDevices.Load(name)
-	return ok && current == generation && err == nil && link.Up && device.ready.Load() && (!published || device.published.Load())
+	return ok && current == generation && err == nil && link.Up && device.ready.Load() && (!published || device.published.Load()), err
 }
 
 func (d *peerDevice) linkType() string {
@@ -59,8 +66,8 @@ func (d *peerDevice) linkType() string {
 	return d.link.Kind
 }
 
-func (d *peerDevice) currentLink() (*Status, error) {
-	link, err := lookup(d.link.Name)
+func (d *peerDevice) currentLink(ctx context.Context) (*Status, error) {
+	link, err := lookupContext(ctx, 0, d.link.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -83,14 +90,14 @@ func (m *Manager) readDeviceStats(ctx context.Context, name string) (*vpn.Device
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	device := generation.(*peerDevice)
-	if _, err := device.currentLink(); err != nil {
+	if _, err := device.currentLink(ctx); err != nil {
 		return nil, err
 	}
 	stats, err := device.control().Stats(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := device.currentLink(); err != nil {
+	if _, err := device.currentLink(ctx); err != nil {
 		return nil, err
 	}
 	if current, _ := m.peerDevices.Load(name); current != generation {

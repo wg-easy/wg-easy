@@ -99,6 +99,33 @@ func (j *HookJournal) PreserveDownConfig(name string) error {
 	return writeAtomic(dir, j.owner, file, f)
 }
 
+// WithdrawDownPeers retains the original interface and cleanup commands
+// when recovery removes all unconfirmed grants. A new worker has no SQLite
+// snapshot for this generation, only the manager's rendered configuration.
+func (j *HookJournal) WithdrawDownPeers(name string) error {
+	dir, err := j.DownConfigDir(name)
+	if err != nil {
+		return err
+	}
+	f, err := openPrivate(filepath.Join(dir, name+".conf"), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // A hook already removed the file.
+	}
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	server, _, found := bytes.Cut(data, []byte("\n[Peer]"))
+	if !found {
+		return nil
+	}
+	server, _, _ = bytes.Cut(server, []byte("\n# Client: "))
+	return j.WriteDownConfig(name, string(server)+"\n")
+}
+
 // DownConfigDir keeps the original basename for commands such as wg-quick strip.
 func (j *HookJournal) DownConfigDir(name string) (string, error) {
 	public := filepath.Dir(j.Name())

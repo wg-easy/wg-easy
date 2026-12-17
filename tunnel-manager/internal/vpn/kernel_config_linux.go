@@ -3,22 +3,48 @@
 package vpn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/mdlayher/genetlink"
 	"github.com/mdlayher/netlink"
-	rtnetlink "github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/linktag"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
+type kernelConn struct {
+	*genetlink.Conn
+	stop func() bool
+}
+
+// Interrupt family discovery and device writes on the same context as the
+// kernel dump. A device can retain its control connection across batches.
+func dialKernel(ctx context.Context) (*kernelConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := genetlink.Dial(nil)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	return &kernelConn{Conn: conn, stop: stop}, nil
+}
+
+func (c *kernelConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 // ClearTaggedKernelPeers replaces the peer set of a retiring generation. The
 // caller has attached and verified a temporary alternate name on that link.
-func ClearTaggedKernelPeers(kind, tag string) (err error) {
-	conn, err := genetlink.Dial(nil)
+func ClearTaggedKernelPeers(ctx context.Context, kind, tag string) (err error) {
+	conn, err := dialKernel(ctx)
 	if err != nil {
 		return err
 	}
@@ -27,11 +53,11 @@ func ClearTaggedKernelPeers(kind, tag string) (err error) {
 	if err != nil {
 		return err
 	}
-	return setKernelBatch(conn, family, tag, wgtypes.Config{ReplacePeers: true})
+	return setKernelBatch(conn.Conn, family, tag, wgtypes.Config{ReplacePeers: true})
 }
 
-func (c Control) openKernel(name string) (*Device, error) {
-	conn, err := genetlink.Dial(nil)
+func (c Control) openKernel(ctx context.Context, name string) (*Device, error) {
+	conn, err := dialKernel(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -39,21 +65,21 @@ func (c Control) openKernel(name string) (*Device, error) {
 	if err != nil {
 		return nil, errors.Join(err, conn.Close())
 	}
-	live, err := c.readKernelDevice(name, family.ID, family.Version, true)
+	live, err := c.readKernelDevice(ctx, name, family.ID, family.Version, true)
 	if err == nil {
-		err = c.verifyKernelLink("")
+		err = c.verifyKernelLink(ctx, "")
 	}
 	if err != nil {
 		return nil, errors.Join(err, conn.Close())
 	}
 	return &Device{Device: live, control: c, client: conn, configure: func(cfg wgtypes.Config) error {
-		return c.configureKernel(conn, family, cfg)
+		return c.configureKernel(ctx, conn.Conn, family, cfg)
 	}}, nil
 }
 
-func (c Control) verifyKernelLink(tag string) error {
-	link, err := rtnetlink.LinkByIndex(c.Index)
-	if _, missing := errors.AsType[rtnetlink.LinkNotFoundError](err); missing {
+func (c Control) verifyKernelLink(ctx context.Context, tag string) error {
+	link, err := netlinkctx.Link(ctx, c.Index, "")
+	if errors.Is(err, unix.ENODEV) {
 		return errors.Join(errDeviceChanged, err)
 	}
 	if err != nil {
@@ -69,17 +95,17 @@ func (c Control) verifyKernelLink(tag string) error {
 
 // WG_CMD_SET_DEVICE accepts a single selector. The operation's alternate name
 // stays with the verified link across a rename and disappears with the link.
-func (c Control) configureKernel(conn *genetlink.Conn, family genetlink.Family, cfg wgtypes.Config) (err error) {
-	tag, err := linktag.Attach(c.Index, c.Name)
+func (c Control) configureKernel(ctx context.Context, conn *genetlink.Conn, family genetlink.Family, cfg wgtypes.Config) (err error) {
+	tag, err := linktag.Attach(ctx, c.Index, c.Name)
 	if errors.Is(err, unix.ENODEV) {
 		return errors.Join(errDeviceChanged, err)
 	}
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, linktag.Remove(tag)) }()
+	defer func() { err = errors.Join(err, linktag.Remove(ctx, tag)) }()
 	for batch := range kernelBatches(cfg) {
-		if err := c.verifyKernelLink(tag); err != nil {
+		if err := c.verifyKernelLink(ctx, tag); err != nil {
 			return err
 		}
 		if err := setKernelBatch(conn, family, tag, batch); err != nil {

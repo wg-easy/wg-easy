@@ -172,6 +172,9 @@ describe('client mutation sequencing', () => {
     async (operation) => {
       getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
       const diagnostic = 'Site 192.0.2.0/24 conflicts with endpoint 192.0.2.44';
+      if (operation === 'enable') {
+        await clients.setEnabled([1, 2], false);
+      }
       manager.servingReply.mockRejectedValueOnce(
         Object.assign(new Error(diagnostic), {
           status: 409,
@@ -194,6 +197,14 @@ describe('client mutation sequencing', () => {
         data: { committed: true },
       });
       expect(inspect(failure, { depth: null })).not.toContain('192.0.2.');
+      if (operation === 'enable') {
+        expect((await clients.get(1))?.enabled).toBe(true);
+        expect((await clients.get(2))?.enabled).toBe(true);
+      } else {
+        expect(await clients.get(1)).toMatchObject(
+          operation === 'edit' ? { name: 'Edited' } : keyPair
+        );
+      }
       expect(
         await vpnInterface.get({ id: 1, role: roles.ADMIN })
       ).toMatchObject({

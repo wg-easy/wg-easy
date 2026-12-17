@@ -29,7 +29,7 @@ func TestRestoreLearnedAfterCleanRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupCloser(t, o)
-	j, err := o.OpenHookJournal()
+	j, err := o.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestJournalValidatesPhaseBeforeSaving(t *testing.T) {
 		t.Fatal(err)
 	}
 	cleanupCloser(t, o)
-	j, err := o.OpenHookJournal()
+	j, err := o.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

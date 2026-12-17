@@ -11,16 +11,24 @@ test.describe('AmneziaWG padding', () => {
       api,
     }) => {
       const iface = '/api/admin/interface';
+      const [link] = JSON.parse(await app.shell('ip -d -j link show wg0'));
+      if (link.linkinfo?.info_kind === 'amneziawg') {
+        // Check a separate kernel link. Older netlink versions ignore S4.
+        const supported = await app.shell(`
+          ip link add dev awg-probe type amneziawg
+          trap 'ip link del awg-probe' EXIT
+          awg set awg-probe s4 64 || true
+          awg showconf awg-probe
+        `);
+        test.skip(
+          !/^S4 = 64$/m.test(supported),
+          'The installed kernel driver lacks S4 support'
+        );
+      }
       const response = await request.post(iface, {
         headers: api.headers,
         data: { ...(await api.json(iface)), mtu: null, s4: 64 },
       });
-      if (response.status() === 422) {
-        expect((await response.json()).message).toContain(
-          'S3 and S4 require AmneziaWG 2.0 or newer'
-        );
-        test.skip(true, 'The installed AmneziaWG driver lacks S4 support');
-      }
       expect(response.ok()).toBe(true);
       const scenario = await restartScenario(app, api, request);
       const endpoint = '198.51.100.77';

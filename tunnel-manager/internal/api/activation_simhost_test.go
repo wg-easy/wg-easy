@@ -91,6 +91,25 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	if err := json.Unmarshal(verified.Result, &link); err != nil || link.Request.Kind != "publish" || link.Request.Token == "" || link.Request.Token == token || link.Request.AddressPlan != id || !verified.Outcome.AccessConfirmed {
 		t.Fatalf("expected publication of verified activation, got %s (%s)", verified.Result, verified.Error)
 	}
+	verify := func(token string) {
+		t.Helper()
+		r := call("tunnel.verifyPublication", message{"name": "wg0", "token": token})
+		var got string
+		if err := json.Unmarshal(r.Result, &got); err != nil || got != id {
+			t.Fatalf("publication check: %s (%s)", r.Result, r.Error)
+		}
+	}
+	for _, params := range []message{
+		{"name": "wg0", "token": token},
+		{"name": "other", "token": link.Request.Token},
+		{"name": "wg0", "token": link.Request.Token, "addressPlan": id},
+	} {
+		if r := call("tunnel.verifyPublication", params); r.Error == "" {
+			t.Fatal("accepted a mismatched publication check")
+		}
+	}
+	verify(link.Request.Token)
+	health("false")
 	if r := resume(token, id); r.Error == "" {
 		t.Fatal("spent activation token accepted")
 	}
@@ -125,6 +144,10 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 			recovered.Outcome.Operation != "recover" || recovered.Outcome.Ready || recovered.Outcome.Generation != network.Retained {
 			t.Fatalf("recovery did not request verified publication: %s (%+v)", recovered.Result, recovered)
 		}
+		if r := call("tunnel.verifyPublication", message{"name": "wg0", "token": link.Request.Token}); r.Error == "" {
+			t.Fatal("accepted a publication token from a previous session")
+		}
+		verify(request.Token)
 		if r := publish(id); r.Error == "" {
 			t.Fatal("accepted a publication token from another session")
 		}

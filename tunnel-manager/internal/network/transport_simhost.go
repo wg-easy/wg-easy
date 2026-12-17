@@ -6,15 +6,26 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-func (paths routeEndpoints) checkZones(int) error {
+func (paths routeEndpoints) checkZones(index int) error {
 	control := vpn.Control{Userspace: paths.userspace}
 	for _, ep := range paths.endpoints {
-		if err := control.CheckEndpointZone(ep.Addr(), paths.futureInterface); err != nil {
+		addr := paths.socketAddress(ep.Addr())
+		if err := control.CheckEndpointZone(addr, paths.futureInterface); err != nil {
 			return fmt.Errorf("%w: %w", ErrRouteConflict, err)
+		}
+		if index != 0 && addr.Zone() != "" && addr.Zone() != paths.futureInterface {
+			scope, err := iputil.ZoneIndex(addr.Zone())
+			if err != nil {
+				return err
+			}
+			if int(scope) == index {
+				return fmt.Errorf("peer endpoint %s uses the departing interface: %w", ep, ErrRouteConflict)
+			}
 		}
 	}
 	return nil

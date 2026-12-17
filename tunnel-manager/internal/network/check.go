@@ -179,7 +179,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 }
 
 func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}

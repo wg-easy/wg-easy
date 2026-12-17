@@ -139,7 +139,8 @@ export const test = base.extend<{
           }
         );
         command.child.stdin?.end(input);
-        return (await command).stdout.trim();
+        const { stdout, stderr } = await command;
+        return (args[0] === 'logs' ? stdout + stderr : stdout).trim();
       }
       const wg = (args: string[], input?: string) =>
         compose(['exec', '-T', server, backend, ...args], input);
@@ -173,6 +174,8 @@ export const test = base.extend<{
           '-d',
           '-e',
           'DISABLE_IPV6=' + String(disableIpv6),
+          '-e',
+          'DEBUG=VPN:queue',
           server,
           'sh',
           '-ec',

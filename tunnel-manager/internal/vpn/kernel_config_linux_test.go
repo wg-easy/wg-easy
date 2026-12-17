@@ -1,7 +1,10 @@
+//go:build !simhost
+
 package vpn
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -66,7 +69,12 @@ func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
 		first := decodedAttrs(t, peers[0])
 		switch i {
 		case 0:
-			got, err := peerEndpoint(first[unix.WGPEER_A_ENDPOINT])
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := peerEndpoint(canceled, first[unix.WGPEER_A_ENDPOINT]); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled scope lookup: %v", err)
+			}
+			got, err := peerEndpoint(t.Context(), first[unix.WGPEER_A_ENDPOINT])
 			if err != nil || got.Addr().WithZone("") != endpoint.Addr().WithZone("") || got.Port() != endpoint.Port() ||
 				nlenc.Uint32(first[unix.WGPEER_A_ENDPOINT][24:]) != 2 {
 				t.Fatalf("scoped endpoint = %v, %v", got, err)
@@ -107,7 +115,7 @@ func TestKernelAmneziaWireVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 		dump := kernelDump{version: version, config: true, device: wgtypes.Device{IsAmnezia: true}}
-		if err := dump.decode(data); err != nil {
+		if err := dump.decode(t.Context(), data); err != nil {
 			t.Fatal(err)
 		}
 		d := &dump.device
@@ -154,14 +162,14 @@ func TestVerifyKernelLinkGroup(t *testing.T) {
 	}
 	attrs := link.Attrs()
 	c := Control{Name: attrs.Name, Index: attrs.Index, Group: attrs.Group, Kind: link.Type()}
-	if err := c.verifyKernelLink(""); err != nil {
+	if err := c.verifyKernelLink(t.Context(), ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.verifyKernelLink("missing-tag"); !errors.Is(err, errDeviceChanged) {
+	if err := c.verifyKernelLink(t.Context(), "missing-tag"); !errors.Is(err, errDeviceChanged) {
 		t.Fatalf("missing link tag: got %v", err)
 	}
 	c.Group ^= 1
-	if err := c.verifyKernelLink(""); !errors.Is(err, errDeviceChanged) {
+	if err := c.verifyKernelLink(t.Context(), ""); !errors.Is(err, errDeviceChanged) {
 		t.Fatalf("mismatched link group: got %v", err)
 	}
 }

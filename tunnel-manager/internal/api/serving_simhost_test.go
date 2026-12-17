@@ -58,6 +58,9 @@ func checkUpdate(t *testing.T, tag, operation, legacy string) {
 		return call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "resume": data})
 	}
 	command := message{"token": token, tag: base}
+	if r := send(message{"token": token, "serving": base, "grants": base}); r.Error == "" {
+		t.Fatalf("accepted both serving and grants for %s", tag)
+	}
 	for field, value := range (message{
 		"ticket": "x", "token": "x", "addressPlan": "x", "replacementClients": []message{},
 		"publication": message{"status": "committed"}, "manualRestart": true, "kind": "amneziawg",

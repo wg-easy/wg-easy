@@ -36,7 +36,9 @@ test.each(['kernel', 'userspace'])(
       return {
         ...(await readDevice()),
         padding: Device.S4,
-        protected: !!Device.HeaderProtectionKey?.some(Boolean),
+        protectionKey: Device.HeaderProtectionKey?.some(Boolean)
+          ? Buffer.from(Device.HeaderProtectionKey).toString('base64')
+          : null,
         status: lifecycle.interfaceStatus(await store.interfaces.get()),
       };
     };
@@ -56,7 +58,7 @@ test.each(['kernel', 'userspace'])(
       ...before,
       mtu: 1360,
       padding: 16,
-      protected: true,
+      protectionKey: testKey(89),
       status: { restartRequired: false },
     });
 
@@ -80,7 +82,7 @@ test.each(['kernel', 'userspace'])(
       peers,
       mtu: kernel ? 1360 : 1380,
       padding: kernel ? 16 : 12,
-      protected: kernel,
+      protectionKey: kernel ? testKey(89) : null,
       status: { restartRequired: kernel, syncReason: undefined },
     });
     await reset();
@@ -111,7 +113,7 @@ test.each(['kernel', 'userspace'])(
       peers: [],
       mtu: 1380,
       padding: 12,
-      protected: false,
+      protectionKey: null,
       status: { restartRequired: false, syncReason: undefined },
     });
   }

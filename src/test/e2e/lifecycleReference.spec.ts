@@ -142,6 +142,18 @@ for (const [backend, phase] of [
       await ping('10.91.0.1', 2);
       expect(await app.pingFromClient('10.91.0.1', 1)).toBe(false);
       await ping('fdcc:ad94:bacf:61a4::cafe:1', 2);
+      // Only peer A owns this host. The firewall permits routed replies
+      // back to a VPN peer, so exercise forwarding from another client.
+      const target = '198.51.100.77';
+      await app.execClient(
+        ['ip', 'address', 'add', target + '/32', 'dev', 'lo'],
+        2
+      );
+      await app.shell(`ip -4 rule add pref 100 to ${target}/32 table 600`);
+      expect(await app.shell(`ip -4 route get ${target}`)).toContain('dev wg0');
+      const source = await api.create('Gateway probe');
+      await app.connectClient(direct(await api.download(source)), 3);
+      await ping(target, 3);
     });
   });
 }

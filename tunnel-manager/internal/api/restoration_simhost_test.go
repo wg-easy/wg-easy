@@ -53,7 +53,7 @@ func TestRestorationRechecksDepartedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := resume()
-	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Unknown || r.Outcome.Ready || r.Outcome.AccessConfirmed || r.Outcome.Next != network.Recover {
+	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Unknown || r.Outcome.Ready || r.Outcome.AccessConfirmed || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
 		t.Fatalf("unverified departure authorized restoration: %+v", r)
 	}
 	current, err := simhost.Read()
@@ -69,7 +69,7 @@ func TestRestorationChecksThePreviousPortBeforeCreatingALink(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := resume()
-	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Absent || r.Outcome.Ready || r.Outcome.Next != network.Recover {
+	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Absent || r.Outcome.Ready || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
 		t.Fatalf("restored onto a busy port: %+v", r)
 	}
 	groups, err := os.ReadFile(filepath.Join(simhost.Dir, "groups"))

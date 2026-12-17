@@ -24,17 +24,28 @@ test('rechecks a changed port after deletion even with no PostDown and a pending
   // The conflict after deletion requires a fresh identity, followed by
   // a second rejection on that same generation and a corrected retry.
   await checkSequence(13, earlyConflict, async () => {
-    const { driver, control } = await simulatedHost();
+    const { driver, control, dir } = await simulatedHost();
+    await control('pre-up');
     await lifecycle.commit(
       (tx) =>
         tx.hooks.update({
           preUp:
-            'if test {{port}} = 51901; then : > "$WG_TEST_HOST/occupied"; fi',
+            'if test {{port}} = 51901; then echo ran >> "$WG_TEST_HOST/pre-up"; : > "$WG_TEST_HOST/occupied"; fi',
         }),
       'live'
     );
     await control('occupy-after-delete', '51901');
-    return { ...driver, conflict: 'postDown' };
+    return {
+      ...driver,
+      conflict: 'postDown',
+      async step(action) {
+        const observed = await driver.step(action);
+        expect(await readFile(join(dir, 'pre-up'), 'utf8')).toBe(
+          observed.port === 51901 ? 'ran\n' : ''
+        );
+        return observed;
+      },
+    };
   });
 });
 
@@ -96,6 +107,23 @@ test.each([
     await restartAndVerify(driver);
   }
 );
+
+test('a live save after an uncertain observation updates the recovered generation', async () => {
+  const { driver, control, readDevice } = await simulatedHost();
+  await control('fault', 'lookup');
+  try {
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      outcome: { generation: 'unknown', next: 'recover' },
+    });
+  } finally {
+    await control('fault');
+  }
+  await lifecycle.commit((tx) => tx.interfaces.update({ mtu: 1337 }), 'live');
+  expect(await readDevice()).toMatchObject({
+    generation: driver.original,
+    mtu: 1337,
+  });
+});
 
 async function stagedBind(backend: 'userspace' | 'kernel') {
   const { driver, control, dir, observe } = await simulatedHost();

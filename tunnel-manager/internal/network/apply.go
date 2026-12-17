@@ -44,7 +44,7 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 	if r != nil && !r.HasDownHooks() {
 		return m.owner.WriteConfig(name, s.config)
 	}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}
@@ -73,14 +73,8 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 		}
 	} else {
 		// Recovery prefers the private file until its removal is durable.
-		dir, err := j.DownConfigDir(name)
-		if err != nil {
+		if err := j.WriteDownConfig(name, s.config); err != nil {
 			return err
-		}
-		if dir != m.owner.Dir {
-			if err := j.WriteDownConfig(name, s.config); err != nil {
-				return err
-			}
 		}
 		if err := m.owner.WriteConfig(name, s.config); err != nil {
 			return err
@@ -159,7 +153,7 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 func (m *Manager) applyServing(name string, input savedSettings, revoked []string, step work) (err error) {
 	g := m.generation(name)
 	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
-		g.replacement.phase == awaitingActivation || g.replacement.restore != nil {
+		g.replacement.phase == awaitingActivation || g.restore != nil {
 		return ErrInvalidReconcile
 	}
 	// Recovery can resume a preflight interrupted before teardown. Its
@@ -210,8 +204,7 @@ func (m *Manager) RecoverServing(name string, input Startup) (err error) {
 	a := m.beginApply(name, rebuild, input)
 	defer func() { a.finish(&err) }()
 	g := m.generation(name)
-	if restore := g.replacement.restore; restore != nil && !m.controller(name).last.InspectionHold {
-		g.replacement.clear()
+	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
 		a.restoring = true
 		// SQLite ran outside this worker. A free name alone cannot rule
 		// out the original link under another name in the same namespace.
@@ -291,7 +284,7 @@ func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
 	if m.generation(name).link.index == 0 {
 		return m.stop(name, resumeRecordedTeardown)
 	}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}
@@ -301,7 +294,7 @@ func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
 		return err
 	}
 	if r != nil {
-		link, _, err := m.linkForTeardown(r)
+		link, _, err := m.linkForTeardown(m.cleanupContext, r)
 		if err != nil {
 			return err
 		}

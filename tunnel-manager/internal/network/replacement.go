@@ -19,9 +19,10 @@ import (
 // A start plan carries the exact peer, driver and route inputs to be used by
 // both admission and activation. Only a new start can carry an address plan.
 type startPlan struct {
-	next        tunnelConfig
-	routes      *routePlan
-	addressPlan string
+	next             tunnelConfig
+	routes           *routePlan
+	addressPlan      string
+	awaitPublication bool // Controller starts require a fresh SQLite acknowledgement.
 }
 
 // Restoration and live rebuilds carry only the serving settings.
@@ -56,7 +57,6 @@ type restoration struct {
 }
 
 type replacement struct {
-	restore  *restoration
 	phase    replacementPhase
 	proposal *preparedRestart
 }
@@ -113,7 +113,7 @@ func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []
 		}
 		// Invalidate only the proposal on a failed observation. Teardown
 		// rechecks the serving record before it deletes the link.
-		link, same, err := m.linkForTeardown(g.runtime.record)
+		link, same, err := m.linkForTeardown(m.sessionContext, g.runtime.record)
 		if err == nil && (!same || link == nil || !link.Owned || link.Kind != kind) {
 			err = ErrForeignLink
 		}
@@ -143,6 +143,7 @@ func (m *Manager) Activate(name, kind, ticket string) (link *Status, err error) 
 		return nil, err
 	}
 	a.clients = plan.next.Clients
+	plan.awaitPublication = m.executing != nil
 	return m.executeStart(name, kind, plan)
 }
 
@@ -203,10 +204,10 @@ func (x *startup) confirmActivation() error {
 	if !link.Up || link.Index != r.Index || !link.hasRecordMarker(r) {
 		return fmt.Errorf("replacement %s is not serving", r.Name)
 	}
-	if err := verifyGateways(r.Index, x.next.addresses); err != nil {
+	if err := verifyGateways(x.ctx, r.Index, x.next.addresses); err != nil {
 		return err
 	}
-	if x.addressPlan == "" {
+	if x.addressPlan == "" && !r.Unpublished {
 		return nil
 	}
 	confirmed := *r
@@ -223,13 +224,21 @@ func (x *startup) confirmActivation() error {
 // StartedPlan runs before recovery can remove a previous manager's link.
 // A journal alone cannot authorize a SQLite write after a lost reply.
 func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
+	r, err := m.publicationRecord(name)
+	if err != nil || r == nil || r.AddressPlan == "" {
+		return nil, err
+	}
+	return m.livePlan(r)
+}
+
+func (m *Manager) publicationRecord(name string) (*state.HookRecord, error) {
 	if !validName(name) {
 		return nil, errInvalidName
 	}
 	if _, err := m.owner.Claim(); err != nil {
 		return nil, err
 	}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if errors.Is(err, hooks.ErrUnconfirmedGroup) {
 		// Recover handles suspension and explicit hook acknowledgement.
 		return nil, nil
@@ -238,15 +247,18 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 		return nil, err
 	}
 	defer j.Release()
-	r, err := j.Read(name)
-	if err != nil || r == nil || r.AddressPlan == "" || r.AddressProof == "" {
-		return nil, err
-	}
-	if r.Phase != state.HookReady || r.PostUpGuard || r.Failed != "" || r.LinkGroup == 0 {
+	return j.Read(name)
+}
+
+// Validate the same evidence for recovery, the final SQLite check and
+// acknowledgement. Failed observations leave the proof available for retry.
+func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
+	name := r.Name
+	if r.AddressProof == "" || r.Phase != state.HookReady || r.PostUpGuard || r.Failed != "" || r.LinkGroup == 0 {
 		return nil, nil
 	}
-	link, same, err := m.linkForTeardown(r)
-	if errors.Is(err, ErrForeignLink) {
+	link, same, err := m.linkForTeardown(m.sessionContext, r)
+	if errors.Is(err, ErrForeignLink) && m.generation(name).runtime.unpublished == nil {
 		return nil, nil
 	}
 	if err != nil || !same || link == nil || !link.Up {
@@ -254,24 +266,21 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 	}
 	active := m.generation(name).runtime.record
 	managed := active != nil
-	var device *vpn.Device
 	if managed {
-		if active.AddressProof != r.AddressProof || !m.Ready(m.sessionContext, name) {
+		if active.AddressProof != r.AddressProof {
 			return nil, nil
 		}
-		device, err = vpn.OpenDevice(m.sessionContext, m, name)
-		if err == nil {
-			device.Release()
+		if ready, err := m.checkReady(m.sessionContext, name, false); err != nil || !ready {
+			return nil, err
 		}
-	} else {
-		device, err = readInherited(m, r, func(control vpn.Control) (*vpn.Device, error) {
-			live, err := control.Open(m.sessionContext, name)
-			if err == nil {
-				live.Release()
-			}
-			return live, err
-		})
 	}
+	device, err := withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
+		live, err := control.Open(m.sessionContext, name)
+		if err == nil {
+			live.Release()
+		}
+		return live, err
+	})
 	// A failed observation is not a mismatch. Preserve the journal and
 	// serving link until the caller can retry the failed host read.
 	if err != nil {
@@ -280,7 +289,7 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 	if addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 {
 		return nil, nil
 	}
-	if err := verifyGateways(r.Index, r.Gateways); err != nil {
+	if err := verifyGateways(m.sessionContext, r.Index, r.Gateways); err != nil {
 		if errors.Is(err, errMissingGateway) {
 			return nil, nil
 		}

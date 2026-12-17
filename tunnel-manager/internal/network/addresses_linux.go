@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,10 +12,12 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
 
@@ -23,7 +26,7 @@ func readDisableIPv6(name string) (string, error) {
 	return strings.TrimSpace(string(value)), err
 }
 
-func ensureAddress(index int, prefix netip.Prefix) error {
+func ensureAddress(ctx context.Context, index int, prefix netip.Prefix) error {
 	// Set the family explicitly: AddrAdd infers IPv4 for mapped IPv6 addresses.
 	family := unix.AF_INET6
 	if prefix.Addr().Is4() {
@@ -36,13 +39,13 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 	req.AddData(msg)
 	req.AddData(nl.NewRtAttr(unix.IFA_LOCAL, prefix.Addr().AsSlice()))
 	req.AddData(nl.NewRtAttr(unix.IFA_ADDRESS, prefix.Addr().AsSlice()))
-	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	_, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, 0)
 	if !errors.Is(err, unix.EEXIST) {
 		return err
 	}
 
 	// EEXIST can also mean the address has a different prefix length.
-	if err := verifyGateways(index, []netip.Prefix{prefix}); err != nil {
+	if err := verifyGateways(ctx, index, []netip.Prefix{prefix}); err != nil {
 		return errors.Join(unix.EEXIST, err)
 	}
 	return nil
@@ -50,8 +53,31 @@ func ensureAddress(index int, prefix netip.Prefix) error {
 
 // Hooks may add other addresses. Only the exact gateway prefixes assigned
 // to this link can confirm a startup or an interrupted address publication.
-func verifyGateways(index int, gateways []netip.Prefix) error {
-	addresses, err := netlink.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_ALL)
+func verifyGateways(ctx context.Context, index int, gateways []netip.Prefix) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// AddrList owns its decoder and socket. Bound each receive on a private
+	// handle so a stalled dump cannot consume the whole shutdown budget.
+	handle, err := netlink.NewHandle(unix.NETLINK_ROUTE)
+	if err != nil {
+		return err
+	}
+	defer handle.Close()
+	timeout := 250 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline))
+		if timeout < time.Microsecond {
+			return context.DeadlineExceeded
+		}
+	}
+	if err := handle.SetSocketTimeout(timeout); err != nil {
+		return err
+	}
+	addresses, err := handle.AddrList(&netlink.Device{Index: index}, netlink.FAMILY_ALL)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
@@ -172,14 +198,15 @@ func checkCoveredPool(index int, gateway netip.Prefix, paths routeEndpoints, hoo
 		group, rules = unix.RTNLGRP_IPV6_ROUTE, unix.RTNLGRP_IPV6_RULE
 	}
 	groups := []uint{group}
+	// Any pool can depend on an earlier policy lookup, including Table=off.
+	if paths.listenPort != 0 {
+		groups = append(groups, rules)
+	}
 	var numeric routeTable
 	var wanted map[netip.Prefix]bool
 	if plan := paths.replacementRoutes; paths.listenPort != 0 && plan != nil && !plan.table.automatic && plan.table.id != mainTable {
 		numeric = routeTable{plan.table.id, table.ipv6}
 		wanted = plan.entries[numeric]
-		if len(wanted) > 0 {
-			groups = append(groups, rules)
-		}
 	}
 	// Before teardown, hooks can change group members independently of
 	// the route notifications recorded for the serving generation.

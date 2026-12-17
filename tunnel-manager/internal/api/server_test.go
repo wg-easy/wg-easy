@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -110,5 +111,30 @@ func TestServeClosesInputOnWriteFailure(t *testing.T) {
 			t.Fatalf("Serve returned %v, want closed reply stream", err)
 		}
 		// The input reader must also exit before the synctest bubble finishes.
+	})
+}
+
+func TestServeAbandonsStalledReplyOnEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager := network.NewManager(t.TempDir())
+		input, sender := io.Pipe()
+		output, reader := net.Pipe()
+		defer output.Close()
+		defer reader.Close()
+		finished := make(chan error, 1)
+		go func() { finished <- api.Serve(input, output, manager) }()
+		if _, err := io.WriteString(sender, "{\"id\":1,\"method\":\"ping\"}\n"); err != nil {
+			t.Fatal(err)
+		}
+		// Read one byte and leave the rest of the response blocked.
+		if _, err := io.ReadFull(reader, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-finished; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Serve with stalled output: %v", err)
+		}
 	})
 }

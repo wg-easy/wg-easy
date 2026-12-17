@@ -24,15 +24,12 @@ type activationSnapshot struct {
 	fingerprint          string
 	addressPlan          string
 	publishedFingerprint string
-	withdraw             desiredConfig
 }
 
 func (v coldProposal) snapshot() activationSnapshot {
-	withdraw := v.desiredConfig
-	withdraw.Clients = []ClientSettings{}
 	return activationSnapshot{
 		fingerprint: v.Fingerprint, addressPlan: v.AddressPlan,
-		publishedFingerprint: v.PublishedFingerprint, withdraw: withdraw,
+		publishedFingerprint: v.PublishedFingerprint,
 	}
 }
 
@@ -149,13 +146,11 @@ func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snaps
 		return errors.New("could not verify the newly started tunnel")
 	}
 	a := &verifiedActivation{link: link, operation: op, activationSnapshot: snapshot}
-	if link.AddressPlan != "" {
-		r := runtime.record
-		if r == nil || r.AddressPlan != snapshot.addressPlan || r.AddressProof == "" {
-			return errors.New("missing journal proof for the started address plan")
-		}
-		a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof}
+	r := runtime.record
+	if r == nil || r.AddressPlan != snapshot.addressPlan || r.AddressProof == "" {
+		return errors.New("missing journal proof for the started tunnel")
 	}
+	a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof}
 	p.verified = a
 	return nil
 }
@@ -164,7 +159,7 @@ func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snaps
 // publish. A recovery request has no fresh startup status to return.
 func (a *verifiedActivation) requestPublication(m *Manager, p *continuation) any {
 	request := dataRequest{Kind: requestConfirm}
-	if a.plan != nil {
+	if a.plan.AddressPlan != "" {
 		request.Kind, request.AddressPlan = requestPublish, a.plan.AddressPlan
 	}
 	if a.operation == recoverOperation {
@@ -186,20 +181,17 @@ func (m *Manager) acknowledge(name string, a *verifiedActivation, response *data
 		// A failed commit leaves the journal proof and the serving link intact.
 		return nil, fmt.Errorf("confirm tunnel startup: %s", response.Failure)
 	}
-	if a.plan != nil {
+	if a.plan.AddressPlan != "" {
 		if response.Publication.Status != "committed" {
 			return nil, nil
 		}
-		if err := m.consumePublication(name, a.plan); err != nil {
-			return nil, err
-		}
-	} else {
-		if response.Snapshot != a.fingerprint {
-			return nil, nil
-		}
-		m.generation(name).runtime.unpublished = nil
+	} else if response.Snapshot != a.fingerprint {
+		return nil, nil
 	}
-	receipt := &publishedActivation{managed: a.plan == nil || a.plan.Managed}
+	if err := m.consumePublication(name, a.plan); err != nil {
+		return nil, err
+	}
+	receipt := &publishedActivation{managed: a.plan.Managed}
 	if a.link != nil {
 		receipt.pendingRoutes = a.link.PendingRoutes
 	}

@@ -184,10 +184,10 @@ func (x *teardown) removeFilter() error {
 	if err := m.checkLinkGone(r.Name, "firewall cleanup"); err != nil {
 		return err
 	}
-	if err := releasePostUpGuard(m.sessionContext, x.journal, r); err != nil {
+	if err := releasePostUpGuard(m.cleanupContext, x.journal, r); err != nil {
 		return err
 	}
-	if err := firewall.Remove(m.sessionContext, r.Name, !r.Env.DisableIPv6, r.FilterID); err != nil {
+	if err := firewall.Remove(m.cleanupContext, r.Name, !r.Env.DisableIPv6, r.FilterID); err != nil {
 		return err
 	}
 	r.Filtering = false

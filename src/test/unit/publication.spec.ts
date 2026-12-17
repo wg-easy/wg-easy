@@ -21,9 +21,11 @@ async function interrupted(crash?: 'activation' | 'commit', filtering = false) {
   await store.hooks.update({
     preDown: `node -e 'const fs=require("node:fs"),root=process.env.WG_TEST_HOST;
 const db=new (require("node:sqlite").DatabaseSync)(root+"/wg-easy.db");
+const config=fs.readFileSync(process.env.CONFIG_FILE,"utf8");
+const configPeers=config.split("\\n").filter(line=>line==="[Peer]").length;
 const peers=fs.existsSync(root+"/link.json")?JSON.parse(fs.readFileSync(root+"/link.json")).Device.Peers:[];
 const address=db.prepare("SELECT ipv4_address FROM clients_table WHERE id=1").get().ipv4_address;
-fs.appendFileSync(root+"/at-teardown",JSON.stringify({address,peers:peers?.length ?? 0})+"\\n")'`,
+fs.appendFileSync(root+"/at-teardown",JSON.stringify({address,peers:peers?.length ?? 0,configPeers})+"\\n")'`,
   });
   if (crash) {
     await host.crashBeforeReply(
@@ -98,7 +100,9 @@ test.each(['gateway', 'listener', 'grant', 'disable'])(
       driver,
       change === 'disable' ? [] : undefined
     );
-    expect(await teardown()).toEqual([{ address: '10.8.0.42', peers: 0 }]);
+    expect(await teardown()).toEqual([
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
+    ]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
@@ -173,7 +177,9 @@ test.each(['activation', 'commit'] as const)(
   async (point) => {
     const { replacement, driver, teardown } = await interrupted(point);
     const retry = await restartAndVerify(driver);
-    expect(await teardown()).toEqual([{ address: '10.91.0.2', peers: 1 }]);
+    expect(await teardown()).toEqual([
+      { address: '10.91.0.2', peers: 1, configPeers: 1 },
+    ]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
@@ -184,7 +190,9 @@ test('a later edit survives a manager crash after a successful commit', async ()
   const { replacement, driver, store, teardown } = await interrupted('commit');
   await store.clients.update(1, { ipv4Address: '10.91.0.57' });
   const retry = await driver.step('restart');
-  expect(await teardown()).toEqual([{ address: '10.91.0.57', peers: 1 }]);
+  expect(await teardown()).toEqual([
+    { address: '10.91.0.57', peers: 1, configPeers: 1 },
+  ]);
   expect(retry.generation.linkGroup).not.toBe(replacement.generation.linkGroup);
   expect(retry).toMatchObject({
     address: '10.91.0.57',
@@ -200,7 +208,9 @@ test('an acknowledged publication cannot be replayed after an edit back to the o
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   await control('occupied', '51901');
   await expect(lifecycle.restart()).rejects.toThrow('listen port');
-  expect(await teardown()).toEqual([{ address: '10.8.0.42', peers: 1 }]);
+  expect(await teardown()).toEqual([
+    { address: '10.8.0.42', peers: 1, configPeers: 1 },
+  ]);
   await control('occupied');
   expect(await driver.step('restart')).toMatchObject({
     address: '10.91.0.2',
@@ -229,7 +239,7 @@ test.each(['absent', 'legacy'] as const)(
     });
     await unpublished();
     expect(await teardown()).toEqual([
-      { address: '10.8.0.42', peers: scenario === 'legacy' ? 1 : 0 },
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
     ]);
     await control('occupied');
     const retry = await driver.step('restart');
@@ -244,12 +254,20 @@ test.each(['absent', 'legacy'] as const)(
   }
 );
 
-test.each(['managed', 'inherited'])(
+test.each(['managed', 'inherited', 'inherited before proof'])(
   'a save during %s publication recovery cannot activate another allocation',
   async (owner) => {
-    const { store, observe, live, teardown, replacement } = await interrupted(
-      owner === 'inherited' ? 'activation' : undefined
-    );
+    const { store, observe, live, teardown, replacement, control, dir } =
+      await interrupted(owner === 'managed' ? undefined : 'activation');
+    if (owner === 'inherited before proof') {
+      const file = '.wg-easy/go-hooks-wg0';
+      const journal = JSON.parse(await readFile(join(dir, file), 'utf8'));
+      expect(journal.unpublished).toBe(true);
+      delete journal.addressPlan;
+      delete journal.addressProof;
+      delete journal.gateways;
+      await control(file, JSON.stringify(journal));
+    }
     await lifecycle.commit(
       (tx) => tx.clients.update(1, { enabled: false }),
       'peer'
@@ -262,7 +280,7 @@ test.each(['managed', 'inherited'])(
       restartRequired: true,
     });
     expect(await teardown()).toEqual([
-      { address: '10.8.0.42', peers: owner === 'managed' ? 0 : 1 },
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
     ]);
     await lifecycle.maintain();
     expect(await observe()).toMatchObject({
@@ -278,6 +296,24 @@ test.each(['managed', 'inherited'])(
     expect(next.peers).toEqual([]);
   }
 );
+
+test('remembers a roaming endpoint before withdrawing inherited grants', async () => {
+  const { driver, dir, control, teardown } = await interrupted('activation');
+  const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
+  link.Device.Peers[0].Endpoint = { IP: '10.91.0.99', Port: 51821 };
+  await control('link.json', JSON.stringify(link));
+  await lifecycle.commit(
+    (tx) => tx.clients.update(1, { name: 'Updated' }),
+    'peer'
+  );
+  expect(await teardown()).toEqual([
+    { address: '10.8.0.42', peers: 0, configPeers: 0 },
+  ]);
+  const hints = JSON.parse(
+    await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+  );
+  expect(hints.peers[driver.key]).toBe('10.91.0.99:51821');
+});
 
 test.each([false, true])(
   'defers PreDown when withdrawing discarded grants fails (filtering %s)',
@@ -301,7 +337,9 @@ test.each([false, true])(
 
     await control('fault');
     const retry = await restartAndVerify(driver, []);
-    expect(await teardown()).toEqual([{ address: '10.8.0.42', peers: 0 }]);
+    expect(await teardown()).toEqual([
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
+    ]);
     expect(retry.generation.linkGroup).not.toBe(
       replacement.generation.linkGroup
     );
@@ -492,4 +530,115 @@ test('a separate SQLite writer can commit while a link waits, and the next save 
     'peer'
   );
   expect((await store.clients.get(1))?.name).toBe('Next');
+});
+
+test.each(['before commit', 'before acknowledgement'] as const)(
+  'rechecks the replacement gateway %s',
+  async (point) => {
+    const { driver, store, dir, control, observe } = await simulatedHost();
+    await driver.step('save');
+    const transaction = store.transaction;
+    let original = '';
+    async function removeGateway() {
+      original = await readFile(join(dir, 'link.json'), 'utf8');
+      await control(
+        'link.json',
+        JSON.stringify({ ...JSON.parse(original), Addresses: [] })
+      );
+    }
+    store.transaction = async (run) => {
+      let publishing = false;
+      const result = await transaction((tx) => {
+        const update = tx.clients.update.bind(tx.clients);
+        tx.clients.update = async (...args) => {
+          const updated = await update(...args);
+          publishing = true;
+          if (point === 'before commit') {
+            await removeGateway();
+          }
+          return updated;
+        };
+        return run(tx);
+      });
+      if (publishing && point === 'before acknowledgement') {
+        await removeGateway();
+      }
+      return result;
+    };
+    try {
+      await expect(lifecycle.restart()).rejects.toMatchObject({
+        outcome: {
+          ready: false,
+          next: 'recover',
+          terminal: { state: 'unpublished' },
+        },
+      });
+      const committed = point === 'before acknowledgement';
+      expect(await observe()).toMatchObject({
+        address: committed ? '10.91.0.2' : '10.8.0.42',
+        publications: committed ? 1 : 0,
+        ready: false,
+      });
+    } finally {
+      store.transaction = transaction;
+      if (original) {
+        await control('link.json', original);
+      }
+    }
+    expect(await driver.step('restart')).toMatchObject({
+      address: '10.91.0.2',
+      publications: 1,
+      ready: true,
+    });
+  }
+);
+
+test.each(['managed', 'inherited'])(
+  'revocation retires %s unpublished grants without reading publication settings',
+  async (owner) => {
+    const { store, driver, teardown, observe } = await interrupted(
+      owner === 'inherited' ? 'activation' : undefined
+    );
+    const transaction = store.transaction;
+    let committed = false;
+    store.transaction = async (run) => {
+      if (committed) {
+        throw new Error('publication settings unavailable');
+      }
+      const result = await transaction(run);
+      committed = true;
+      return result;
+    };
+    try {
+      await lifecycle.commitClientAccess(
+        { id: 1, role: roles.ADMIN },
+        async (tx) => ({
+          result: await tx.clients.setEnabled([1], false),
+          peers: [{ id: 1, publicKey: driver.key }],
+        }),
+        'revoke'
+      );
+    } finally {
+      store.transaction = transaction;
+    }
+    expect(await teardown()).toEqual([
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
+    ]);
+    expect(await observe()).toMatchObject({ publications: 0, ready: false });
+  }
+);
+
+test('a failed post-hook verification withdraws the proposed peers before PreDown', async () => {
+  const { dir, store, driver } = await simulatedHost();
+  await driver.step('save');
+  await store.hooks.update({
+    postUp: `node -e 'const fs=require("node:fs"),file=process.env.WG_TEST_HOST+"/link.json",link=JSON.parse(fs.readFileSync(file)); link.Device.ListenPort++; link.Device.Peers[0].Endpoint={IP:"10.91.0.77",Port:51821}; fs.writeFileSync(file,JSON.stringify(link))'`,
+    preDown: `node -e 'const fs=require("node:fs"),root=process.env.WG_TEST_HOST;fs.writeFileSync(root+"/peer-count",String(require(root+"/link.json").Device.Peers?.length ?? 0))'`,
+  });
+  await expect(lifecycle.restart()).rejects.toThrow(/listen|port|device/i);
+  expect(await readFile(join(dir, 'peer-count'), 'utf8')).toBe('0');
+  const hints = JSON.parse(
+    await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+  );
+  expect(hints.peers[driver.key]).toBe('10.91.0.77:51821');
 });

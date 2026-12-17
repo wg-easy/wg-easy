@@ -55,9 +55,34 @@ for (const backend of ['wg', 'awg'] as const) {
         stdout: expect.not.stringContaining('[40m  '),
         stderr: expect.stringContaining('does not belong to interface wg0'),
       });
-      const oppositeQr = await qr(backend === 'wg' ? 'awg' : 'wg');
-      expect(oppositeQr.endsWith(expected)).toBe(false);
-      const offlineDefault = await qr('wg');
+      // Reconstruct both profiles independently of CLI output from the
+      // fixture's default junk sizes, padding and generated interface headers.
+      const { jC, jMin, jMax } = await api.json(client);
+      const { s1, s2, h1, h2, h3, h4 } = await api.json('/api/admin/interface');
+      const awgFields = [
+        `Jc = ${jC}`,
+        `Jmin = ${jMin}`,
+        `Jmax = ${jMax}`,
+        `S1 = ${s1}`,
+        `S2 = ${s2}`,
+        `H1 = ${h1}`,
+        `H2 = ${h2}`,
+        `H3 = ${h3}`,
+        `H4 = ${h4}`,
+      ].join('\n');
+      const wireguard = profile.replace(awgFields + '\n', '');
+      const amnezia = wireguard.replace(
+        '\n\n[Peer]',
+        `\n${awgFields}\n\n[Peer]`
+      );
+      const offlineDefault = encodeQRCodeTerm(wireguard).trim();
+      const opposite =
+        backend === 'wg' ? encodeQRCodeTerm(amnezia).trim() : offlineDefault;
+      expect(opposite !== expected).toBe(true);
+      expect(
+        (await qr(backend === 'wg' ? 'awg' : 'wg')).endsWith(opposite)
+      ).toBe(true);
+      expect((await qr('wg')).endsWith(offlineDefault)).toBe(true);
       await app.stopProcess('KILL');
       // An offline volume can contain another interface named wg0.
       await app.execServer([
@@ -67,8 +92,8 @@ for (const backend of ['wg', 'awg'] as const) {
          db.exec("INSERT INTO interfaces_table (name, device, port, private_key, public_key, ipv4_cidr, ipv6_cidr, enabled) SELECT 'wg0', device, 51822, private_key, public_key, ipv4_cidr, ipv6_cidr, enabled FROM interfaces_table WHERE name = 'wg1'");
          db.exec("INSERT INTO user_configs_table (id, default_persistent_keepalive, default_dns, default_allowed_ips, host, port) SELECT 'wg0', default_persistent_keepalive, default_dns, default_allowed_ips, 'other.example.test', port FROM user_configs_table WHERE id = 'wg1'");`,
       ]);
-      expect((await qr('')) === oppositeQr).toBe(true);
-      expect((await standaloneQr()) === offlineDefault).toBe(true);
+      expect((await qr('')).endsWith(opposite)).toBe(true);
+      expect((await standaloneQr()).endsWith(offlineDefault)).toBe(true);
 
       await app.execServer([
         'node',

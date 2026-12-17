@@ -1,9 +1,12 @@
+//go:build !simhost
+
 package network
 
 import (
 	"errors"
 	"net/netip"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -55,8 +58,13 @@ func TestPassiveMTUUsesUsableDefaultsPerFamily(t *testing.T) {
 	}
 	ip("link", "add", "wan", "type", "dummy")
 	ip("link", "set", "wan", "up")
-	ip("route", "add", "default", "dev", "wan", "mtu", "1400")
+	ip("route", "add", "default", "dev", "wan", "mtu", "1500")
 	ip("-6", "route", "add", "default", "dev", "wan", "mtu", "1500")
+	ip("route", "add", "default", "tos", "0x10", "dev", "wan", "mtu", "1300")
+	if got, err := (routeEndpoints{}).mtuInputs(1, 64).detect("wg-mtu", false); err != nil || got != 1356 {
+		t.Fatalf("TOS-specific route changed passive MTU: %d (%v), want 1356", got, err)
+	}
+	ip("route", "replace", "default", "dev", "wan", "mtu", "1400")
 	ip("-6", "route", "add", "default", "from", "2001:db8:55::/64", "dev", "wan", "mtu", "1280")
 	inputs := routeEndpoints{}.mtuInputs(1, 60)
 	if got, err := inputs.detect("wg-mtu", false); err != nil || got != 1280 {
@@ -141,7 +149,7 @@ func TestMTUAfterRemovalUsesScopedIPv6Metrics(t *testing.T) {
 	ip("-6", "addr", "add", "2001:db8:2::1/64", "dev", "narrow", "nodad")
 	ip("link", "set", "narrow", "mtu", "1280")
 	ip("-6", "addr", "add", "fd09::1/64", "dev", "departing", "nodad")
-	ip("-6", "route", "add", "fd09::/48", "metric", "100", "nexthop", "via", "2001:db8:1::2", "dev", "wide", "nexthop", "via", "2001:db8:2::2", "dev", "narrow")
+	ip("-6", "route", "add", "fd09::/48", "metric", "100", "mtu", "1480", "nexthop", "via", "2001:db8:1::2", "dev", "wide", "nexthop", "via", "2001:db8:2::2", "dev", "narrow")
 	ip("-6", "route", "add", "fd08::/48", "dev", "narrow", "metric", "200", "mtu", "1280")
 	ip("-6", "route", "add", "fd08::/48", "dev", "wide", "metric", "100", "mtu", "1500")
 	link, err := netlink.LinkByName("departing")
@@ -165,19 +173,23 @@ func TestMTUAfterRemovalUsesScopedIPv6Metrics(t *testing.T) {
 			peer := netip.AddrPortFrom(netip.MustParseAddr(tc.address), 51821)
 			inputs := routeEndpoints{endpoints: []netip.AddrPort{peer}, listenPort: 51820}.mtuInputs(1, 16)
 			wantNarrow := tc.narrow
+			wantWide := 1404
+			if strings.HasPrefix(tc.address, "fd09:") {
+				wantWide = 1384 // The ECMP route MTU is below the 1500-byte fallback.
+			}
 			if departing {
 				inputs.departingIndex = link.Attrs().Index
 			} else if tc.address == "fd09::77" {
 				// Preflight allows for both equal-cost paths. After removal the
 				// kernel hashes this particular flow to one of them.
-				narrow, err := netlink.LinkByName("narrow")
-				if err != nil {
-					t.Fatal(err)
+				out, err := exec.Command("ip", "-6", "route", "get", tc.address, "ipproto", "udp", "sport", "51820", "dport", "51821").CombinedOutput()
+				if err != nil || !strings.Contains(string(out), "dev narrow") && !strings.Contains(string(out), "dev wide") {
+					t.Fatalf("independent ECMP lookup: %s (%v)", out, err)
 				}
-				wantNarrow = inputs.lookup(peer, 0).index == narrow.Attrs().Index
+				wantNarrow = strings.Contains(string(out), "dev narrow")
 			}
 			mtu, err := inputs.detect("departing", false)
-			if wantNarrow && !errors.Is(err, ErrAutomaticMTU) || !wantNarrow && (err != nil || mtu != 1404) {
+			if wantNarrow && !errors.Is(err, ErrAutomaticMTU) || !wantNarrow && (err != nil || mtu != wantWide) {
 				t.Fatalf("departing=%t %s: got MTU %d (%v)", departing, peer, mtu, err)
 			}
 		}

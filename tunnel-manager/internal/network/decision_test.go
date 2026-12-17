@@ -86,7 +86,13 @@ func TestDecidePublication(t *testing.T) {
 		t.Fatalf("published activation: %+v", published)
 	}
 
-	for _, intent := range []Intent{boot, save, restart, maintain, revoke} {
+	for _, intent := range []Intent{maintain, revoke} {
+		r := ReconcileRequest{Intent: intent, RevokedKeys: []string{"retired"}}
+		if _, next := failed.decide(r, event{step: beginIntent}); next != recoverJournal {
+			t.Fatalf("%s attempted publication before withdrawing retired grants", intent)
+		}
+	}
+	for _, intent := range []Intent{boot, save, restart, maintain} {
 		r := ReconcileRequest{Intent: intent}
 		for _, managed := range []bool{false, true} {
 			for _, committed := range []bool{false, true} {

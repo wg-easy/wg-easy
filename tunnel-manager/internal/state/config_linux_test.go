@@ -85,11 +85,22 @@ func TestConfigExportAttributes(t *testing.T) {
 			t.Fatal(err)
 		}
 		cleanupCloser(t, o)
-		if err := os.WriteFile(filepath.Join(o.Dir, "wg0.conf"), []byte("old"), 0); err != nil {
+		target := filepath.Join(o.Dir, "wg0.conf")
+		if err := os.WriteFile(target, []byte("old"), 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := o.CheckConfigTarget("wg0"); err != nil {
-			t.Fatal(err)
+		// CI exercises both a working statx and a blocked syscall as a
+		// non-root owner. Only the former can check this unreadable inode.
+		var stat unix.Statx_t
+		const protected = unix.STATX_ATTR_IMMUTABLE | unix.STATX_ATTR_APPEND
+		known := unix.Statx(unix.AT_FDCWD, target, 0, 0, &stat) == nil && stat.Attributes_mask&protected == protected
+		check := o.CheckConfigTarget("wg0")
+		if !known && errors.Is(unix.Access(target, unix.R_OK), os.ErrPermission) {
+			if !errors.Is(check, os.ErrPermission) {
+				t.Fatalf("preflight with unchecked inode flags: %v", check)
+			}
+		} else if check != nil {
+			t.Fatal(check)
 		}
 		if err := o.WriteConfig("wg0", "new"); err != nil {
 			t.Fatal(err)

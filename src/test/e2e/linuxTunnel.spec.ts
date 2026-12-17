@@ -1,6 +1,8 @@
 import { expect, test } from './fixtures';
 
 for (const backend of ['wg', 'awg'] as const) {
+  const expectedDriver =
+    backend === 'wg' ? process.env.E2E_WG_DRIVER : process.env.E2E_AWG_DRIVER;
   test.describe(`${backend} daemon recovery`, () => {
     test.use({ backend });
     test('reconnects peers after the userspace daemon exits', async ({
@@ -15,7 +17,7 @@ for (const backend of ['wg', 'awg'] as const) {
         'show',
         'wg0',
       ]);
-      if (backend === 'wg' && process.env.E2E_WG_DRIVER === 'userspace') {
+      if (expectedDriver === 'userspace') {
         expect(link).toContain('tun type tun');
       }
       test.skip(
@@ -62,8 +64,8 @@ for (const backend of ['wg', 'awg'] as const) {
       const link = () =>
         app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
       const usesTun = (await link()).includes('tun type tun');
-      if (backend === 'wg' && process.env.E2E_WG_DRIVER) {
-        expect(usesTun).toBe(process.env.E2E_WG_DRIVER === 'userspace');
+      if (expectedDriver) {
+        expect(usesTun).toBe(expectedDriver === 'userspace');
       }
       const checkBackend = async () =>
         expect(await link()).toContain(usesTun ? 'tun type tun' : kind);

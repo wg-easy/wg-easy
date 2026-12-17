@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network
 
 import (
@@ -144,7 +146,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		}
 	})
 	r := &state.HookRecord{Name: name, Namespace: ns, Index: replacement.Index, LinkGroup: 77, Filtering: true, FilterID: owner}
-	j, err := m.owner.OpenHookJournal()
+	j, err := m.owner.OpenHookJournal(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +154,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := j.Save(r, state.HookReady); err != nil {
 		t.Fatal(err)
 	}
-	generation := managedLink{index: r.Index, group: r.LinkGroup}
+	generation := managedLink{index: r.Index, group: r.LinkGroup, inheritedTUN: true}
 	m.generation(name).link = generation
 	m.generation(name).runtime = tunnelRuntime{record: r}
 	if err := m.stop(name, automaticTeardown); !errors.Is(err, ErrForeignLink) || m.generation(name).runtime.record != nil {
@@ -214,9 +216,6 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := netlink.LinkSetName(replacement, renamed); err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.LinkAdd(&netlink.Dummy{Name: name}); err != nil {
-		t.Fatal(err)
-	}
 	renamedSocket := filepath.Join(filepath.Dir(socket), renamed+".sock")
 	if err := os.Symlink(filepath.Base(socket), renamedSocket); err != nil {
 		t.Fatal(err)
@@ -229,8 +228,21 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := firewall.Apply(ctx, name, true, owner, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
-		t.Fatalf("changed the filter after its primary name was reused: %v", err)
+	for _, reused := range []bool{false, true} {
+		if reused {
+			if err := netlink.LinkAdd(&netlink.Dummy{Name: name}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := netlink.LinkSetUp(replacement); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+			t.Fatalf("changed the filter after a rename (reused=%t): %v", reused, err)
+		}
+		if l, err := lookupIndex(r.Index); err != nil || l == nil || l.Name != renamed || l.Up {
+			t.Fatalf("renamed TUN still serving (reused=%t): %+v (%v)", reused, l, err)
+		}
 	}
 }
 

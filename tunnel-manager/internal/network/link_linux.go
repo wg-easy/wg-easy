@@ -17,31 +17,24 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/linktag"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/supervisor"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
 
-func linkByName(name string) (netlink.Link, error) {
-	link, err := netlink.LinkByName(name)
-	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
-		return nil, nil
-	}
-	return link, err
-}
-
 func lookup(name string) (*Status, error) {
-	link, err := linkByName(name)
-	if err != nil || link == nil {
-		return nil, err
-	}
-	return linkStatus(link), nil
+	return lookupContext(context.Background(), 0, name)
 }
 
 func lookupIndex(index int) (*Status, error) {
-	link, err := netlink.LinkByIndex(index)
-	if _, missing := errors.AsType[netlink.LinkNotFoundError](err); missing {
+	return lookupContext(context.Background(), index, "")
+}
+
+func lookupContext(ctx context.Context, index int, name string) (*Status, error) {
+	link, err := netlinkctx.Link(ctx, index, name)
+	if errors.Is(err, unix.ENODEV) {
 		return nil, nil
 	}
 	if err != nil {
@@ -69,12 +62,12 @@ func linkStatus(link netlink.Link) *Status {
 
 // Older managers could crash between creating a kernel link under this private
 // name and renaming it. Only remove a link with their staging group or tag.
-func recoverLegacyStagedLink(owner, name string) error {
+func recoverLegacyStagedLink(ctx context.Context, owner, name string) error {
 	temporary := socketID(owner, name)
 	tag := "wg-easy-go-" + owner + "-" + name
 	hash := sha256.Sum256([]byte(tag))
-	return removeCheckedLink(temporary, func() (*Status, error) {
-		link, err := lookup(temporary)
+	return removeCheckedLink(ctx, temporary, func() (*Status, error) {
+		link, err := lookupContext(ctx, 0, temporary)
 		if err != nil || link == nil {
 			return nil, err
 		}
@@ -292,7 +285,7 @@ func (m *Manager) bringUp(link *Status) error {
 
 func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.IfInfomsg)) error {
 	inspect := func() (*Status, error) { return m.activeLink(link.Name) }
-	err := changeTaggedLink(link, inspect, unix.RTM_SETLINK, update, false)
+	err := changeTaggedLink(m.sessionContext, link, inspect, unix.RTM_SETLINK, update, false)
 	if errors.Is(err, unix.EOPNOTSUPP) && m.generation(link.Name).runtime.daemon != nil {
 		// Old kernels have no alternate names. The supervised daemon owns
 		// the nonpersistent TUN descriptor for the lifetime of this link.
@@ -304,7 +297,7 @@ func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.I
 		msg.Index = int32(link.Index)
 		req.AddData(msg)
 		update(req, msg)
-		_, err = req.Execute(unix.NETLINK_ROUTE, 0)
+		_, err = netlinkctx.Execute(m.sessionContext, req, unix.NETLINK_ROUTE, 0)
 	}
 	return err
 }
@@ -312,8 +305,8 @@ func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.I
 // Select the candidate by name and attach a one-use tag in one kernel
 // operation, before inspecting its ownership. This also covers old links
 // whose reserved name and VPN kind are the only evidence we have.
-func removeCheckedLink(name string, inspect func() (*Status, error)) (err error) {
-	candidate, err := lookup(name)
+func removeCheckedLink(ctx context.Context, name string, inspect func() (*Status, error)) (err error) {
+	candidate, err := lookupContext(ctx, 0, name)
 	if err != nil {
 		return err
 	}
@@ -328,19 +321,22 @@ func removeCheckedLink(name string, inspect func() (*Status, error)) (err error)
 			return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
 		}
 	}
-	return changeTaggedLink(candidate, inspect, unix.RTM_DELLINK, nil, false)
+	return changeTaggedLink(ctx, candidate, inspect, unix.RTM_DELLINK, nil, false)
 }
 
 // Kernel backends support alternate names. Recheck the generation after
 // tagging and select only the tag for the final DOWN or DELETE operation.
-func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int, update func(*nl.NetlinkRequest, *nl.IfInfomsg), clearPeers bool) (err error) {
+func changeTaggedLink(ctx context.Context, candidate *Status, inspect func() (*Status, error), op int, update func(*nl.NetlinkRequest, *nl.IfInfomsg), clearPeers bool) (err error) {
 	name := candidate.Name
 	var index int
 	if op == unix.RTM_SETLINK {
 		index = candidate.Index // Follow the tracked link across a concurrent rename.
 	}
-	tag, err := linktag.Attach(index, name)
+	tag, err := linktag.Attach(ctx, index, name)
 	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		current, inspectErr := inspect()
 		if inspectErr != nil || current == nil {
 			return inspectErr
@@ -350,7 +346,7 @@ func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int
 	deleted := false
 	defer func() {
 		if !deleted {
-			if cleanup := linktag.Remove(tag); cleanup != nil {
+			if cleanup := linktag.Remove(ctx, tag); cleanup != nil {
 				err = errors.Join(err, cleanup)
 			}
 		}
@@ -373,7 +369,7 @@ func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int
 	if clearPeers {
 		// Retire peer access even if the interrupted hook later changes link flags.
 		// Still attempt DOWN if the device rejects the peer update.
-		clearErr := vpn.ClearTaggedKernelPeers(checked.Kind, tag)
+		clearErr := vpn.ClearTaggedKernelPeers(ctx, checked.Kind, tag)
 		defer func() { err = errors.Join(err, clearErr) }()
 	}
 	req := nl.NewNetlinkRequest(op, unix.NLM_F_ACK)
@@ -382,8 +378,10 @@ func changeTaggedLink(candidate *Status, inspect func() (*Status, error), op int
 	if update != nil {
 		update(req, msg)
 	}
-	req.AddData(nl.NewRtAttr(unix.IFLA_ALT_IFNAME, nl.ZeroTerminated(tag)))
-	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
+	// Linux 5.15 ignores IFLA_ALT_IFNAME in RTM_SETLINK. IFLA_IFNAME
+	// resolves the same short tag, and with index zero cannot rename a link.
+	req.AddData(nl.NewRtAttr(unix.IFLA_IFNAME, nl.ZeroTerminated(tag)))
+	_, err = netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, 0)
 	if errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EINVAL) {
 		// Older kernels return EINVAL for a missing alternate name. Check
 		// whether the link vanished, changed, or rejected deletion itself.
@@ -428,7 +426,7 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 	daemon := m.generation(name).runtime.daemon
 	var verifySocket func() error
 	inspect := func() (*Status, error) {
-		current, err := lookupIndex(record.Index)
+		current, err := lookupContext(m.cleanupContext, record.Index, "")
 		if err != nil || current == nil {
 			return nil, err
 		}
@@ -437,6 +435,14 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		}
 		kind := current.Kind
 		if kind == "tuntap" {
+			// A renamed TUN no longer matches the original firewall jumps.
+			// Only a previously tracked index and nonzero generation marker
+			// authorize DOWN without a working UAPI alias. Never use this
+			// weaker test for adoption, configuration or deletion.
+			if current.Name != name && daemon == nil && tracked.group != 0 &&
+				tracked.index == current.Index && tracked.group == current.group && tracked.inheritedTUN {
+				return current, nil
+			}
 			if daemon != nil {
 				kind = daemon.Kind
 			} else {
@@ -474,8 +480,12 @@ func (m *Manager) suspendGeneration(name string, record *state.HookRecord) error
 		}
 		clearPeers := retirePeers && vpn.ValidKind(link.Kind)
 		if link.Up || clearPeers {
-			err = changeTaggedLink(link, inspect, unix.RTM_SETLINK, func(_ *nl.NetlinkRequest, msg *nl.IfInfomsg) { msg.Change = unix.IFF_UP }, clearPeers)
+			err = changeTaggedLink(m.cleanupContext, link, inspect, unix.RTM_SETLINK, func(_ *nl.NetlinkRequest, msg *nl.IfInfomsg) { msg.Change = unix.IFF_UP }, clearPeers)
 		}
+	}
+	if link != nil && link.Name != name && tracked.inheritedTUN {
+		// Suspension cannot authorize any further work on the old name.
+		return errors.Join(err, ErrForeignLink)
 	}
 	if err != nil && daemon != nil && !errors.Is(err, ErrForeignLink) {
 		// Its TUN is fd-owned, including on kernels without alternate names.

@@ -48,6 +48,7 @@ type Status struct {
 type managedLink struct {
 	device           *peerDevice // Created generation, retained through failed teardown.
 	noLowerBroadcast bool
+	inheritedTUN     bool // Verified before tracking a previous worker’s userspace link.
 	hookRoutes       hookRouteChanges
 	routePlan        *routePlan
 	watchSites       bool // An installed or deferred main-table site can capture a roaming peer.
@@ -79,7 +80,7 @@ type restartDriver struct {
 
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
-	// Keep the withdrawal settings with this exact managed generation across
+	// Keep the publication fingerprints with this exact managed generation across
 	// failed SQLite transactions and lost replies, including a new session.
 	unpublished      *activationSnapshot
 	pendingRoutes    bool // Startup published this generation with unfinished route work.
@@ -100,6 +101,8 @@ type generation struct {
 	cleanup     *state.HookRecord
 	checkpoint  *hookCheckpoint
 	replacement replacement
+	// A restoration outlives rejected proposals and temporary driver probes.
+	restore *restoration
 }
 
 func (g *generation) tracked() bool {
@@ -120,6 +123,7 @@ type Manager struct {
 	sessionContext context.Context
 	cleanupContext context.Context
 	closeDeadline  time.Time
+	closeFailure   error
 	peerDevices    sync.Map // interface name -> *peerDevice, published for concurrent readers
 	owner          state.Owner
 	generations    map[string]*generation
@@ -158,7 +162,7 @@ func (m *Manager) BeginSession(ctx context.Context) func() {
 	discardProposals()
 	// Record disconnect while the lifecycle worker may still be busy.
 	// A new session starts with a fresh budget, even on a reused manager.
-	m.closeDeadline = time.Time{}
+	m.closeDeadline, m.closeFailure = time.Time{}, nil
 	disconnected := make(chan time.Time, 1)
 	stop := context.AfterFunc(ctx, func() { disconnected <- time.Now() })
 	parent, previousCleanup := m.sessionContext, m.cleanupContext
@@ -213,12 +217,12 @@ func (m *Manager) Status(name string) (*Status, error) {
 	if !validName(name) {
 		return nil, errInvalidName
 	}
-	return m.status(name, nil)
+	return m.status(m.sessionContext, name, nil)
 }
 
 // Teardown also inspects names accepted by older versions.
-func (m *Manager) status(name string, record *state.HookRecord) (*Status, error) {
-	current, err := lookup(name)
+func (m *Manager) status(ctx context.Context, name string, record *state.HookRecord) (*Status, error) {
+	current, err := lookupContext(ctx, 0, name)
 	if err != nil || current == nil {
 		return nil, err
 	}
@@ -246,10 +250,6 @@ func (m *Manager) status(name string, record *state.HookRecord) (*Status, error)
 			}
 			current.Kind = daemon.Kind
 		} else {
-			ctx := m.sessionContext
-			if record != nil {
-				ctx = m.cleanupContext
-			}
 			kind, err := vpn.UserspaceKind(ctx, name)
 			if err != nil {
 				return nil, err
@@ -292,7 +292,7 @@ func (m *Manager) linkBatch(name string) (*linkBatch, error) {
 		return nil, fmt.Errorf("interface %s is not running under this manager", name)
 	}
 	device := generation.(*peerDevice)
-	batch := &linkBatch{index: device.link.Index, inspect: device.currentLink}
+	batch := &linkBatch{index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(m.sessionContext) }}
 	return batch, batch.verify()
 }
 
@@ -353,7 +353,7 @@ func (m *Manager) trackLink(name string, current *Status) {
 	if link.routes == nil {
 		link.routes = make(routeState)
 	}
-	link.index, link.group = current.Index, current.group
+	link.index, link.group, link.inheritedTUN = current.Index, current.group, current.inheritedTUN
 }
 
 func (m *Manager) checkNewLink(name, kind string) error {
@@ -384,7 +384,7 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 	if err != nil {
 		return err
 	}
-	journal, err := m.owner.OpenHookJournal()
+	journal, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}
@@ -424,10 +424,13 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 		return errors.Join(fmt.Errorf("create %s: %w", name, err), m.Stop(name))
 	}
 	g := &generation{runtime: tunnelRuntime{daemon: process}}
+	if old := m.generation(name); old.restore != nil {
+		g.restore, g.base = old.restore, old.base
+	}
 	m.generations[name] = g
 	device := &peerDevice{link: Status{Name: name, Kind: kind}, daemon: process}
 	g.link = managedLink{group: group, device: device}
-	current, err := m.status(name, nil)
+	current, err := m.status(m.sessionContext, name, nil)
 	if err == nil && (current == nil || !current.Owned || current.Kind != kind) {
 		err = fmt.Errorf("interface %s changed during startup", name)
 	}
@@ -451,13 +454,13 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 	inspect := func() (*Status, error) {
 		if record != nil {
-			link, same, err := m.linkForTeardown(record)
+			link, same, err := m.linkForTeardown(m.cleanupContext, record)
 			if err == nil && !same {
 				return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 			}
 			return link, err
 		}
-		link, err := m.status(name, nil)
+		link, err := m.status(m.cleanupContext, name, nil)
 		if err == nil && link != nil && !link.Owned {
 			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
 		}
@@ -478,7 +481,7 @@ func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
 		}
 		tunnel.daemon = nil
 	}
-	if err := removeCheckedLink(name, inspect); err != nil {
+	if err := removeCheckedLink(m.cleanupContext, name, inspect); err != nil {
 		return err
 	}
 	if err := recoverSockets(name, socketID(owner, name)); err != nil {
@@ -504,9 +507,14 @@ func (m *Manager) Close() error {
 	}
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
-	m.sessionContext, m.cleanupContext = ctx, ctx
+	// Close can also run before the session ends. Preserve its remaining
+	// disconnect grace for containment, even if a hook can no longer start.
+	cleanup, cancelCleanup := context.WithDeadline(previousCleanup, deadline)
+	defer cancelCleanup()
+	m.sessionContext, m.cleanupContext = ctx, cleanup
 	defer func() { m.sessionContext, m.cleanupContext = parent, previousCleanup }()
-	var err error
+	err := m.closeFailure
+	m.closeFailure = nil
 	for name, g := range m.generations {
 		if g.cleanup == nil {
 			continue

@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -660,11 +662,19 @@ func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener.SetUnlinkOnClose(false)
+	t.Cleanup(func() { _ = listener.Close() })
 	inode, err := os.Lstat(private)
 	if err != nil {
 		t.Fatal(err)
 	}
+	listener.SetUnlinkOnClose(false)
+	t.Cleanup(func() {
+		if info, err := os.Lstat(private); err == nil && os.SameFile(inode, info) {
+			if err := os.Remove(private); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	if _, err := m.PrepareRestart(name, nil, s); err == nil {
 		t.Fatal("probed a candidate over a live socket")
 	}
@@ -888,7 +898,19 @@ func leaveUserspaceForRecovery(t *testing.T, dir, name string, s network.Startup
 			t.Error(err)
 		}
 	})
+	if link, err := netlink.LinkByName(name); err != nil || link.Attrs().Flags&net.FlagUp != 0 {
+		t.Fatalf("interrupted PreDown did not suspend the userspace link: %v (%v)", link, err)
+	}
 	return vpn.UserspaceSocketPath(control.Kind, control.Name)
+}
+
+func restoreTestSocket(t *testing.T, path, suffix string) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := os.Rename(path+suffix, path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Error(err)
+		}
+	})
 }
 
 func TestInterruptedPreDownChecksInheritedSocket(t *testing.T) {
@@ -903,6 +925,7 @@ mv "$WG_TEST_PRIVATE" "$WG_TEST_PRIVATE.original"
 kill -KILL "$PPID"`
 	s.Hooks.PostDown = `echo post >> "$CONFIG_FILE.log"`
 	private := leaveUserspaceForRecovery(t, dir, name, s)
+	restoreTestSocket(t, private, ".original")
 	t.Setenv("WG_TEST_PRIVATE", private)
 	before, err := netlink.LinkByName(name)
 	if err != nil {
@@ -969,6 +992,7 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	if err := os.Rename(private, private+".original"); err != nil {
 		t.Fatal(err)
 	}
+	restoreTestSocket(t, private, ".original")
 	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("manual recovery trusted only the public socket: %v", err)
 	}
@@ -976,6 +1000,7 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = replacement.Close() })
 	if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("recovery read a different private control: %v", err)
 	}
@@ -1033,7 +1058,9 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
 
 	// Close inherits the parent's remaining budget. The stopped daemon cannot
-	// handle its interrupt, and PostDown must be retried after that deadline.
+	// handle its interrupt. Force a retry even if SIGKILL leaves enough time
+	// to attempt PostDown before the deadline.
+	restore := breakHookInterpreter(t, dir)
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
 	end := m.BeginSession(ctx)
@@ -1053,6 +1080,7 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("stopping the daemon with 250ms remaining took %v", elapsed)
 	}
+	restore()
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("tunnel after close = %+v, %v", link, err)
 	}
@@ -1131,15 +1159,16 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 			s.Clients = []network.ClientSettings{} // Revoke the peer on the unfiltered link.
 		}
 	}
-	replies := sessionOutput{token: make(chan string, 1)}
+	replies := sessionOutput{token: make(chan string, 1), stopped: make(chan struct{})}
 	params, err := json.Marshal(map[string]string{"name": name})
 	if err != nil {
 		t.Fatal(err)
 	}
 	go func() {
 		defer func() {
-			eof <- time.Now()
+			sent := time.Now()
 			closeTestResource(t, sender)
+			eof <- sent
 		}()
 		for i, method := range methods {
 			if settingsMethod != "" {
@@ -1176,10 +1205,13 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 		}
 		t.Error("requests did not reach the stopped daemon")
 	}()
-	if err := api.Serve(input, &replies, m); err != nil {
-		t.Error(err)
+	err = api.Serve(input, &replies, m)
+	close(replies.stopped)
+	sent := <-eof
+	if err != nil {
+		t.Fatal(err)
 	}
-	if elapsed := time.Since(<-eof); elapsed >= 800*time.Millisecond {
+	if elapsed := time.Since(sent); elapsed >= 800*time.Millisecond {
 		t.Errorf("stalled %v took %v to drain after EOF", methods, elapsed)
 	}
 	if settingsMethod != "" {
@@ -1352,6 +1384,7 @@ func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
 	if err := os.Rename(private, private+".owned"); err != nil {
 		t.Fatal(err)
 	}
+	restoreTestSocket(t, private, ".owned")
 	if err := os.WriteFile(private, []byte("operator"), 0600); err != nil {
 		t.Fatal(err)
 	}

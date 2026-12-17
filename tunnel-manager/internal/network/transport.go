@@ -94,7 +94,7 @@ func (s tunnelConfig) useEndpoints(endpoints map[string]vpn.CheckedEndpoint) err
 }
 
 func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
-	journal, err := m.owner.OpenHookJournal()
+	journal, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}

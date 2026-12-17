@@ -467,6 +467,9 @@ func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, 
 	certainPath := current != 0
 	var sawGoto, passedWinner bool
 	for _, r := range rules.ordered {
+		if !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
+			continue
+		}
 		if r.terminal {
 			// A successful lookup ruled out earlier terminal actions. A
 			// suppressed replacement can now reach a later action.
@@ -487,9 +490,6 @@ func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, 
 				continue
 			}
 			r.table = vrf
-		}
-		if !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
-			continue
 		}
 		known := !r.unknownFlow && (r.uidRange == nil || rules.uid != nil)
 		acceptsCurrent := r.suppress == math.MaxUint32 || currentBits >= 0 && uint32(currentBits) > r.suppress

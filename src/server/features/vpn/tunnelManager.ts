@@ -228,6 +228,20 @@ export function startTunnelManager(executable: string) {
       if (request.intent !== message.outcome?.intent) {
         throw new Error('Unexpected lifecycle outcome');
       }
+      // EOF cancels queued intents before Go runs the controller. Reject
+      // those requests without publishing evidence or interrupting cleanup.
+      if (
+        closing &&
+        'error' in message &&
+        message.status === 503 &&
+        message.outcome?.operation === 'reconcile' &&
+        message.outcome.generation === 'unknown' &&
+        !message.outcome.terminal
+      ) {
+        pending.delete(message.id);
+        request.reject(createError({ status: 503, message: message.error }));
+        return;
+      }
       if (
         request.intent &&
         !!message.outcome?.terminal !==
@@ -332,6 +346,13 @@ export function startTunnelManager(executable: string) {
       observations.set(name, read);
       return read;
     },
+    verifyPublication(name: string, token: string, addressPlan: string) {
+      return call(
+        'tunnel.verifyPublication',
+        { name, token },
+        z.literal(addressPlan)
+      );
+    },
     exchange(name: string, command: Command) {
       return call(
         'tunnel.reconcile',
@@ -362,6 +383,10 @@ export function startTunnelManager(executable: string) {
     async close() {
       if (!closing) {
         closing = true;
+        // Keep reply IDs registered. Only the teardown deadline applies now.
+        for (const request of pending.values()) {
+          clearTimeout(request.timer);
+        }
         // Go gives teardown eight seconds. Leave time to report its outcome.
         teardownTimer = setTimeout(() => {
           const error = new Error(

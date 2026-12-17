@@ -341,7 +341,7 @@ func (paths mtuPaths) smallest(tables policy.PrefixLookups, endpoints []mtuEndpo
 	var smallest int
 	for _, path := range paths {
 		r := path.route
-		if path.mtu == 0 || (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
+		if r.tos != 0 || path.mtu == 0 || (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
 			continue
 		}
 		if r.matchesEndpoint(endpoints, path.index, func(ep mtuEndpoint) bool {
@@ -446,7 +446,7 @@ func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.P
 		}
 		// Removing one device flushes an inline IPv4 multipath route in full.
 		// Nexthop objects and IPv6 routes can retain their other paths.
-		if departing != 0 && family == unix.AF_INET && route.nhID == 0 && slices.ContainsFunc(route.hops, func(h routeHop) bool { return h.index == departing }) {
+		if removedWithLink(route.hops, departing, family == unix.AF_INET && route.nhID == 0) {
 			continue
 		}
 		if route.source.IsValid() {
@@ -487,7 +487,7 @@ func readMTURoutes(links map[int]*netlink.LinkAttrs, family int, tables policy.P
 			if path == 0 {
 				continue
 			}
-			usable, err := usableMTUHop(family, link.Name, hop.flags|msg.Flags)
+			usable, err := usableRouteHop(family, link.Name, hop.flags|msg.Flags)
 			if err != nil {
 				return nil, err
 			}
@@ -575,7 +575,7 @@ func (route mtuRoute) matchesEndpoint(endpoints []mtuEndpoint, index int, eligib
 	})
 }
 
-func usableMTUHop(family int, device string, flags uint32) (bool, error) {
+func usableRouteHop(family int, device string, flags uint32) (bool, error) {
 	if flags&unix.RTNH_F_DEAD != 0 {
 		return false, nil
 	}

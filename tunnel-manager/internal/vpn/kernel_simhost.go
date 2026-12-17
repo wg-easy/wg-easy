@@ -67,6 +67,7 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 		if cfg.ListenPort != nil {
 			d.ListenPort = *cfg.ListenPort
 		}
+		d.FirewallMark = effective(cfg.FirewallMark, d.FirewallMark)
 		d.S1, d.S2 = effective(cfg.S1, d.S1), effective(cfg.S2, d.S2)
 		d.S3, d.S4 = effective(cfg.S3, d.S3), effective(cfg.S4, d.S4)
 		if cfg.HeaderProtectionKey != nil {

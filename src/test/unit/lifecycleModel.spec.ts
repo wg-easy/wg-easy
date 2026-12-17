@@ -452,30 +452,69 @@ test('a failed live grant write stops access and rebuilds the previous network o
   });
 });
 
-test('reducing a socket assertion cannot substitute a shorter link assertion', async () => {
-  const run = checkSequence(13, ['save', 'rotate', 'restart'], async () => {
-    const driver = await adapter('preDown', 'gateway', 13);
-    let rotated = false;
-    return {
-      ...driver,
-      async step(action) {
-        const observation = await driver.step(action);
-        if (action === 'rotate') {
-          rotated = true;
-        }
-        if (action === 'restart') {
-          if (rotated) {
-            expect(false, 'socket PrivateKey = do-not-log').toBe(true);
-          } else {
-            expect(false, 'link').toBe(true);
-          }
-        }
-        return observation;
-      },
-    };
-  });
-  await expect(run).rejects.toThrow(
-    /seed=13 guarantee=assert .*actual=failed replay=save,rotate,restart$/
-  );
-  await expect(run).rejects.not.toThrow('do-not-log');
-});
+test(
+  'reducing a failure preserves the direction of the readiness mismatch',
+  { timeout: 30_000 },
+  async () => {
+    const run = checkSequence(
+      12,
+      ['save', 'rotate', 'maintain', 'restart', 'release', 'restart'],
+      async () => {
+        const driver = await adapter('preDown');
+        let rotated = false;
+        return {
+          ...driver,
+          async step(action) {
+            const result = await driver.step(action);
+            if (action === 'rotate') {
+              rotated = true;
+            }
+            if (action === 'restart' && (!rotated || !result.rejected)) {
+              result.ready = !result.ready;
+            }
+            return result;
+          },
+        };
+      }
+    );
+    await expect(run).rejects.toThrow(
+      /guarantee=ready .*expected=true actual=false replay=save,rotate,restart,release,restart$/
+    );
+  }
+);
+
+test(
+  'reducing a socket assertion cannot substitute a shorter link assertion',
+  { timeout: 30_000 },
+  async () => {
+    const run = checkSequence(
+      13,
+      ['save', 'rotate', 'maintain', 'restart'],
+      async () => {
+        const driver = await adapter('preDown', 'gateway', 13);
+        let rotated = false;
+        return {
+          ...driver,
+          async step(action) {
+            const observation = await driver.step(action);
+            if (action === 'rotate') {
+              rotated = true;
+            }
+            if (action === 'restart') {
+              if (rotated) {
+                expect(false, 'socket PrivateKey = do-not-log').toBe(true);
+              } else {
+                expect(false, 'link').toBe(true);
+              }
+            }
+            return observation;
+          },
+        };
+      }
+    );
+    await expect(run).rejects.toThrow(
+      /seed=13 guarantee=assert .*actual=failed replay=save,rotate,restart$/
+    );
+    await expect(run).rejects.not.toThrow('do-not-log');
+  }
+);

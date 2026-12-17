@@ -2,12 +2,15 @@
 
 package vpn
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-func (Control) openKernel(string) (*Device, error) {
+func (Control) openKernel(context.Context, string) (*Device, error) {
 	return nil, errors.New("kernel WireGuard requires Linux")
 }
 
-func (Control) kernelStats(string) (*DeviceStats, error) {
+func (Control) kernelStats(context.Context, string) (*DeviceStats, error) {
 	return nil, errors.New("kernel WireGuard requires Linux")
 }

@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package firewall
 
 import (
@@ -133,6 +135,11 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 }
 
 func TestBlockOwnedTriesBothFamiliesAfterDisconnect(t *testing.T) {
+	t.Run("in flight", func(t *testing.T) { testBlockOwnedAtDisconnect(t, false) })
+	t.Run("late start", func(t *testing.T) { testBlockOwnedAtDisconnect(t, true) })
+}
+
+func testBlockOwnedAtDisconnect(t *testing.T, late bool) {
 	dir := t.TempDir()
 	v4 := filepath.Join(dir, "iptables-restore")
 	v6 := filepath.Join(dir, "ip6tables-restore")
@@ -151,6 +158,11 @@ func TestBlockOwnedTriesBothFamiliesAfterDisconnect(t *testing.T) {
 	cleanup, cancel := shutdown.WithGrace(session, t.Context(), shutdown.CleanupGrace)
 	defer cancel()
 	done := make(chan error, 1)
+	if late {
+		disconnect()
+		// A link lookup already used most of the shared cleanup budget.
+		time.Sleep(300 * time.Millisecond)
+	}
 	go func() { done <- BlockOwned(session, cleanup, "wg0", true, 1) }()
 	waitForCommand(t, v4+".ready", done)
 	disconnect()
@@ -159,5 +171,43 @@ func TestBlockOwnedTriesBothFamiliesAfterDisconnect(t *testing.T) {
 	}
 	if rules, err := os.ReadFile(v6 + ".rules"); err != nil || !strings.Contains(string(rules), "-A WG_CLIENTS_wg0 -j DROP") {
 		t.Fatalf("IPv6 guard after stalled IPv4 helper: %s (%v)", rules, err)
+	}
+}
+
+func TestRemoveLeavesUnverifiedPolicyAttached(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := `#!/bin/sh
+echo '-N WG_CLIENTS_wg0'
+echo '-A FORWARD -i wg0 -m comment --comment "operator change" -j WG_CLIENTS_wg0'
+`
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(t.Context(), "wg0", false, 42); err == nil || !strings.Contains(err.Error(), "jump from FORWARD") {
+		t.Fatalf("unverified jump was not reported: %v", err)
+	}
+}
+
+func TestCheckReplyRetriesTransientCleanup(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	script := `#!/bin/sh
+case "$3" in
+    -F) if [ ! -f "$0.first" ]; then : > "$0.first"; exit 4; fi
+        : > "$0.flushed" ;;
+    -X) test -f "$0.flushed" || exit 1
+        : > "$0.deleted" ;;
+esac
+`
+	binary := filepath.Join(dir, "iptables")
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckReply(t.Context(), t.Context(), "IPv4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(binary + ".deleted"); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"syscall"
@@ -228,52 +229,92 @@ func (s routeSnapshot) record(data []byte, t routeTable, linkIndex int, forEndpo
 	route.index = index
 	route.removedWithLink = index == linkIndex && index != 0
 	route.direct = route.direct && route.removedWithLink
-	uplink := index != 0 && index != linkIndex
-	// Every member must lead to a usable uplink independent of this tunnel.
-	if poolNexthops != nil && route.offTunnel {
-		unusable := func(h routeHop) bool {
-			return h.index <= 0 || h.index == linkIndex || h.flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN|unix.RTNH_F_UNRESOLVED) != 0 || h.opaque
-		}
-		switch {
-		case route.nextHopID != 0:
-			objects, err := poolNexthops()
-			hops := objects[route.nextHopID]
-			uplink = err == nil && len(hops) != 0 && !slices.ContainsFunc(hops, unusable)
-		case multipath != nil:
-			uplink = len(multipath) > 0
-			if err := walkMultipath(multipath, func(hop routeHop) { uplink = uplink && !unusable(hop) }); err != nil {
-				return err
-			}
-		}
-	}
-	if prefix.Bits() == 0 && len(multipath) > 0 {
-		// IPv4 flushes an inline multipath route when any of its devices is
-		// unregistered. IPv6 routes and nexthop groups keep surviving paths.
-		anyHop := msg.Family == unix.AF_INET && route.nextHopID == 0
-		route.removedWithLink, err = multipathRemoved(multipath, linkIndex, anyHop)
-		if err != nil {
+	// IPv4 flushes an inline multipath route when any device departs.
+	// IPv6 and nexthop objects keep their remaining members. The same
+	// prediction applies to host routes, site prefixes and defaults.
+	var hops []routeHop
+	switch {
+	case multipath != nil:
+		if err := walkMultipath(multipath, func(hop routeHop) { hops = append(hops, hop) }); err != nil {
 			return err
 		}
+	case index != 0:
+		hops = []routeHop{{index: index}}
+	case route.nextHopID != 0 && poolNexthops != nil:
+		objects, err := poolNexthops()
+		if err != nil {
+			return fmt.Errorf("read route nexthops: %w", err)
+		}
+		hops = objects[route.nextHopID]
+		if len(hops) == 0 {
+			return fmt.Errorf("route references missing nexthop %d", route.nextHopID)
+		}
 	}
-	if index != 0 || len(multipath) > 0 {
-		route.nextHopID = 0 // The dump already contains the nexthop devices.
+	if len(hops) > 0 {
+		anyHop := msg.Family == unix.AF_INET && route.nextHopID == 0
+		route.removedWithLink = removedWithLink(hops, linkIndex, anyHop)
+		route.nextHopID = 0
 	}
-	route.offTunnel = route.offTunnel && uplink
+	if poolNexthops != nil && msg.Type == unix.RTN_UNICAST {
+		if err := route.inspectHops(hops, linkIndex, msg); err != nil {
+			return err
+		}
+	} else {
+		route.offTunnel = route.offTunnel && index != 0 && index != linkIndex
+	}
 	route.managed = route.managed && route.direct && route.metric == t.metric()
 	s[prefix] = append(s[prefix], route)
 	return nil
 }
 
-func multipathRemoved(data []byte, index int, anyHop bool) (bool, error) {
-	var usesOld, usesOther bool
-	err := walkMultipath(data, func(hop routeHop) {
-		if hop.index == index && index != 0 {
-			usesOld = true
-		} else {
-			usesOther = true
+func removedWithLink(hops []routeHop, index int, anyHop bool) bool {
+	if index == 0 || len(hops) == 0 {
+		return false
+	}
+	if anyHop {
+		return slices.ContainsFunc(hops, func(hop routeHop) bool { return hop.index == index })
+	}
+	return !slices.ContainsFunc(hops, func(hop routeHop) bool { return hop.index != index })
+}
+
+// A carrier-down route can still win the lookup when Linux is configured
+// to use it. It cannot prove reachability. Keep those facts separate.
+func (r *liveRoute) inspectHops(hops []routeHop, linkIndex int, msg *nl.RtMsg) error {
+	r.skipped = true
+	for _, hop := range hops {
+		if hop.index == linkIndex && linkIndex != 0 {
+			r.offTunnel = false
+			continue
 		}
-	})
-	return usesOld && (anyHop || !usesOther), err
+		flags := hop.flags | msg.Flags
+		if flags&unix.RTNH_F_DEAD != 0 {
+			continue
+		}
+		if flags&unix.RTNH_F_LINKDOWN != 0 && hop.index != 0 {
+			link, err := net.InterfaceByIndex(hop.index)
+			if err != nil {
+				return err
+			}
+			usable, err := usableRouteHop(int(msg.Family), link.Name, flags)
+			if err != nil {
+				return err
+			}
+			if !usable {
+				continue
+			}
+		}
+		if r.skipped {
+			r.index = hop.index
+		} else if r.index != hop.index {
+			r.index = 0
+		}
+		r.skipped = false
+		if hop.index <= 0 || hop.opaque || flags&(unix.RTNH_F_LINKDOWN|unix.RTNH_F_UNRESOLVED) != 0 {
+			r.offTunnel = false
+		}
+	}
+	r.offTunnel = r.offTunnel && !r.skipped
+	return nil
 }
 
 type routeHop struct {
@@ -318,7 +359,7 @@ func nexthopsRemovedWithLink(index int) (map[uint32]bool, error) {
 	}
 	removed := make(map[uint32]bool)
 	for id, hops := range objects {
-		removed[id] = index != 0 && len(hops) > 0 && !slices.ContainsFunc(hops, func(hop routeHop) bool { return hop.index != index })
+		removed[id] = removedWithLink(hops, index, false)
 	}
 	return removed, nil
 }

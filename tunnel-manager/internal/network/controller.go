@@ -110,7 +110,7 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		*c, next = c.decide(p.ReconcileRequest, e)
 		if next == done {
 			if device := m.generation(p.Name).link.device; device != nil {
-				device.published.Store(c.last.Ready)
+				device.published.Store(c.serving && !c.last.InspectionHold && !e.unpublished)
 			}
 			if c.failure != nil {
 				return nil, c.failure
@@ -155,7 +155,9 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 	case skipIntent:
 		return nil
 	case routes:
-		return m.MaintainRoutes(name)
+		err := m.MaintainRoutes(name)
+		e.ready = m.Ready(m.sessionContext, name)
+		return err
 	case verifyHeld:
 		// Revocation can check a held generation without authorizing cleanup.
 		check := m.begin(name, recoverOperation, nil)
@@ -164,10 +166,10 @@ func (m *Manager) run(p *continuation, r *dataResponse, e *event) error {
 		check.finish(&err)
 		return err
 	case exportHeld:
-		if r.Serving != nil {
-			return m.SaveHeldConfig(name, r.Serving.startup())
+		if r.Failure != "" {
+			return errors.New(r.Failure)
 		}
-		return nil
+		return m.SaveHeldConfig(name, r.Serving.startup())
 	case inspectJournal:
 		return m.recoverPublication(p)
 	case publishRecovered, confirmStart:

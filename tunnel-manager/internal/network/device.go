@@ -133,7 +133,7 @@ func (x *startup) create() error {
 	}
 	x.ctx, x.cancel = x.m.operationContext(x.m.lifetime(x.name))
 	var err error
-	x.journal, err = x.m.owner.OpenHookJournal()
+	x.journal, err = x.m.owner.OpenHookJournal(x.ctx)
 	return err
 }
 

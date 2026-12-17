@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -22,6 +25,15 @@ func serveTransportFault(t *testing.T, fault string) {
 	}
 	defer closeTestResource(t, listener)
 	pad, key := "0", ""
+	observeMTU := func() {
+		link, err := netlink.LinkByName("wg-mtu-verify")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("WG_TEST_MTU_OBSERVATION"), []byte(fmt.Sprint(link.Attrs().MTU)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for {
 		c, err := listener.Accept()
 		if err != nil {
@@ -37,12 +49,14 @@ func serveTransportFault(t *testing.T, fault string) {
 			case "get":
 				reply = key + "listen_port=51820\nh1=1\nh2=2\nh3=3\nh4=4\ns4=" + pad + "\n" + reply
 				if pad == "16" && fault == "verification" {
+					observeMTU()
 					reply, fault = "", ""
 				}
 			case "s4":
 				if v != "16" || fault == "verification" || fault == "" {
 					pad = v
 				} else {
+					observeMTU()
 					switch fault {
 					case "reject":
 						reply = "errno=-22\n\n"
@@ -78,6 +92,8 @@ func TestTransportFailureBeforeMTUIncrease(t *testing.T) {
 			}
 			t.Setenv("WG_TEST_BINARY", binary)
 			t.Setenv("WG_TEST_TRANSPORT_FAULT", fault)
+			observation := filepath.Join(t.TempDir(), "mtu")
+			t.Setenv("WG_TEST_MTU_OBSERVATION", observation)
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", driver)
 			const name = "wg-mtu-verify"
 			m := testManager(t, t.TempDir())
@@ -87,14 +103,9 @@ func TestTransportFailureBeforeMTUIncrease(t *testing.T) {
 				s.MTU = 0
 				s.Hooks.PostUp = "ip link set {{interface}} mtu 1300"
 			}
-			original, err := m.StartTunnel(name, vpn.AmneziaWG, s)
+			original, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if control, err := m.WireGuardControl(name); err != nil {
-				t.Fatal(err)
-			} else if !control.Userspace {
-				t.Skip("requires userspace AmneziaWG")
 			}
 			s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
 			if err := m.ApplySettings(name, s); err != nil {
@@ -103,6 +114,9 @@ func TestTransportFailureBeforeMTUIncrease(t *testing.T) {
 			s.MTU, s.Device.Amnezia = 1400, &vpn.AmneziaSettings{S4: new(16)}
 			if err := m.ApplySettings(name, s); err == nil {
 				t.Errorf("accepted an unverified transport change")
+			}
+			if got, err := os.ReadFile(observation); err != nil || string(got) != "1300" {
+				t.Fatalf("live MTU at fault injection was %q (%v), want 1300", got, err)
 			}
 			check := func(mtu, pad int, next network.Action) {
 				t.Helper()

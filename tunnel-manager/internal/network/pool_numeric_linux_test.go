@@ -1,3 +1,5 @@
+//go:build !simhost
+
 package network_test
 
 import (
@@ -244,5 +246,76 @@ func TestPostDownSelectsReplacementNumericTable(t *testing.T) {
 	}
 	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
 		t.Fatal("serving peer was not restored")
+	}
+}
+
+// A host route in the early table protects the peer only when the replacement
+// socket can still use it after the serving generation has been removed.
+func TestNumericPoolUplinkSurvival(t *testing.T) {
+	const name, endpoint = "wg-pool-table", "198.51.100.77"
+	for _, tc := range []struct {
+		mode    string
+		capture bool
+	}{
+		{"inline", true}, {"compact", true}, {"surviving group", false},
+		{"ignored linkdown", true}, {"accepted linkdown", false}, {"tcp goto", true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+			runCommand(t, "ip", "link", "set", "wan", "up")
+			runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+			runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
+			runCommand(t, "ip", "rule", "add", "pref", "100", "table", "100")
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			s.RoutingTable, s.MTU = "100", 1400
+			s.Clients = testClients(testKey(t))
+			s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+			serving, err := m.StartTunnel(name, "wireguard", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.mode {
+			case "inline":
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "table", "100", "nexthop", "dev", name, "nexthop", "dev", "wan")
+			case "compact", "surviving group":
+				setNamespaceSysctl(t, "sys/net/ipv4/nexthop_compat_mode", "0")
+				runCommand(t, "ip", "nexthop", "add", "id", "1", "dev", name)
+				id := "1"
+				if !tc.capture {
+					runCommand(t, "ip", "nexthop", "add", "id", "2", "dev", "wan")
+					runCommand(t, "ip", "nexthop", "add", "id", "3", "group", "1/2")
+					id = "3"
+				}
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "table", "100", "nhid", id)
+			case "ignored linkdown", "accepted linkdown":
+				runCommand(t, "ip", "link", "add", "backup", "type", "veth", "peer", "name", "carrier")
+				runCommand(t, "ip", "link", "set", "backup", "up")
+				runCommand(t, "ip", "addr", "add", "203.0.113.1/24", "dev", "backup")
+				ignore, device := "0", "backup"
+				if tc.capture {
+					ignore, device = "1", "wan"
+				}
+				setNamespaceSysctl(t, "sys/net/ipv4/conf/backup/ignore_routes_with_linkdown", ignore)
+				runCommand(t, "ip", "route", "add", endpoint+"/32", "table", "100", "dev", "backup")
+				if got := runCommand(t, "ip", "route", "get", endpoint, "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev "+device) {
+					t.Fatalf("unexpected initial carrier policy: %s", got)
+				}
+			case "tcp goto":
+				runCommand(t, "ip", "rule", "add", "pref", "90", "ipproto", "tcp", "goto", "32766")
+			}
+			s.Network.IPv4CIDR = "198.51.100.0/24"
+			s.ReplacementClients = testClients(testKey(t), "0.0.0.0/0")
+			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+			s.ReplacementClients[0].ServerEndpoint = new(endpoint + ":51821")
+			_, err = m.PrepareRestart(name, nil, s)
+			if tc.capture && (!errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint)) || !tc.capture && err != nil {
+				t.Fatalf("proposed default captures endpoint=%t, got %v", tc.capture, err)
+			}
+			if link, err := m.Status(name); err != nil || link == nil || link.Index != serving.Index || !m.Ready(t.Context(), name) {
+				t.Fatalf("serving generation after preflight: %+v (%v)", link, err)
+			}
+		})
 	}
 }

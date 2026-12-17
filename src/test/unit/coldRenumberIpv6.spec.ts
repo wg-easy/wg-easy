@@ -20,6 +20,11 @@ test('a cold restart keeps saved client addresses while new interfaces have IPv6
   onTestFinished(() => {
     WG_ENV.DISABLE_IPV6 = previous;
   });
+  await manager.control('fault', 'probe');
+  await expect(lifecycle.restart()).rejects.toThrow('simulated failure: probe');
+  expect(await lifecycle.tunnelReady()).toBe(false);
+  expect((await store.clients.get(1))?.ipv6Address).toBe(original);
+  await manager.control('fault');
   await lifecycle.restart();
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     device: { listenPort: 51820 },

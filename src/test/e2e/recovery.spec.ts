@@ -248,7 +248,11 @@ chmod +x "$driver"`);
     for (let attempt = 0; attempt < 2; attempt++) {
       await scenario.expectRejected({ ready: false });
       expect(await app.read('/tmp/serving-alias')).toBe(socket);
-      expect((await app.read('/tmp/refused')).split('\n')[0]).toBe('wg0');
+      expect(
+        (await app.read('/tmp/refused'))
+          .split('\n')
+          .filter((name) => name === 'wg0')
+      ).toHaveLength(attempt + 1);
       await expectTunnels(app, false);
       await app.execServer(['test', '!', '-e', publicSocket]);
     }
@@ -1313,7 +1317,10 @@ test('SIGTERM cancels a hook while its restart request is still open', async ({
   });
   let settled = false;
   const restart = post(iface + '/restart')
-    .catch(() => {})
+    .then(
+      (response) => response.ok(),
+      () => false
+    )
     .finally(() => {
       settled = true;
     });
@@ -1322,7 +1329,7 @@ test('SIGTERM cancels a hook while its restart request is still open', async ({
   const signaled = Date.now();
   await app.stopProcess('TERM');
   expect(Date.now() - signaled).toBeLessThan(10_000);
-  await restart;
+  expect(await restart).toBe(false);
   await app.execServer(['sh', '-ec', '! kill -0 "$1" 2>/dev/null', 'sh', pid]);
   await app.execServer(['test', '!', '-e', '/sys/class/net/wg0']);
 });
@@ -1339,10 +1346,14 @@ test('SIGTERM cancels a queued save and leaves interrupted PreDown for inspectio
   );
   const restarting = api.post(iface + '/restart').catch(() => {});
   const pid = await liveHookPid(app, '/tmp/blocked-down');
+  const peerOperations = async () =>
+    (await app.logs()).split('Queued peer operation').length - 1;
+  const before = await peerOperations();
   const queued = request.post(scenario.client, {
     headers: api.headers,
     data: { ...scenario.peer, name: 'Queued', ipv4Address: '10.8.0.42' },
   });
+  await expect.poll(peerOperations).toBe(before + 1);
   expect(await scenario.expectPreviousNetwork()).toEqual(original);
   const signaled = Date.now();
   await app.stopProcess('TERM');

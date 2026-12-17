@@ -95,7 +95,7 @@ test('write a two-client installation using this revision', async () => {
       await store.oneTimeLinks.save(
         id,
         'fixture' + id,
-        new Date(Date.now() + 300_000).toISOString()
+        '2030-01-01T00:05:00.000Z'
       );
       const client = await store.clients.get(id);
       for (const enableIpv6 of [false, true]) {
