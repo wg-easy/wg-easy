@@ -18,7 +18,8 @@
       "revert": "Revert",
       "add": "Add",
       "reorder": "Drag to reorder, or use the up and down arrow keys",
-      "retry": "Retry"
+      "retry": "Retry",
+      "close": "Close"
     },
     "yes": "Yes",
     "no": "No",
@@ -485,8 +486,9 @@
         "title": "Delete user",
         "description": "Delete {name}? This cannot be undone.",
         "reassign": "Delete {name}? Their {count} client(s) are reassigned to you. This cannot be undone.",
-        "self": "You cannot delete your own account",
-        "blocked": "Cannot delete: the user owns {count} client(s). Move or delete them first, or change the policy under General."
+        "self": "You cannot delete your own account.",
+        "blocked": "{name} owns {count} client(s), so the user cannot be deleted. Move the clients to another user first, or set \"Deleting users with clients\" to reassign under Admin → General.",
+        "cannot": "Cannot delete user"
       },
       "passwordMinLength": "Password must be at least {min} characters"
     }

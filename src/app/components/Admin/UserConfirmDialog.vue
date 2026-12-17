@@ -1,15 +1,23 @@
 <template>
-  <BaseDialog :trigger-class="triggerClass" :trigger-disabled="triggerDisabled">
+  <BaseDialog
+    :trigger-class="triggerClass"
+    :trigger-label="triggerLabel"
+    :trigger-disabled="triggerDisabled"
+  >
     <template #trigger><slot /></template>
-    <template #title>{{ title }}</template>
-    <template #description>{{ description }}</template>
+    <template #title>{{ blockedReason ? blockedTitle : title }}</template>
+    <template #description>{{ blockedReason ?? description }}</template>
     <template #actions>
       <DialogClose as-child>
         <BaseSecondaryButton>
-          {{ $t('common.actions.cancel') }}
+          {{
+            blockedReason
+              ? $t('common.actions.close')
+              : $t('common.actions.cancel')
+          }}
         </BaseSecondaryButton>
       </DialogClose>
-      <DialogClose as-child>
+      <DialogClose v-if="!blockedReason" as-child>
         <BaseSecondaryButton class="ui-button-danger" @click="$emit('confirm')">
           {{ actionLabel }}
         </BaseSecondaryButton>
@@ -25,6 +33,9 @@ defineProps<{
   triggerLabel?: string;
   triggerDisabled?: boolean;
   title: string;
+  /** When set, the dialog only explains why the action is unavailable. */
+  blockedReason?: string;
+  blockedTitle?: string;
   description: string;
   actionLabel: string;
 }>();

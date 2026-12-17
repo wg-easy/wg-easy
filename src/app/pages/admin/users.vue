@@ -131,9 +131,10 @@
                 </AdminUserPasswordDialog>
                 <AdminUserConfirmDialog
                   trigger-class="icon-button"
-                  :trigger-label="deleteLabel(row)"
-                  :trigger-disabled="deleteDisabled(row)"
+                  :trigger-label="$t('admin.users.delete.title')"
                   :title="$t('admin.users.delete.title')"
+                  :blocked-title="$t('admin.users.delete.cannot')"
+                  :blocked-reason="deleteBlockedReason(row)"
                   :description="deleteDescription(row)"
                   :action-label="$t('admin.users.delete.title')"
                   @confirm="remove(row)"
@@ -231,19 +232,18 @@ function isSelf(row: AdminUser) {
 
 const policy = computed(() => general.value?.userDeletePolicy ?? 'block');
 
-function deleteDisabled(row: AdminUser) {
-  return isSelf(row) || (row.clientCount > 0 && policy.value === 'block');
-}
-
-// Explain why delete is unavailable instead of leaving a dead button.
-function deleteLabel(row: AdminUser) {
+// The button stays clickable; the dialog explains why deleting is not possible.
+function deleteBlockedReason(row: AdminUser) {
   if (isSelf(row)) {
     return t('admin.users.delete.self');
   }
-  if (deleteDisabled(row)) {
-    return t('admin.users.delete.blocked', { count: row.clientCount });
+  if (row.clientCount > 0 && policy.value === 'block') {
+    return t('admin.users.delete.blocked', {
+      name: row.username,
+      count: row.clientCount,
+    });
   }
-  return t('admin.users.delete.title');
+  return undefined;
 }
 
 function deleteDescription(row: AdminUser) {
