@@ -63,6 +63,7 @@ type tunnelConfig struct {
 	driver        *restartDriver
 	replyFamilies []string // Families to recheck through teardown before this generation starts.
 	peerConfig    string
+	exportPeers   string // Public copy when rejected peer fields must stay out of hooks.
 	peers         []vpn.Peer
 	explicitSites map[netip.Prefix]bool
 	addresses     []netip.Prefix
@@ -168,7 +169,10 @@ func (s tunnelConfig) forGeneration(name string, running configuredTunnel) (tunn
 	s.Device, s.Network = device, new(*active)
 	s.Hooks = values.Expand(s.hookTemplates)
 	s.config = s.renderConfig()
-	if export.stagesNetwork(running) {
+	if export.stagesNetwork(running) || s.exportPeers != "" {
+		if s.exportPeers != "" {
+			export.peerConfig, s.exportPeers = s.exportPeers, ""
+		}
 		values.Uplink, values.Port = saved.Uplink, export.Device.ListenPort
 		// A malformed legacy pool cannot block withdrawal. Keep the serving
 		// prefixes in that case, just as before the edit.

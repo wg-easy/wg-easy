@@ -193,7 +193,13 @@ func TestDecidePublication(t *testing.T) {
 				if reuse != c.serving || reuse && next != update || !reuse && next != recoverJournal {
 					t.Fatalf("%s managed=%t committed=%t: %+v, next %d", intent, managed, committed, c, next)
 				}
-				if !reuse {
+				if reuse {
+					failedRead, end := c.decide(r, event{step: update, readFailed: true, err: errors.New("unavailable")})
+					o := failedRead.last
+					if end != done || !o.Ready || !o.SyncPending || o.RestartRequired || o.Terminal.State != "published" || o.Terminal.Scope != "live" {
+						t.Fatalf("lost recovered readiness on failed sync: %+v", o)
+					}
+				} else {
 					_, next = c.decide(r, event{step: recoverJournal, discardedProposal: true})
 					if (next == cold) != (intent != revoke && intent != save) {
 						t.Fatalf("%s after discarded publication: next %d", intent, next)

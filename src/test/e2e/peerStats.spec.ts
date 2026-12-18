@@ -136,7 +136,11 @@ for (const backend of ['wg', 'awg'] as const) {
         expect(peer.transferTx).toBeGreaterThan(baseline.transferTx);
         expect(Date.parse(peer.latestHandshakeAt)).toBeGreaterThan(0);
         expect(peer.endpoint).toBeTruthy();
-        expect((await json(url)).endpoint).toBe(peer.endpoint);
+        expect(await json(url)).toMatchObject({
+          publicKey,
+          endpoint: peer.endpoint,
+          statsAvailable: true,
+        });
         const metrics = await json('/metrics/json');
         expect(metrics.wireguard_connected_peers).toBe(1);
         expect(metrics.clients[0]).toMatchObject({

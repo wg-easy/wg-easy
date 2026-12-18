@@ -54,6 +54,12 @@ export function assertClientAddresses(
     // A failed cold start can leave the old peer address in a staged pool.
     // The next successful start commits its replacement address.
     const changed = addresses[field] !== normalizeStoredAddress(current[field]);
+    if (repairing && !changed) {
+      // Preserve the exact legacy spelling until publication. Normalizing
+      // now can collide with another row that startup will renumber.
+      addresses[field] = current[field];
+      continue;
+    }
     if (!containsCidr(cidr, addresses[field])) {
       if (changed) {
         throw createError({
@@ -61,10 +67,7 @@ export function assertClientAddresses(
           statusText: `IPv${version} address is not within the CIDR range`,
         });
       }
-    } else if (
-      (changed || !repairing) &&
-      !isClientAddress(addresses[field], parseCidr(cidr))
-    ) {
+    } else if (!isClientAddress(addresses[field], parseCidr(cidr))) {
       throw createError({
         status: 422,
         statusText: `IPv${version} address is reserved`,

@@ -2,10 +2,25 @@ package policy
 
 import (
 	"errors"
-	"golang.org/x/sys/unix"
 	"math"
 	"testing"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
+
+func TestUnusedTableSkipsEmptyVRF(t *testing.T) {
+	links := []netlink.Link{
+		&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "blue"}, Table: 51820},
+		&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 51822}},
+	}
+	host := []rule{{l3mdev: true}, {table: 51821}}
+	// No route dumps are needed when every table is empty.
+	table, err := unusedTable(t.Context(), 51820, nil, reservedTables(links, host), 0)
+	if err != nil || table != 51822 {
+		t.Fatalf("table %d (%v), want 51822", table, err)
+	}
+}
 
 func TestAvailableMark(t *testing.T) {
 	const preferred = 51820

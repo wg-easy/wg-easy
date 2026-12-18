@@ -12,10 +12,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
@@ -30,21 +32,16 @@ func TestReplyProbeRetriesAcrossManagerExit(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	m := network.NewManager(dir)
+	closeFirst := sync.OnceValue(m.Close)
+	t.Cleanup(func() { _ = closeFirst() })
 	iptables, err := exec.LookPath("iptables")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("REAL_TABLE", iptables)
 	old := os.Getenv("PATH")
 	t.Setenv("PATH", dir+":"+old)
-	for binary, script := range map[string]string{
-		"iptables": `case "$3" in -F|-X) exit 4 ;; esac
-exec "$REAL_TABLE" "$@"`,
-		"iptables-restore": `exit 4`,
-	} {
-		if err := os.WriteFile(filepath.Join(dir, binary), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(dir, "iptables-restore"), []byte("#!/bin/sh\nexit 4\n"), 0700); err != nil {
+		t.Fatal(err)
 	}
 	const foreign = "WG_CT_ABCDEFGHIJKLMNOP"
 	runCommand(t, iptables, "-N", foreign)
@@ -57,7 +54,7 @@ exec "$REAL_TABLE" "$@"`,
 			t.Fatalf("untracked probe: %s", got)
 		}
 	}
-	if err := m.Close(); err == nil {
+	if err := closeFirst(); err == nil {
 		t.Fatal("ignored outstanding probe")
 	}
 	t.Setenv("PATH", old)
@@ -69,6 +66,39 @@ exec "$REAL_TABLE" "$@"`,
 		t.Fatalf("cleanup must retire only the recorded probe: %s", got)
 	}
 	if err := probe(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplyProbePreservesForeignRule(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	iptables, err := exec.LookPath("iptables")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_TABLE", iptables)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	script := `#!/bin/sh
+"$REAL_TABLE" "$@" || exit 1
+if [ "$3" = "-A" ]; then "$REAL_TABLE" -A "$4" -j RETURN; fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var pending string
+	err = firewall.CheckReply(t.Context(), t.Context(), "IPv4", func(chain string) error {
+		pending = chain
+		return nil
+	})
+	if err == nil || pending == "" {
+		t.Fatalf("probe lost the cleanup record: %q, %v", pending, err)
+	}
+	if rules := runCommand(t, iptables, "-S", pending); !strings.Contains(rules, "-j RETURN") || !strings.Contains(rules, "--ctdir REPLY") {
+		t.Fatalf("probe changed the shared chain: %s", rules)
+	}
+	runCommand(t, iptables, "-D", pending, "-j", "RETURN")
+	if err := firewall.RecoverReply(t.Context(), "IPv4", pending); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -151,7 +181,7 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 				method = "tunnel.reconcile"
 			case "probe cleanup":
 				families = []string{"IPv4"}
-				match = "-F"
+				binary, match = "iptables-restore", "--noflush"
 			case "gateway teardown":
 				s.RoutingTable = "auto"
 				s.Clients = testClients(testKey(t), "::/0")
@@ -248,7 +278,7 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 				t.Errorf("down-hook effects = %q", got)
 			}
 			if step == "probe cleanup" {
-				if out := runCommand(t, binary, "-S"); strings.Contains(out, "WG_CT_") {
+				if out := runCommand(t, "iptables", "-S"); strings.Contains(out, "WG_CT_") {
 					t.Errorf("conntrack probe survived shutdown: %s", out)
 				}
 			}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -36,7 +37,11 @@ func decodedAttrs(t *testing.T, data []byte) map[uint16][]byte {
 func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
 	const tag = "test-kernel-tag"
 	mapped := iputil.IPNetFromPrefix(netip.MustParsePrefix("::ffff:192.0.2.1/128"))
-	endpoint := netip.MustParseAddrPort("[fe80::a%2]:1234")
+	loopback, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := netip.AddrPortFrom(netip.MustParseAddr("fe80::a").WithZone(strconv.Itoa(loopback.Index)), 1234)
 	cfg := wgtypes.Config{FirewallMark: new(11), ReplacePeers: true, Peers: []wgtypes.PeerConfig{{
 		PublicKey: wgtypes.Key{1}, ReplaceAllowedIPs: true, AllowedIPs: slices.Repeat([]net.IPNet{mapped}, 257),
 		Endpoint: net.UDPAddrFromAddrPort(endpoint), PresharedKey: &wgtypes.Key{2},
@@ -76,7 +81,7 @@ func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
 			}
 			got, err := peerEndpoint(t.Context(), first[unix.WGPEER_A_ENDPOINT])
 			if err != nil || got.Addr().WithZone("") != endpoint.Addr().WithZone("") || got.Port() != endpoint.Port() ||
-				nlenc.Uint32(first[unix.WGPEER_A_ENDPOINT][24:]) != 2 {
+				nlenc.Uint32(first[unix.WGPEER_A_ENDPOINT][24:]) != uint32(loopback.Index) {
 				t.Fatalf("scoped endpoint = %v, %v", got, err)
 			}
 			if !bytes.Equal(first[unix.WGPEER_A_FLAGS], nlenc.Uint32Bytes(unix.WGPEER_F_REPLACE_ALLOWEDIPS)) || !bytes.Equal(first[unix.WGPEER_A_PRESHARED_KEY], cfg.Peers[0].PresharedKey[:]) {

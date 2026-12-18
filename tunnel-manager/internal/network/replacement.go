@@ -276,7 +276,7 @@ func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
 			return nil, err
 		}
 	}
-	device, err := withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
+	device, final, err := withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
 		live, err := control.Open(m.sessionContext, name)
 		if err == nil {
 			live.Release()
@@ -288,7 +288,7 @@ func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 {
+	if !final.Up || addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 {
 		return nil, nil
 	}
 	if err := verifyGateways(m.sessionContext, r.Index, r.Gateways); err != nil {

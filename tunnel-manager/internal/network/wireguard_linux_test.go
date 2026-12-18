@@ -1339,7 +1339,7 @@ func tunnelPing(t *testing.T, deadline time.Time) error {
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	echo := &icmp.Echo{ID: 42, Seq: 1, Data: []byte("wg-easy")}
+	echo := &icmp.Echo{ID: 42, Seq: 1, Data: []byte(rand.Text())}
 	b, err := (&icmp.Message{Type: ipv4.ICMPTypeEcho, Body: echo}).Marshal(nil)
 	if err != nil {
 		return err
@@ -1348,19 +1348,21 @@ func tunnelPing(t *testing.T, deadline time.Time) error {
 		return err
 	}
 	buf := make([]byte, 1500)
-	n, src, err := conn.ReadFrom(buf)
-	if err != nil {
-		return err
+	for {
+		n, src, err := conn.ReadFrom(buf)
+		if err != nil {
+			return err
+		}
+		reply, err := icmp.ParseMessage(1, buf[:n])
+		if err != nil {
+			return err
+		}
+		// A delayed reply from a timed-out attempt can reach this socket.
+		got, ok := reply.Body.(*icmp.Echo)
+		if ok && reply.Type == ipv4.ICMPTypeEchoReply && src.String() == "10.8.0.1" && got.ID == echo.ID && got.Seq == echo.Seq && bytes.Equal(got.Data, echo.Data) {
+			return nil
+		}
 	}
-	reply, err := icmp.ParseMessage(1, buf[:n])
-	if err != nil {
-		return err
-	}
-	got, ok := reply.Body.(*icmp.Echo)
-	if !ok || reply.Type != ipv4.ICMPTypeEchoReply || src.String() != "10.8.0.1" || got.ID != echo.ID || got.Seq != echo.Seq || !bytes.Equal(got.Data, echo.Data) {
-		return fmt.Errorf("unexpected ICMP reply from %s", src)
-	}
-	return nil
 }
 
 func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
@@ -1382,6 +1384,18 @@ func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	repaired := false
+	t.Cleanup(func() {
+		if repaired {
+			return
+		}
+		current, err := netlink.LinkByIndex(original.Index)
+		if err == nil && current.Attrs().Name == name && current.Type() == link.Type() && current.Attrs().Group == 0 {
+			if err := netlink.LinkSetGroup(current, int(link.Attrs().Group)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("stop after marker changed: %v", err)
 	}
@@ -1398,6 +1412,7 @@ func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
 	if err := netlink.LinkSetGroup(current, int(link.Attrs().Group)); err != nil {
 		t.Fatal(err)
 	}
+	repaired = true
 	// The link marker is repaired, but the control name now belongs to
 	// another process. Keep the supervised daemon until both match again.
 	control, err := m.WireGuardControl(name)
@@ -1429,5 +1444,28 @@ func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
 	}
 	if got, err := os.ReadFile(log); err != nil || string(got) != "pre\npost\n" {
 		t.Fatalf("down hooks after correction: %q (%v)", got, err)
+	}
+}
+
+func TestLinkMTUFieldWidth(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("MTU fits the netlink field")
+	}
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-mtu-width"
+	link, err := m.StartTunnel(name, vpn.WireGuard, testStartup(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooBig := int64(1<<32) + 1400
+	if err := m.SetMTU(name, int(tooBig)); err == nil {
+		t.Fatal("accepted a truncated MTU")
+	}
+	if got, err := m.Status(name); err != nil || got == nil || got.MTU != link.MTU {
+		t.Fatal("out-of-range MTU changed the link")
+	}
+	if err := m.SetMTU(name, 1400); err != nil {
+		t.Fatal(err)
 	}
 }

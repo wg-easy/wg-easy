@@ -57,7 +57,7 @@ var errRetiredGrant = errors.New("a saved client still requests a key pending re
 
 // A partial rotation can leave an older key claimed by a different client.
 // Reject the conflicting grant before any live or access-only write.
-func (a attempt) planSave(input desiredConfig, rejected map[int]PeerExport) (savePlan, error) {
+func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
 	if a.revoked != nil {
 		for _, client := range input.Clients {
 			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil && a.revoked[key] {
@@ -65,7 +65,7 @@ func (a attempt) planSave(input desiredConfig, rejected map[int]PeerExport) (sav
 			}
 		}
 	}
-	saved, err := input.configWithExport(rejected)
+	saved, err := input.configWithExport(input.ExportFields)
 	if err != nil {
 		return savePlan{}, err
 	}
@@ -78,9 +78,19 @@ func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, erro
 	if err != nil {
 		return savePlan{}, err
 	}
-	// Project grants before substituting the serving table. Table=off
-	// leaves the peer's default under operator control.
-	live := current.servingGrants(base)
+	u := savePlan{}
+	u.routes, u.routeErr = current.routePlan()
+	if u.routeErr == nil && u.routes.defaults != base.defaults {
+		// A gateway switch within an existing family and table is live.
+		// Other gateway changes leave ordinary sites on the serving table.
+		u.pending = ErrPendingDefaultRoutes
+		u.routes, u.routeErr = current.desiredRoutes(base.table, &base.defaults, nil)
+	}
+	table := base.table
+	if u.routeErr == nil {
+		table = u.routes.table
+	}
+	live := current.servingGrants(base.defaults, table)
 	if r := g.runtime.record; r.HasDownHooks() {
 		down := live
 		down.cleanupSettings(base, r)
@@ -88,16 +98,9 @@ func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, erro
 			live.downConfig = down.renderConfig()
 		}
 	}
-	u := savePlan{live: live}
+	u.live = live
 	if live.MTU == 0 || live.MTU != base.mtu {
 		u.transport = applyTransportAndMTU
-	}
-	u.routes, u.routeErr = current.routePlan()
-	if u.routeErr == nil && u.routes.defaults != base.defaults {
-		// A gateway switch within an existing family and table is live.
-		// Other gateway changes leave ordinary sites on the serving table.
-		u.pending = ErrPendingDefaultRoutes
-		u.routes, u.routeErr = live.desiredRoutes(base.table, &base.defaults, nil)
 	}
 	return u, nil
 }
@@ -129,7 +132,10 @@ type grantSettings struct {
 	filter *firewall.Config
 }
 
-func (s tunnelConfig) accessPolicy() grantSettings {
+// Even if a full save could change tables immediately, an access-only
+// write cannot. Always project its grants against the retained table.
+func (g *generation) accessPolicy(s tunnelConfig) grantSettings {
+	s = s.servingGrants(g.base.defaults, g.base.table)
 	peers := make([]vpn.Peer, len(s.peers))
 	for i, p := range s.peers {
 		peers[i] = vpn.Peer{ID: p.ID, PublicKey: p.PublicKey, PreSharedKey: p.PreSharedKey, AllowedIPs: p.AllowedIPs}
@@ -140,12 +146,13 @@ func (s tunnelConfig) accessPolicy() grantSettings {
 // A pending default must not widen a peer's AllowedIPs or its firewall
 // sources before that family is enabled. Removing an existing grant is
 // immediate. Keep the saved peer list intact for the export and restart.
-func (s tunnelConfig) servingGrants(base configuredTunnel) tunnelConfig {
-	if s.RoutingTable == "off" {
+func (s tunnelConfig) servingGrants(running defaultRoutes, effective tableSetting) tunnelConfig {
+	// Only a live Table=off leaves default grants under operator control.
+	if s.RoutingTable == "off" && effective.id == 0 {
 		return s
 	}
-	v4 := s.explicitSites[defaultIPv4] && !base.defaults.families.IPv4
-	v6 := s.explicitSites[defaultIPv6] && !base.defaults.families.IPv6
+	v4 := s.explicitSites[defaultIPv4] && !running.families.IPv4
+	v6 := s.explicitSites[defaultIPv6] && !running.families.IPv6
 	if !v4 && !v6 {
 		return s
 	}
@@ -198,6 +205,7 @@ func (g *generation) remainingSites(live tunnelConfig, verified vpn.SourceOwners
 // A rollback can never authorize publication of the proposed client addresses.
 func (s tunnelConfig) forServingStart(name string, base configuredTunnel, recorded hooks.Environment) (tunnelConfig, *routePlan, error) {
 	export := s.config
+	s = s.servingGrants(base.defaults, base.table)
 	s.RoutingTable = base.table.spelling(s.RoutingTable, recorded.Table)
 	s.MTU, s.Hooks = base.mtu, s.hookTemplates
 	device := *s.Device

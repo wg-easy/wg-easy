@@ -69,8 +69,15 @@ func endpointZoneIndex(ctx context.Context, zone string) (uint32, error) {
 	return uint32(link.Attrs().Index), nil
 }
 
-// A global destination scoped to a VRF uses its dynamic table but clears
-// the output-interface constraint before Linux consults its policy rules.
+// Linux clears the output-interface constraint for a global destination
+// scoped to a VRF master. A member uses the same table but keeps its OIF.
+func deviceScope(addr netip.Addr, index int, ownTable, masterTable uint32) (int, uint32) {
+	if ownTable != 0 && !iputil.RequiresIPv6Scope(addr) {
+		return 0, ownTable
+	}
+	return index, masterTable
+}
+
 func endpointScope(ctx context.Context, addr netip.Addr) (index int, vrf uint32, err error) {
 	if addr.Zone() == "" {
 		return 0, 0, nil
@@ -79,10 +86,20 @@ func endpointScope(ctx context.Context, addr netip.Addr) (index int, vrf uint32,
 	if err != nil {
 		return 0, 0, err
 	}
-	if master, ok := link.(*netlink.Vrf); ok && !iputil.RequiresIPv6Scope(addr) {
-		return 0, master.Table, nil
+	var ownTable, masterTable uint32
+	if master, ok := link.(*netlink.Vrf); ok {
+		ownTable = master.Table
+	} else if parent := link.Attrs().MasterIndex; parent != 0 && !iputil.RequiresIPv6Scope(addr) {
+		device, err := netlinkctx.Link(ctx, parent, "")
+		if err != nil {
+			return 0, 0, err
+		}
+		if master, ok := device.(*netlink.Vrf); ok {
+			masterTable = master.Table
+		}
 	}
-	return link.Attrs().Index, 0, nil
+	index, vrf = deviceScope(addr, link.Attrs().Index, ownTable, masterTable)
+	return index, vrf, nil
 }
 
 // Include the WireGuard UDP socket selectors so policy routing resolves the

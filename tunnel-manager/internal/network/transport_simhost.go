@@ -33,6 +33,9 @@ func (paths routeEndpoints) checkZones(ctx context.Context) error {
 }
 
 func checkCoveredPool(ctx context.Context, _ int, gateway netip.Prefix, paths routeEndpoints, _ bool, _ hookRouteChanges) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	route, err := simhost.ReadUplink()
 	if err != nil {
 		return err
@@ -64,6 +67,9 @@ func (s tunnelConfig) checkInitialMTU(ctx context.Context, name string, inputs *
 }
 
 func (inputs mtuInputs) detect(ctx context.Context, _ string, disableIPv6 bool) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	route, err := simhost.ReadUplink()
 	if err != nil {
 		return 0, err
@@ -96,6 +102,9 @@ func (inputs mtuInputs) detect(ctx context.Context, _ string, disableIPv6 bool) 
 			headers = ipv6Overhead
 		}
 		limit.consider(mtu, headers)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	return limit.usable(disableIPv6, inputs.transportPadding)
 }

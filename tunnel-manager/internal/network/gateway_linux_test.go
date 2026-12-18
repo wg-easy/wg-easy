@@ -713,6 +713,70 @@ func TestGatewayInstallAfterPreparation(t *testing.T) {
 	}
 }
 
+func TestAutomaticGatewayReservesEmptyVRF(t *testing.T) {
+	enterNetworkNamespace(t)
+	blue := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "blue"}, Table: 51820}
+	if err := netlink.LinkAdd(blue); err != nil {
+		if errors.Is(err, syscall.EOPNOTSUPP) {
+			t.Skip("requires kernel VRF support")
+		}
+		t.Fatal(err)
+	}
+	for _, mark := range []uint32{0, blue.Table} {
+		g, _, err := (policy.Families{IPv6: true}).Prepare(t.Context(), mark, false, nil, 0)
+		if err != nil || g.Table != 51821 || mark != 0 && g.Mark != mark {
+			t.Fatalf("automatic gateway with mark %d: %+v (%v)", mark, g, err)
+		}
+	}
+}
+
+func TestGatewayInstallRechecksRouting(t *testing.T) {
+	for _, fault := range []string{"priority", "extra route", "replaced default"} {
+		t.Run(fault, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			const name = "wg-rule-pair"
+			runCommand(t, "ip", "link", "add", name, "type", "dummy")
+			runCommand(t, "ip", "link", "set", name, "up")
+			link, err := netlink.LinkByName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, rules, err := (policy.Families{IPv6: true}).Prepare(t.Context(), 0, false, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			table := strconv.Itoa(int(g.Table))
+			runCommand(t, "ip", "-6", "route", "add", "default", "table", table, "dev", name, "proto", "242")
+			fired := false
+			save := func() error {
+				if len(g.Rules) == 2 && !fired {
+					fired = true
+					switch fault {
+					case "priority":
+						runCommand(t, "ip", "-6", "rule", "del", "pref", strconv.Itoa(int(rules[0].Priority)))
+					case "extra route":
+						runCommand(t, "ip", "-6", "route", "add", "2001:db8:1::/64", "table", table, "dev", "lo")
+					case "replaced default":
+						runCommand(t, "ip", "-6", "route", "replace", "default", "table", table, "dev", "lo", "proto", "242")
+					}
+				}
+				return nil
+			}
+			runCommand(t, "ip", "link", "set", "lo", "up")
+			err = g.Install(t.Context(), name, link.Attrs().Index, 51820, rules, nil, save)
+			if !fired || err == nil || fault == "priority" && !strings.Contains(err.Error(), fault) || fault != "priority" && !errors.Is(err, network.ErrRouteConflict) {
+				t.Fatalf("fault fired=%t, install: %v", fired, err)
+			}
+			if err := g.Remove(t.Context(), name, save); err != nil {
+				t.Fatal(err)
+			}
+			if got := runCommand(t, "ip", "-6", "rule"); strings.Contains(got, "lookup "+table) {
+				t.Fatal("gateway lookup survived rollback:", got)
+			}
+		})
+	}
+}
+
 func testGatewayInstallAfterPreparation(t *testing.T, fault string) {
 	enterNetworkNamespace(t)
 	const name = "wg-gw-late"

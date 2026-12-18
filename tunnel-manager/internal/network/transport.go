@@ -218,9 +218,6 @@ func (a *admission) checkPools(hooks bool) error {
 	var history hookRouteChanges
 	if a.old != nil && hooks {
 		history = a.m.generation(a.old.Name).link.hookRoutes
-	} else if a.phase == coldStart {
-		// No observation yet of this kernel installing a lower broadcast.
-		paths.noLowerBroadcast = true
 	}
 	if hooks {
 		paths.listenPort, paths.firewallMark = 0, 0

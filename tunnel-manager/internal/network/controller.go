@@ -187,10 +187,10 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 		return m.resumeActivation(p, r)
 	case restoreRejected:
 		if r.Grants != nil {
-			return m.recoverServing(p.reconciliation, r.Grants.desiredConfig)
+			return m.recoverServing(p.reconciliation, *r.Grants)
 		}
 		fallthrough
-	case restrict, restrictInvalid, refresh, refreshRejected:
+	case restrict, fallbackGrants, refresh, refreshRejected:
 		return m.reconcileGrants(p, r)
 	}
 
@@ -202,7 +202,7 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 	case update, withdraw:
 		return m.applyServing(p.reconciliation, *r.Serving, p.step)
 	case restore:
-		return m.recoverServing(p.reconciliation, r.Serving.desiredConfig)
+		return m.recoverServing(p.reconciliation, r.Serving.grants())
 	case cold, replace:
 		return m.prepareActivation(p, r)
 	}

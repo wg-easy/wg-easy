@@ -26,20 +26,26 @@ const rtaNextHopID = 30 // Linux RTA_NH_ID, absent from x/sys/unix.
 // The endpoint policy check also needs to see conditional routes that might
 // return a learned peer's traffic to the main table.
 func (t routeTable) read(ctx context.Context, index int, forEndpointPolicy bool) (routeSnapshot, error) {
-	return t.readRoutes(ctx, index, forEndpointPolicy, nil)
+	return t.readRoutes(ctx, index, routeRead{includeConditional: forEndpointPolicy})
 }
 
 type nexthopDump func() (map[uint32][]routeHop, error)
+
+type routeRead struct {
+	includeConditional bool
+	afterTeardown      bool
+	nexthops           nexthopDump
+}
 
 func onceNexthops(ctx context.Context) nexthopDump {
 	return sync.OnceValues(func() (map[uint32][]routeHop, error) { return readNexthops(ctx) })
 }
 
-func (t routeTable) readRoutes(ctx context.Context, index int, forEndpointPolicy bool, poolNexthops nexthopDump) (routeSnapshot, error) {
+func (t routeTable) readRoutes(ctx context.Context, index int, options routeRead) (routeSnapshot, error) {
 	live := make(routeSnapshot)
 	var parseErr error
 	err := netlinkctx.WalkRouteTable(ctx, t.family(), t.id, func(data []byte) bool {
-		parseErr = live.record(ctx, data, t, index, forEndpointPolicy, poolNexthops)
+		parseErr = live.record(ctx, data, t, index, options)
 		return parseErr == nil
 	})
 	if errors.Is(err, unix.ENOENT) {
@@ -53,7 +59,7 @@ func (t routeTable) readRoutes(ctx context.Context, index int, forEndpointPolicy
 func (t routeTable) collectRouteChanges(ctx context.Context, watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
 	return readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
 		updated := make(routeSnapshot)
-		if err := updated.record(ctx, msg.Data, t, index, true, nil); err != nil {
+		if err := updated.record(ctx, msg.Data, t, index, routeRead{includeConditional: true}); err != nil {
 			return false
 		}
 		for prefix := range updated {
@@ -83,7 +89,7 @@ func (m *Manager) watchHookRoutes(name string) func() {
 				return false
 			}
 			table := routeTable{unix.RT_TABLE_MAIN, msg.Data[0] == unix.AF_INET6}
-			return added.record(m.sessionContext, msg.Data, table, link.index, true, nil) == nil
+			return added.record(m.sessionContext, msg.Data, table, link.index, routeRead{includeConditional: true}) == nil
 		})
 		link.hookRoutes.unknown = link.hookRoutes.unknown || !complete
 		if len(added) != 0 && link.hookRoutes.changed == nil {
@@ -124,13 +130,19 @@ func readRouteChanges(watch *nl.NetlinkSocket, visit func(syscall.NetlinkMessage
 	return false
 }
 
-func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, linkIndex int, forEndpointPolicy bool, poolNexthops nexthopDump) error {
+// A peer's first UDP lookup precedes source selection. A selector such as
+// "from ::/1" can match even when no assigned address belongs to it.
+func matchesInitialSource(prefix netip.Prefix) bool {
+	return !prefix.IsValid() || prefix.Masked().Addr().IsUnspecified()
+}
+
+func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, linkIndex int, options routeRead) error {
 	if len(data) < unix.SizeofRtMsg {
 		return io.ErrUnexpectedEOF
 	}
 	msg := nl.DeserializeRtMsg(data)
 	conditional := msg.Src_len != 0 || msg.Tos != 0
-	if msg.Family != t.family() || (!forEndpointPolicy && conditional) || msg.Flags&unix.RTM_F_CLONED != 0 {
+	if msg.Family != t.family() || (!options.includeConditional && conditional) || msg.Flags&unix.RTM_F_CLONED != 0 {
 		return nil
 	}
 	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
@@ -164,9 +176,7 @@ func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, li
 			if !ok || addr.BitLen() != dst.BitLen() || !prefix.IsValid() {
 				return errors.New("invalid route source")
 			}
-			// Fresh peers start with an unspecified local source. Linux
-			// can match a source-specific entry such as "from ::/1".
-			route.otherSocket = route.otherSocket || !prefix.Masked().Addr().IsUnspecified()
+			route.otherSocket = route.otherSocket || !matchesInitialSource(prefix)
 			route.managed = false
 		case unix.RTA_DST:
 			addr, ok := netip.AddrFromSlice(value)
@@ -191,12 +201,12 @@ func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, li
 			} else {
 				route.nextHopID = nl.NativeEndian().Uint32(value)
 			}
-			if forEndpointPolicy && poolNexthops == nil {
+			if options.includeConditional && options.nexthops == nil {
 				route.offTunnel = false
 			}
 			route.direct = false
 		case unix.RTA_ENCAP, unix.RTA_ENCAP | unix.NLA_F_NESTED, unix.RTA_ENCAP_TYPE, unix.RTA_NEWDST:
-			if forEndpointPolicy {
+			if options.includeConditional {
 				route.offTunnel = false
 			}
 			route.direct = false
@@ -227,8 +237,8 @@ func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, li
 		}
 	case index != 0:
 		hops = []routeHop{{index: index}}
-	case route.nextHopID != 0 && poolNexthops != nil:
-		objects, err := poolNexthops()
+	case route.nextHopID != 0 && options.nexthops != nil:
+		objects, err := options.nexthops()
 		if err != nil {
 			return fmt.Errorf("read route nexthops: %w", err)
 		}
@@ -242,8 +252,8 @@ func (s routeSnapshot) record(ctx context.Context, data []byte, t routeTable, li
 		route.removedWithLink = removedWithLink(hops, linkIndex, anyHop)
 		route.nextHopID = 0
 	}
-	if poolNexthops != nil && msg.Type == unix.RTN_UNICAST {
-		if err := route.inspectHops(ctx, hops, linkIndex, msg); err != nil {
+	if options.nexthops != nil && msg.Type == unix.RTN_UNICAST {
+		if err := route.inspectHops(ctx, hops, linkIndex, msg, options.afterTeardown); err != nil {
 			return err
 		}
 	} else {
@@ -266,11 +276,10 @@ func removedWithLink(hops []routeHop, index int, anyHop bool) bool {
 
 // A carrier-down route can still win the lookup when Linux is configured
 // to use it. It cannot prove reachability. Keep those facts separate.
-func (r *liveRoute) inspectHops(ctx context.Context, hops []routeHop, linkIndex int, msg *nl.RtMsg) error {
+func (r *liveRoute) inspectHops(ctx context.Context, hops []routeHop, linkIndex int, msg *nl.RtMsg, afterTeardown bool) error {
 	r.skipped = true
 	for _, hop := range hops {
-		if hop.index == linkIndex && linkIndex != 0 {
-			r.offTunnel = false
+		if afterTeardown && hop.index == linkIndex && linkIndex != 0 {
 			continue
 		}
 		flags := hop.flags | msg.Flags
@@ -296,7 +305,7 @@ func (r *liveRoute) inspectHops(ctx context.Context, hops []routeHop, linkIndex 
 			r.index = 0
 		}
 		r.skipped = false
-		if hop.index <= 0 || hop.opaque || flags&(unix.RTNH_F_LINKDOWN|unix.RTNH_F_UNRESOLVED) != 0 {
+		if hop.index <= 0 || hop.index == linkIndex || hop.opaque || flags&(unix.RTNH_F_LINKDOWN|unix.RTNH_F_UNRESOLVED) != 0 {
 			r.offTunnel = false
 		}
 	}

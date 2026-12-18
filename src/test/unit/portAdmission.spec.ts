@@ -9,6 +9,7 @@ import {
   simulatedHost,
   unpublishedAfterDown,
 } from '../helpers/simulatedHost';
+import { ignoreMissing } from '../helpers/simulatedManager';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 
@@ -399,10 +400,18 @@ test('withholds readiness if PreDown changes the generation marker', async () =>
       unpublishedAfterDown(original.profile)
     );
   } finally {
-    const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
-    link.Group = driver.original.linkGroup;
-    await control('link.json', JSON.stringify(link));
-    await control('occupied');
+    try {
+      const saved = await readFile(join(dir, 'link.json'), 'utf8').catch(
+        ignoreMissing
+      );
+      if (saved !== undefined) {
+        const link = JSON.parse(saved);
+        link.Group = driver.original.linkGroup;
+        await control('link.json', JSON.stringify(link));
+      }
+    } finally {
+      await control('occupied');
+    }
   }
   await restartAndVerify(driver);
 });

@@ -52,11 +52,11 @@ func hasDownConfig(dir *os.File, name string) (bool, error) {
 
 func (j *HookJournal) openDownConfigs() (*os.File, error) {
 	path := filepath.Join(j.path, downConfigs)
-	if err := os.Mkdir(path, 0700); err == nil {
-		if err := j.Sync(); err != nil {
-			return nil, err
-		}
-	} else if !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	// A previous attempt can leave the entry visible before Sync succeeds.
+	if err := j.Sync(); err != nil {
 		return nil, err
 	}
 	return openPrivate(path, true)
@@ -81,8 +81,10 @@ func (j *HookJournal) PreserveDownConfig(name string) error {
 		return err
 	}
 	defer closeDirectory(dir)
-	if saved, err := hasDownConfig(dir, name); saved || err != nil {
+	if saved, err := hasDownConfig(dir, name); err != nil {
 		return err
+	} else if saved {
+		return dir.Sync() // Finish an interrupted writeAtomic without replacing the snapshot.
 	}
 	file := name + ".conf"
 	f, err := os.OpenFile(filepath.Join(filepath.Dir(j.Name()), file), os.O_RDONLY|ownerOpenFlags, 0)
@@ -152,9 +154,12 @@ func (j *HookJournal) ClearDownConfig(name string) error {
 		return err
 	}
 	defer closeDirectory(dir)
-	if err := os.Remove(filepath.Join(fdPath(dir), name+".conf")); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	return removeAndSync(dir, name+".conf")
+}
+
+// Retry the directory sync even if a previous attempt already unlinked the file.
+func removeAndSync(dir *os.File, name string) error {
+	if err := os.Remove(filepath.Join(fdPath(dir), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return dir.Sync()
@@ -274,12 +279,7 @@ func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.Addr
 func (j *HookJournal) SaveLearned(name string, record LearnedEndpoints) error {
 	file := learnedPrefix + name
 	if len(record.Peers) == 0 {
-		if err := os.Remove(filepath.Join(j.path, file)); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		return j.Sync()
+		return removeAndSync(j.File, file)
 	}
 	data, err := json.Marshal(record)
 	if err != nil {

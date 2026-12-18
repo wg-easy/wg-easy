@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -149,10 +148,18 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 				return err
 			}
 			if r != nil {
-				if r.Phase == state.HookHeld {
-					return hookHold(r.Name, r.Failed)
-				}
 				matches, err := j.OwnsLegacyHook(r)
+				if r.Phase == state.HookHeld {
+					// Release saves the hold before removing the private copy.
+					// Retry only that cleanup, never acknowledge the hold.
+					if matches {
+						err = j.ClearDownConfig(r.Name)
+						if err == nil {
+							m.generation(r.Name).cleanup = nil
+						}
+					}
+					return errors.Join(hookHold(r.Name, r.Failed), err)
+				}
 				if err != nil {
 					return err
 				}
@@ -248,21 +255,22 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 		}
 		return m.readDeviceStats(ctx, r.Name)
 	}
-	return withRecordedDevice(ctx, m, r, func(control vpn.Control) (*vpn.DeviceStats, error) {
+	stats, _, err := withRecordedDevice(ctx, m, r, func(control vpn.Control) (*vpn.DeviceStats, error) {
 		return control.Stats(ctx, r.Name)
 	})
+	return stats, err
 }
 
 // Use the same link and socket ownership checks for an inherited device's
 // routing observations, activation proof and grant withdrawal.
-func withRecordedDevice[T any](ctx context.Context, m *Manager, r *state.HookRecord, use func(vpn.Control) (*T, error)) (*T, error) {
+func withRecordedDevice[T any](ctx context.Context, m *Manager, r *state.HookRecord, use func(vpn.Control) (*T, error)) (*T, *Status, error) {
 	kind := recordedKind(r)
 	raw, err := lookupContext(ctx, r.Index, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if raw == nil || raw.Name != r.Name || !raw.hasRecordMarker(r) {
-		return nil, ErrForeignLink
+		return nil, nil, ErrForeignLink
 	}
 	device := peerDevice{link: *raw}
 	control := device.control()
@@ -270,35 +278,35 @@ func withRecordedDevice[T any](ctx context.Context, m *Manager, r *state.HookRec
 	if raw.Kind == "tuntap" {
 		if daemon := m.generation(r.Name).runtime.daemon; daemon != nil {
 			if daemon.Kind != kind {
-				return nil, ErrForeignLink
+				return nil, nil, ErrForeignLink
 			}
 			control = daemon.Control()
 		} else {
 			control, verifySocket, err = supervisor.RecoveryControl(r.Name, kind, socketID(r.Owner, r.Name))
 			if err != nil {
-				return nil, errors.Join(ErrForeignLink, err)
+				return nil, nil, errors.Join(ErrForeignLink, err)
 			}
 		}
 	} else if raw.Kind != kind {
-		return nil, ErrForeignLink
+		return nil, nil, ErrForeignLink
 	}
 	snapshot, err := use(control)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if verifySocket != nil {
 		if err := verifySocket(); err != nil {
-			return nil, errors.Join(ErrForeignLink, err)
+			return nil, nil, errors.Join(ErrForeignLink, err)
 		}
 	}
 	link, _, err := m.linkForTeardown(ctx, r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if link == nil {
-		return nil, ErrForeignLink
+		return nil, nil, ErrForeignLink
 	}
-	return snapshot, nil
+	return snapshot, link, nil
 }
 
 // Keep durable hints through every phase of teardown, including a retry that
@@ -573,27 +581,27 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 	}
 	// Preserve the final roaming endpoints before withdrawal clears the
-	// device. A storage failure must not prevent revocation.
-	var hintErr error
-	if sameNamespace && (replacement != "" || record.Unpublished && record.Phase == state.HookReady) {
+	// device. If the journal is unavailable, contain traffic and keep the
+	// device readable for retry. A failed suspension still needs withdrawal.
+	if sameNamespace && (replacement != "" || hasUnpublishedGrants(record)) {
 		snapshotLink := link
-		// Restart preflight and shutdown already captured the live endpoints.
-		if proposal != nil || mode == shutdownTeardown {
+		// Preflight and normal shutdown snapshot the serving generation.
+		// A discarded generation can already have lost its runtime record.
+		if !hasUnpublishedGrants(record) && (proposal != nil || mode == shutdownTeardown) {
 			snapshotLink = nil
 		}
-		hintErr = x.saveRecoveredEndpoints(snapshotLink, nil)
-		if errors.Is(hintErr, ErrForeignLink) {
-			return hintErr
+		if err := x.saveRecoveredEndpoints(snapshotLink, nil); err != nil {
+			if link == nil || record.Index == 0 || errors.Is(err, ErrForeignLink) {
+				return err
+			}
+			if stopErr := m.suspendGeneration(name, record); stopErr != nil {
+				return errors.Join(err, stopErr, x.withdrawUnpublished())
+			}
+			return err
 		}
 	}
 	if err := x.withdrawUnpublished(); err != nil {
-		return errors.Join(hintErr, err)
-	}
-	if hintErr != nil {
-		if link != nil && record.Index > 0 {
-			return errors.Join(hintErr, m.suspendGeneration(name, record))
-		}
-		return hintErr
+		return err
 	}
 	if sameNamespace && record.Phase == state.HookCreating {
 		if err := m.stopLink(name, owner, record); err != nil {
@@ -689,6 +697,11 @@ func (x *teardown) snapshot() error {
 	// its resources, including during recovery without a proposal.
 	link, same, err := x.m.linkForTeardown(x.m.cleanupContext, x.record)
 	if err != nil {
+		// PreDown can rename a still-serving generation. Only its recorded
+		// index, marker and backend may authorize suspension.
+		if x.link != nil {
+			return errors.Join(err, x.m.suspendGeneration(x.name, x.record))
+		}
 		return err
 	}
 	if !same || (link != nil && (x.link == nil || link.inheritedTUN != x.link.inheritedTUN)) {
@@ -940,7 +953,7 @@ func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
 	}
 	ctx, cancel := m.operationContext(m.lifetime(record.Name))
 	defer cancel()
-	if err := firewall.Guard(ctx, record.Name, !record.Env.DisableIPv6); err != nil {
+	if err := m.guardRecordedLink(ctx, record); err != nil {
 		return errors.Join(err, m.suspendGeneration(record.Name, record))
 	}
 	return nil

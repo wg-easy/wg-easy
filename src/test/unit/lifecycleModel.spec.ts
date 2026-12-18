@@ -42,26 +42,22 @@ async function adapter(
   );
   expect(driver.original.protocol).toBe(protocol);
   const model = { ...driver, conflict: phase, resource };
-  if (!gateway) {
-    if (phase === 'early') {
-      await control('occupied', '51901');
-    }
-    return {
-      ...model,
-      async step(action) {
-        return {
-          ...(await driver.act(action)),
-          ...(await observeDevice(action !== 'checkpoint')),
-        };
-      },
-    };
+  if (gateway) {
+    await control('default-table', phase === 'early' ? '600' : '');
+  } else if (phase === 'early') {
+    await control('occupied', '51901');
   }
-  await control('default-table', phase === 'early' ? '600' : '');
   const read = (file: string) => readFile(join(dir, file), 'utf8');
   return {
     ...model,
     async step(action) {
-      const observed = await driver.step(action);
+      const observed = {
+        ...(await driver.act(action)),
+        ...(await observeDevice(action !== 'checkpoint')),
+      };
+      if (!gateway || !observed.generation) {
+        return observed;
+      }
       if (userspace) {
         expect((await stat(join(dir, protocol, 'wg0.sock'))).isSocket()).toBe(
           true
@@ -318,6 +314,27 @@ test(
     );
   }
 );
+
+test('a reduced listener replay still checks the initial endpoint', async () => {
+  const run = (actions: Parameters<typeof checkSequence>[1]) =>
+    checkSequence(12, actions, async () => {
+      const driver = await adapter('preDown');
+      return {
+        ...driver,
+        async step(action) {
+          return {
+            ...(await driver.step(action)),
+            endpoint: '198.51.100.1:51820',
+          };
+        },
+      };
+    });
+  const error = /guarantee=endpoint .*replay=save$/;
+  await expect(
+    run(['save', 'restart', 'release', 'restart', 'beforeWrite', 'maintain'])
+  ).rejects.toThrow(error);
+  await expect(run(['save'])).rejects.toThrow(error);
+});
 
 test('distinguishes a rejected endpoint write from the successful retry', async () => {
   const { driver } = await simulatedHost();

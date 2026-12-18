@@ -1,10 +1,17 @@
-import { mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  rename,
+  rmdir,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { createClient } from '@libsql/client';
 import { expect, onTestFinished, vi } from 'vitest';
 
-import { simulatedManager } from './simulatedManager';
+import { ignoreMissing, simulatedManager } from './simulatedManager';
 import { vpnDatabaseFixture, watchAssignments } from './database';
 import { profileAddresses, type Action, type Driver } from './lifecycleModel';
 import { testKey } from './wireguardKeys';
@@ -236,20 +243,13 @@ export async function simulatedHost(
           );
           break;
         case 'lostRevoke':
-          // The model drives both recovery passes explicitly. Keep the
-          // background reconnect timer from racing the first observation.
-          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-          try {
-            await crashBeforeReply('"accessProof"', () =>
-              expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
-                status: 503,
-                data: { committed: true },
-              })
-            );
-            rejected = true;
-          } finally {
-            vi.useRealTimers();
-          }
+          await crashBeforeReply('"accessProof"', () =>
+            expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
+              status: 503,
+              data: { committed: true },
+            })
+          );
+          rejected = true;
           break;
         case 'armCheckpoint':
           await lifecycle.commit(
@@ -267,18 +267,29 @@ export async function simulatedHost(
             (tx) => tx.hooks.update({ preDown: '' }),
             'live'
           );
-          const file = join(dir, '.wg-easy/go-hooks-wg0');
+          const restore = async () => {
+            await control('block-checkpoint');
+            const file = join(dir, '.wg-easy/go-hooks-wg0');
+            const backup = file + '.previous';
+            if (await lstat(backup).catch(ignoreMissing)) {
+              await rmdir(file);
+              await rename(backup, file);
+            }
+          };
           await control('block-checkpoint', 'yes');
           try {
             await expect(lifecycle.restart()).rejects.toThrow(
               /directory|exists/
             );
+            rejected = true;
           } finally {
-            await control('block-checkpoint');
+            await restore().catch((error: unknown) => {
+              // Preserve any earlier failure of the restart assertion.
+              if (rejected) {
+                throw error;
+              }
+            });
           }
-          rejected = true;
-          await rmdir(file);
-          await rename(file + '.previous', file);
           break;
         }
         case 'enable':

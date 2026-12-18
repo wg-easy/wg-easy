@@ -49,7 +49,7 @@ func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConf
 	if filtering {
 		cfg.Clients = make([]firewall.Client, len(s.Clients))
 	}
-	var export strings.Builder
+	var live, export strings.Builder
 	for i, c := range s.Clients {
 		p := &peers[i]
 		hosts := len(p.AllowedIPs)
@@ -76,6 +76,10 @@ func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConf
 				cfg.Clients[i].IPv6Address = ""
 			}
 		}
+		writePeer(&live, c, values)
+		if len(rejected) == 0 {
+			continue
+		}
 		if fields, ok := rejected[c.ID]; ok {
 			if fields.Endpoint != nil {
 				c.ServerEndpoint = fields.Endpoint
@@ -85,7 +89,7 @@ func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConf
 		writePeer(&export, c, values)
 	}
 	s.Firewall = &cfg
-	return tunnelConfig{desiredConfig: s, peers: peers, peerConfig: export.String(), explicitSites: explicitSites}, nil
+	return tunnelConfig{desiredConfig: s, peers: peers, peerConfig: live.String(), exportPeers: export.String(), explicitSites: explicitSites}, nil
 }
 
 func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {

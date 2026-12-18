@@ -1,4 +1,4 @@
-import { readFile, unlink } from 'node:fs/promises';
+import { mkdir, readFile, rename, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { createClient, LibsqlError } from '@libsql/client';
@@ -139,6 +139,37 @@ test.each(['gateway', 'listener', 'grant', 'disable'])(
     );
   }
 );
+
+test('a live export failure after recovered publication only needs a sync', async () => {
+  const { dir, store, observe } = await interrupted();
+  const config = join(dir, 'wg0.conf');
+  await rename(config, config + '.saved');
+  await mkdir(config);
+  try {
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      outcome: { terminal: { scope: 'live', state: 'published' } },
+    });
+    expect(await observe()).toMatchObject({
+      publications: 1,
+      ready: true,
+      restartRequired: false,
+    });
+    expect(
+      lifecycle.interfaceStatus(await store.interfaces.get())
+    ).toMatchObject({
+      restartReason: undefined,
+      syncReason: expect.stringContaining('wg0.conf'),
+    });
+  } finally {
+    await rmdir(config);
+    await rename(config + '.saved', config);
+  }
+  await lifecycle.maintain();
+  expect(await observe()).toMatchObject({
+    publications: 1,
+    syncPending: false,
+  });
+});
 
 test('recognizes an already committed allocation without touching the managed replacement', async () => {
   const { driver, replacement, store } = await interrupted();
@@ -328,23 +359,63 @@ test.each(['managed', 'inherited', 'inherited before proof'])(
   }
 );
 
-test('remembers a roaming endpoint before withdrawing inherited grants', async () => {
-  const { driver, dir, control, teardown } = await interrupted('activation');
-  const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
-  link.Device.Peers[0].Endpoint = { IP: '10.91.0.99', Port: 51821 };
-  await control('link.json', JSON.stringify(link));
-  await lifecycle.commit(
-    (tx) => tx.clients.update(1, { name: 'Updated' }),
-    'peer'
-  );
-  expect(await teardown()).toEqual([
-    { address: '10.8.0.42', peers: 0, configPeers: 0 },
-  ]);
-  const hints = JSON.parse(
-    await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
-  );
-  expect(hints.peers[driver.key]).toBe('10.91.0.99:51821');
-});
+test.each([
+  'inherited',
+  'inherited retry',
+  'shutdown',
+  'shutdown after discard',
+])(
+  'remembers a roaming endpoint before withdrawing unpublished grants during %s',
+  async (scenario) => {
+    const managed = scenario.startsWith('shutdown');
+    const { driver, dir, control, teardown } = await interrupted(
+      managed ? undefined : 'activation'
+    );
+    const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
+    link.Device.Peers[0].Endpoint = { IP: '10.91.0.99', Port: 51821 };
+    await control('link.json', JSON.stringify(link));
+    if (scenario !== 'inherited') {
+      const journal = join(dir, '.wg-easy/go-learned-wg0');
+      await mkdir(journal);
+      try {
+        if (scenario !== 'shutdown') {
+          await expect(
+            lifecycle.commit(
+              (tx) => tx.clients.update(1, { name: 'First edit' }),
+              'peer'
+            )
+          ).rejects.toMatchObject({
+            outcome: { ready: false, next: 'recover' },
+          });
+        }
+        if (managed) {
+          await expect(lifecycle.stop()).rejects.toThrow(
+            'Tunnel manager exited (1)'
+          );
+        }
+        await expect(teardown()).rejects.toMatchObject({ code: 'ENOENT' });
+        const held = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
+        expect(held.Up).toBe(false);
+        expect(held.Device.Peers?.[0]?.Endpoint).toMatchObject(
+          link.Device.Peers[0].Endpoint
+        );
+      } finally {
+        await rmdir(journal);
+      }
+    }
+    await lifecycle.commit(
+      (tx) => tx.clients.update(1, { name: 'Updated' }),
+      'peer'
+    );
+    expect(await teardown()).toEqual([
+      { address: '10.8.0.42', peers: 0, configPeers: 0 },
+    ]);
+    const hints = JSON.parse(
+      await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+    );
+    expect(hints.peers[driver.key]).toBe('10.91.0.99:51821');
+  }
+);
 
 test.each([false, true])(
   'defers PreDown when withdrawing discarded grants fails (filtering %s)',

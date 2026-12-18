@@ -29,7 +29,7 @@ const (
 	update
 	withdraw
 	restrict
-	restrictInvalid
+	fallbackGrants
 	restore
 	refresh
 	restoreRejected
@@ -41,7 +41,7 @@ func (step work) input() requestKind {
 	switch step {
 	case exportHeld:
 		return requestHeld
-	case restrict, restrictInvalid, refresh, restoreRejected, refreshRejected:
+	case restrict, fallbackGrants, refresh, restoreRejected, refreshRejected:
 		return requestGrants
 	case cold:
 		return requestCold
@@ -229,7 +229,9 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 				c.report.PendingRoutes = routes.Error()
 			}
 			if e.step == publishRecovered {
-				o.RestartRequired, o.SyncPending, o.Next = false, true, Sync
+				// Managed acknowledgement rechecked the live generation.
+				// The next settings read can fail independently of readiness.
+				o.Ready, o.RestartRequired, o.SyncPending, o.Next = true, false, true, Sync
 				return update
 			}
 			return done
@@ -266,12 +268,15 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		o.Ready, o.RestartRequired, o.Next = false, true, Recover
 		return done
 	}
-	if e.invalid && e.step != cold {
-		// Invalid saved settings cannot prevent an independent restriction.
+	if e.readFailed && e.step != cold {
 		if e.step == update || e.step == withdraw {
 			o.requestSync()
 		}
-		return restrictInvalid
+		// A temporary read error is just as dangerous as invalid settings
+		// when a key is being retired. Obtain independent access evidence.
+		if e.invalid || r.revoked != nil {
+			return fallbackGrants
+		}
 	}
 	if e.step == replace && e.err != nil && !e.readFailed {
 		switch {
@@ -375,7 +380,7 @@ func (c *controller) recordResult(e event) {
 		if e.err != nil {
 			c.failure = fmt.Errorf("%w\n%v", c.failure, e.err)
 		}
-	case discardStart, restrictInvalid, refresh:
+	case discardStart, fallbackGrants, refresh:
 		if e.err != nil {
 			c.failure = errors.Join(c.failure, e.err)
 		}

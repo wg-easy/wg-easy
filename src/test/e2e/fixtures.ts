@@ -224,7 +224,7 @@ export const test = base.extend<{
               'none',
               '--volumes-from',
               id,
-              process.env.E2E_IMAGE ?? 'wg-easy-e2e:local',
+              process.env.E2E_IMAGE || 'wg-easy-e2e:local',
               'cli',
               ...args,
             ]);

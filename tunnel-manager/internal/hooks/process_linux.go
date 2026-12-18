@@ -73,7 +73,7 @@ func checkHookGroup(fd int, acknowledge bool) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return errors.Join(ErrUnconfirmedGroup, err)
 	}
 	marker := os.NewFile(uintptr(markerFD), groupMarker)
 	defer marker.Close()
@@ -85,14 +85,17 @@ func checkHookGroup(fd int, acknowledge bool) error {
 	// every holder, even on an explicit restart.
 	if err := flock(marker, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		if !errors.Is(err, unix.EWOULDBLOCK) {
-			return err
+			return errors.Join(ErrUnconfirmedGroup, err)
 		}
 		data, err := io.ReadAll(io.LimitReader(marker, int64(len(shellSuccess)+1)))
 		if err != nil || string(data) != shellSuccess {
-			return ErrUnconfirmedGroup
+			return errors.Join(ErrUnconfirmedGroup, err)
 		}
 	}
-	return unix.Unlinkat(fd, groupMarker, 0)
+	if err := unix.Unlinkat(fd, groupMarker, 0); err != nil {
+		return errors.Join(ErrUnconfirmedGroup, err)
+	}
+	return nil
 }
 
 func runHook(ctx context.Context, script io.Reader, env []string, journal *os.File) error {
@@ -140,6 +143,11 @@ func runHook(ctx context.Context, script io.Reader, env []string, journal *os.Fi
 		defer cancel()
 		select {
 		case err = <-finished:
+			// CommandContext can report cancellation after the supervisor
+			// already cleared its marker and committed a successful exit.
+			if err != nil && errors.Is(err, run.Err()) && monitor.ProcessState.Success() {
+				err = nil
+			}
 		case <-drain.Done():
 			return errors.Join(ErrUnconfirmedGroup, drain.Err(), reader.Close(), closeLifetime())
 		}

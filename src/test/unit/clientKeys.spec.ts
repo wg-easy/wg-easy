@@ -232,6 +232,24 @@ describe('device-held private keys', () => {
     expect(manager.serving).toHaveBeenCalledOnce();
   });
 
+  test('only the first failed key replacement reports a committed change', async () => {
+    const { clientId } = await register(firstKey);
+    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    await manager.control('fault', 'read-routes');
+    try {
+      await expect(replace(clientId, firstKey, nextKey)).rejects.toMatchObject({
+        data: { committed: true },
+      });
+      expect((await clients.get(clientId))?.publicKey).toBe(nextKey);
+      await expect(replace(clientId, firstKey, nextKey)).rejects.toMatchObject({
+        message: 'The tunnel could not apply the client settings.',
+        data: undefined,
+      });
+    } finally {
+      await manager.control('fault');
+    }
+  });
+
   test('creation and replacement reject invalid or conflicting keys before applying changes', async () => {
     const { clientId } = await register(firstKey);
     const serverKey = Buffer.alloc(32, 3).toString('base64');

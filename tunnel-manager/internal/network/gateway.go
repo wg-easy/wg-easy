@@ -7,7 +7,7 @@ import (
 
 // A down hook or PreUp can free the gateway's priorities, routes or
 // firewall extensions. The socket mark still feeds route and MTU prediction.
-// Installation verifies individual rules. PostUp can replace them afterwards.
+// PostUp can change the verified rules and table.
 func gatewayResource() prerequisite {
 	return prerequisite{
 		handoff: throughPreUp,
@@ -22,7 +22,7 @@ func gatewayResource() prerequisite {
 
 func (x *startup) verifyGateway(device *vpn.DeviceStats) error {
 	if gateway := x.record.Gateway; gateway != nil {
-		return gateway.Verify(x.ctx, x.name, uint32(device.FirewallMark))
+		return gateway.Verify(x.ctx, x.name, x.record.Index, uint32(device.FirewallMark))
 	}
 	return nil
 }

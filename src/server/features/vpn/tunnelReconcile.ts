@@ -127,7 +127,7 @@ function failedAnswer(
   request: Request,
   outcome: LifecycleOutcome,
   invalid: boolean
-): DataResponse {
+): Extract<DataResponse, { failure: string }> {
   if ('request' in request || request.kind === 'publish') {
     const started = 'request' in request;
     const operation = outcome.operation === 'start' ? 'start' : 'activate';
@@ -171,7 +171,7 @@ export async function reconcileTunnel(
   access: ReturnType<PeerAccess['begin']>
 ): Promise<Completion> {
   let proposal: Proposal | undefined;
-  let localFailure: unknown;
+  let localFailure: { cause: unknown; message: string } | undefined;
   let next: Command = command;
   try {
     for (;;) {
@@ -189,7 +189,10 @@ export async function reconcileTunnel(
         const invalid = error instanceof InvalidSnapshot;
         resume = failedAnswer(result, outcome, invalid);
         if ('request' in result || !['grants', 'held'].includes(result.kind)) {
-          localFailure = invalid ? error.cause : error;
+          localFailure = {
+            cause: invalid ? error.cause : error,
+            message: resume.failure,
+          };
         }
       }
       source.assertOpen();
@@ -211,19 +214,16 @@ export async function reconcileTunnel(
     access.finish(outcome, false);
     // Keep the validation status, but include any subsequent failure applying
     // fallback grants. A successful restriction adds no diagnostic.
-    if (
-      localFailure instanceof Error &&
-      cause instanceof Error &&
-      cause.message.startsWith(invalidSettings + '\n')
-    ) {
-      localFailure.message += cause.message.slice(invalidSettings.length);
+    const error = cause instanceof Error ? cause : new Error(String(cause));
+    if (localFailure?.cause instanceof Error) {
+      const { cause: local, message } = localFailure;
+      if (error.message.startsWith(message + '\n')) {
+        local.message += error.message.slice(message.length);
+      } else if (!outcome && error.message !== message) {
+        local.message += '\n' + error.message;
+      }
+      return { outcome, error: Object.assign(local, { outcome }) };
     }
-    const error =
-      localFailure instanceof Error
-        ? Object.assign(localFailure, { outcome })
-        : cause instanceof Error
-          ? cause
-          : new Error(String(cause));
     return { outcome, error };
   }
 }

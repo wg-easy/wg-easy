@@ -226,10 +226,7 @@ func (j *HookJournal) ClearLegacyHook() error {
 	if restored, err := j.restoreRetiredMarker(); restored || err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(j.path, legacyHookMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return j.Sync()
+	return removeAndSync(j.File, legacyHookMarker)
 }
 
 func (j *HookJournal) restoreRetiredMarker() (bool, error) {

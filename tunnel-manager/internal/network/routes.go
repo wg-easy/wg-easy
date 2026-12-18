@@ -17,7 +17,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-var ErrRouteConflict = errors.New("conflicting route")
+var ErrRouteConflict = policy.ErrRouteConflict
 
 var (
 	defaultIPv4 = netip.PrefixFrom(netip.IPv4Unspecified(), 0)
@@ -29,8 +29,8 @@ type routeTable struct {
 	ipv6 bool
 }
 
-// Linux drops link-bound routes when the link is deleted. Ownership only
-// needs to live for the generation that successfully added each prefix.
+// Linux drops link-bound routes when the link is deleted. In a generation's
+// ownership map a false entry awaits confirmation after a lost add ACK.
 type routeState map[routeTable]map[netip.Prefix]bool
 
 // The zero value disables routing. In auto mode sites use the main table
@@ -296,7 +296,8 @@ const shutdownHintTimeout = 250 * time.Millisecond
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	r := m.generation(name).runtime.record
-	if r == nil || link.routePlan == nil || (len(link.routePlan.passive) == 0 && link.hintsSaved(nil)) {
+	// Teardown snapshots unpublished grants immediately before withdrawal.
+	if r == nil || hasUnpublishedGrants(r) || link.routePlan == nil || (len(link.routePlan.passive) == 0 && link.hintsSaved(nil)) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(m.sessionContext, shutdownHintTimeout)
@@ -370,12 +371,14 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		}
 	}
 	pending, err = desired.syncRoutes(link, current.routes, entries, paths)
+	// Peer changes have taken effect. Even a failed route batch can leave
+	// some of their sites installed. Maintenance must follow this plan.
+	current.learned, current.routePlan = durable, desired
+	current.watchSites = err != nil || desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
 	if err != nil {
 		return pending, err
 	}
 	// The kernel is already serving these routes, even if persisting their hints fails.
-	current.learned, current.routePlan = durable, desired
-	current.watchSites = desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
 	r := g.runtime.record
 	if r == nil {
 		current.savedLearned = durable // Startup publishes these with its open journal.

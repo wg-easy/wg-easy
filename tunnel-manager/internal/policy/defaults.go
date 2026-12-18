@@ -1,8 +1,14 @@
 package policy
 
-import "github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+import (
+	"errors"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+)
 
 const RouteProtocol = 242
+
+var ErrRouteConflict = errors.New("conflicting route")
 
 // AllocationError means existing host policy leaves no room for an automatic gateway.
 type AllocationError string

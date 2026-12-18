@@ -3,14 +3,18 @@
 package supervisor
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-func TestSimulatedStopRetriesCleanupAfterListenerClosed(t *testing.T) {
+func socketTestDir(t *testing.T) string {
+	t.Helper()
 	previous := simhost.Dir
 	dir, err := os.MkdirTemp("", "wg-stop-")
 	if err != nil {
@@ -18,6 +22,44 @@ func TestSimulatedStopRetriesCleanupAfterListenerClosed(t *testing.T) {
 	}
 	simhost.Dir = dir
 	t.Cleanup(func() { simhost.Dir = previous; os.RemoveAll(dir) })
+	return dir
+}
+
+func TestRecoverRetainsStagingAliasOnPublicRemovalFailure(t *testing.T) {
+	socketTestDir(t)
+	const name, kind, id = "wg0", "wireguard", "wgt12"
+	staging, private, public := socketPaths(name, kind, id)
+	listener, err := openControlSocket(staging, private, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.UnixListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	err = inspectSockets(name, kind, id, vpn.Control{}, func(path string) error {
+		if path == public {
+			return syscall.EBUSY
+		}
+		return os.Remove(path)
+	})
+	if !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("busy public socket: %v", err)
+	}
+	if err := Recover(name, kind, id); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{public, staging} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived recovery: %v", path, err)
+		}
+	}
+}
+
+func TestSimulatedStopRetriesCleanupAfterListenerClosed(t *testing.T) {
+	dir := socketTestDir(t)
 	link := &simhost.Link{Index: 12, Protocol: "wireguard"}
 	link.Device.Name = "wg0"
 	process, err := StartSimulated(link, "wgt12", nil)

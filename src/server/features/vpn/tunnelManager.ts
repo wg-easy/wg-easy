@@ -173,6 +173,34 @@ const peerStats = z.array(
   })
 );
 
+// Only coalesce reads from the same generation. Invalidated requests
+// still count toward the limit until their own replies arrive.
+function pendingReads<T>() {
+  const active = new Map<string, Promise<T>>();
+  let count = 0;
+  return {
+    clear: () => active.clear(),
+    read(name: string, start: () => Promise<T>) {
+      const current = active.get(name);
+      if (current) {
+        return current;
+      }
+      if (count >= maxPendingReads) {
+        throw createError({ status: 503, message: 'Tunnel manager is busy' });
+      }
+      const request = start().finally(() => {
+        count--;
+        if (active.get(name) === request) {
+          active.delete(name);
+        }
+      });
+      count++;
+      active.set(name, request);
+      return request;
+    },
+  };
+}
+
 export function startTunnelManager(executable: string) {
   const child = spawn(executable, ['--parent-pid', String(process.pid)], {
     // The server closes stdin to interrupt active work and start teardown.
@@ -190,9 +218,8 @@ export function startTunnelManager(executable: string) {
     }
   >();
   let lastId = 0;
-  let pendingStats = 0;
-  const observations = new Map<string, Promise<z.infer<typeof peerStats>>>();
-  const pendingProbes = new Map<string, Promise<boolean>>();
+  const observations = pendingReads<z.infer<typeof peerStats>>();
+  const pendingProbes = pendingReads<boolean>();
   let closing = false;
   let teardownTimer: NodeJS.Timeout | undefined;
   const teardownTimeout = Promise.withResolvers<Error>();
@@ -314,37 +341,15 @@ export function startTunnelManager(executable: string) {
     },
     async ready(name: string) {
       ensureOpen();
-      const active = pendingProbes.get(name);
-      if (active) {
-        return active;
-      }
-      if (pendingProbes.size >= maxPendingReads) {
-        throw createError({ status: 503, message: 'Tunnel manager is busy' });
-      }
-      const probe = call('tunnel.ready', { name }, z.boolean()).finally(() => {
-        pendingProbes.delete(name);
-      });
-      pendingProbes.set(name, probe);
-      return probe;
+      return pendingProbes.read(name, () =>
+        call('tunnel.ready', { name }, z.boolean())
+      );
     },
     async peerStats(name: string) {
       ensureOpen();
-      const active = observations.get(name);
-      if (active) {
-        return active;
-      }
-      if (pendingStats >= maxPendingReads) {
-        throw createError({ status: 503, message: 'Tunnel manager is busy' });
-      }
-      pendingStats++;
-      const read = call('tunnel.peerStats', { name }, peerStats).finally(() => {
-        pendingStats--;
-        if (observations.get(name) === read) {
-          observations.delete(name);
-        }
-      });
-      observations.set(name, read);
-      return read;
+      return observations.read(name, () =>
+        call('tunnel.peerStats', { name }, peerStats)
+      );
     },
     verifyPublication(name: string, token: string, addressPlan: string) {
       return call(
@@ -362,6 +367,7 @@ export function startTunnelManager(executable: string) {
       ).finally(() => {
         // Recovery can retire a link under an earlier interface name.
         observations.clear();
+        pendingProbes.clear();
       });
     },
     check(

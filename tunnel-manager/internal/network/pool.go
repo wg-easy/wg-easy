@@ -100,11 +100,19 @@ func preferred(entries []liveRoute) (direct bool, metric uint32) {
 func (s routeSnapshot) blockedPrefixes(addr netip.Addr, scope int, wanted map[netip.Prefix]bool, proposedMetric uint32, protected func() int, blocked map[netip.Prefix]netip.Addr) {
 	for bits := addr.BitLen(); bits >= 0; bits-- {
 		prefix := netip.PrefixFrom(addr, bits).Masked()
-		entries := s[prefix]
-		_, metric := preferred(entries)
-		offTunnel := len(entries) != 0 && !slices.ContainsFunc(entries, func(r liveRoute) bool {
-			return r.metric == metric && (!r.offTunnel || scope != 0 && r.index != scope)
-		})
+		var metric uint32
+		var found, offTunnel bool
+		for _, route := range s[prefix] {
+			if route.skipped {
+				continue
+			}
+			protected := route.offTunnel && (scope == 0 || route.index == scope)
+			if !found || route.metric < metric {
+				found, metric, offTunnel = true, route.metric, protected
+			} else if route.metric == metric {
+				offTunnel = offTunnel && protected
+			}
+		}
 		if offTunnel && metric < proposedMetric {
 			break // The existing route wins even for this exact prefix.
 		}

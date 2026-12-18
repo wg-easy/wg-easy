@@ -33,13 +33,13 @@ func withSocket(path string, owner os.FileInfo, operation func(string) error) er
 
 // Recover releases socket names left by SIGKILL while holding the installation lease.
 func Recover(name, kind, control string) error {
-	return inspectSockets(name, kind, control, vpn.Control{}, true)
+	return inspectSockets(name, kind, control, vpn.Control{}, os.Remove)
 }
 
 // CheckRecovery verifies the slots teardown must reclaim before PostDown.
 // The serving socket's own links become recoverable when its daemon stops.
 func CheckRecovery(name, kind, control string, serving vpn.Control) error {
-	return inspectSockets(name, kind, control, serving, false)
+	return inspectSockets(name, kind, control, serving, state.CheckRemoval)
 }
 
 // CheckPublicHandoff accepts an empty name or a socket that teardown will
@@ -71,7 +71,7 @@ func CheckPublicHandoff(name, kind, control string, serving *Process) error {
 	return &os.PathError{Op: "publish socket", Path: public, Err: os.ErrExist}
 }
 
-func inspectSockets(name, kind, control string, serving vpn.Control, remove bool) error {
+func inspectSockets(name, kind, control string, serving vpn.Control, operation func(string) error) error {
 	staging, private, public := socketPaths(name, kind, control)
 	if serving.SocketInode != nil && serving.Kind == kind && serving.Name == controlName(control) {
 		// Stop also releases the published name if the other entries vanished.
@@ -92,19 +92,11 @@ func inspectSockets(name, kind, control string, serving vpn.Control, remove bool
 				return err
 			}
 		}
-		if !remove {
-			for _, alias := range []string{public, staging, private} {
-				if err := withSocket(alias, info, state.CheckRemoval); err != nil {
-					return err
-				}
+		// Either generated alias may be the only proof of ownership on retry.
+		for _, alias := range []string{public, staging, private} {
+			if err := withSocket(alias, info, operation); err != nil {
+				return err
 			}
-			continue
-		}
-		if err := errors.Join(removeSocket(public, info), removeSocket(staging, info)); err != nil {
-			return err
-		}
-		if err := removeSocket(private, info); err != nil {
-			return err
 		}
 	}
 	return nil

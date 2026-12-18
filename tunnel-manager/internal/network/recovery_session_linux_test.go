@@ -75,6 +75,7 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 	session, disconnect := context.WithCancel(parent)
 	defer disconnect()
 	disconnected := make(chan struct{})
+	server, shutdown := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -83,6 +84,7 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 			if err != nil {
 				return
 			}
+			stop := context.AfterFunc(server, func() { _ = conn.Close() })
 			var req [7]byte
 			if _, err := io.ReadFull(conn, req[:]); err == nil && string(req[:]) == "get=1\n\n" {
 				if first {
@@ -93,10 +95,12 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 					_, _ = io.WriteString(conn, "errno=0\n\n")
 				}
 			}
+			stop()
 			_ = conn.Close()
 		}
 	}()
 	defer func() {
+		shutdown()
 		_ = listener.Close()
 		<-done
 	}()
@@ -168,7 +172,7 @@ func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
 
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = withRecordedDevice(canceled, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
+	_, _, err = withRecordedDevice(canceled, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
 		t.Fatal("started a device operation after its budget expired")
 		return nil, nil
 	})
@@ -195,7 +199,7 @@ func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 	used := false
-	stats, err := withRecordedDevice(step, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
+	stats, _, err := withRecordedDevice(step, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
 		used = true
 		return &vpn.DeviceStats{}, nil
 	})

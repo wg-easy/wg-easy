@@ -538,17 +538,24 @@ func (t table) removalBatch(listing filterListing, id uint64) *filterBatch {
 	return batch
 }
 
-// Exact matching is required to delete a rule. For an unverified chain,
-// additional matches on a tunnel jump still leave a cleanup obligation.
-func (t table) referencesTunnel(rules []string) bool {
-	for _, rule := range rules {
+// A host dispatcher may still reach an unverified chain. Follow both jumps
+// and gotos, excluding only rules whose input selector rules out the tunnel.
+func (t table) referencesTunnel(listing filterListing, parent string, seen map[string]bool) bool {
+	if seen[parent] {
+		return false
+	}
+	seen[parent] = true
+	for _, rule := range listing.rules[parent] {
 		args := ruleArgs(rule)
-		if args == nil && (strings.HasSuffix(rule, "-j "+t.chain()) || strings.HasSuffix(rule, "-g "+t.chain())) {
-			// A foreign match we cannot parse cannot prove the jump harmless.
-			return true
+		if args == nil {
+			// An unrecognized match cannot prove a trailing jump harmless.
+			fields := strings.Fields(rule)
+			if len(fields) >= 2 {
+				args = fields[len(fields)-2:]
+			}
 		}
 		// With no input selector the jump also applies to the tunnel.
-		input, target := true, false
+		input, target := true, ""
 		for i := 0; i+1 < len(args); i++ {
 			switch args[i] {
 			case "-i":
@@ -558,12 +565,12 @@ func (t table) referencesTunnel(rules []string) bool {
 					input = !input
 				}
 			case "-j", "-g":
-				target = args[i+1] == t.chain()
+				target = args[i+1]
 			case "--comment":
 				i++
 			}
 		}
-		if input && target {
+		if input && target != "" && (target == t.chain() || t.referencesTunnel(listing, target, seen)) {
 			return true
 		}
 	}
@@ -581,8 +588,9 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 			if id == 0 && listing.declared[t.chain()] {
 				return fmt.Errorf("inspect and remove the legacy %s chain %s before retrying cleanup: the old journal cannot verify its owner", t.binary(), t.chain())
 			}
+			seen := make(map[string]bool)
 			for _, parent := range parents {
-				if t.referencesTunnel(listing.rules[parent]) {
+				if t.referencesTunnel(listing, parent, seen) {
 					return fmt.Errorf("inspect the %s jump from %s to %s before retrying cleanup: chain ownership cannot be verified", t.binary(), parent, t.chain())
 				}
 			}
@@ -648,26 +656,24 @@ func CheckReply(ctx, cleanupCtx context.Context, family string, record func(stri
 		}
 		return err
 	}
-	runCleanup := func(parent context.Context, action string) error {
+	runCleanup := func(parent context.Context, remove func(context.Context) error) error {
 		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 		defer cancel()
-		_, err := t.run(ctx, action, chain)
+		err := remove(ctx)
 		// iptables exit 4 includes transient xtables lock contention. Retry
 		// only the chain we created, inside the original cleanup deadline.
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 4 && ctx.Err() == nil {
-			_, err = t.run(ctx, action, chain)
+			err = remove(ctx)
 		}
 		return withContextError(ctx, err)
 	}
-	cleanup := func(action string) error {
+	cleanup := func(remove func(context.Context) error) error {
 		if ctx.Err() == nil {
-			if err := runCleanup(ctx, action); err == nil || ctx.Err() == nil {
+			if err := runCleanup(ctx, remove); err == nil || ctx.Err() == nil {
 				return err
 			}
 		}
-		// The command may have been interrupted before the chain was empty.
-		// Flush and delete share the session's remaining cleanup time.
-		return runCleanup(cleanupCtx, action)
+		return runCleanup(cleanupCtx, remove)
 	}
 	if _, err := t.run(ctx, "-N", chain); err != nil {
 		// An interrupted command may already have created the empty chain. -X
@@ -675,19 +681,22 @@ func CheckReply(ctx, cleanupCtx context.Context, family string, record func(stri
 		// collision alone.
 		exit, exited := errors.AsType[*exec.ExitError](err)
 		if (exited && exit.ExitCode() == -1) || errors.Is(err, ctx.Err()) || errors.Is(err, exec.ErrWaitDelay) {
-			if deleteErr := cleanup("-X"); deleteErr != nil {
+			deleteErr := cleanup(func(ctx context.Context) error {
+				_, err := t.run(ctx, "-X", chain)
+				return err
+			})
+			if deleteErr != nil {
 				return withContextError(ctx, errors.Join(err, deleteErr))
 			}
 		}
 		return withContextError(ctx, errors.Join(err, record("")))
 	}
 	_, matchErr := t.run(ctx, append([]string{"-A", chain}, replyMatch()...)...)
-	flushErr := cleanup("-F")
-	deleteErr := cleanup("-X")
+	deleteErr := cleanup(func(ctx context.Context) error { return RecoverReply(ctx, family, chain) })
 	if deleteErr == nil {
 		deleteErr = record("")
 	}
-	if err := withContextError(ctx, errors.Join(matchErr, flushErr, deleteErr)); err != nil {
+	if err := withContextError(ctx, errors.Join(matchErr, deleteErr)); err != nil {
 		return fmt.Errorf("could not verify %s conntrack support with %s: %w", family, t.binary(), err)
 	}
 	return nil

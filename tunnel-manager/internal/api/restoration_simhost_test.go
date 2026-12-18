@@ -13,7 +13,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 )
 
-func waitForPostDown(t *testing.T, call func(string, message) reply) (*simhost.Link, func() reply) {
+func waitForPostDown(t *testing.T, call func(string, message) reply) (*simhost.Link, func(message) reply) {
 	t.Helper()
 	base := message{"name": "wg0", "kind": "wireguard",
 		"device":       message{"privateKey": "Hx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8=", "listenPort": 51820},
@@ -37,8 +37,11 @@ func waitForPostDown(t *testing.T, call func(string, message) reply) (*simhost.L
 	if err := json.Unmarshal(r.Result, &data); err != nil || data.Kind != "grants" || data.Token == "" || r.Outcome.Generation != network.Absent {
 		t.Fatalf("expected a grant request after deletion: %+v", r)
 	}
-	return link, func() reply {
-		return call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": data.Token, "grants": base}})
+	return link, func(grants message) reply {
+		if grants == nil {
+			grants = base
+		}
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": data.Token, "grants": grants}})
 	}
 }
 
@@ -51,7 +54,7 @@ func TestRestorationRechecksDepartedGeneration(t *testing.T) {
 	if err := link.Write(); err != nil {
 		t.Fatal(err)
 	}
-	r := resume()
+	r := resume(nil)
 	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Unknown || r.Outcome.Ready || r.Outcome.AccessConfirmed || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
 		t.Fatalf("unverified departure authorized restoration: %+v", r)
 	}
@@ -68,7 +71,7 @@ func TestRestorationChecksThePreviousPortBeforeCreatingALink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(simhost.Dir, "occupied"), []byte("51820"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	r := resume()
+	r := resume(nil)
 	if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Absent || r.Outcome.Ready || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
 		t.Fatalf("restored onto a busy port: %+v", r)
 	}
@@ -87,7 +90,7 @@ func TestMaintenanceChecksRetiredKeysAcrossRestoration(t *testing.T) {
 			if err := os.WriteFile(occupied, []byte("51820"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if r := resume(); !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
+			if r := resume(nil); !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
 				t.Fatalf("expected a pending restoration: %+v", r)
 			}
 			if err := os.Remove(occupied); err != nil {
@@ -126,5 +129,32 @@ func TestMaintenanceChecksRetiredKeysAcrossRestoration(t *testing.T) {
 				t.Fatalf("unexpected peers after restoration: %v", err)
 			}
 		})
+	}
+}
+
+func TestRestorationPreservesRejectedFieldsBeforeRefresh(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	_, resume := waitForPostDown(t, call)
+	grants := servingSettings()
+	delete(grants, "name")
+	grants["hooks"] = message{"preUp": `grep -E '^(AllowedIPs|Endpoint) =' "$CONFIG_FILE" > "$WG_TEST_HOST/pre-up"`}
+	grants["exportFields"] = message{"1": message{"endpoint": "bad-address", "invalidSites": []string{"bad-site"}}}
+	r := resume(grants)
+	token := requestToken(t, r, "grants")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "failure": "refresh failed"}})
+	if !strings.Contains(r.Error, "refresh failed") || r.Outcome.Generation != network.Restored {
+		t.Fatalf("expected a failed refresh after restoration: %+v", r)
+	}
+	public, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf"))
+	if err != nil || !strings.Contains(string(public), "Endpoint = bad-address") || !strings.Contains(string(public), "bad-site") {
+		t.Fatalf("restoration dropped rejected saved fields: %v", err)
+	}
+	hook, err := os.ReadFile(filepath.Join(simhost.Dir, "pre-up"))
+	if err != nil || string(hook) != "AllowedIPs = 10.8.0.42/32, fd08::2/128\n" {
+		t.Fatalf("restoration hook did not receive serving grants: %q (%v)", hook, err)
+	}
+	link, err := simhost.Read()
+	if err != nil || link == nil || len(link.Device.Peers) != 1 || link.Device.Peers[0].Endpoint != nil || len(link.Device.Peers[0].AllowedIPs) != 2 {
+		t.Fatalf("restoration used rejected fields on device: %v", err)
 	}
 }

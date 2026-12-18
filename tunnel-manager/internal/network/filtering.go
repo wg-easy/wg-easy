@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"net/netip"
@@ -151,7 +152,7 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 		}
 		return ErrForeignLink
 	}
-	u, err := a.planSave(input.desiredConfig, input.ExportFields)
+	u, err := a.planSave(input)
 	if err != nil {
 		return err
 	}
@@ -161,8 +162,21 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
-	err := m.reconcileRejectedUpdate(name, s.accessPolicy(), cause)
+	err := m.reconcileRejectedUpdate(name, m.generation(name).accessPolicy(s), cause)
 	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
+}
+
+// All guards match by name. An intervening hook, host edit or failed
+// device inspection makes an earlier identity check insufficient.
+func (m *Manager) guardRecordedLink(ctx context.Context, r *state.HookRecord) error {
+	link, same, err := m.linkForTeardown(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !same || link == nil {
+		return ErrForeignLink
+	}
+	return firewall.Guard(ctx, r.Name, !r.Env.DisableIPv6)
 }
 
 // UpdatePeers guards source-address reassignment and filtering as one IPC
@@ -211,7 +225,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		}
 		guarded = true
 		m.setReady(name, false)
-		if err := firewall.Guard(ctx, name, ipv6); err != nil {
+		if err := m.guardRecordedLink(ctx, r); err != nil {
 			// A missing tool or an xtables lock can leave just one family guarded.
 			guardErr = stop(err)
 		}
@@ -241,7 +255,7 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		}
 		if err != nil {
 			// A failure releasing the last guards must also fail closed.
-			if guardErr := firewall.Guard(ctx, name, ipv6); guardErr != nil {
+			if guardErr := m.guardRecordedLink(ctx, r); guardErr != nil {
 				return stop(errors.Join(err, guardErr))
 			}
 			return err

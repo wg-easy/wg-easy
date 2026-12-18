@@ -198,6 +198,7 @@ func userspaceReplacement(t *testing.T) (string, string) {
 func TestDownHookChangesDriver(t *testing.T) {
 	// The TUN case changes the view of /dev/net for the hook and subsequent
 	// starts. Keep that mount private even when the suite runs on a host.
+	kind, original := userspaceReplacement(t)
 	if os.Getenv("WG_TEST_DOWN_DRIVER") == "" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestDownHookChangesDriver$", "-test.v")
 		cmd.Env = append(os.Environ(), "WG_TEST_DOWN_DRIVER=1")
@@ -215,7 +216,6 @@ func TestDownHookChangesDriver(t *testing.T) {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		t.Fatal(err)
 	}
-	kind, original := userspaceReplacement(t)
 	for _, tc := range []struct {
 		phase, change string
 	}{

@@ -51,6 +51,10 @@ type grantSnapshot struct {
 	ExportFields map[int]PeerExport `json:"exportFields"`
 }
 
+func (s savedSettings) grants() grantSnapshot {
+	return grantSnapshot{desiredConfig: s.desiredConfig, Kind: s.Kind}
+}
+
 type dataResponse struct {
 	Cold        *coldProposal    `json:"cold"`
 	Replacement *restartProposal `json:"replacement"`
@@ -122,7 +126,7 @@ func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error
 	switch {
 	case grants == nil:
 		err = fmt.Errorf("%w: %s", ErrAccessPending, response.Failure)
-	case p.step != restrict && p.step != restrictInvalid && check.observe() != Retained:
+	case p.step != restrict && p.step != fallbackGrants && check.observe() != Retained:
 		// SQLite was released while the hook ran, and the worker released
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)

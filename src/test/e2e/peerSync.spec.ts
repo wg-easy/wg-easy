@@ -354,13 +354,14 @@ test('maintenance retries the latest peer settings while a route conflict is pen
   const original = await handshake();
   const revoked = await create('Revoked site');
   const revokedRoute = '198.51.100.0/24';
+  const route = (...args: string[]) => app.execServer(['ip', 'route', ...args]);
   await post(revoked, {
     ...(await json(revoked)),
     serverAllowedIps: [revokedRoute],
   });
+  expect(await route('show', 'exact', revokedRoute)).toContain('dev wg0');
   const other = await create('Conflicting site');
   const conflict = '192.0.2.0/24';
-  const route = (...args: string[]) => app.execServer(['ip', 'route', ...args]);
   await route('add', conflict, 'dev', 'lo');
   expect(
     (

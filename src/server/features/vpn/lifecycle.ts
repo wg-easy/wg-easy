@@ -603,14 +603,21 @@ async function reconcile(
     delete host.routeMaintenanceError;
     return;
   }
-  const startup = scope === 'startup' || state === 'published';
+  const startup = scope === 'startup';
+  // Publication resolves the startup failure even when a follow-up live
+  // update fails within this same intent.
+  if (state === 'published') {
+    delete host.failure;
+    delete host.stagedFailure;
+    delete host.pendingRestart;
+  }
   // Withdrawing the last proposed gateway can resolve a routing notice
   // while a separate live change still needs maintenance.
   const withdrawn =
     (scope === 'live' || scope === 'access') &&
     host.state.current &&
     !host.state.restartRequired;
-  if (state === 'published' || withdrawn) {
+  if (withdrawn) {
     delete host.pendingRestart;
     if (host.failure?.kind === 'routing') {
       delete host.failure;
@@ -773,6 +780,34 @@ function mayReadTunnelErrors(actor: Actor | undefined) {
   return actor === undefined || hasPermissions(actor, 'admin', 'any');
 }
 
+function failureStatus(error: unknown) {
+  return error instanceof Error &&
+    'status' in error &&
+    typeof error.status === 'number'
+    ? error.status
+    : 500;
+}
+
+// Database edits have already committed when live synchronization fails.
+// Only privileged callers may see the underlying manager diagnostic.
+function savedChangeFailure(cause: unknown, detailed: boolean) {
+  const reason = detailed
+    ? cause instanceof Error
+      ? cause.message
+      : String(cause)
+    : 'The tunnel could not apply the client settings.';
+  const error = createError({
+    status: failureStatus(cause),
+    message: `Change saved. ${reason}`,
+    data: { committed: true },
+    cause: detailed ? cause : undefined,
+  });
+  if (detailed && cause instanceof Error && 'outcome' in cause) {
+    Object.assign(error, { outcome: cause.outcome });
+  }
+  return error;
+}
+
 // Throwing this request rolls back the preview, releasing the SQLite writer
 // before the manager runs the routed-reply checks.
 class ReplyCheck extends Error {
@@ -873,26 +908,26 @@ export function commit<T>(
     }
     return result;
   }, mode ?? 'read').catch((error: unknown) => {
-    if (changed && phase === 'apply' && closing.has(getDatabase())) {
-      throw shutdownAfterCommit();
+    if (changed && phase === 'apply') {
+      if (closing.has(getDatabase())) {
+        throw shutdownAfterCommit();
+      }
+      if (actor) {
+        throw savedChangeFailure(error, mayReadTunnelErrors(actor));
+      }
     }
     // The change callback reports errors for the caller's own input and access.
     // Tunnel validation and synchronization can identify unrelated peers.
     if (phase === 'change' || mayReadTunnelErrors(actor)) {
       throw error;
     }
-    const saved = phase === 'apply';
+    const message =
+      phase === 'apply'
+        ? 'The tunnel could not apply the client settings.'
+        : 'The tunnel could not validate the client settings.';
     throw createError({
-      status:
-        error instanceof Error &&
-        'status' in error &&
-        typeof error.status === 'number'
-          ? error.status
-          : 500,
-      message: saved
-        ? 'Change saved. The tunnel could not apply the client settings.'
-        : 'The tunnel could not validate the client settings.',
-      data: saved ? { committed: true } : undefined,
+      status: failureStatus(error),
+      message,
     });
   });
 }
@@ -1054,11 +1089,11 @@ export function commitInterface(
     }
     try {
       await reconcile(database, { kind: 'save', committed: next.saved });
-    } catch (error) {
+    } catch (cause) {
       if (closing.has(database)) {
         throw shutdownAfterCommit();
       }
-      throw error;
+      throw savedChangeFailure(cause, true);
     }
   });
 }

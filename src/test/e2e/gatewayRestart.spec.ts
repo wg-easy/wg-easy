@@ -200,6 +200,10 @@ test('keeps the original gateway until fresh recovery can withdraw its firewall 
   expect(Number(await app.read('/sys/class/net/wg0/flags')) & 1).toBe(0);
   expect(await app.peers()).toEqual([scenario.peer.publicKey]);
   expect(await app.read('/tmp/runs')).toBe('ran');
+  // Linux drops the link-bound IPv4 route when recovery suspends wg0.
+  // The policy rules remain until the manager can finish cleanup.
+  expect(await routes()).toBe('');
+  expect(await rules()).toBe(gateway.rules);
 
   await app.shell(`mv /tmp/connmark.so ${connmark}`);
   await api.post(iface + '/restart');

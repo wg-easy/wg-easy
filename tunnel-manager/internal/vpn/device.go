@@ -100,9 +100,7 @@ func (d *Device) matchLivePeers(peers []Peer, desired *desiredPeerSet) []wgtypes
 }
 
 func (d *Device) SetMark(mark uint32) error {
-	if uint32(d.FirewallMark) == mark {
-		return nil
-	}
+	// Another writer may have changed the mark since this snapshot.
 	if err := d.configure(wgtypes.Config{FirewallMark: new(int(mark))}); err != nil {
 		return err
 	}

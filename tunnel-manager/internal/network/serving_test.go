@@ -48,7 +48,7 @@ func (m *Manager) Recover(name string, manual bool, keys ...string) error {
 }
 
 func (m *Manager) RecoverServing(name string, s Startup, keys ...string) error {
-	return m.recoverServing(reconciliation{Name: name, revoked: retiredKeys(keys)}, s.desired())
+	return m.recoverServing(reconciliation{Name: name, revoked: retiredKeys(keys)}, grantSnapshot{desiredConfig: s.desired()})
 }
 
 func (m *Manager) ApplySettings(name string, s Startup, keys ...string) error {

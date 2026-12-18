@@ -365,3 +365,47 @@ func TestCheckCannotChangeServingPeers(t *testing.T) {
 		}
 	}
 }
+
+// A read failure must never bypass a pending removal. Cross each entry
+// point with both outcomes of the independent grant read.
+func TestServingReadFailureContainsRetiredPeer(t *testing.T) {
+	for _, intent := range []string{"revoke", "maintain"} {
+		for _, fallback := range []string{"grants", "failure"} {
+			t.Run(intent+"-"+fallback, func(t *testing.T) {
+				call, _ := session(t, simulatedManager(t))
+				base := servingSettings()
+				startServing(t, call, base)
+				key := base["clients"].([]message)[0]["publicKey"].(string)
+				delete(base, "name")
+				base["clients"] = []message{}
+				r := call("tunnel.reconcile", message{"name": "wg0", "intent": intent, "revokedKeys": []string{key}})
+				resume := func(data message) reply {
+					return call("tunnel.reconcile", message{"name": "wg0", "intent": intent, "resume": data})
+				}
+				r = resume(message{"token": requestToken(t, r, "serving"), "failure": "read failed"})
+				if r.Outcome.Terminal != nil {
+					t.Fatalf("skipped fallback after failed serving read: %+v", r.Outcome)
+				}
+				data := message{"token": requestToken(t, r, "grants")}
+				if fallback == "grants" {
+					data["grants"] = base
+				} else {
+					data["failure"] = "grants unavailable"
+				}
+				r = resume(data)
+				link, err := simhost.Read()
+				if err != nil || link == nil || !strings.Contains(r.Error, "read failed") || !r.Outcome.SyncPending || r.Outcome.Terminal == nil {
+					t.Fatalf("lost failure or retry: %+v (%v)", r, err)
+				}
+				if fallback == "grants" {
+					expectProof(t, r, "removed", key)
+					if !link.Up || len(link.Device.Peers) != 0 || !r.Outcome.AccessConfirmed {
+						t.Fatal("expected a verified removal on the serving link")
+					}
+				} else if link.Up || r.Outcome.AccessProof != nil || r.Outcome.AccessConfirmed || r.Outcome.Ready || !strings.Contains(r.Error, "grants unavailable") {
+					t.Fatalf("suspension must contain access without confirming removal: %+v", r)
+				}
+			})
+		}
+	}
+}
