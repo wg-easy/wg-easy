@@ -167,6 +167,18 @@ describe.each([
 });
 
 describe('client mutation sequencing', () => {
+  test('an administrator sees a committed rotation and the sync diagnostic', async () => {
+    manager.servingReply.mockRejectedValueOnce(
+      Object.assign(new Error('Conflicting route'), { status: 409 })
+    );
+    await expect(rotateKeyPair(clientEvent())).rejects.toMatchObject({
+      status: 409,
+      message: 'Change saved. Conflicting route',
+      data: { committed: true },
+    });
+    expect(await clients.get(1)).toMatchObject(keyPair);
+  });
+
   test.each(['edit', 'rotate', 'enable'] as const)(
     'reports a saved owner %s without returning tunnel diagnostics',
     async (operation) => {
@@ -457,6 +469,34 @@ describe('client mutation sequencing', () => {
     ).toContain(testKey(31));
   });
 
+  test('a second pending owner cannot re-enable a key before the first removal is confirmed', async () => {
+    const lost = new Error('Lost peer update reply');
+    manager.servingReply.mockRejectedValueOnce(lost);
+    await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+      status: 503,
+    });
+    const publicKey = testKey(31);
+    await expect(
+      setKeyMode(
+        clientEvent(2, {
+          mode: 'device',
+          currentPublicKey: testKey(32),
+          publicKey,
+        })
+      )
+    ).rejects.toMatchObject({ status: 409 });
+    expect((await clients.get(2))?.publicKey).toBe(publicKey);
+    manager.servingReply.mockRejectedValueOnce(lost);
+    await expect(disableClient(clientEvent(2))).rejects.toMatchObject({
+      status: 503,
+    });
+    await expect(enableClient(clientEvent(2))).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining('key pending removal'),
+    });
+    expect((await manager.live()).peers.join(' ')).not.toContain(publicKey);
+  });
+
   test('keeps earlier keys until an observed update confirms a rotation', async () => {
     manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
       outcome.generation = 'unknown';
@@ -488,12 +528,20 @@ describe('client mutation sequencing', () => {
   test.each([{ enabled: false }, { expiresAt: '2000-01-01' }])(
     'keeps a failed rotation pending when an inactive row reuses the live key (%j)',
     async (inactive) => {
-      manager.servingReply.mockRejectedValue(new Error('Peer update failed'));
-      await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
-        'Peer update failed'
-      );
-      expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
+      // Packet guards let Go retain the device after the peer write fails.
+      await getDatabase().interfaces.update({ firewallEnabled: true });
+      await restart();
+      await manager.control('fault', 'before:peers');
+      try {
+        await expect(rotateKeyPair(clientEvent())).rejects.toThrow(
+          'before:peers'
+        );
+      } finally {
+        await manager.control('fault');
+      }
       await clients.update(2, { publicKey: testKey(31), ...inactive });
+      expect((await clients.get(1))?.publicKey).toBe(keyPair.publicKey);
+      expect((await manager.live()).peers.join(' ')).toContain(testKey(31));
       manager.servingReply.mockRejectedValueOnce(
         new Error('Lost peer update reply')
       );
@@ -830,6 +878,32 @@ describe('client creation and settings', () => {
       expect.objectContaining({ id: 3, ipv4Address: '10.8.0.4' })
     );
     expect((await clients.get(3))?.ipv4Address).toBe('10.8.0.4');
+  });
+
+  test('repairs an endpoint before startup renumbers a duplicate legacy IPv6 spelling', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await clients.update(2, {
+      serverEndpoint: 'missing-port',
+      ipv6Address: 'FDCC:AD94:BACF:61A4:0:0:CAFE:2',
+    });
+    await start();
+    expect(await tunnelReady()).toBe(false);
+    const form = { ...(await clients.get(2)), serverEndpoint: null };
+    await expect(
+      updateClient(
+        clientEvent(2, {
+          ...form,
+          ipv6Address: (await clients.get(3))!.ipv6Address,
+        })
+      )
+    ).rejects.toMatchObject({ status: 409 });
+    await updateClient(clientEvent(2, form));
+    expect(await tunnelReady()).toBe(true);
+    expect(await clients.get(2)).toMatchObject({
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+      serverEndpoint: null,
+    });
   });
 
   test('saves an admin-selected replacement address while another peer still needs repair', async () => {

@@ -22,6 +22,7 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 // Use the application's normal child process and JSON transport. Only the
 // test binary sees a simulated link, WireGuard device and UDP bindings.
 let bin: string;
+const build = new AbortController();
 beforeAll(async () => {
   bin = await mkdtemp(join(tmpdir(), 'wg-bin-'));
   await promisify(execFile)(
@@ -34,15 +35,23 @@ beforeAll(async () => {
       './cmd/simhost',
     ],
     {
+      signal: build.signal,
       cwd: fileURLToPath(new URL('../../../tunnel-manager', import.meta.url)),
     }
   );
 }, 120_000);
 
 afterAll(async () => {
+  build.abort();
   vi.unstubAllEnvs();
   await rm(bin, { recursive: true, force: true });
 });
+
+export function ignoreMissing(error: NodeJS.ErrnoException) {
+  if (error.code !== 'ENOENT') {
+    throw error;
+  }
+}
 
 export async function simulatedManager(backend = 'kernel') {
   const dir = await mkdtemp(join(tmpdir(), 'wg-host-'));
@@ -102,13 +111,7 @@ export async function simulatedManager(backend = 'kernel') {
   // Only an absent link record establishes absence. An unreadable record
   // or a failed assertion must remain a failed observation.
   const observeDevice = async (up = true) => {
-    const present = await lstat(join(dir, 'link.json')).catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') {
-          throw error;
-        }
-      }
-    );
+    const present = await lstat(join(dir, 'link.json')).catch(ignoreMissing);
     return present
       ? readDevice(up)
       : { generation: null, port: null, peers: [], gateways: [] };
@@ -120,6 +123,9 @@ export async function simulatedManager(backend = 'kernel') {
   ) {
     await control('crash-before-reply', pattern);
     const exited = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // The test drives recovery explicitly. Discard the reconnect timeout
+    // scheduled on exit, then restore real time for SQLite contention.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       await trigger();
       await vi.waitFor(() =>
@@ -134,6 +140,7 @@ export async function simulatedManager(backend = 'kernel') {
         code: 'ENOENT',
       });
     } finally {
+      vi.useRealTimers();
       exited.mockRestore();
     }
   }

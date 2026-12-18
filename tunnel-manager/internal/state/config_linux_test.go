@@ -11,6 +11,29 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestRetryDirectorySync(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, downConfigs), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// O_PATH allows lookups through the pinned directory but rejects fsync.
+	f, err := os.OpenFile(dir, unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	j := HookJournal{File: f, path: fdPath(f)}
+	if existing, err := j.openDownConfigs(); !errors.Is(err, unix.EBADF) {
+		if existing != nil {
+			existing.Close()
+		}
+		t.Errorf("existing directory skipped sync: %v", err)
+	}
+	if err := removeAndSync(f, "missing.conf"); !errors.Is(err, unix.EBADF) {
+		t.Errorf("absent file skipped sync: %v", err)
+	}
+}
+
 func TestConfigExportDirectoryAccess(t *testing.T) {
 	for _, mode := range []os.FileMode{0500, 0600, 0700} {
 		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {

@@ -31,7 +31,7 @@ pnpm test:e2e
 The tests build the app and clean up their containers and data afterward.
 To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
-Before pushing a tunnel change, run the portable checks from the repository root. This runs the Go suite, simulator, mutation checks and focused application tests. The mutation checks compile temporary versions of the Go code with known regressions and verify that the tests detect them. Your working tree stays unchanged.
+Before pushing a tunnel change, run the portable checks from the repository root. The command vets both Linux builds, runs Go and application tests, and simulates failures during startup and live access removal. It also compiles temporary versions of the Go code with known regressions and verifies that the tests catch each one. Your working tree stays unchanged.
 
 ```sh
 node scripts/test-tunnel.mjs

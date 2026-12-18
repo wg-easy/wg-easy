@@ -1237,3 +1237,31 @@ func TestIncomingFilterChainHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardChecksGenerationAfterFailedRead(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-guard"
+	s := testStartup(t)
+	s.Firewall.Enabled = new(true)
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	cfg := *s.Firewall
+	cfg.IPv4CIDR, cfg.IPv6CIDR = s.Network.IPv4CIDR, s.Network.IPv6CIDR
+	before := runCommand(t, "iptables", "-S")
+	err := m.UpdatePeers(name, &cfg, func(func(bool) error) error {
+		runCommand(t, "ip", "link", "set", name, "down")
+		runCommand(t, "ip", "link", "set", name, "name", "wg-moved")
+		t.Cleanup(func() { runCommand(t, "ip", "link", "set", "wg-moved", "name", name) })
+		runCommand(t, "ip", "link", "add", name, "type", "dummy")
+		t.Cleanup(func() { runCommand(t, "ip", "link", "del", name) })
+		return errors.New("failed peer inspection")
+	})
+	if !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("missing ownership error: %v", err)
+	}
+	if got := runCommand(t, "iptables", "-S"); got != before {
+		t.Fatalf("changed guards for the replacement: %s", got)
+	}
+}

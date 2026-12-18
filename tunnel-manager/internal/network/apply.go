@@ -165,7 +165,7 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 	if g.base.rebuild || g.runtime.record == nil {
 		return ErrRebuildRequired
 	}
-	u, err := a.planSave(input.desiredConfig, nil)
+	u, err := a.planSave(input.grants())
 	if err != nil {
 		return err
 	}
@@ -182,7 +182,7 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 // Keep its table and endpoint policy even if a different save is pending.
 func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 	s := u.live
-	verified, err := m.withdrawGrants(r.Name, s.accessPolicy())
+	verified, err := m.withdrawGrants(r.Name, m.generation(r.Name).accessPolicy(s))
 	if err == nil {
 		var routes *routePlan
 		routes, err = m.generation(r.Name).remainingSites(s, verified)
@@ -201,9 +201,9 @@ func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 
 // recoverServing resumes a fail-closed stop with the current grants. The
 // serving plan cannot carry a startup ticket or a replacement address plan.
-func (m *Manager) recoverServing(r reconciliation, input desiredConfig) (err error) {
+func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err error) {
 	name := r.Name
-	a := m.beginUpdate(r, rebuild, input)
+	a := m.beginUpdate(r, rebuild, input.desiredConfig)
 	defer func() { a.finish(&err) }()
 	g := m.generation(name)
 	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
@@ -214,7 +214,7 @@ func (m *Manager) recoverServing(r reconciliation, input desiredConfig) (err err
 		if a.before == nil || a.observe() != Absent {
 			return ErrForeignLink
 		}
-		u, err := a.planSave(input, nil)
+		u, err := a.planSave(input)
 		if err != nil {
 			return err
 		}
@@ -228,7 +228,7 @@ func (m *Manager) recoverServing(r reconciliation, input desiredConfig) (err err
 	if !base.rebuild || m.controller(name).last.InspectionHold {
 		return errors.New("no automatic serving recovery is available")
 	}
-	u, err := a.planSave(input, nil)
+	u, err := a.planSave(input)
 	if err != nil {
 		return err
 	}
@@ -270,7 +270,7 @@ func (e liveUpdateFailure) Unwrap() error { return e.error }
 func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error) error {
 	serving, routeErr, applyErr := m.applyLive(r, &u)
 	if conflict != nil && applyErr != nil {
-		applyErr = m.reconcileRejectedUpdate(r.Name, u.live.accessPolicy(), applyErr)
+		applyErr = m.reconcileRejectedUpdate(r.Name, m.generation(r.Name).accessPolicy(u.live), applyErr)
 	}
 	pending := cmp.Or(conflict, u.pending)
 	exportErr := m.exportLiveUpdate(r.Name, u.live, serving, u.transport == stageTransport || applyErr != nil || routeErr != nil)
@@ -303,7 +303,7 @@ func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
 		if link != nil && link.Up {
 			if err := m.admitReplacement(r, plan); err != nil {
 				if !r.Filtering {
-					if accessErr := m.applyPeerAccess(name, plan.next.accessPolicy(), nil, true); accessErr != nil {
+					if accessErr := m.applyPeerAccess(name, m.generation(name).accessPolicy(plan.next), nil, true); accessErr != nil {
 						return errors.Join(err, accessErr, m.suspendGeneration(name, r))
 					}
 				}
@@ -335,7 +335,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	// complete grant set for any independent withdrawal after a rejection.
 	s.Firewall = new(*s.Firewall)
 	var peerErr error
-	var previousPadding *vpn.AmneziaSettings
+	var rollback *vpn.AmneziaSettings
 	var deviceApplied bool
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
 		ctx, cancel := m.operationContext(m.lifetime(r.Name))
@@ -346,7 +346,11 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 				if err != nil || restart || !device.IsAmnezia || u.transport != applyTransportAndMTU {
 					return err
 				}
-				previousPadding = new(device.PaddingSettings())
+				rollback = new(device.TransportSettings())
+				if serving := m.generation(r.Name).base.amnezia; serving != nil {
+					// The driver reports signatures but not their validated grammars.
+					rollback.PacketFormats = serving.PacketFormats
+				}
 				if device.S4 < s.transportPadding() {
 					return m.lowerMTU(r.Name, target)
 				}
@@ -375,7 +379,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 		if beforePeers == nil {
 			// An unfiltered link has no packet guards. A failed peer write can
 			// leave the old key or source prefixes active, even with Table=off.
-			accessErr := m.applyPeerAccess(r.Name, s.accessPolicy(), nil, true)
+			accessErr := m.applyPeerAccess(r.Name, m.generation(r.Name).accessPolicy(s), nil, true)
 			if accessErr != nil || !partial {
 				return errors.Join(applyErr, accessErr)
 			}
@@ -428,11 +432,19 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 			m.generation(r.Name).base = base
 			return serving, routeErr, errors.Join(err, peerErr)
 		}
+		if rollback != nil {
+			// Only a confirmed device write can keep the new non-padding settings.
+			var confirmed vpn.AmneziaSettings
+			if s.Device.Amnezia != nil {
+				confirmed = *s.Device.Amnezia
+			}
+			rollback = new(confirmed.WithPadding(*rollback))
+		}
 	}
 	// A rejected device write can leave the old padding in place. In
 	// particular, raising a manual MTU could exceed that transport's limit.
-	if previousPadding != nil || mtuErr != nil {
-		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, previousPadding); rollbackErr != nil {
+	if rollback != nil || mtuErr != nil {
+		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, rollback); rollbackErr != nil {
 			// A forced stop runs the armed hooks before reconcileLive can
 			// publish its snapshot. Include any verified peer and site edits.
 			var exportErr error
@@ -441,13 +453,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 			}
 			mtuErr = errors.Join(mtuErr, rollbackErr, exportErr, m.stopForRebuild(r.Name))
 		} else {
-			base.autoMTU = inputs
-			if deviceApplied {
-				base.amnezia = s.Device.Amnezia
-			}
-			if previousPadding != nil && base.amnezia != nil {
-				base.amnezia = new(base.amnezia.WithPadding(*previousPadding))
-			}
+			base.autoMTU, base.amnezia = inputs, rollback
 			m.generation(r.Name).base = base
 		}
 	}

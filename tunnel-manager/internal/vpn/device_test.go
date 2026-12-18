@@ -72,7 +72,7 @@ func TestSetMarkOnReusedDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(client.marks, []int{100, 0, 0}) || d.FirewallMark != 0 {
+	if !slices.Equal(client.marks, []int{100, 0, 0, 0}) || d.FirewallMark != 0 {
 		t.Fatalf("mark writes: %v; final mark %d", client.marks, d.FirewallMark)
 	}
 }

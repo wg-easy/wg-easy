@@ -10,6 +10,14 @@ if (args.length && (args.length !== 1 || args[0] !== '--go-only')) {
   throw new Error('Usage: node scripts/test-tunnel.mjs [--go-only]');
 }
 
+// A macOS run otherwise never even compiles the netlink implementation.
+for (const tags of [[], ['-tags=simhost']]) {
+  execFileSync('go', ['vet', ...tags, './...'], {
+    cwd,
+    env: { ...process.env, GOOS: 'linux', CGO_ENABLED: '0' },
+    stdio: 'inherit',
+  });
+}
 execFileSync('go', ['test', './...'], { cwd, stdio: 'inherit' });
 execFileSync(
   'go',
@@ -29,6 +37,20 @@ execFileSync(
 // Replay known regressions against the real tests. Go overlays leave the
 // checkout untouched. Require a passing control and a specific failed check.
 const mutations = [
+  {
+    file: 'network/decision.go',
+    from: 'if e.invalid || r.revoked != nil {',
+    to: 'if e.invalid {',
+    test: 'api/TestServingReadFailureContainsRetiredPeer/revoke-failure',
+    diagnostic: 'skipped fallback after failed serving read',
+  },
+  {
+    file: 'network/planner.go',
+    from: 'if s.RoutingTable == "off" && effective.id == 0 {',
+    to: 'if s.RoutingTable == "off" {',
+    test: 'network/TestPendingDefaultGrants/auto-to-off',
+    diagnostic: 'unexpected IPv6 default grant',
+  },
   {
     file: 'network/reconcile.go',
     from: 'return m.applyAccess(p.reconciliation, *grants)',
@@ -132,6 +154,9 @@ if (!args.length) {
       'test:unit',
       '--coverage.enabled=false',
       'test/unit/lifecycleModel.spec.ts',
+      'test/unit/lifecycleReference.spec.ts',
+      'test/unit/interfaceSettings.spec.ts',
+      'test/unit/clientKeys.spec.ts',
       'test/unit/publication.spec.ts',
       'test/unit/activation.spec.ts',
       'test/unit/accessUpdate.spec.ts',

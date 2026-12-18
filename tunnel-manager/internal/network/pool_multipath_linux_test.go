@@ -13,6 +13,7 @@ import (
 
 func TestColdPoolWithMultipathUplinks(t *testing.T) {
 	t.Run("scoped compact site", testScopedMultipathSite)
+	t.Run("skipped carrier-down route", testSkippedEndpointRoute)
 	for _, family := range []struct{ flag, endpoint, subnet1, subnet2, via1, via2 string }{
 		{"-4", "10.8.0.77", "192.0.2.1/24", "198.51.100.1/24", "192.0.2.2", "198.51.100.2"},
 		{"-6", "fd08::77", "fd11::1/64", "fd12::1/64", "fd11::2", "fd12::2"},
@@ -86,6 +87,73 @@ func TestColdPoolWithMultipathUplinks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func testSkippedEndpointRoute(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint, site = "wg-skipped", "198.51.100.77", "198.51.100.0/24"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "add", "backup", "type", "veth", "peer", "name", "carrier")
+	for _, dev := range []string{"wan", "backup"} {
+		runCommand(t, "ip", "link", "set", dev, "up")
+	}
+	runCommand(t, "ip", "route", "add", endpoint, "dev", "backup", "metric", "10")
+	runCommand(t, "ip", "route", "add", endpoint, "dev", "wan", "metric", "20")
+	setNamespaceSysctl(t, "sys/net/ipv4/conf/backup/ignore_routes_with_linkdown", "1")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU, s.RoutingTable = 1400, "auto"
+	s.Clients = testClients(testKey(t), site)
+	s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil || link.PendingRoutes != nil {
+		t.Fatalf("site behind usable fallback route: %+v (%v)", link, err)
+	}
+	if got := runCommand(t, "ip", "route", "get", endpoint); !strings.Contains(got, "dev wan") {
+		t.Fatal("expected live host route:", got)
+	}
+	setNamespaceSysctl(t, "sys/net/ipv4/conf/backup/ignore_routes_with_linkdown", "0")
+	if err := m.MaintainRoutes(name); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("carrier-down winner protected endpoint: %v", err)
+	}
+	if got := runCommand(t, "ip", "route", "show", "exact", site); got != "" {
+		t.Fatal("unsafe site still installed:", got)
+	}
+}
+
+func TestRestartSiteWithSurvivingIPv6Nexthop(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name, endpoint, site = "wg-site-ecmp", "2001:db8:5::99", "2001:db8:5::/64"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "fd11::1/64", "dev", "wan", "nodad")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.MTU, s.RoutingTable = 1400, "auto"
+	s.Clients = testClients(testKey(t))
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", "["+endpoint+"]:51821")
+	runCommand(t, "ip", "-6", "route", "add", endpoint, "nexthop", "via", "fd08::2", "dev", name, "nexthop", "via", "fd11::2", "dev", "wan")
+	s.Clients[0].ServerAllowedIPs = []string{site}
+	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("mixed live route protected the endpoint: %v", err)
+	}
+	proposal, err := m.PrepareRestart(name, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	link, err := m.Activate(name, "wireguard", proposal.Ticket)
+	if err != nil || link.PendingRoutes != nil {
+		t.Fatalf("site behind surviving nexthop: %+v (%v)", link, err)
+	}
+	if got := runCommand(t, "ip", "-6", "route", "get", endpoint); !strings.Contains(got, "dev wan") {
+		t.Fatal("endpoint did not use surviving nexthop:", got)
 	}
 }
 

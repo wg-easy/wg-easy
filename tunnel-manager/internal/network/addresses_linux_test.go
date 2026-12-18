@@ -668,6 +668,33 @@ func TestPoolUsesTransportEndpointScope(t *testing.T) {
 	}
 }
 
+func TestPoolRequiresUplinkForSelectedSource(t *testing.T) {
+	enterNetworkNamespace(t)
+	const endpoint = "fd08::77"
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "fd11::1/64", "dev", "wan", "nodad")
+	runCommand(t, "ip", "-6", "route", "add", endpoint, "from", "::/1", "dev", "wan")
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients[0].ServerEndpoint = new("[" + endpoint + "]:51821")
+	if err := m.CheckStart("wg-source", "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) {
+		t.Fatalf("conditional host route protected an overlapping pool: %v", err)
+	}
+	// Linux initially finds the WAN. A reply with that WAN address as
+	// its source would instead follow the new connected pool route.
+	runCommand(t, "ip", "link", "add", "pool", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "pool", "up")
+	runCommand(t, "ip", "-6", "addr", "add", "fd08::1/64", "dev", "pool", "nodad")
+	if got := runCommand(t, "ip", "-6", "route", "get", endpoint, "ipproto", "udp"); !strings.Contains(got, "dev wan") {
+		t.Fatal("initial UDP lookup:", got)
+	}
+	if got := runCommand(t, "ip", "-6", "route", "get", endpoint, "from", "fd11::1", "ipproto", "udp"); !strings.Contains(got, "dev pool") {
+		t.Fatal("selected-source UDP lookup:", got)
+	}
+}
+
 func TestPoolWithVRFScopedEndpoint(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-pool-vrf"
@@ -1064,6 +1091,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 			if err := m.Stop(name); err != nil {
 				t.Fatal(err)
 			}
+			check(m.CheckStart(name, "wireguard", nil, s))
 			_, err := m.StartTunnel(name, "wireguard", s)
 			check(err)
 			if !tc.captured {

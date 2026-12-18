@@ -388,6 +388,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === 'tunnel.check') {
     const first = polls.shift();
     reply(first, stats(first));
+    reply(probes.shift(), false);
     reply(id, true);
   } else {
     reply(id, 'pong');
@@ -421,12 +422,26 @@ for await (const line of createInterface({ input: process.stdin })) {
   expect((await otherReads).every((r) => r.status === 'fulfilled')).toBe(true);
 
   const before = manager.peerStats('wg0');
+  const staleProbe = manager.ready('wg1');
   await manager.exchange('wg0', { intent: 'boot' });
   const after = manager.peerStats('wg0');
+  const freshProbe = manager.ready('wg1');
+  const extra = Array.from({ length: 6 }, (_, i) =>
+    manager.ready('wg' + (i + 2))
+  );
+  const overflow = manager.ready('wg8').catch((error: unknown) => error);
   await manager.check('wg0', {});
   await before;
+  expect(await staleProbe).toBe(false);
   const sameGeneration = manager.peerStats('wg0');
+  const repeatedProbe = manager.ready('wg1');
+  const lastProbe = manager.ready('wg8').catch((error: unknown) => error);
   await manager.ping();
+  await Promise.all(extra);
+  expect(await overflow).toMatchObject({ status: 503 });
+  expect(await lastProbe).toBe(true);
+  expect(await freshProbe).toBe(true);
+  expect(await repeatedProbe).toBe(true);
   expect(await after).not.toEqual(await before);
   expect(await sameGeneration).toEqual(await after);
 
@@ -1027,6 +1042,48 @@ test('reports an invalid endpoint together with a failed restriction', async () 
   expect(
     lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
   ).toMatch(diagnostic);
+});
+
+test('reports both failed reads when a revocation needs fallback grants', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  manager.reply.mockImplementation(async ({ result }) => {
+    if (
+      result !== true &&
+      'kind' in result &&
+      ['serving', 'grants'].includes(result.kind)
+    ) {
+      vi.spyOn(store, 'transaction').mockRejectedValueOnce(
+        new Error('Settings unavailable')
+      );
+    }
+  });
+  await expect(clients.apply(admin, 1, 'disable')).rejects.toThrow(
+    /Settings unavailable\ntunnel peer access is pending reconciliation/
+  );
+});
+
+test('reports the validation error and a lost fallback reply together', async () => {
+  const { store, manager } = await vpnFixture();
+  await lifecycle.start();
+  await store.clients.update(1, { serverEndpoint: 'no-port' });
+  manager.reply.mockImplementation(async ({ result }) => {
+    if (result !== true && 'kind' in result && result.kind === 'grants') {
+      throw new Error('Tunnel manager request timed out');
+    }
+  });
+  const diagnostic = expect.stringMatching(
+    /invalid endpoint\nTunnel manager request timed out/
+  );
+  await expect(lifecycle.restart()).rejects.toMatchObject({
+    status: 422,
+    message: diagnostic,
+  });
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      syncReason: diagnostic,
+    }
+  );
 });
 
 test('shutdown rolls back expiry before live reconciliation', async () => {

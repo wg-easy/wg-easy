@@ -62,15 +62,17 @@ export class PeerAccess {
     if (!this.removalPending) {
       return;
     }
-    const keys = new Map<string, number>();
+    const keys = new Map<string, Set<number>>();
     for (const peer of this.pending.values()) {
       for (const key of this.keys(peer)) {
-        keys.set(key, peer.id);
+        const owners = keys.get(key) ?? new Set<number>();
+        owners.add(peer.id);
+        keys.set(key, owners);
       }
     }
     return ({ id, publicKey }: PeerIdentity) => {
-      const owner = keys.get(canonicalPeerKey(publicKey));
-      return owner !== undefined && owner !== id;
+      const owners = keys.get(canonicalPeerKey(publicKey));
+      return !!owners && (owners.size > 1 || !owners.has(id));
     };
   }
 

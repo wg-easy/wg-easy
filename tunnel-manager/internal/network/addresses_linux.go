@@ -122,6 +122,16 @@ func upperBroadcast(prefix netip.Prefix) netip.Addr {
 	return netip.AddrFrom4(ip)
 }
 
+// Linux 5.14 stopped installing the lower IPv4 broadcast (94c821c74bf5).
+// Before a first assignment we have no route notifications to inspect.
+// Be conservative on older or unrecognized kernels. A warm restart uses
+// the actual assignment observed by observePoolBroadcast instead.
+func omitsLowerBroadcast(release string) bool {
+	var major, minor int
+	_, err := fmt.Sscanf(release, "%d.%d", &major, &minor)
+	return err == nil && (major > 5 || major == 5 && minor >= 14)
+}
+
 // Linux installs the gateway in table local. Larger IPv4 subnets also get a
 // directed broadcast. IPv6 routers join the subnet-router anycast address.
 func poolLocalRoutes(gateway netip.Prefix, covered []netip.AddrPort, forwardingMayChange, noLowerBroadcast bool) (map[netip.Prefix]bool, error) {
@@ -239,11 +249,11 @@ func checkPoolSnapshot(ctx context.Context, index int, gateway netip.Prefix, pat
 		if err != nil {
 			return fmt.Errorf("%w: no scoped route to %s: %v", ErrRouteConflict, ep, err)
 		}
-		scope, vrf, err := endpointScope(ctx, addr)
+		scope, _, err := endpointScope(ctx, addr)
 		if err != nil || (!route.unicast && !route.localDelivery) {
 			return fmt.Errorf("%w: no route to %s on its configured interface", ErrRouteConflict, ep)
 		}
-		if vrf != 0 {
+		if scope == 0 {
 			// An earlier rule for local or main can still capture the peer.
 			covered.endpoints = append(covered.endpoints, ep)
 			continue
@@ -261,6 +271,10 @@ func checkPoolSnapshot(ctx context.Context, index int, gateway netip.Prefix, pat
 	}
 	if len(covered.endpoints) == 0 {
 		return nil
+	}
+	if paths.futureInterface != "" && pool.Addr().Is4() && pool.Bits() < 31 {
+		var kernel unix.Utsname
+		paths.noLowerBroadcast = unix.Uname(&kernel) == nil && omitsLowerBroadcast(unix.ByteSliceToString(kernel.Release[:]))
 	}
 	localRoutes, err := poolLocalRoutes(gateway, covered.endpoints, forwardingMayChange, paths.noLowerBroadcast)
 	if err != nil {

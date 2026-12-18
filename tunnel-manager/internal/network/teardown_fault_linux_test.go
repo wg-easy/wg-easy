@@ -41,6 +41,9 @@ func TestDeletionInvalidatesPortCheck(t *testing.T) {
 	block := func() error {
 		var err error
 		holder, err = net.ListenUDP("udp4", &net.UDPAddr{Port: 51820})
+		if err == nil {
+			t.Cleanup(func() { _ = holder.Close() })
+		}
 		return err
 	}
 	testDeletionBlocker(t, t.TempDir(), "wg-handoff", unix.EADDRINUSE, block, func() error { return holder.Close() })
@@ -133,6 +136,8 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 	name := "wgt" + rand.Text()[:10] // Socket directories are shared across network namespaces.
 	const key = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	dir := t.TempDir()
+	log := filepath.Join(dir, "effects")
+	t.Setenv("WG_TEST_HOOK_LOG", log)
 	m := NewManager(dir)
 	t.Cleanup(func() {
 		if err := m.Close(); err != nil {
@@ -145,8 +150,6 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 		}
 		m = NewManager(dir)
 	}
-	log := filepath.Join(dir, "effects")
-	t.Setenv("WG_TEST_HOOK_LOG", log)
 	cmd := func(phase string) string { return fmt.Sprintf(`echo %s >> "$WG_TEST_HOOK_LOG"`, phase) }
 	input := Startup{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},

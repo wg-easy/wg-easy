@@ -5,6 +5,7 @@ package network
 import (
 	"context"
 	"errors"
+	"math"
 	"net/netip"
 	"os/exec"
 	"strings"
@@ -20,7 +21,7 @@ import (
 func FailNextMTUWrite(m *Manager) {
 	m.writeMTU = func(link *Status, _ int) error {
 		m.writeMTU = m.setMTU
-		return m.setMTU(link, -1)
+		return m.setMTU(link, math.MaxInt32)
 	}
 }
 
@@ -51,12 +52,16 @@ func TestMTUReadCancellation(t *testing.T) {
 	check("UDP path", err)
 	_, err = endpointZoneLink(ctx, "lo")
 	check("scoped link", err)
-	_, err = readMTURoutes(ctx, nil, unix.AF_INET, policy.PrefixLookups{}, 0, true)
+	_, err = readMTURoutes(ctx, nil, nil, unix.AF_INET, policy.PrefixLookups{}, 0, true)
 	check("route dump", err)
 	_, err = (routeTable{id: mainTable}).readAfterTeardown(ctx, 0, hookRouteChanges{}, true)
 	check("replacement routes", err)
-	_, err = readMTUSources(ctx, nil, unix.AF_INET6)
+	_, err = readMTUSources(ctx, nil, nil, unix.AF_INET6)
 	check("source addresses", err)
+	_, _, err = (mtuPaths{{}}).afterRemoval(ctx, policy.PrefixLookups{}, policy.SocketRules{}, mtuEndpoint{}, &mtuInputs{})
+	check("post-removal matching", err)
+	_, err = (mtuPaths{{}}).smallest(ctx, policy.PrefixLookups{}, nil, true)
+	check("fallback matching", err)
 	_, err = readNexthops(ctx)
 	check("nexthop objects", err)
 	_, err = policy.LookupPrefixes(ctx, false, nil, nil, 0)
@@ -94,6 +99,15 @@ func TestMTUFallbackEndpointScope(t *testing.T) {
 	links := map[int]*netlink.LinkAttrs{11: {MasterIndex: 10}, 21: {MasterIndex: 20}}
 	blue := fallbackEndpoint(t.Context(), netip.MustParseAddr("2001:db8:1::2%10"), vrfs, links)
 	red := fallbackEndpoint(t.Context(), netip.MustParseAddr("2001:db8:2::2%20"), vrfs, links)
+	member := fallbackEndpoint(t.Context(), netip.MustParseAddr("2001:db8:1::2%11"), vrfs, links)
+	if member.index != 11 || member.vrf != blue.vrf {
+		t.Fatal("VRF member lost its OIF or table:", member)
+	}
+	source := netip.MustParsePrefix("2001:db8:3::/64")
+	sources := []mtuSource{{source.Addr().Next(), red.vrf}}
+	if sourceMatches(sources, source, links[11], vrfs) || !sourceMatches(sources, source, links[21], vrfs) {
+		t.Fatal("source-specific route crossed a VRF boundary")
+	}
 	linkLocal := fallbackEndpoint(t.Context(), netip.MustParseAddr("fe80::2%11"), vrfs, links)
 	endpoints := []mtuEndpoint{blue, red, linkLocal}
 	for _, tc := range []struct {
@@ -113,6 +127,52 @@ func TestMTUFallbackEndpointScope(t *testing.T) {
 		if got := route.matchesEndpoint(endpoints, tc.index, func(ep mtuEndpoint) bool { return !tc.vrf || ep.vrf == tc.table }); got != tc.want {
 			t.Errorf("%s in table %d on link %d (l3mdev %t): got %t", tc.prefix, tc.table, tc.index, tc.vrf, got)
 		}
+	}
+}
+
+func TestPaddedMTUAfterTerminalRoute(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %s (%v)", args, out, err)
+		}
+	}
+	for _, dev := range []string{"wan", "departing"} {
+		ip("link", "add", dev, "type", "dummy")
+		ip("link", "set", dev, "up")
+	}
+	ip("addr", "add", "192.0.2.1/24", "dev", "wan")
+	ip("route", "add", "default", "dev", "wan")
+	ip("route", "add", "198.51.100.77/32", "dev", "departing")
+	link, err := netlink.LinkByName("departing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := routeEndpoints{
+		endpoints:      []netip.AddrPort{netip.MustParseAddrPort("198.51.100.77:51821")},
+		departingIndex: link.Attrs().Index, listenPort: 51820,
+	}
+	inputs := paths.mtuInputs(1, 64)
+	for _, action := range []string{"blackhole", "prohibit", "unreachable"} {
+		ip("route", "add", action, "198.51.100.0/24")
+		if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+			t.Fatalf("masked %s route accepted: %v", action, err)
+		}
+		ip("route", "del", action, "198.51.100.0/24")
+	}
+	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1376 {
+		t.Fatalf("surviving default: %d (%v)", mtu, err)
+	}
+	ip("route", "add", "throw", "198.51.100.0/24")
+	ip("rule", "add", "pref", "40000", "lookup", "600")
+	ip("route", "add", "198.51.100.0/24", "table", "600", "dev", "wan", "mtu", "1450")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1326 {
+		t.Fatalf("throw did not reach later table: %d (%v)", mtu, err)
+	}
+	ip("rule", "add", "pref", "39999", "unreachable")
+	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Fatalf("masked terminal rule accepted: %v", err)
 	}
 }
 
@@ -168,6 +228,14 @@ func TestMTUPreflightUsesVRFDefault(t *testing.T) {
 	}
 	const dst = "2001:db8::2/128"
 	ip("-6", "route", "add", dst, "vrf", "blue", "dev", "blue-wan")
+	for _, zone := range []string{"blue", "blue-wan"} {
+		ep := netip.MustParseAddrPort("[2001:db8::2%" + zone + "]:51821")
+		paths := routeEndpoints{endpoints: []netip.AddrPort{ep}, listenPort: 51820}
+		wanted := map[netip.Prefix]bool{netip.MustParsePrefix("2001:db8::/64"): true}
+		if blocked := (routeSnapshot{}).siteEndpointConflicts(t.Context(), 0, wanted, paths, routeTable{mainTable, true}); len(blocked) != 0 {
+			t.Errorf("site deferred despite VRF uplink for %s: %v", ep, blocked)
+		}
+	}
 	ip("-6", "route", "add", "default", "vrf", "red", "dev", "red-wan", "mtu", "1280")
 	// MTU detection only reads link attributes. A dummy stands in for a
 	// kernel tunnel even on hosts that run WireGuard in userspace.
@@ -191,12 +259,120 @@ func TestMTUPreflightUsesVRFDefault(t *testing.T) {
 		t.Fatalf("unknown endpoint let an unrelated specific route constrain MTU: %d (%v)", mtu, err)
 	}
 	inputs.unknownEndpoint = false
+	ip("-6", "addr", "add", "2001:db8:3::1/64", "dev", "red-wan", "nodad")
+	ip("-6", "route", "add", "default", "from", "2001:db8:3::/64", "vrf", "blue", "dev", "blue-wan", "mtu", "1280")
+	if mtu, err := inputs.detect(t.Context(), name, false); err != nil || mtu != 1356 {
+		t.Fatalf("a source in another VRF constrained MTU: %d (%v)", mtu, err)
+	}
+	ip("-6", "addr", "add", "2001:db8:3::2/64", "dev", "blue-wan", "nodad")
+	if _, err := inputs.detect(t.Context(), name, false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Fatalf("missed matching source in the selected VRF: %v", err)
+	}
+	ip("-6", "route", "del", "default", "from", "2001:db8:3::/64", "vrf", "blue", "dev", "blue-wan")
 	for _, prefix := range []string{"default", "2001:db8::/64"} {
 		ip("-6", "route", "add", prefix, "vrf", "blue", "dev", "blue-wan", "mtu", "1280")
 		if _, err := inputs.detect(t.Context(), name, false); !errors.Is(err, ErrAutomaticMTU) {
 			t.Fatalf("preflight missed the VRF member's narrow %s: %v", prefix, err)
 		}
 		ip("-6", "route", "del", prefix, "vrf", "blue", "dev", "blue-wan")
+	}
+}
+
+func TestMTUAfterRemovalWithUnspecifiedIPv6Source(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ip := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ip %v: %s (%v)", args, out, err)
+		}
+	}
+	for _, dev := range []string{"wan", "departing"} {
+		ip("link", "add", dev, "type", "dummy")
+		ip("link", "set", dev, "up")
+	}
+	ip("-6", "addr", "add", "fd08::1/64", "dev", "departing", "nodad")
+	ip("-6", "addr", "add", "fd11::1/64", "dev", "wan", "nodad")
+	link, err := netlink.LinkByName("departing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := netip.MustParseAddrPort("[fd08::77]:51821")
+	inputs := routeEndpoints{endpoints: []netip.AddrPort{peer}, listenPort: 51820}.mtuInputs(1, 64)
+	inputs.departingIndex = link.Attrs().Index
+	// A later lookup with a selected address can use this route, but
+	// it cannot make the first lookup succeed.
+	ip("-6", "route", "add", "fd08::/48", "from", "fd11::/64", "dev", "wan")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Errorf("selected-source route hid missing initial path, got MTU %d (%v)", mtu, err)
+	}
+	ip("-6", "route", "add", "default", "dev", "wan")
+	ip("-6", "route", "add", "unreachable", "fd08::/48", "from", "::/1")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Errorf("initial UDP lookup ignored terminal route, got MTU %d (%v)", mtu, err)
+	}
+	ip("-6", "route", "del", "unreachable", "fd08::/48", "from", "::/1")
+	ip("-6", "route", "add", "fd08::/48", "from", "::/1", "dev", "wan", "mtu", "1280")
+	for _, departing := range []bool{true, false} {
+		if !departing {
+			ip("link", "del", "departing")
+			inputs.departingIndex = 0
+		}
+		if mtu, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+			t.Errorf("departing=%t: initial UDP lookup missed narrow route, got MTU %d (%v)", departing, mtu, err)
+		}
+	}
+	ip("-6", "route", "replace", "unreachable", "fd08::/48", "from", "::/1")
+	ip("-6", "route", "get", "fd08::77", "from", "fd11::1", "ipproto", "udp", "sport", "51820", "dport", "51821")
+	out, err := exec.Command("ip", "-6", "route", "get", "fd08::77", "ipproto", "udp", "sport", "51820", "dport", "51821").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "unreachable") {
+		t.Fatalf("initial UDP lookup after removal: %s (%v)", out, err)
+	}
+}
+
+func TestMTUAfterRemovalWithSelectedIPv6Source(t *testing.T) {
+	EnterNetworkNamespace(t)
+	ip := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("ip", args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ip %v: %s (%v)", args, out, err)
+		}
+		return string(out)
+	}
+	for _, dev := range []string{"wan", "departing"} {
+		ip("link", "add", dev, "type", "dummy")
+		ip("link", "set", dev, "up")
+	}
+	ip("-6", "addr", "add", "fd08::1/64", "dev", "departing", "nodad")
+	ip("-6", "addr", "add", "fd09::1/64", "dev", "departing", "nodad")
+	ip("-6", "addr", "add", "fd11::1/64", "dev", "wan", "nodad")
+	ip("-6", "route", "add", "default", "dev", "wan")
+	// The initial lookup sees a wide path. A reply from fd11::1 can
+	// reach a narrow path in the same table or via a later rule.
+	ip("-6", "route", "add", "fd08::/48", "from", "::/1", "dev", "wan", "mtu", "1500")
+	ip("-6", "route", "add", "fd08::/40", "dev", "wan", "mtu", "1280")
+	ip("-6", "route", "add", "throw", "fd09::/48", "from", "fd11::/64")
+	ip("-6", "rule", "add", "pref", "40000", "lookup", "600")
+	ip("-6", "route", "add", "fd09::/48", "table", "600", "dev", "wan", "mtu", "1280")
+	link, err := netlink.LinkByName("departing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers := []string{"fd08::77", "fd09::77"}
+	for _, addr := range peers {
+		peer := netip.AddrPortFrom(netip.MustParseAddr(addr), 51821)
+		inputs := routeEndpoints{endpoints: []netip.AddrPort{peer}, listenPort: 51820}.mtuInputs(1, 64)
+		inputs.departingIndex = link.Attrs().Index
+		if mtu, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+			t.Errorf("%s: selected source missed narrow path, got MTU %d (%v)", addr, mtu, err)
+		}
+	}
+	ip("link", "del", "departing")
+	for _, addr := range peers {
+		out := ip("-6", "route", "get", addr, "from", "fd11::1", "ipproto", "udp", "sport", "51820", "dport", "51821")
+		if !strings.Contains(out, "mtu 1280") {
+			t.Errorf("selected source after removal: %s", out)
+		}
 	}
 }
 

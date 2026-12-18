@@ -150,10 +150,7 @@ func (x *startup) guardStartingLink() error {
 	if !x.record.Filtering {
 		return nil
 	}
-	if _, err := x.m.activeLink(x.name); err != nil {
-		return err
-	}
-	return firewall.Guard(x.ctx, x.name, !x.record.Env.DisableIPv6)
+	return x.m.guardRecordedLink(x.ctx, x.record)
 }
 
 // PostUp can replace the link or reassign a source prefix or preshared key.

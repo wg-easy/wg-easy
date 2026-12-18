@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -907,6 +908,24 @@ func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The fixture deliberately outlives its supervisor. Clean it up even
+	// when a containment assertion fails before the explicit kill.
+	killOrphan := sync.OnceValue(func() error {
+		data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
+		if err != nil {
+			return err
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || pid <= 1 {
+			return fmt.Errorf("invalid orphan PID %q", data)
+		}
+		return syscall.Kill(pid, syscall.SIGKILL)
+	})
+	t.Cleanup(func() {
+		if err := killOrphan(); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH) {
+			t.Error(err)
+		}
+	})
 	if err := m.Stop(name); !errors.Is(err, hooks.ErrUnconfirmedGroup) {
 		t.Fatalf("expected supervisor inspection hold: %v", err)
 	}
@@ -947,15 +966,7 @@ func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 			t.Fatalf("PostDown ran: %v", err)
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+	if err := killOrphan(); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -1304,7 +1315,12 @@ mkdir "$record"`
 	}
 }
 
-func TestCleanupRetriesAfterSuccessfulPostDown(t *testing.T) {
+func TestCleanupRetriesAfterPostDown(t *testing.T) {
+	t.Run("success", func(t *testing.T) { testPostDownCleanup(t, false) })
+	t.Run("held", func(t *testing.T) { testPostDownCleanup(t, true) })
+}
+
+func testPostDownCleanup(t *testing.T, held bool) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	m := testManager(t, dir)
@@ -1313,17 +1329,29 @@ func TestCleanupRetriesAfterSuccessfulPostDown(t *testing.T) {
 	s.Hooks.PostDown = `echo done >> "$CONFIG_FILE.log"
 umask 077
 mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstacle"`
+	if held {
+		s.Hooks.PostDown += "\nexit 1"
+	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Stop(name); !errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, network.ErrHookHold) {
+	if err := m.Stop(name); !errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, network.ErrHookHold) != held {
 		t.Fatalf("expected a cleanup failure after PostDown: %v", err)
 	}
 	if err := os.Remove(filepath.Join(dir, ".wg-easy", "down-configs", name+".conf", "obstacle")); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Recover(name, false); err != nil {
+	err := m.Recover(name, false)
+	if (err != nil) != held || errors.Is(err, network.ErrHookHold) != held {
 		t.Fatalf("automatic cleanup retry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".wg-easy", "down-configs", name+".conf")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hook snapshot after retry: %v", err)
+	}
+	if held {
+		if err := m.Recover(name, true); err != nil {
+			t.Fatalf("manual acknowledgement: %v", err)
+		}
 	}
 	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
 		t.Fatal("PostDown ran more than once:", got)
@@ -1379,4 +1407,29 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 			t.Errorf("unrelated journal changed during shutdown: %+v (%v)", r, err)
 		}
 	})
+}
+
+func TestPreDownRenamesServingLink(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-rename"
+	s := testStartup(t)
+	s.Hooks.PreDown = "ip link set wg-rename down && ip link set wg-rename name wg-moved && ip link set wg-moved up"
+	original, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if moved, err := net.InterfaceByName("wg-moved"); err == nil && moved.Index == original.Index {
+			runCommand(t, "ip", "link", "set", "wg-moved", "down")
+			runCommand(t, "ip", "link", "set", "wg-moved", "name", name)
+		}
+	})
+	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("renamed generation: %v", err)
+	}
+	moved, err := net.InterfaceByName("wg-moved")
+	if err != nil || moved.Index != original.Index || moved.Flags&net.FlagUp != 0 {
+		t.Fatalf("expected suspension of renamed generation: %+v (%v)", moved, err)
+	}
 }

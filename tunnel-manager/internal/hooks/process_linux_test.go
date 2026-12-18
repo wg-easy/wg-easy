@@ -3,6 +3,7 @@ package hooks
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,8 +49,76 @@ func TestWaitForShellWithoutPidfd(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
+	// Force CommandContext to deliver cancellation before it observes
+	// the exit of a supervisor that has already completed successfully.
+	if path := os.Getenv("WG_TEST_COMPLETED_SUPERVISOR"); path != "" && len(os.Args) == 2 && os.Args[1] == supervisorFlag {
+		if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+			os.Exit(1)
+		}
+		if _, err := io.Copy(io.Discard, os.NewFile(lifetimeFD, "lifetime")); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	MaybeRunSupervisor()
 	os.Exit(m.Run())
+}
+
+func hookTestJournal(t *testing.T) (string, *os.File) {
+	t.Helper()
+	dir := t.TempDir()
+	journal, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { journal.Close() })
+	return dir, journal
+}
+
+func TestSuccessfulSupervisorExitDuringCancellation(t *testing.T) {
+	dir, journal := hookTestJournal(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		env := []string{"WG_TEST_COMPLETED_SUPERVISOR=" + filepath.Join(dir, "wg0.conf.pid")}
+		done <- runHook(ctx, strings.NewReader(""), env, journal)
+	}()
+	readHookPID(t, dir, "pid")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("completed hook reported a failure: %v", err)
+	}
+}
+
+func TestGetFwmarkSetsCallerVariable(t *testing.T) {
+	dir, journal := hookTestJournal(t)
+	script := `
+wg() { echo 0xca6c; }
+fwmark=stale
+get_fwmark fwmark
+[[ $fwmark == 51820 ]]
+for value in off '' 0x10; do
+	wg() { echo "$value"; [[ $value != 0x10 ]]; }
+	if get_fwmark fwmark; then exit 1; fi
+	[[ $fwmark == 51820 ]]
+done`
+	if err := (Environment{}).Run(t.Context(), "PostUp", script, "wg0", dir, journal); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnreadableMarkerKeepsHookUnconfirmed(t *testing.T) {
+	dir, journal := hookTestJournal(t)
+	if err := os.Symlink("missing", filepath.Join(dir, groupMarker)); err != nil {
+		t.Fatal(err)
+	}
+	for _, acknowledge := range []bool{false, true} {
+		err := WaitForHook(t.Context(), journal, acknowledge)
+		if !errors.Is(err, ErrUnconfirmedGroup) || !errors.Is(err, unix.ELOOP) {
+			t.Fatalf("marker inspection (acknowledge=%t): %v", acknowledge, err)
+		}
+	}
 }
 
 func TestBusyHookLeaseRetainsMarker(t *testing.T) {
@@ -94,25 +163,24 @@ func TestBusyHookLeaseRetainsMarker(t *testing.T) {
 }
 
 func TestStoppedSupervisorRetainsLeaseDuringCancellation(t *testing.T) {
-	dir := t.TempDir()
-	journal, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer journal.Close()
+	dir, journal := hookTestJournal(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- (Environment{}).Run(ctx, "PreDown", `kill -STOP "$PPID"; echo "$PPID" > "$CONFIG_FILE.pid"; exec sleep 30`, "wg0", dir, journal)
+		done <- (Environment{}).Run(ctx, "PreDown", `echo "$PPID" > "$CONFIG_FILE.pid"; exec sleep 30`, "wg0", dir, journal)
 	}()
-	pid := readHookPID(t, dir)
+	pid := readHookPID(t, dir, "pid")
 	stopped := true
 	defer func() {
 		if stopped {
 			_ = unix.Kill(pid, unix.SIGCONT)
 		}
 	}()
+	if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	waitHookState(t, pid, "T")
 	cancel()
 	select {
 	case err := <-done:
@@ -137,12 +205,7 @@ func TestStoppedSupervisorRetainsLeaseDuringCancellation(t *testing.T) {
 }
 
 func TestHookCanRedirectMarkerDescriptor(t *testing.T) {
-	dir := t.TempDir()
-	journal, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer journal.Close()
+	dir, journal := hookTestJournal(t)
 	for _, redirects := range []string{`exec 3>"$CONFIG_FILE.log"`, `exec 3>"$CONFIG_FILE.log" 10>&3`} {
 		command := redirects + "; printf data >&3"
 		if err := (Environment{}).Run(t.Context(), "PostUp", command, "wg0", dir, journal); err != nil {
@@ -160,15 +223,10 @@ func TestLostSupervisorWithSuccessfulBackgroundJob(t *testing.T) {
 }
 
 func successfulBackgroundJob(t *testing.T, setup string) {
-	dir := t.TempDir()
-	journal, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer journal.Close()
+	dir, journal := hookTestJournal(t)
 	command := setup + `sleep 30 & echo $! > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; exit 0`
-	err = (Environment{}).Run(t.Context(), "PostUp", command, "wg0", dir, journal)
-	pid := readHookPID(t, dir)
+	err := (Environment{}).Run(t.Context(), "PostUp", command, "wg0", dir, journal)
+	pid := readHookPID(t, dir, "pid")
 	defer unix.Kill(pid, unix.SIGKILL)
 	if !errors.Is(err, ErrUnconfirmedGroup) {
 		t.Fatalf("expected inspection hold: %v", err)
@@ -196,34 +254,46 @@ func TestLostSupervisorWithTerminatedShell(t *testing.T) {
 }
 
 func interruptedShell(t *testing.T, signal string) {
-	dir := t.TempDir()
-	journal, err := os.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer journal.Close()
-	command := `sleep 30 & echo $! > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; kill -` + signal + ` "$$"`
-	err = (Environment{}).Run(t.Context(), "PostUp", command, "wg0", dir, journal)
-	pid := readHookPID(t, dir)
+	dir, journal := hookTestJournal(t)
+	command := `echo "$$" > "$CONFIG_FILE.shell"; sleep 30 & echo $! > "$CONFIG_FILE.pid"; kill -KILL "$PPID"; kill -` + signal + ` "$$"`
+	err := (Environment{}).Run(t.Context(), "PostUp", command, "wg0", dir, journal)
+	pid := readHookPID(t, dir, "pid")
 	defer unix.Kill(pid, unix.SIGKILL)
 	if !errors.Is(err, ErrUnconfirmedGroup) {
 		t.Fatalf("expected inspection hold: %v", err)
 	}
 	// The supervisor may exit before Bash handles the signal. Manual recovery
 	// must stay blocked even after the shell's exit trap has run.
-	for deadline := time.Now().Add(250 * time.Millisecond); time.Now().Before(deadline); {
-		if err := WaitForHook(t.Context(), journal, true); !errors.Is(err, ErrUnconfirmedGroup) {
-			t.Fatalf("interrupted shell acknowledged with a live child: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitHookState(t, readHookPID(t, dir, "shell"), "Z")
+	if err := WaitForHook(t.Context(), journal, true); !errors.Is(err, ErrUnconfirmedGroup) {
+		t.Fatalf("interrupted shell acknowledged with a live child: %v", err)
 	}
 }
 
-func readHookPID(t *testing.T, dir string) int {
+func waitHookState(t *testing.T, pid int, want string) {
+	t.Helper()
+	path := "/proc/" + strconv.Itoa(pid) + "/stat"
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		data, err := os.ReadFile(path)
+		if want == "Z" && errors.Is(err, os.ErrNotExist) {
+			return // Already reaped.
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), ") "+want+" ") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("PID %d never reached state %s", pid, want)
+}
+
+func readHookPID(t *testing.T, dir, suffix string) int {
 	t.Helper()
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(filepath.Join(dir, "wg0.conf.pid"))
+		data, err := os.ReadFile(filepath.Join(dir, "wg0.conf."+suffix))
 		if err == nil && len(data) > 0 {
 			pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 			if err != nil || pid < 2 {

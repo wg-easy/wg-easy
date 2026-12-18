@@ -36,12 +36,16 @@ func (m *Manager) recoverPublication(p *continuation) error {
 	return nil
 }
 
+func hasUnpublishedGrants(r *state.HookRecord) bool {
+	return r.AddressPlan != "" || (r.Unpublished && r.Phase == state.HookReady)
+}
+
 // Before a discarded generation's shutdown hooks, require an empty peer
 // observation on that exact device. Suspension contains a failed withdrawal
 // but does not prove removal, even when the link is already down.
 func (x *teardown) withdrawUnpublished() error {
 	r, m := x.record, x.m
-	if !x.sameNamespace || (r.AddressPlan == "" && (!r.Unpublished || r.Phase != state.HookReady)) {
+	if !x.sameNamespace || !hasUnpublishedGrants(r) {
 		return nil
 	}
 	if x.link != nil {
@@ -61,7 +65,7 @@ func (m *Manager) withdrawRecordedPeers(r *state.HookRecord) error {
 	// Reserve time to suspend the link if the device does not respond.
 	ctx, cancel := shutdown.Share(m.sessionContext, m.cleanupContext, 2)
 	defer cancel()
-	stats, err := withRecordedDevice(ctx, m, r, func(control vpn.Control) (*vpn.DeviceStats, error) {
+	stats, _, err := withRecordedDevice(ctx, m, r, func(control vpn.Control) (*vpn.DeviceStats, error) {
 		device, err := control.Open(ctx, r.Name)
 		if err != nil {
 			return nil, err

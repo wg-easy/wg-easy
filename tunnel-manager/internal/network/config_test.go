@@ -1,6 +1,7 @@
 package network
 
 import (
+	"cmp"
 	"errors"
 	"net/netip"
 	"reflect"
@@ -439,11 +440,89 @@ func TestAccessPolicyExcludesEndpointAndPendingDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	access := parsed.servingGrants(configuredTunnel{}).accessPolicy()
+	access := new(generation).accessPolicy(parsed)
 	if access.peers[0].Endpoint != nil || slices.Contains(access.peers[0].AllowedIPs, defaultIPv4) || slices.Contains(access.filter.Clients[0].SitePrefixes, defaultIPv4) {
 		t.Fatal("access policy carried a staged change")
 	}
 	if !slices.Contains(access.peers[0].AllowedIPs, netip.MustParsePrefix("192.0.2.0/24")) || parsed.peers[0].Endpoint == nil || !slices.Contains(parsed.peers[0].AllowedIPs, defaultIPv4) {
 		t.Fatal("access projection lost a live site or changed the saved proposal")
+	}
+}
+
+// Peer and firewall grants must agree with the route plan even when the
+// operator disables routing and adds another family in the same save.
+func TestPendingDefaultGrants(t *testing.T) {
+	for _, serving := range []string{"auto", "600", "off"} {
+		for _, saved := range []string{"auto", "600", "off"} {
+			for _, existing := range []bool{true, false} {
+				name := serving + "-to-" + saved
+				if !existing {
+					name += "-empty"
+				}
+				t.Run(name, func(t *testing.T) {
+					checkDefaultGrants(t, serving, saved, existing)
+				})
+			}
+		}
+	}
+}
+
+func checkDefaultGrants(t *testing.T, serving, saved string, existing bool) {
+	t.Helper()
+	input := Startup{
+		Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"},
+		Device:  &vpn.DeviceSettings{ListenPort: 51820}, Firewall: &firewall.Config{Enabled: new(true)},
+		RoutingTable: serving, Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerAllowedIPs: []string{"0.0.0.0/0"}}},
+	}
+	if !existing {
+		input.Clients[0].ServerAllowedIPs = nil
+	}
+	old, err := input.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := old.routePlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := generation{base: configuredTunnel{network: input.Network, port: 51820, table: routes.table, defaults: routes.defaults}}
+	input.RoutingTable = saved
+	input.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0", "::/0"}
+	proposed, err := input.parseConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := g.planUpdate("wg0", proposed)
+	if err != nil || u.routeErr != nil {
+		t.Fatalf("save: %v / %v", err, u.routeErr)
+	}
+	access := g.accessPolicy(u.live)
+	restored, plan, err := u.live.forServingStart("wg0", g.base, hooks.Environment{Table: serving})
+	if err != nil || plan.table != routes.table {
+		t.Fatalf("restore serving table: %v", err)
+	}
+	for family, prefix := range map[string]netip.Prefix{"IPv4": defaultIPv4, "IPv6": defaultIPv6} {
+		granted := func(peers []vpn.Peer, filter *firewall.Config, want bool) bool {
+			return slices.Contains(peers[0].AllowedIPs, prefix) == want &&
+				slices.Contains(filter.Clients[0].SitePrefixes, prefix) == want
+		}
+		running := existing && serving != "off" && prefix == defaultIPv4
+		retained := running || serving == "off" && saved == "off"
+		if !granted(access.peers, access.filter, retained) {
+			t.Fatalf("unexpected %s default grant while serving %s and saving %s", family, serving, saved)
+		}
+		if !granted(restored.peers, restored.Firewall, retained) ||
+			strings.Contains(cmp.Or(restored.hookConfig, restored.config), prefix.String()) != retained {
+			t.Fatalf("restoration used the wrong %s default grant", family)
+		}
+		if !strings.Contains(restored.config, prefix.String()) || !strings.Contains(u.live.config, prefix.String()) {
+			t.Fatalf("lost the %s default grant from the saved export", family)
+		}
+		// A full update may switch tables immediately if it has no
+		// installed default routes to move.
+		live := retained || saved == "off" && !existing
+		if !granted(u.live.peers, u.live.Firewall, live) {
+			t.Fatalf("unexpected %s default grant for full update", family)
+		}
 	}
 }

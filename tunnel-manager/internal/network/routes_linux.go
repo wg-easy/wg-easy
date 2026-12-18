@@ -14,6 +14,7 @@ import (
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/vishvananda/netlink/nl"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -49,7 +50,7 @@ func (t routeTable) connectedMetric() uint32 {
 }
 
 // Send the prefix in its original family, including IPv4-mapped IPv6.
-func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
+func (t routeTable) changeRoute(ctx context.Context, op, index int, prefix netip.Prefix) error {
 	flags := unix.NLM_F_ACK
 	if op == unix.RTM_NEWROUTE {
 		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
@@ -76,7 +77,7 @@ func (t routeTable) changeRoute(op, index int, prefix netip.Prefix) error {
 		}
 		req.AddData(metrics)
 	}
-	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	_, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, 0)
 	return err
 }
 
@@ -153,7 +154,7 @@ func (t routeTable) readFor(link *linkBatch) (routeSnapshot, error) {
 		// Scoped site endpoints can rely on a compact multipath uplink.
 		hops = onceNexthops(link.ctx)
 	}
-	live, err := t.readRoutes(link.ctx, link.index, false, hops)
+	live, err := t.readRoutes(link.ctx, link.index, routeRead{nexthops: hops})
 	if err != nil {
 		return nil, err
 	}
@@ -202,11 +203,11 @@ func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted
 			if err := link.verify(); err != nil {
 				return nil, errors.Join(append(failures, err)...)
 			}
-			err = t.changeRoute(unix.RTM_NEWROUTE, link.index, prefix)
+			err = t.changeRoute(link.ctx, unix.RTM_NEWROUTE, link.index, prefix)
+			err = t.recordAdd(link, prefix, owned, err)
 		}
 		switch {
 		case err == nil:
-			owned[prefix] = true
 			added = append(added, prefix)
 			live[prefix] = append(live[prefix], liveRoute{metric: t.metric(), direct: true, managed: true})
 		case errors.Is(err, unix.EEXIST):
@@ -261,15 +262,51 @@ func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted
 	return errors.Join(conflicts...), errors.Join(failures...)
 }
 
+// A receive failure can follow a successful exclusive add. Only a fresh
+// match of our exact attributes proves ownership. If the read fails too,
+// keep the prefix for the next reconciliation, even if it is withdrawn.
+func (t routeTable) recordAdd(link *linkBatch, prefix netip.Prefix, owned map[netip.Prefix]bool, writeErr error) error {
+	if errors.Is(writeErr, unix.EEXIST) {
+		return writeErr
+	}
+	if writeErr != nil {
+		current, err := t.readFor(link)
+		if err != nil {
+			owned[prefix] = false
+			return errors.Join(writeErr, err)
+		}
+		if !slices.ContainsFunc(current[prefix], func(r liveRoute) bool { return r.managed }) {
+			return writeErr
+		}
+	}
+	owned[prefix] = true
+	return nil
+}
+
 func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool) []error {
 	stale := make(map[netip.Prefix]bool)
-	for prefix := range owned {
+	var confirmed routeSnapshot
+	for prefix, known := range owned {
+		if !known {
+			// A rollback can have only the pre-add snapshot. Never use
+			// that snapshot to resolve a lost acknowledgement.
+			if confirmed == nil {
+				var err error
+				confirmed, err = t.readFor(link)
+				if err != nil {
+					return []error{err}
+				}
+			}
+			live[prefix] = confirmed[prefix]
+		}
 		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
 		switch {
 		case entry < 0:
 			delete(owned, prefix) // A missing or replaced route is no longer ours.
 		case !wanted[prefix]:
 			stale[prefix] = true
+		default:
+			owned[prefix] = true
 		}
 	}
 	if len(stale) == 0 {
@@ -315,11 +352,11 @@ func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned
 		if err := link.verify(); err != nil {
 			return append(failures, err)
 		}
-		err := t.changeRoute(unix.RTM_DELROUTE, link.index, prefix)
-		if errors.Is(err, unix.ESRCH) {
+		err := t.changeRoute(link.ctx, unix.RTM_DELROUTE, link.index, prefix)
+		if err != nil {
 			current, readErr := t.readFor(link)
 			if readErr != nil {
-				failures = append(failures, readErr)
+				failures = append(failures, errors.Join(err, readErr))
 				if link.err != nil {
 					return failures
 				}
@@ -425,7 +462,7 @@ func (t routeTable) readAfterTeardown(ctx context.Context, index int, hookRoutes
 	if inspectHops {
 		poolNexthops = onceNexthops(ctx)
 	}
-	live, err := t.readRoutes(ctx, index, true, poolNexthops)
+	live, err := t.readRoutes(ctx, index, routeRead{includeConditional: true, afterTeardown: true, nexthops: poolNexthops})
 	if err != nil {
 		return nil, err
 	}

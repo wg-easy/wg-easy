@@ -50,10 +50,7 @@ func (o *Owner) SaveProbe(namespace string, probe *ReplyProbe) error {
 	defer j.Release()
 	file := probeFile(namespace)
 	if probe == nil {
-		if err := os.Remove(filepath.Join(j.path, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return j.Sync()
+		return removeAndSync(j.File, file)
 	}
 	data, err := json.Marshal(probe)
 	if err != nil {

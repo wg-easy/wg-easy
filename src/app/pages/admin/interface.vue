@@ -290,12 +290,9 @@ const _submit = useSubmit(
       body: data,
     }),
   {
-    revert: async (success) => {
-      await revert();
-      if (success) {
-        // Refresh global store information after successful save
-        await globalStore.refreshInformation();
-      }
+    revert: async () => {
+      // The firewall setting can commit even when the live update fails.
+      await Promise.all([revert(), globalStore.refreshInformation()]);
     },
   }
 );

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
@@ -52,7 +53,11 @@ func (f Families) Prepare(ctx context.Context, currentMark uint32, disableIPv6 b
 	if preferred == 0 {
 		preferred = 51820
 	}
-	table, err := unusedTable(ctx, preferred, supported, host, removingIndex)
+	links, err := netlinkctx.LinkList(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	table, err := unusedTable(ctx, preferred, supported, reservedTables(links, host), removingIndex)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -181,51 +186,94 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}
-		if err := g.verifyRule(ctx, r); err != nil {
+		if err := g.verifyRules(ctx, r.IPv6); err != nil {
+			return err
+		}
+	}
+	return g.verifyRouting(ctx, index)
+}
+
+// The route manager verifies the default's attributes. Recheck that the
+// allocated table still contains only that default and that both rules
+// coexist in the same family snapshot, including after a dual-stack install.
+func (g *Gateway) verifyRouting(ctx context.Context, index int) error {
+	links, err := netlinkctx.LinkList(ctx)
+	if err != nil {
+		return err
+	}
+	if reservedTables(links, nil)[g.Table] {
+		return fmt.Errorf("%w: automatic gateway table %d is reserved", ErrRouteConflict, g.Table)
+	}
+	for _, ipv6 := range []bool{false, true} {
+		if !g.Families.wants(ipv6) {
+			continue
+		}
+		var valid bool
+		err := walkTable(ctx, family(ipv6), g.Table, func(msg *nl.RtMsg, output int) bool {
+			valid = !valid && output == index && msg.Type == unix.RTN_UNICAST && msg.Protocol == RouteProtocol &&
+				msg.Dst_len == 0 && msg.Src_len == 0 && msg.Tos == 0
+			return valid // The first unexpected route invalidates the table.
+		})
+		if err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		if !valid {
+			prefix := "0.0.0.0/0"
+			if ipv6 {
+				prefix = "::/0"
+			}
+			return fmt.Errorf("%w: expected only %s via link %d in automatic gateway table %d", ErrRouteConflict, prefix, index, g.Table)
+		}
+		if err := g.verifyRules(ctx, ipv6); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (g *Gateway) verifyRule(ctx context.Context, r RoutingRule) error {
-	live, err := readRules(ctx, r.IPv6)
+func (g *Gateway) verifyRules(ctx context.Context, ipv6 bool) error {
+	live, err := readRules(ctx, ipv6)
 	if err != nil {
 		return err
 	}
-	owned := false
-	for _, other := range live {
-		if other.priority != r.Priority {
+	for _, r := range g.Rules {
+		if r.IPv6 != ipv6 {
 			continue
 		}
-		if owned || !g.matches(other, r) {
-			return occupiedPriority(r.IPv6, r.Priority)
+		owned := false
+		for _, other := range live {
+			if other.priority != r.Priority {
+				continue
+			}
+			if owned || !g.matches(other, r) {
+				return occupiedPriority(ipv6, r.Priority)
+			}
+			owned = true
 		}
-		owned = true
+		if !owned {
+			return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
+		}
 	}
-	if !owned {
-		return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
-	}
-	pair, err := priorities(g.hostRules(live, r.IPv6), r.IPv6)
+	pair, err := priorities(g.hostRules(live, ipv6), ipv6)
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(pair, r) {
-		return fmt.Errorf("%w: main rule changed during installation", ErrPriorities)
+	for _, r := range g.Rules {
+		if r.IPv6 == ipv6 && !slices.Contains(pair, r) {
+			return fmt.Errorf("%w: main rule changed during installation", ErrPriorities)
+		}
 	}
 	return nil
 }
 
 // PostUp can replace a tagged rule, take over a priority or change the
 // socket selector after the initial installation was verified.
-func (g *Gateway) Verify(ctx context.Context, name string, mark uint32) error {
+func (g *Gateway) Verify(ctx context.Context, name string, index int, mark uint32) error {
 	if g.Mark != mark {
 		return fmt.Errorf("gateway mark changed on %s: expected %d, got %d", name, g.Mark, mark)
 	}
-	for _, r := range g.Rules {
-		if err := g.verifyRule(ctx, r); err != nil {
-			return err
-		}
+	if err := g.verifyRouting(ctx, index); err != nil {
+		return err
 	}
 	return g.GatewayFilter.Verify(ctx, name)
 }

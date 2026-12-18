@@ -17,7 +17,6 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"golang.org/x/sys/unix"
@@ -149,22 +148,13 @@ func (s tunnelConfig) projectMTURoutes(ctx context.Context, inputs *mtuInputs) e
 // Reserve the outer IP, UDP and WireGuard headers on each path before choosing
 // the smallest usable inner MTU. An unknown endpoint may later use IPv6.
 func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 bool) (int, error) {
-	req := nl.NewNetlinkRequest(unix.RTM_GETLINK, unix.NLM_F_DUMP)
-	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
-	links, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWLINK)
+	links, err := netlinkctx.LinkList(ctx)
 	if err != nil {
 		return 0, err
 	}
 	underlays := make(map[int]*netlink.LinkAttrs, len(links))
 	vrfs := make(map[int]uint32)
-	for _, data := range links {
-		if len(data) < unix.SizeofIfInfomsg {
-			return 0, io.ErrUnexpectedEOF
-		}
-		link, err := netlink.LinkDeserialize(nil, data)
-		if err != nil {
-			return 0, err
-		}
+	for _, link := range links {
 		if vrf, ok := link.(*netlink.Vrf); ok {
 			vrfs[vrf.Index] = vrf.Table
 		}
@@ -240,7 +230,7 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 		if ipv6 {
 			headers = ipv6Overhead
 		}
-		routes, err := readMTURoutes(ctx, underlays, family, tables, inputs.departingIndex, len(masked[family]) != 0 || known && uncertainPaths)
+		routes, err := readMTURoutes(ctx, underlays, vrfs, family, tables, inputs.departingIndex, len(masked[family]) != 0 || known && uncertainPaths)
 		if err != nil {
 			return 0, err
 		}
@@ -254,14 +244,20 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 			}
 		}
 		for _, ep := range masked[family] {
-			limit, fallback := routes.afterRemoval(tables, rules, ep, &inputs)
+			limit, fallback, err := routes.afterRemoval(ctx, tables, rules, ep, &inputs)
+			if err != nil {
+				return 0, err
+			}
 			if limit > 0 {
 				best.consider(limit, headers)
 			}
 			if !fallback {
 				continue
 			}
-			limit = routes.smallest(tables, []mtuEndpoint{ep}, true)
+			limit, err = routes.smallest(ctx, tables, []mtuEndpoint{ep}, true)
+			if err != nil {
+				return 0, err
+			}
 			if limit == 0 && inputs.transportPadding == 0 {
 				// No usable family default remains after deletion.
 				limit = 1500
@@ -280,14 +276,20 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 			// the scope of all configured endpoints.
 			defaultEndpoints = nil
 		}
-		path := routes.smallest(tables, defaultEndpoints, true)
+		path, err := routes.smallest(ctx, tables, defaultEndpoints, true)
+		if err != nil {
+			return 0, err
+		}
 		defaultPaths[i] = path
 		if known {
 			path = cmp.Or(path, 1500)
 			if uncertainPaths {
 				// Without a surviving default the replacement starts at 1500.
 				path = min(path, 1500)
-				alternate := routes.smallest(tables, endpoints, false)
+				alternate, err := routes.smallest(ctx, tables, endpoints, false)
+				if err != nil {
+					return 0, err
+				}
 				if alternate > 0 {
 					path = min(path, alternate)
 				}
@@ -307,6 +309,9 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 		best.consider(v4, ipv4Overhead)
 		best.consider(v6, ipv6Overhead)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return best.usable(disableIPv6, inputs.transportPadding)
 }
 
@@ -323,14 +328,12 @@ func fallbackEndpoint(ctx context.Context, addr netip.Addr, vrfs map[int]uint32,
 	if err != nil {
 		return mtuEndpoint{} // The selected device is unavailable.
 	}
-	ep := mtuEndpoint{addr: addr.WithZone(""), index: int(scope), vrf: vrfs[int(scope)]}
-	if ep.vrf != 0 && !iputil.RequiresIPv6Scope(addr) {
-		// A VRF master selects its l3mdev table and clears OIF for lookup.
-		ep.index = 0
-	} else if link := links[ep.index]; link != nil {
-		ep.vrf = vrfs[link.MasterIndex]
+	var masterTable uint32
+	if link := links[int(scope)]; link != nil {
+		masterTable = vrfs[link.MasterIndex]
 	}
-	return ep
+	index, vrf := deviceScope(addr, int(scope), vrfs[int(scope)], masterTable)
+	return mtuEndpoint{addr: addr.WithZone(""), index: index, vrf: vrf}
 }
 
 func pathMTU(link *netlink.LinkAttrs, routeMTU int) int {
@@ -351,9 +354,12 @@ type mtuPath struct {
 
 type mtuPaths []mtuPath
 
-func (paths mtuPaths) smallest(tables policy.PrefixLookups, endpoints []mtuEndpoint, defaults bool) int {
+func (paths mtuPaths) smallest(ctx context.Context, tables policy.PrefixLookups, endpoints []mtuEndpoint, defaults bool) (int, error) {
 	var smallest int
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		r := path.route
 		if r.tos != 0 || path.mtu == 0 || (r.prefix.Bits() == 0) != defaults || smallest != 0 && path.mtu >= smallest {
 			continue
@@ -364,7 +370,7 @@ func (paths mtuPaths) smallest(tables policy.PrefixLookups, endpoints []mtuEndpo
 			smallest = path.mtu
 		}
 	}
-	return smallest
+	return smallest, ctx.Err()
 }
 
 // A destination match prefers the longest prefix, then (for IPv6) the
@@ -377,12 +383,16 @@ func (r mtuRoute) compare(other mtuRoute) int {
 	)
 }
 
-func (paths mtuPaths) afterRemoval(tables policy.PrefixLookups, rules policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool) {
+func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLookups, rules policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool, err error) {
 	socket := netip.AddrPortFrom(ep.addr, ep.port)
 	matching := make(map[uint32]mtuPaths)
 	preferred := make(map[uint32]mtuRoute)
+	initial := make(map[uint32]mtuPath)
 	mayChange := inputs.routesMayDisappear || inputs.markMayChange
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
 		r := path.route
 		if r.tos != 0 || !r.prefix.Contains(ep.addr) || path.index != 0 && ep.index != 0 && ep.index != path.index ||
 			!tables.Match(r.table, uint8(r.prefix.Bits()), socket, ep.vrf) {
@@ -398,14 +408,43 @@ func (paths mtuPaths) afterRemoval(tables policy.PrefixLookups, rules policy.Soc
 			continue
 		}
 		matching[r.table] = append(matching[r.table], path)
+		// The first packet has no source yet. Only an unconditional
+		// winner can also rule out less specific paths for replies.
+		if best, ok := initial[r.table]; matchesInitialSource(r.source) && (!ok || r.compare(best.route) < 0) {
+			initial[r.table] = path
+		}
 		if best, ok := preferred[r.table]; !r.source.IsValid() && (!ok || r.compare(best) < 0) {
 			preferred[r.table] = r
 		}
 	}
 	if mayChange {
-		return limit, fallback || limit == 0
+		return limit, fallback || limit == 0, ctx.Err()
 	}
-	rules.VisitLookups(socket, uint32(inputs.firewallMark), uint16(inputs.listenPort), ep.vrf, func(table, shortest uint32) bool {
+	mark, port := uint32(inputs.firewallMark), uint16(inputs.listenPort)
+	if inputs.transportPadding != 0 {
+		// Check reachability independently. A later source-specific route
+		// cannot rescue an initial lookup that fails or hits a terminal rule.
+		var reachable bool
+		rules.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
+			if table == 0 || ctx.Err() != nil {
+				return true
+			}
+			path, ok := initial[table]
+			if !ok || uint32(path.route.prefix.Bits()) < shortest {
+				return false
+			}
+			reachable = reachable || path.mtu > 0
+			return path.route.terminal || path.mtu > 0 // A throw continues.
+		})
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		if !reachable {
+			return 0, false, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, socket)
+		}
+	}
+	// Bound both the first packet and replies with a selected source.
+	rules.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
 		if table == 0 {
 			fallback = true // The routing policy rejects this lookup.
 			return true
@@ -413,6 +452,9 @@ func (paths mtuPaths) afterRemoval(tables policy.PrefixLookups, rules policy.Soc
 		best, found := preferred[table]
 		certain := found && uint32(best.prefix.Bits()) >= shortest
 		for _, path := range matching[table] {
+			if ctx.Err() != nil {
+				return true
+			}
 			r := path.route
 			if uint32(r.prefix.Bits()) < shortest || found && r.compare(best) > 0 {
 				continue
@@ -427,20 +469,39 @@ func (paths mtuPaths) afterRemoval(tables policy.PrefixLookups, rules policy.Soc
 		}
 		return certain
 	})
-	return limit, fallback || limit == 0
+	return limit, fallback || limit == 0, ctx.Err()
 }
 
-// Only usable local addresses on surviving links can satisfy a route's
-// source selector. For point-to-point links IFA_ADDRESS names the peer.
-func readMTUSources(ctx context.Context, links map[int]*netlink.LinkAttrs, family int) ([]netip.Addr, error) {
+type mtuSource struct {
+	addr netip.Addr
+	vrf  uint32
+}
+
+func sourceMatches(sources []mtuSource, prefix netip.Prefix, link *netlink.LinkAttrs, vrfs map[int]uint32) bool {
+	if matchesInitialSource(prefix) {
+		return true
+	}
+	// Linux selects addresses in the egress L3 domain. Terminal and
+	// throw routes have no egress device to narrow down that domain.
+	return slices.ContainsFunc(sources, func(src mtuSource) bool {
+		return (link == nil || src.vrf == cmp.Or(vrfs[link.Index], vrfs[link.MasterIndex])) && prefix.Contains(src.addr)
+	})
+}
+
+// Collect usable addresses on surviving links for lookups after source
+// selection. For point-to-point links IFA_ADDRESS names the peer.
+func readMTUSources(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs map[int]uint32, family int) ([]mtuSource, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETADDR, unix.NLM_F_DUMP)
 	req.AddData(nl.NewIfAddrmsg(family))
 	messages, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWADDR)
 	if err != nil {
 		return nil, err
 	}
-	sources := make([]netip.Addr, 0, len(messages))
+	sources := make([]mtuSource, 0, len(messages))
 	for _, data := range messages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(data) < unix.SizeofIfAddrmsg {
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -471,14 +532,16 @@ func readMTUSources(ctx context.Context, links map[int]*netlink.LinkAttrs, famil
 			local = address
 		}
 		if addr, ok := netip.AddrFromSlice(local); ok && flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 {
-			sources = append(sources, addr.Unmap())
+			link := links[int(msg.Index)]
+			domain := cmp.Or(vrfs[link.Index], vrfs[link.MasterIndex])
+			sources = append(sources, mtuSource{addr.Unmap(), domain})
 		}
 	}
 	return sources, nil
 }
 
 // Read each family's eligible uplink paths once for all masked and roaming peers.
-func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, family int, tables policy.PrefixLookups, departing int, includeSpecific bool) (mtuPaths, error) {
+func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs map[int]uint32, family int, tables policy.PrefixLookups, departing int, includeSpecific bool) (mtuPaths, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETROUTE, unix.NLM_F_DUMP)
 	req.AddData(&nl.RtMsg{RtMsg: unix.RtMsg{Family: uint8(family)}})
 	messages, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWROUTE)
@@ -487,8 +550,11 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, family
 	}
 	var paths mtuPaths
 	var objects map[uint32][]routeHop
-	var sources []netip.Addr
+	var sources []mtuSource
 	for _, data := range messages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(data) < unix.SizeofRtMsg {
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -510,18 +576,16 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, family
 		if removedWithLink(route.hops, departing, family == unix.AF_INET && route.nhID == 0) {
 			continue
 		}
-		if route.source.IsValid() {
-			if sources == nil {
-				sources, err = readMTUSources(ctx, links, family)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if !slices.ContainsFunc(sources, route.source.Contains) {
-				continue
+		if !matchesInitialSource(route.source) && sources == nil {
+			sources, err = readMTUSources(ctx, links, vrfs, family)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if msg.Type != unix.RTN_UNICAST {
+			if !sourceMatches(sources, route.source, nil, vrfs) {
+				continue
+			}
 			route.terminal = terminal
 			paths = append(paths, mtuPath{route: route})
 			continue
@@ -542,7 +606,7 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, family
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
-			if path == 0 {
+			if path == 0 || !sourceMatches(sources, route.source, link, vrfs) {
 				continue
 			}
 			usable, err := usableRouteHop(family, link.Name, hop.flags|msg.Flags)

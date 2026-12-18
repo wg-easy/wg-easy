@@ -663,6 +663,10 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 		if !errors.Is(err, ErrForeignLink) {
 			t.Fatal("expected a name collision", err)
 		}
+		seen, err := lookup(name)
+		if err != nil || seen == nil || seen.Index != link.Attrs().Index || len(seen.altNames) != 0 {
+			t.Fatalf("changed foreign link after inspection: %+v (%v)", seen, err)
+		}
 	}
 }
 
@@ -683,7 +687,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 	for _, cidr := range []string{"192.0.2.0/24", "2001:db8::/64", "198.51.100.0/24"} {
 		prefix := netip.MustParsePrefix(cidr)
 		table := routeTable{id: 100, ipv6: prefix.Addr().Is6()}
-		if err := table.changeRoute(unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
+		if err := table.changeRoute(t.Context(), unix.RTM_NEWROUTE, link.Index, prefix); err != nil {
 			t.Fatal(err)
 		}
 		live, err := table.read(t.Context(), link.Index, false)
@@ -715,7 +719,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 		if cidr == "198.51.100.0/24" {
 			// A replacement can also arrive after the final ownership check.
 			// Send the same delete that would follow that stale check.
-			if err := table.changeRoute(unix.RTM_DELROUTE, link.Index, prefix); !errors.Is(err, unix.ESRCH) {
+			if err := table.changeRoute(t.Context(), unix.RTM_DELROUTE, link.Index, prefix); !errors.Is(err, unix.ESRCH) {
 				t.Fatalf("delete matched a different route priority: %v", err)
 			}
 		}
@@ -899,5 +903,37 @@ func TestLocalEndpointSiteRoute(t *testing.T) {
 		}
 		sync(true)
 		sync(true)
+	}
+}
+
+func TestTUNIdentityAfterNameReuse(t *testing.T) {
+	EnterNetworkNamespace(t)
+	const name = "wg-tun"
+	tun, err := openTUN(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Close()
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyTUN(tun, link, name); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(link, "moved"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := openTUN(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	replacement, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(verifyTUN(tun, replacement, name), ErrForeignLink) {
+		t.Fatal("accepted a different TUN under the original name")
 	}
 }

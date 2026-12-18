@@ -61,10 +61,9 @@ func (e Environment) Run(ctx context.Context, phase, command, name, configDir st
 shopt -s extglob
 cmd() { echo "[#] $*" >&2; "$@"; }
 get_fwmark() {
-	local fwmark
-	fwmark=$(` + tool + ` show "$INTERFACE" fwmark) || return 1
-	[[ -n $fwmark && $fwmark != off ]] || return 1
-	printf -v "$1" '%d' "$fwmark"
+	set -- "$1" "$(` + tool + ` show "$INTERFACE" fwmark || printf off)"
+	[[ $2 =~ ^(0x[[:xdigit:]]+|[[:digit:]]+)$ ]] || return 1
+	printf -v "$1" '%d' "$2"
 }
 `
 	// Bash uses LF for command boundaries, including for hooks saved by a Windows client.

@@ -1,9 +1,11 @@
 package vpn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -106,24 +108,23 @@ func (d *Device) savedAmneziaChanges(s AmneziaSettings, cfg *wgtypes.Config) (bo
 	return restart, nil
 }
 
-// PaddingSettings captures the live values coupled by header protection.
-func (d *Device) PaddingSettings() AmneziaSettings {
+// Settings captures the serving interface for a down hook after a partial write.
+func (d *Device) Settings() DeviceSettings {
+	settings := DeviceSettings{PrivateKey: d.PrivateKey.String(), ListenPort: uint16(d.ListenPort)}
+	if d.IsAmnezia {
+		settings.Amnezia = new(d.TransportSettings())
+	}
+	return settings
+}
+
+// TransportSettings snapshots the live transport independently of keys and peers.
+func (d *Device) TransportSettings() AmneziaSettings {
 	s := AmneziaSettings{S1: new(d.S1), S2: new(d.S2), S3: new(d.S3), S4: new(d.S4)}
 	if d.HeaderProtectionKey != nil && *d.HeaderProtectionKey != ([32]byte{}) {
 		s.HeaderProtectionKey = new(wgtypes.Key(*d.HeaderProtectionKey).String())
 	}
-	return s
-}
-
-// Settings captures the serving interface for a down hook after a partial write.
-func (d *Device) Settings() DeviceSettings {
-	settings := DeviceSettings{PrivateKey: d.PrivateKey.String(), ListenPort: uint16(d.ListenPort)}
-	if !d.IsAmnezia {
-		return settings
-	}
-	s := d.PaddingSettings()
-	s.Jc, s.Jmin, s.Jmax = &d.Jc, &d.Jmin, &d.Jmax
-	s.I1, s.I2, s.I3, s.I4, s.I5 = &d.I1, &d.I2, &d.I3, &d.I4, &d.I5
+	s.Jc, s.Jmin, s.Jmax = new(d.Jc), new(d.Jmin), new(d.Jmax)
+	s.I1, s.I2, s.I3, s.I4, s.I5 = new(d.I1), new(d.I2), new(d.I3), new(d.I4), new(d.I5)
 	headers := [...]**string{&s.H1, &s.H2, &s.H3, &s.H4}
 	for i, r := range [...]wgtypes.UintRange{d.H1, d.H2, d.H3, d.H4} {
 		// Modern daemons report their defaults and omit an explicit zero.
@@ -144,10 +145,9 @@ func (d *Device) Settings() DeviceSettings {
 	s.RejectAfterTime, s.KeepaliveTimeout = rangeText(d.RejectAfterTime), rangeText(d.KeepaliveTimeout)
 	s.MaxHandshakeAttempts = rangeText(d.MaxHandshakeAttempts)
 	if d.AmneziaVersion >= wgtypes.AWG31 {
-		s.RandomTrailers, s.DisableCookies = &d.RandomTrailers, &d.DisableCookies
+		s.RandomTrailers, s.DisableCookies = new(d.RandomTrailers), new(d.DisableCookies)
 	}
-	settings.Amnezia = &s
-	return settings
+	return s
 }
 
 // WithPadding keeps the recorded transport and driver rollback in sync.
@@ -157,18 +157,42 @@ func (s AmneziaSettings) WithPadding(previous AmneziaSettings) AmneziaSettings {
 	return s
 }
 
-// RestorePadding leaves peer changes in place, including revocations.
-func (d *Device) RestorePadding(settings, previous AmneziaSettings) error {
-	settings = settings.WithPadding(previous)
+func (d *Device) transportChanges(settings AmneziaSettings) (*wgtypes.Config, error) {
 	var cfg wgtypes.Config
 	restart, err := d.savedAmneziaChanges(settings, &cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if restart {
-		return errors.New("restoring transport padding requires a fresh device")
+		return nil, errors.New("restoring transport padding requires a fresh device")
 	}
-	return d.configure(cfg)
+	if reflect.ValueOf(cfg).IsZero() {
+		return nil, nil
+	}
+	return &cfg, nil
+}
+
+// RestoreTransport leaves completed peer changes in place. The rollback
+// acknowledgement can be lost too, so verify every effective transport field.
+func (d *Device) RestoreTransport(ctx context.Context, settings AmneziaSettings) error {
+	cfg, err := d.transportChanges(settings)
+	if err != nil || cfg == nil {
+		return err
+	}
+	writeErr := d.configure(*cfg)
+	live, err := d.control.Open(ctx, d.Name)
+	if err != nil {
+		return errors.Join(writeErr, err)
+	}
+	defer live.Release()
+	remaining, err := live.transportChanges(settings)
+	if err != nil {
+		return errors.Join(writeErr, err)
+	}
+	if remaining != nil {
+		return errors.Join(writeErr, errors.New("restored transport differs from the serving settings"))
+	}
+	return nil
 }
 
 func changed[T comparable](want *T, live T) *T {

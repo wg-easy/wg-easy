@@ -87,7 +87,7 @@ func waitForCommand(t *testing.T, ready string, done <-chan error) {
 }
 
 func TestCheckReplyCleansUpAfterCancellation(t *testing.T) {
-	for _, action := range []string{"-N", "-A", "-F", "-X"} {
+	for _, action := range []string{"-N", "-A", "-S", "--noflush"} {
 		t.Run(action, func(t *testing.T) { testCancelReplyProbe(t, action) })
 	}
 }
@@ -118,12 +118,20 @@ func testCancelReplyProbe(t *testing.T, action string) {
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "iptables")
 	script := `#!/bin/sh
-echo "$3${4:+ $4}" >> "$0.log"
-if [ "$3" = "$WG_PROBE_PAUSE" ] && mkdir "$0.ready" 2>/dev/null; then exec sleep 30; fi
-if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
+base=${0%-restore}
+echo "$3${4:+ $4}" >> "$base.log"
+if [ "$3" = "-N" ]; then echo "-N $4" > "$base.table"; fi
+if [ -f "$base.table" ] && [ "$3" = "$WG_PROBE_PAUSE" ] && mkdir "$base.ready" 2>/dev/null; then exec sleep 30; fi
+case "$3" in
+    -S) if [ -f "$base.table" ]; then cat "$base.table"; fi ;;
+    -A) shift 2; echo "$*" >> "$base.table" ;;
+    --noflush) cat > "$base.batch" ;;
+esac
 `
-	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{binary, binary + "-restore"} {
+		if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	t.Setenv("WG_PROBE_PAUSE", action)
@@ -147,17 +155,27 @@ if [ "$3" = "-F" ]; then echo "flushed" >> "$0.log"; fi
 		t.Fatalf("missing chain creation: %q", lines)
 	}
 	chain := strings.TrimPrefix(lines[1], "-N ")
-	want := []string{"-S", "-N " + chain, "-A " + chain, "-F " + chain, "flushed", "-X " + chain}
+	want := []string{"-S", "-N " + chain, "-A " + chain, "-S", "--noflush"}
 	switch action {
 	case "-N":
 		want = []string{"-S", "-N " + chain, "-X " + chain}
-	case "-F":
-		want = slices.Insert(want, 3, "-F "+chain)
-	case "-X":
-		want = append(want, "-X "+chain)
+	case "-S":
+		want = slices.Insert(want, 3, "-S")
+	case "--noflush":
+		want = append(want, "-S", "--noflush")
 	}
 	if !slices.Equal(lines, want) {
 		t.Errorf("iptables calls = %q, want %q", lines, want)
+	}
+	if action != "-N" {
+		match := "-D " + chain + " " + strings.Join(replyMatch(), " ") + "\n"
+		if action == "-A" {
+			match = "" // Interrupted before inserting the rule.
+		}
+		want := "*filter\n" + match + "-X " + chain + "\nCOMMIT\n"
+		if got, err := os.ReadFile(binary + ".batch"); err != nil || string(got) != want {
+			t.Errorf("cleanup transaction = %q, %v, want %q", got, err, want)
+		}
 	}
 }
 
@@ -217,12 +235,20 @@ echo "-A FORWARD $INPUT_SELECTOR -m comment --comment \"operator change\" -j WG_
 			t.Fatalf("%q: unverified jump was not reported: %v", selector, err)
 		}
 	}
+	reachable := func(rule string) bool {
+		listing := filterListing{rules: map[string][]string{
+			"FORWARD":  {"-g dispatch"},
+			"dispatch": {"-j FORWARD", "-j clients"},
+			"clients":  {rule},
+		}}
+		return (table{name: "wg0"}).referencesTunnel(listing, "FORWARD", make(map[string]bool))
+	}
 	for _, selector := range []string{"-i wg1", "-i eth+", "! -i wg+"} {
-		if (table{name: "wg0"}).referencesTunnel([]string{selector + ` -m comment --comment "managed by \"ops\"" -j WG_CLIENTS_wg0`}) {
+		if reachable(selector + ` -m comment --comment "managed by \"ops\"" -j WG_CLIENTS_wg0`) {
 			t.Errorf("%q incorrectly matched wg0", selector)
 		}
 	}
-	if !(table{name: "wg0"}).referencesTunnel([]string{`-i wg+ -m comment --comment "managed by \"ops\"" -g WG_CLIENTS_wg0`}) {
+	if !reachable(`-i wg+ -m comment --comment "managed by \"ops\"" -g WG_CLIENTS_wg0`) {
 		t.Error("escaped comment hid a wildcard goto")
 	}
 }
@@ -232,20 +258,22 @@ func TestCheckReplyRetriesTransientCleanup(t *testing.T) {
 	t.Setenv("PATH", dir)
 	script := `#!/bin/sh
 case "$3" in
-    -F) if [ ! -f "$0.first" ]; then : > "$0.first"; exit 4; fi
-        : > "$0.flushed" ;;
-    -X) test -f "$0.flushed" || exit 1
+    -N) echo "-N $4" > "$0.table" ;;
+    -S) if [ -f "$0.table" ]; then read -r line < "$0.table"; echo "$line"; fi ;;
+    --noflush) if [ ! -f "$0.first" ]; then : > "$0.first"; exit 4; fi
         : > "$0.deleted" ;;
 esac
 `
 	binary := filepath.Join(dir, "iptables")
-	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{binary, binary + "-restore"} {
+		if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := CheckReply(t.Context(), t.Context(), "IPv4", func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(binary + ".deleted"); err != nil {
+	if _, err := os.Stat(binary + "-restore.deleted"); err != nil {
 		t.Fatal(err)
 	}
 }

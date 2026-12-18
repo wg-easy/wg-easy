@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -289,22 +288,8 @@ func (m *Manager) restoreServingMTU(name string, s tunnelConfig, previous *vpn.A
 			return nil, err
 		}
 	}
-	if !reflect.DeepEqual(d.PaddingSettings(), *previous) {
-		var settings vpn.AmneziaSettings
-		if s.Device.Amnezia != nil {
-			settings = *s.Device.Amnezia
-		}
-		if err := d.RestorePadding(settings, *previous); err != nil {
-			return nil, err
-		}
-		verified, err := vpn.OpenDevice(m.sessionContext, m, name)
-		if err != nil {
-			return nil, err
-		}
-		verified.Release()
-		if !reflect.DeepEqual(verified.PaddingSettings(), *previous) {
-			return nil, errors.New("restored transport padding differs from the serving settings")
-		}
+	if err := d.RestoreTransport(m.sessionContext, *previous); err != nil {
+		return nil, err
 	}
 	if target > link.MTU {
 		return inputs, m.restoreLinkMTU(name, target)

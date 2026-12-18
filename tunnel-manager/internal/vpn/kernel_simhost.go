@@ -69,8 +69,18 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 			d.ListenPort = *cfg.ListenPort
 		}
 		d.FirewallMark = effective(cfg.FirewallMark, d.FirewallMark)
+		d.Jc, d.Jmin, d.Jmax = effective(cfg.Jc, d.Jc), effective(cfg.Jmin, d.Jmin), effective(cfg.Jmax, d.Jmax)
 		d.S1, d.S2 = effective(cfg.S1, d.S1), effective(cfg.S2, d.S2)
 		d.S3, d.S4 = effective(cfg.S3, d.S3), effective(cfg.S4, d.S4)
+		headers := [...]*wgtypes.UintRange{&d.H1, &d.H2, &d.H3, &d.H4}
+		for i, value := range [...]*string{cfg.H1, cfg.H2, cfg.H3, cfg.H4} {
+			if value != nil {
+				*headers[i], err = wgtypes.ParseUintRange(*value)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if cfg.HeaderProtectionKey != nil {
 			d.HeaderProtectionKey = cfg.HeaderProtectionKey
 		}

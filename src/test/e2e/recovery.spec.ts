@@ -1105,6 +1105,10 @@ test('retries both client addresses on the same generation after SQLite aborts t
     BEGIN SELECT RAISE(ABORT, 'second update blocked'); END`;
   await sqlite(`db.exec(${JSON.stringify(fault)})`);
   await expect(api.post(iface + '/restart')).rejects.toThrow();
+  // Nitro hides unhandled SQLite errors in the HTTP response.
+  await expect
+    .poll(async () => (await app.logs()).includes('second update blocked'))
+    .toBe(true);
   const replacement = await generation(app);
   expect(replacement.linkGroup).not.toBe(original.linkGroup);
   await checkAllocation('manual');

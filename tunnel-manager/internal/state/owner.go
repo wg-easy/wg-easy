@@ -64,12 +64,13 @@ func loadOrClaimOwnerID(f *os.File) (string, error) {
 		if _, err := f.WriteAt(data, 0); err != nil {
 			return "", errors.Join(err, f.Truncate(0))
 		}
-		if err := f.Sync(); err != nil {
-			return "", err
-		}
 	}
 	if decoded, err := hex.DecodeString(string(data)); err != nil || len(decoded) != 16 {
 		return "", fmt.Errorf("invalid tunnel owner in %s", ownerFile)
+	}
+	// A previous claim may have written this ID but failed to sync it.
+	if err := f.Sync(); err != nil {
+		return "", err
 	}
 	return string(data), nil
 }

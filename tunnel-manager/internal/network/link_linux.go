@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -334,6 +335,11 @@ func (d *restartDriver) createUserspace(ctx context.Context, name, control strin
 	if err != nil {
 		return nil, err
 	}
+	// The open descriptor pins the exclusive TUN. Check its current
+	// kernel name after resolving the index and write only by that index.
+	if err := verifyTUN(tun, link, name); err != nil {
+		return nil, err
+	}
 	req := nl.NewNetlinkRequest(unix.RTM_SETLINK, unix.NLM_F_ACK)
 	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
 	msg.Index = int32(link.Attrs().Index)
@@ -345,7 +351,24 @@ func (d *restartDriver) createUserspace(ctx context.Context, name, control strin
 	return supervisor.Start(ctx, name, d.kind, control, tun, binary, crashes)
 }
 
+func verifyTUN(tun *os.File, link netlink.Link, name string) error {
+	req, err := unix.NewIfreq("")
+	if err != nil {
+		return err
+	}
+	if err := unix.IoctlIfreq(int(tun.Fd()), unix.TUNGETIFF, req); err != nil {
+		return err
+	}
+	if req.Name() != name || link.Attrs().Name != name || link.Type() != "tuntap" {
+		return ErrForeignLink
+	}
+	return nil
+}
+
 func (m *Manager) setMTU(link *Status, mtu int) error {
+	if mtu < 0 || uint64(mtu) > math.MaxUint32 {
+		return fmt.Errorf("MTU %d does not fit the netlink MTU field", mtu)
+	}
 	return m.updateLink(link, func(req *nl.NetlinkRequest, msg *nl.IfInfomsg) {
 		req.AddData(nl.NewRtAttr(unix.IFLA_MTU, nl.Uint32Attr(uint32(mtu))))
 	})

@@ -140,8 +140,8 @@ func TestClaimRemovesAbandonedConfigWrites(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := next.Claim(); err != nil {
-		t.Fatal(err)
+	if retained, err := next.Claim(); err != nil || retained != id {
+		t.Fatalf("reclaim did not preserve the owner ID: %v", err)
 	}
 	for _, path := range abandoned {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {

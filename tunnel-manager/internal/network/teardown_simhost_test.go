@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -158,5 +159,57 @@ func TestLegacyRemovalWithoutValidKeys(t *testing.T) {
 	result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain})
 	if req, ok := result.(dataRequest); err != nil || !ok || req.Kind != requestCold || m.Outcome(name).AccessProof != nil {
 		t.Fatalf("expected a fresh cold request without the old proof: %v (%v)", result, err)
+	}
+}
+
+func TestSimulatedAdmissionCancellation(t *testing.T) {
+	_, input := simulatedTunnel(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := create(ctx, "wg0", vpn.WireGuard, "", 1, &restartDriver{kind: vpn.WireGuard}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled creation: %v", err)
+	}
+	if files, err := os.ReadDir(simhost.Dir); err != nil || len(files) != 0 {
+		t.Fatalf("canceled creation changed the host: %v (%v)", files, err)
+	}
+	s, err := input.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkInitialMTU(ctx, "wg0", &mtuInputs{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled MTU probe: %v", err)
+	}
+}
+
+func TestSimulatedDefaultWithdrawal(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	link, err := m.linkBatch("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "default-table"), []byte("601"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	desired := routeState{{600, false}: {defaultIPv4: true}, {600, true}: {defaultIPv6: true}}
+	p := routePlan{entries: desired}
+	for _, withdraw := range []bool{false, true} {
+		if withdraw {
+			delete(desired, routeTable{600, false})
+		}
+		if pending, err := p.syncRoutes(link, nil, desired, routeEndpoints{}); err != nil || pending != nil {
+			t.Fatalf("sync: %v / %v", pending, err)
+		}
+		l, err := simhost.Read()
+		if err != nil || l == nil {
+			t.Fatalf("missing link: %v", err)
+		}
+		v4, exists := l.Defaults[defaultIPv4]
+		if exists == withdraw || (exists && v4 != 600) || l.Defaults[defaultIPv6] != 600 {
+			t.Fatalf("defaults after withdrawal=%t: %v", withdraw, l.Defaults)
+		}
+		if table, err := simhost.DefaultTable(); err != nil || table != 601 {
+			t.Fatalf("operator default moved: %d (%v)", table, err)
+		}
 	}
 }

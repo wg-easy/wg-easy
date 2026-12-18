@@ -55,6 +55,9 @@ func CheckListenPort(name string, port uint16) error {
 }
 
 func create(ctx context.Context, name, kind, control string, group uint32, driver *restartDriver, _ chan<- error) (*supervisor.Process, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if driver == nil {
 		var err error
 		driver, err = newLinkDriver(ctx, kind, nil)
@@ -204,14 +207,23 @@ func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState
 	}
 	// Defaults installed through the tunnel disappear with that link.
 	// An operator's default belongs to a different device and survives.
+	l, err := linkAt(link.index)
+	if err != nil {
+		return nil, err
+	}
+	for _, prefix := range []netip.Prefix{defaultIPv4, defaultIPv6} {
+		table, installed := l.Defaults[prefix]
+		if installed && !desired[routeTable{table, prefix.Addr().Is6()}][prefix] {
+			delete(l.Defaults, prefix)
+			if err := simhost.Effect("remove-default", prefix.String()+" "+strconv.Itoa(int(table)), l.Write); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for _, table := range desired.sortedTables() {
 		prefix := table.defaultPrefix()
 		if !desired[table][prefix] {
 			continue
-		}
-		l, err := linkAt(link.index)
-		if err != nil {
-			return nil, err
 		}
 		if err := l.AddDefault(prefix, table.id); err != nil {
 			return nil, err

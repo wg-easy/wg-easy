@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
@@ -57,25 +58,34 @@ func availableMark(preferred uint32, rules []rule) (uint32, error) {
 	return 0, ErrMark
 }
 
-func unusedTable(ctx context.Context, preferred uint32, supported []int, rules []rule, removingIndex int) (uint32, error) {
+// The shared l3mdev rule does not name individual VRF tables. Even an
+// empty table on a down VRF belongs to that device.
+func reservedTables(links []netlink.Link, rules []rule) map[uint32]bool {
 	used := map[uint32]bool{0: true, unix.RT_TABLE_DEFAULT: true, unix.RT_TABLE_MAIN: true, unix.RT_TABLE_LOCAL: true}
 	for _, r := range rules {
 		used[r.table] = true
 	}
+	for _, link := range links {
+		if vrf, ok := link.(*netlink.Vrf); ok {
+			used[vrf.Table] = true
+		}
+	}
+	return used
+}
+
+func unusedTable(ctx context.Context, preferred uint32, supported []int, used map[uint32]bool, removingIndex int) (uint32, error) {
 	for table := preferred; ; table++ {
 		if used[table] {
 			continue
 		}
 		occupied := false
 		for _, family := range supported {
-			var parseErr error
-			err := netlinkctx.WalkRouteTable(ctx, uint8(family), table, func(data []byte) bool {
-				occupied, parseErr = occupiesTable(data, family, table, removingIndex)
-				return !occupied && parseErr == nil
+			err := walkTable(ctx, family, table, func(_ *nl.RtMsg, index int) bool {
+				// A route without an explicit output device cannot be assumed
+				// to disappear with the old interface.
+				occupied = removingIndex == 0 || index != removingIndex
+				return !occupied
 			})
-			if parseErr != nil {
-				return 0, parseErr
-			}
 			if err != nil && !errors.Is(err, unix.ENOENT) {
 				return 0, err
 			}
@@ -89,15 +99,25 @@ func unusedTable(ctx context.Context, preferred uint32, supported []int, rules [
 	}
 }
 
-// A route without an explicit output device cannot be assumed to disappear
-// with the old interface. Check the table attribute even on filtered dumps.
-func occupiesTable(data []byte, family int, table uint32, removingIndex int) (bool, error) {
+// Check the table attribute even on filtered dumps, both when allocating
+// the gateway table and verifying its contents after installation.
+func walkTable(ctx context.Context, family int, table uint32, visit func(*nl.RtMsg, int) bool) error {
+	var parseErr error
+	err := netlinkctx.WalkRouteTable(ctx, uint8(family), table, func(data []byte) bool {
+		var more bool
+		more, parseErr = visitTableRoute(data, family, table, visit)
+		return more && parseErr == nil
+	})
+	return errors.Join(err, parseErr)
+}
+
+func visitTableRoute(data []byte, family int, table uint32, visit func(*nl.RtMsg, int) bool) (bool, error) {
 	if len(data) < unix.SizeofRtMsg {
 		return false, io.ErrUnexpectedEOF
 	}
 	msg := nl.DeserializeRtMsg(data)
 	if int(msg.Family) != family || msg.Flags&unix.RTM_F_CLONED != 0 {
-		return false, nil
+		return true, nil
 	}
 	attrs, err := nl.ParseRouteAttr(data[msg.Len():])
 	if err != nil {
@@ -118,5 +138,5 @@ func occupiesTable(data []byte, family int, table uint32, removingIndex int) (bo
 			index = int(value)
 		}
 	}
-	return id == table && (removingIndex == 0 || index != removingIndex), nil
+	return id != table || visit(msg, index), nil
 }

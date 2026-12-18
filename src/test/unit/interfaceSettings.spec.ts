@@ -327,6 +327,60 @@ describe('interface settings', () => {
     }
   );
 
+  test.each([
+    {
+      name: 'interface',
+      save: async () =>
+        settings.update(
+          admin,
+          InterfaceUpdateSchema.parse({
+            ...(await settings.get(admin)),
+            mtu: 1400,
+          })
+        ),
+      read: settings.get,
+      expected: { mtu: 1400 },
+    },
+    {
+      name: 'hooks',
+      save: () =>
+        settings.updateHooks(admin, {
+          preUp: '',
+          postUp: 'echo changed',
+          preDown: '',
+          postDown: '',
+        }),
+      read: settings.getHooks,
+      expected: { postUp: 'echo changed' },
+    },
+    {
+      name: 'defaults',
+      save: async () =>
+        settings.updateDefaults(admin, {
+          ...(await settings.getDefaults(admin)),
+          host: 'changed.example.com',
+        }),
+      read: settings.getDefaults,
+      expected: { host: 'changed.example.com' },
+    },
+  ])(
+    'reports a committed $name edit and the live failure together',
+    async ({ save, read, expected }) => {
+      const { manager } = await settingsFixture();
+      await vpn.start();
+      await manager.control('fault', 'read-routes');
+      try {
+        await expect(save()).rejects.toMatchObject({
+          message: expect.stringMatching(/Change saved\..*read-routes/s),
+          data: { committed: true },
+        });
+        expect(await read(admin)).toMatchObject(expected);
+      } finally {
+        await manager.control('fault');
+      }
+    }
+  );
+
   test('applies an enabled firewall with the newly saved interface settings', async () => {
     const { store, manager } = await settingsFixture();
     const data = InterfaceUpdateSchema.parse({

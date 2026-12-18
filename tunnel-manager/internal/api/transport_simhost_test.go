@@ -82,6 +82,39 @@ func saveTransport(t *testing.T, call func(string, message) reply, s message, fa
 	return call("tunnel.reconcile", message{"name": "wg0", "intent": "save", "resume": message{"token": token, "serving": s}})
 }
 
+func TestTransportRollbackAfterLostAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault   string
+		padding, junk int
+	}{
+		{"unconfirmed write", "after:configure", 64, 3},
+		{"unchanged padding", "after:configure", 32, 3},
+		{"confirmed transport", "after:mtu", 16, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call, _ := session(t, simulatedManager(t))
+			s := transportSettings()
+			s["kind"] = vpn.AmneziaWG
+			s["device"].(message)["amnezia"] = message{"S4": 32, "Jc": 3, "Jmin": 8, "Jmax": 24}
+			startServing(t, call, s)
+			s["device"].(message)["amnezia"] = message{"S4": tc.padding, "Jc": 8, "Jmin": 8, "Jmax": 24}
+			s["clients"].([]message)[0]["serverEndpoint"] = "192.0.2.1:51821"
+			r := saveTransport(t, call, s, tc.fault)
+			if !strings.Contains(r.Error, tc.fault) || !r.Outcome.Ready || r.Outcome.Next != network.Sync {
+				t.Fatalf("lost acknowledgement: %+v", r)
+			}
+			live, err := simhost.Read()
+			if err != nil || live == nil || live.MTU != 1408 || live.Device.S4 != 32 || live.Device.Jc != tc.junk {
+				t.Fatalf("expected serving MTU, S4=32 and Jc=%d after rollback: %v", tc.junk, err)
+			}
+			// A padding increase moves peers before writing the transport.
+			if tc.padding > 32 && (len(live.Device.Peers) != 1 || live.Device.Peers[0].Endpoint.String() != "192.0.2.1:51821") {
+				t.Fatal("rollback reverted the completed peer update")
+			}
+		})
+	}
+}
+
 func TestAutomaticMTUAfterLostManualAck(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind string

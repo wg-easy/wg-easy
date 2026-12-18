@@ -337,9 +337,9 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
   let enabled = true;
   let key = driver.key;
   let rotations = 0;
-  // Other scenarios may supply their own configured or learned endpoint.
-  const checkEndpoint =
-    actions.includes('beforeWrite') || resource === 'dns' || ipv4Only;
+  // Named simulator scenarios have a known initial endpoint. Keep this
+  // check independent of which later actions survive replay reduction.
+  const checkEndpoint = driver.simulated && resource !== undefined;
   let endpoint =
     resource === 'dns' || ipv4Only ? '198.51.100.77:51821' : undefined;
   let site = '';
@@ -458,6 +458,11 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
       action !== 'checkpoint' &&
       action !== 'lostRotation';
     const expected = {
+      generation: absent
+        ? 'absent'
+        : restored || (restart && !blocked)
+          ? 'new'
+          : 'same',
       address,
       ...(driver.simulated ? { enabled, savedKey: key } : {}),
       profile,
@@ -478,11 +483,6 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
       ...(checkEndpoint ? { endpoint: hasPeer ? endpoint : undefined } : {}),
       peers: hasPeer ? [[key, ...allowed.sort()].join(' ')] : [],
       port: absent ? null : port,
-      generation: absent
-        ? 'absent'
-        : restored || (restart && !blocked)
-          ? 'new'
-          : 'same',
       ready:
         !absent &&
         !lostRemoval &&

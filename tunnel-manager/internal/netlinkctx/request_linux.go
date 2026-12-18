@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -98,6 +99,31 @@ func AddrList(ctx context.Context, index, family int) ([]netlink.Addr, error) {
 		return nil, ctx.Err()
 	}
 	return addresses, err
+}
+
+// LinkList includes down interfaces, including VRFs with empty tables.
+func LinkList(ctx context.Context) ([]netlink.Link, error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETLINK, unix.NLM_F_DUMP)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	messages, err := Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWLINK)
+	if err != nil {
+		return nil, err
+	}
+	links := make([]netlink.Link, 0, len(messages))
+	for _, data := range messages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(data) < unix.SizeofIfInfomsg {
+			return nil, io.ErrUnexpectedEOF
+		}
+		link, err := netlink.LinkDeserialize(nil, data)
+		if err != nil {
+			return nil, err
+		}
+		links = append(links, link)
+	}
+	return links, ctx.Err()
 }
 
 // Link selects by index, or by primary name if the index is zero.
