@@ -428,6 +428,9 @@ test('keeps host routing precedence when automatic policy has no free priorities
   await expect(notice).toBeVisible();
   const port = page.getByLabel('Port', { exact: true });
   await port.fill('51830');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect.poll(async () => (await api.status()).port).toBe(51830);
+  expect(await app.show('listen-port')).toBe('51820');
 
   // The corrected priority is consumed by the explicit restart.
   await ip('rule', 'add', 'pref', '32763', ...selector);
@@ -436,6 +439,8 @@ test('keeps host routing precedence when automatic policy has no free priorities
   await api.restart();
   await expect(notice).toBeHidden({ timeout: 75000 });
   await expect(port).toHaveValue('51830');
+  expect((await api.status()).port).toBe(51830);
+  expect(await app.show('listen-port')).toBe('51830');
   await peer.routes(['0.0.0.0/0', '::/0', '192.0.2.0/24']);
   expect(await ip('route', 'get', '2001:db8::18')).toContain('dev wg0');
 });

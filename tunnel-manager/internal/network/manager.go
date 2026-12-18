@@ -84,8 +84,10 @@ type tunnelRuntime struct {
 	// Keep the publication fingerprints with this exact managed generation across
 	// failed SQLite transactions and lost replies, including a new session.
 	unpublished      *activationSnapshot
-	pendingRoutes    bool // Startup published this generation with unfinished route work.
-	preDownCompleted bool // A rejected replacement kept the link after running PreDown.
+	pendingExport    string            // Private until SQLite commits the address plan.
+	consuming        *state.HookRecord // Expected journal after an unacknowledged proof removal.
+	pendingRoutes    bool              // Startup published this generation with unfinished route work.
+	preDownCompleted bool              // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process
 	record           *state.HookRecord
 	// Keep the serving filter's identity until stopLink removes this generation.

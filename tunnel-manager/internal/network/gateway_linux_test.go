@@ -213,6 +213,8 @@ func TestAutomaticDefaultConflictAfterPostUp(t *testing.T) {
 func TestPostUpChangesAutomaticGateway(t *testing.T) {
 	for _, change := range []struct{ kind, command string }{
 		{"mark", "wg set %i fwmark 606"},
+		{"table", "ip -6 rule add pref 100 from fd08::/64 lookup 51820"},
+		{"blocks UDP mark", "ip -4 rule add pref 100 fwmark 51820 prohibit"},
 		{"priority", "ip -6 rule del pref 32765 && ip -6 rule add pref 32765 lookup 600"},
 	} {
 		t.Run(change.kind, func(t *testing.T) {
@@ -228,6 +230,11 @@ func TestPostUpChangesAutomaticGateway(t *testing.T) {
 			}
 			if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
 				t.Fatalf("incomplete gateway survived: %+v (%v)", link, err)
+			}
+			if change.kind == "table" {
+				if got := runCommand(t, "ip", "-6", "rule"); !strings.Contains(got, "from fd08::/64 lookup 51820") {
+					t.Fatal("lost operator lookup:", got)
+				}
 			}
 			if change.kind == "priority" {
 				if got := runCommand(t, "ip", "-6", "rule"); !strings.Contains(got, "lookup 600") {
@@ -573,6 +580,45 @@ func TestAutomaticGatewayRecovery(t *testing.T) {
 		if got := runCommand(t, "ip6tables", "-t", table, "-S"); strings.Contains(got, "wg-easy-") {
 			t.Fatal("gateway filter survived recovery:", got)
 		}
+	}
+}
+
+func TestPresetMarkRequiresSocketEgress(t *testing.T) {
+	enterNetworkNamespace(t)
+	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
+	runCommand(t, "ip", "link", "set", "wan", "up")
+	runCommand(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wan")
+	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "700", "unreachable")
+	const name = "wg-marked"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.RoutingTable = "auto"
+	s.Hooks.PreUp = "wg set %i fwmark 700"
+	s.Clients = testClients(testKey(t), "::/0")
+	s.Clients[0].ServerEndpoint = new("198.51.100.1:51821")
+	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, policy.ErrMark) || m.Ready(t.Context(), name) {
+		t.Fatalf("terminal mark accepted, ready=%t: %v", m.Ready(t.Context(), name), err)
+	}
+	// An empty table falls through to the same unreachable rule.
+	runCommand(t, "ip", "rule", "add", "pref", "99", "fwmark", "700", "lookup", "600")
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrMark) || m.Ready(t.Context(), name) {
+		t.Fatalf("empty table hid a blocked mark: %v", err)
+	}
+	// A definite jump bypasses even a populated table. A TCP-only
+	// jump leaves the UDP socket free to use the operator's rule.
+	runCommand(t, "ip", "route", "add", "default", "table", "600", "dev", "wan")
+	runCommand(t, "ip", "rule", "add", "pref", "98", "goto", "100")
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrMark) || m.Ready(t.Context(), name) {
+		t.Fatalf("unconditional goto hid a blocked mark: %v", err)
+	}
+	runCommand(t, "ip", "rule", "del", "pref", "98")
+	runCommand(t, "ip", "rule", "add", "pref", "98", "ipproto", "tcp", "goto", "100")
+	if err := replace(m, name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "route", "get", "198.51.100.1", "mark", "700", "ipproto", "udp", "sport", "51820", "dport", "51821"); !strings.Contains(got, "dev wan table 600") {
+		t.Fatal("lost deliberate mark routing:", got)
 	}
 }
 

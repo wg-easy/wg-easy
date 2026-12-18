@@ -302,3 +302,38 @@ func TestDetectPacketSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestDisposableHeaderRange(t *testing.T) {
+	for _, reject := range []bool{false, true} {
+		called := false
+		d := &Device{Device: &wgtypes.Device{IsAmnezia: true, Type: wgtypes.Userspace, AmneziaVersion: wgtypes.AWG20}, configure: func(c wgtypes.Config) error {
+			if c.H1 == nil || *c.H1 != "10-12" {
+				t.Fatal("missing header range")
+			}
+			called = true
+			if reject {
+				return errUserspaceRejected
+			}
+			return nil
+		}}
+		s := AmneziaSettings{H1: new("10-12")}
+		if err := d.ProbeAmnezia(s); !called || errors.Is(err, errUserspaceRejected) != reject || !reject && err != nil {
+			t.Fatalf("probe reject=%t: %v", reject, err)
+		}
+		if err := d.CheckSavedAmnezia(s); !errors.Is(err, ErrAmneziaSettings) {
+			t.Fatalf("probe relaxed serving check: %v", err)
+		}
+	}
+}
+
+func TestRollbackUsesObservedPacket(t *testing.T) {
+	for _, typ := range []wgtypes.DeviceType{wgtypes.LinuxKernel, wgtypes.Userspace} {
+		d := &Device{Device: &wgtypes.Device{IsAmnezia: true, Type: typ, AmneziaVersion: wgtypes.AWG20, I1: "<b 0x11>"}}
+		saved := d.TransportSettings()
+		d.I1 = "<b 0x22>"
+		cfg, err := d.transportChanges(saved)
+		if err != nil || cfg == nil || cfg.I1 == nil || *cfg.I1 != "<b 0x11>" {
+			t.Fatalf("lost observed packet for %s: %v", typ, err)
+		}
+	}
+}

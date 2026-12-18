@@ -190,6 +190,18 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		if e.err == nil || OnlyPendingRestart(e.err) || errors.Is(e.err, ErrPendingTransport) {
 			c.transportPending = errors.Is(e.err, ErrPendingTransport)
 		}
+	case restore:
+		// A successful rebuild reapplies the previous transport. Only a
+		// compatible live write or a published start can resolve a reset.
+		if c.transportPending {
+			o.RestartRequired, o.StagedOnly = true, false
+			if o.RestartCause == "" {
+				o.RestartCause = Transport
+			}
+			if e.err == nil || OnlyPendingRestart(e.err) {
+				c.failure = withTransportReset(e.err)
+			}
+		}
 	case withdraw:
 		if c.transportPending && (e.err == nil || OnlyPendingRestart(e.err)) {
 			c.failure = withTransportReset(e.err)
@@ -221,6 +233,12 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			// receives this removal proof. Fetch the full grants next time.
 			o.requestSync()
 		}
+	case inspectJournal:
+		if e.published == nil {
+			break
+		}
+		o.Generation = Retained
+		fallthrough
 	case confirmStart, publishRecovered:
 		if e.err == nil && e.published != nil && e.published.managed && r.Intent != revoke {
 			c.serving, c.hold, c.transportPending = true, nil, false
@@ -228,7 +246,7 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			if routes := e.published.pendingRoutes; routes != nil {
 				c.report.PendingRoutes = routes.Error()
 			}
-			if e.step == publishRecovered {
+			if e.step != confirmStart {
 				// Managed acknowledgement rechecked the live generation.
 				// The next settings read can fail independently of readiness.
 				o.Ready, o.RestartRequired, o.SyncPending, o.Next = true, false, true, Sync
@@ -280,7 +298,7 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	}
 	if e.step == replace && e.err != nil && !e.readFailed {
 		switch {
-		case o.Generation == Retained && !o.Ready:
+		case o.Generation == Retained && (!o.Ready || errors.Is(e.err, ErrStaleSnapshot)):
 			return refreshRejected
 		case o.Generation == Absent && o.RestorePending:
 			return restoreRejected

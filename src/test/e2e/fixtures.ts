@@ -215,21 +215,20 @@ export const test = base.extend<{
           serverPublicKey: () => show('public-key'),
           execClient,
           execServer,
-          volumeCli: async (args) => {
-            const id = await compose(['ps', '-q', server]);
-            const { stdout } = await exec('docker', [
+          volumeCli: (args) =>
+            compose([
               'run',
               '--rm',
-              '--network',
-              'none',
-              '--volumes-from',
-              id,
-              process.env.E2E_IMAGE || 'wg-easy-e2e:local',
+              '--no-deps',
+              '-T',
+              'volume-cli',
+              'timeout',
+              '-s',
+              'KILL',
+              '30',
               'cli',
               ...args,
-            ]);
-            return stdout.trim();
-          },
+            ]),
           shell,
           read: (path) => execServer(['cat', path]),
           show,

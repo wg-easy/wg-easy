@@ -2,9 +2,7 @@ package state
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -32,26 +30,26 @@ func TestRetryDirectorySync(t *testing.T) {
 	if err := removeAndSync(f, "missing.conf"); !errors.Is(err, unix.EBADF) {
 		t.Errorf("absent file skipped sync: %v", err)
 	}
-}
-
-func TestConfigExportDirectoryAccess(t *testing.T) {
-	for _, mode := range []os.FileMode{0500, 0600, 0700} {
-		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
-			o := &Owner{Dir: t.TempDir()}
-			if _, err := o.Claim(); err != nil {
-				t.Fatal(err)
-			}
-			cleanupCloser(t, o)
-			if err := os.Chmod(o.Dir, mode); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := os.Chmod(o.Dir, 0700); err != nil {
-					t.Error(err)
-				}
-			})
-			checkExportAgainstWrite(t, o)
-		})
+	for _, file := range []string{"retired-wg-easy-test", "retired-wg-easy-test.conf", filepath.Join(downConfigs, "wg0.conf")} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte("[Interface]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, archive := range []string{"retired-wg-easy-test", "retired-wg-easy-test.conf"} {
+		if saved, err := durableSnapshot(j.File, archive); !saved || !errors.Is(err, unix.EBADF) {
+			t.Errorf("existing %s skipped sync: %v", archive, err)
+		}
+	}
+	if _, err := j.RestoreLearned("wg0", "local"); !errors.Is(err, unix.EBADF) {
+		t.Errorf("completed migration skipped sync: %v", err)
+	}
+	d, err := os.OpenFile(filepath.Join(dir, downConfigs), unix.O_PATH|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if saved, err := durableSnapshot(d, "wg0.conf"); !saved || !errors.Is(err, unix.EBADF) {
+		t.Errorf("saved peer-free config skipped sync: found=%t err=%v", saved, err)
 	}
 }
 
@@ -86,19 +84,9 @@ func TestConfigExportStickyDirectory(t *testing.T) {
 					}
 				})
 			}
-			checkExportAgainstWrite(t, o)
+			checkExportAgainstWrite(t, o, "wg0")
 		})
 	}
-}
-
-func checkExportAgainstWrite(t *testing.T, o *Owner) {
-	t.Helper()
-	check := o.CheckConfigTarget("wg0")
-	write := o.WriteConfig("wg0", "new")
-	if (check == nil && write == nil) || (errors.Is(check, os.ErrPermission) && errors.Is(write, os.ErrPermission)) {
-		return
-	}
-	t.Fatalf("preflight = %v, write = %v", check, write)
 }
 
 func TestConfigExportAttributes(t *testing.T) {
@@ -154,15 +142,31 @@ func TestConfigExportAttributes(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if out, err := exec.Command("chattr", "+"+attribute, path).CombinedOutput(); err != nil {
+				// BusyBox chattr can exit successfully after EPERM. Set the
+				// fixture flags directly and restore them on the same inode.
+				file, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cleanupCloser(t, file)
+				fd := int(file.Fd())
+				flag := unix.STATX_ATTR_IMMUTABLE
+				if attribute == "a" {
+					flag = unix.STATX_ATTR_APPEND
+				}
+				original, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+				if err == nil {
+					err = unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(original)|flag)
+				}
+				if err != nil {
 					if os.Getenv("WG_TEST_CONFIG_ATTRIBUTES") == "" {
-						t.Skipf("setting inode flags requires filesystem support and CAP_LINUX_IMMUTABLE: %v %s", err, out)
+						t.Skipf("setting inode flags requires filesystem support and CAP_LINUX_IMMUTABLE: %v", err)
 					}
-					t.Fatalf("chattr: %v %s", err, out)
+					t.Fatalf("set inode flag: %v", err)
 				}
 				t.Cleanup(func() {
-					if out, err := exec.Command("chattr", "-"+attribute, path).CombinedOutput(); err != nil {
-						t.Errorf("clear inode flag: %v %s", err, out)
+					if err := unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(original)); err != nil {
+						t.Errorf("clear inode flag: %v", err)
 					}
 				})
 				checkErr := o.CheckConfigTarget("wg0")

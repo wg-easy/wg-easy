@@ -62,7 +62,9 @@ The checks reserve no socket. If another listener takes the port after the final
 
 Use **Change CIDR** to save a new address range. For example, `10.8.0.0/24` gives the server the address `10.8.0.1`. To use a different server address in that range, enter it directly, such as `10.8.0.15/24`. The same rule applies to IPv6. An IPv4 `/32` or IPv6 `/128` pool assigns its only address to the server. Choose a larger pool to add clients.
 
-Select **Restart Interface** to apply the new range, port and device. Clients disconnect during replacement. Until then, downloads use the current addresses, and adding a client requires space in both ranges. Startup hooks see the proposed addresses in `$CONFIG_FILE`.
+Select **Restart Interface** to apply the new range, port and device. Clients disconnect during replacement. Until then, downloads use the current addresses, and adding a client requires space in both ranges. Startup hooks see the proposed addresses in a private `$CONFIG_FILE`.
+
+When a restart assigns new addresses to active peers, wg-easy blocks tunnel traffic in both directions until it saves the assignments. This requires iptables even when per-client filtering is off. With a PostUp hook, the raw and mangle tables must also be available. If saving fails, traffic stays blocked until recovery publishes the assignments or removes the replacement interface.
 
 wg-easy saves the new client addresses together after verifying startup and checking that the saved settings still match. If startup fails, the previous addresses stay in the database. If the database update fails or the manager's reply is lost, readiness stays false while wg-easy checks whether it can finish the update on the running tunnel. After a successful change, give a new profile to each client whose address changed. Recovery after a tunnel process crashes can also apply staged settings.
 
@@ -105,6 +107,8 @@ wg show wg0 allowed-ips
 ```
 
 In the same network namespace, an unchanged index and group identify the retained interface. A new group with the old listener and peer addresses indicates a recreated network. The interface name and index alone can be reused. Check client traffic as well, especially after a hook changed forwarding.
+
+When wg-easy restores an interface with active peers, it blocks traffic until it can recheck peer access after the startup hooks. This uses the same firewall tools as an address change. If the check fails, the tunnel stays unready while maintenance retries.
 
 A restored interface needs fresh handshakes. If the previous network is ready and an enabled client still has its assigned address and keys but cannot pass traffic, reconnect that client with its existing profile. After a successful retry, update any profiles whose addresses changed.
 

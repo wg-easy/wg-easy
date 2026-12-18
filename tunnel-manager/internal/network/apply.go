@@ -20,26 +20,27 @@ var (
 
 // Crash recovery gets a new baseline from SQLite after teardown.
 type configuredTunnel struct {
-	kind      string
-	preUpFile hookConfigFile
-	preUpMark uint32
-	postUp    string
-	addresses []netip.Prefix
-	table     tableSetting
-	network   *NetworkSettings
-	port      uint16
-	amnezia   *vpn.AmneziaSettings
-	mtu       int
-	autoMTU   *mtuInputs
-	defaults  defaultRoutes
-	rebuild   bool
+	kind             string
+	preUpFile        hookConfigFile
+	preUpMark        uint32
+	postUp           string
+	addresses        []netip.Prefix
+	table            tableSetting
+	network          *NetworkSettings
+	port             uint16
+	amnezia          *vpn.AmneziaSettings
+	mtu              int
+	autoMTU          *mtuInputs
+	defaults         defaultRoutes
+	operatorDefaults vpn.SourceOwners // Table=off has grants without installed routes.
+	rebuild          bool
 }
 
 var ErrAutomaticMTU = errors.New("automatic MTU")
 
 // The saved export can advance while down hooks still need their generation's
 // table, port and MTU. Publish their file before replacing the public export.
-func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) error {
+func (m *Manager) exportUpdate(name string, s tunnelConfig, verified bool) error {
 	r := m.generation(name).runtime.record
 	if r != nil && !r.HasDownHooks() {
 		return m.owner.WriteConfig(name, s.config)
@@ -58,12 +59,9 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 		if !r.HasDownHooks() {
 			return m.owner.WriteConfig(name, s.config)
 		}
-		routes = nil
+		verified = false
 	}
-	// A site can move tables without rearming the shutdown hooks. Compare
-	// route ownership against the live table before publishing their peers.
-	base := m.generation(name).base
-	if routes == nil || routes.table != base.table || routes.defaults != base.defaults {
+	if !verified {
 		if err := j.PreserveDownConfig(name); err != nil {
 			return err
 		}
@@ -88,25 +86,27 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, routes *routePlan) e
 // Only publish prefixes that the running peer and routing table both confirm.
 func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
 	r := m.generation(name).runtime.record
+	// A verified snapshot already checked each prefix against the actual
+	// routes, including a partially completed table move.
 	if partial && r.HasDownHooks() {
-		var err error
-		plan, err = m.captureDownConfig(r, &s, plan)
-		if err != nil {
-			return errors.Join(err, m.exportUpdate(name, s, nil))
+		if err := m.captureDownConfig(r, &s, plan); err != nil {
+			return errors.Join(err, m.exportUpdate(name, s, false))
 		}
+		return m.exportUpdate(name, s, true)
 	}
-	return m.exportUpdate(name, s, plan)
+	base := m.generation(name).base
+	return m.exportUpdate(name, s, plan != nil && plan.table == base.table && plan.defaults == base.defaults)
 }
 
-func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *routePlan) (*routePlan, error) {
+func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *routePlan) error {
 	live, err := vpn.OpenDevice(m.sessionContext, m, r.Name)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	live.Release()
 	verified, err := live.VerifiedSources(s.peers)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	endpointPlan := plan
@@ -117,12 +117,12 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 		endpointPlan = m.generation(r.Name).link.routePlan
 		plan, err = s.desiredRoutes(base.table, &base.defaults, verified)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		s.addresses = base.addresses
 	}
 	if err := m.filterServingRoutes(plan, r, verified); err != nil {
-		return nil, err
+		return err
 	}
 	endpoints := endpointPlan.observeConfiguredEndpoints(live.Peers)
 	var peers strings.Builder
@@ -146,7 +146,7 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 	// Keep the table and MTU that the matching up hooks used for setup.
 	s.cleanupSettings(base, r)
 	s.downConfig = s.renderInterface() + peers.String()
-	return plan, nil
+	return nil
 }
 
 // Keep the serving generation's listener and pools until an explicit restart.
@@ -218,14 +218,13 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 		if err != nil {
 			return err
 		}
-		link, err := m.restoreAfterPostDown(name, restore, u.live)
+		link, err := m.restoreAfterPostDown(name, restore, u.live, r.current != nil)
 		if err != nil {
 			return err
 		}
 		return link.PendingRoutes
 	}
-	base := g.base
-	if !base.rebuild || m.controller(name).last.InspectionHold {
+	if !g.base.rebuild || m.controller(name).last.InspectionHold {
 		return errors.New("no automatic serving recovery is available")
 	}
 	u, err := a.planSave(input)
@@ -235,6 +234,8 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 	if u.routeErr != nil {
 		return m.rejectSettings(name, u.live, u.routeErr)
 	}
+	// Planning can refresh default owners on a suspended device.
+	base := g.base
 	a.retryLive = u.retryAfterRebuild(base)
 	s, routes, err := u.live.forServingStart(name, base, hooks.Environment{})
 	if err != nil {
@@ -242,6 +243,7 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 	}
 	s.replyFamilies = s.activeReplyFamilies()
 	plan := servingPlan(s, routes)
+	plan.awaitRefresh = r.current != nil
 	if err := m.stopForReplacement(name, &plan); err != nil {
 		if m.generation(name).runtime.stoppingFilter != nil {
 			err = errors.Join(err, m.suspendPendingAccess(name))
@@ -268,6 +270,9 @@ func (e liveUpdateFailure) Unwrap() error { return e.error }
 // A routing conflict can reject a replacement while still allowing a live
 // save. Both paths publish the same verified down-hook snapshot.
 func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error) error {
+	if grantsExpired(u.live.grantDeadline()) {
+		return errors.Join(conflict, ErrStaleSnapshot)
+	}
 	serving, routeErr, applyErr := m.applyLive(r, &u)
 	if conflict != nil && applyErr != nil {
 		applyErr = m.reconcileRejectedUpdate(r.Name, m.generation(r.Name).accessPolicy(u.live), applyErr)
@@ -338,8 +343,10 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	var rollback *vpn.AmneziaSettings
 	var deviceApplied bool
 	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
-		ctx, cancel := m.operationContext(m.lifetime(r.Name))
+		op, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
+		ctx, expire := grantContext(op, s.grantDeadline())
+		defer expire()
 		checks := &vpn.LiveDeviceChecks{
 			BeforeDevice: func(device *vpn.Device, restart bool) error {
 				target, err := m.checkLiveEndpoints(ctx, r.Name, s, restart)
@@ -347,10 +354,6 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 					return err
 				}
 				rollback = new(device.TransportSettings())
-				if serving := m.generation(r.Name).base.amnezia; serving != nil {
-					// The driver reports signatures but not their validated grammars.
-					rollback.PacketFormats = serving.PacketFormats
-				}
 				if device.S4 < s.transportPadding() {
 					return m.lowerMTU(r.Name, target)
 				}

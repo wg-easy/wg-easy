@@ -213,6 +213,18 @@ func TestDownHookChangesDriver(t *testing.T) {
 		t.Log(string(out))
 		return
 	}
+	// A marker left in the environment cannot establish mount isolation.
+	parent, err := os.Stat(fmt.Sprintf("/proc/%d/ns/mnt", os.Getppid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := os.Stat("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(parent, current) {
+		t.Fatal("driver fixture shares the parent mount namespace")
+	}
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		t.Fatal(err)
 	}

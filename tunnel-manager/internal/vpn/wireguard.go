@@ -44,6 +44,12 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 	if err != nil {
 		return false, err
 	}
+	// Startup configures a fresh interface. As in the disposable probe,
+	// a range-incompatible daemon may reject the write without affecting
+	// a serving device. Live changes still require positive evidence.
+	if checks == nil {
+		d.control.HeaderRanges = true
+	}
 	cfg, restart, err := d.deviceChanges(settings, desired)
 	if err != nil {
 		return false, err
@@ -66,6 +72,9 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 		return false, err
 	}
 	d.control.ResolveEndpoints(ctx, peers)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	peerErr := d.applyPeers(ctx, desired)
 	if transport != nil {
 		if err := checks.BeforePaddingIncrease(); err != nil {

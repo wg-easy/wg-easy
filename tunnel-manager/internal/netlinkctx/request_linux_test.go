@@ -3,6 +3,7 @@ package netlinkctx
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -55,8 +56,36 @@ func TestAddrListCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, addr := range addresses {
-		if addr.LinkIndex != 1 || addr.IP.To4() == nil {
+		if addr.LinkIndex != 1 || !addr.Addr().Is4() {
 			t.Fatalf("unexpected loopback address: %v", addr)
+		}
+	}
+}
+
+func TestAddressFamiliesAndPointToPoint(t *testing.T) {
+	for _, tc := range []struct {
+		family               int
+		address, local, want string
+		bits                 uint8
+		peer                 bool
+	}{
+		{unix.AF_INET, "192.0.2.1", "192.0.2.1", "192.0.2.1/24", 24, false},
+		{unix.AF_INET, "192.0.2.2", "192.0.2.1", "192.0.2.1/32", 24, true},
+		{unix.AF_INET6, "2001:db8::1", "", "2001:db8::1/64", 64, false},
+		{unix.AF_INET6, "2001:db8::2", "2001:db8::1", "2001:db8::1/128", 64, true},
+		{unix.AF_INET6, "::ffff:192.0.2.1", "", "::ffff:192.0.2.1/120", 120, false},
+	} {
+		msg := nl.NewIfAddrmsg(tc.family)
+		msg.Prefixlen = tc.bits
+		msg.Index = 8
+		data := nl.NewRtAttr(unix.IFA_ADDRESS, netip.MustParseAddr(tc.address).AsSlice()).Serialize()
+		if tc.local != "" {
+			data = append(data, nl.NewRtAttr(unix.IFA_LOCAL, netip.MustParseAddr(tc.local).AsSlice()).Serialize()...)
+		}
+		data = append(data, nl.NewRtAttr(unix.IFA_FLAGS, nl.Uint32Attr(unix.IFA_F_TENTATIVE)).Serialize()...)
+		addr, err := decodeAddress(msg, data)
+		if err != nil || addr.LinkIndex != 8 || addr.Prefix.String() != tc.want || addr.PointToPoint != tc.peer || addr.Flags != unix.IFA_F_TENTATIVE {
+			t.Errorf("decoded %s local %s: %+v (%v)", tc.address, tc.local, addr, err)
 		}
 	}
 }

@@ -1043,6 +1043,42 @@ func TestPostUpKeepsFilterGuards(t *testing.T) {
 	}
 }
 
+func TestPostUpKeepsUnpublishedGrantsBlocked(t *testing.T) {
+	enterNetworkNamespace(t)
+	const name = "wg-staged"
+	m := testManager(t, t.TempDir())
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.AddressPlan = strings.Repeat("a", 64)
+	s.Hooks.PostUp = `set -e
+    for tool in iptables ip6tables; do
+        "$tool" -I FORWARD -i "$INTERFACE" -j ACCEPT
+        "$tool" -I FORWARD -o "$INTERFACE" -j ACCEPT
+        "$tool" -t raw -S PREROUTING 1 | grep -F -- "-i $INTERFACE " | grep -F -- "-j DROP"
+        "$tool" -t mangle -S POSTROUTING 1 | grep -F -- "-o $INTERFACE " | grep -F -- "-j DROP"
+    done`
+	ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Activate(name, vpn.WireGuard, ticket); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		for _, n := range []string{"1", "2"} {
+			first := runCommand(t, tool, "-S", "FORWARD", n)
+			if !strings.Contains(first, "wg-easy rebuild "+name) || !strings.HasSuffix(first, "-j DROP") {
+				t.Fatalf("unpublished grant exposed in %s: %s", tool, first)
+			}
+		}
+		for _, table := range []string{"raw", "mangle"} {
+			if rules := runCommand(t, tool, "-t", table, "-S"); strings.Contains(rules, "wg-easy-post-up") {
+				t.Fatalf("left temporary guard in %s: %s", tool, rules)
+			}
+		}
+	}
+}
+
 func TestPostUpGuardChecksRawTableBeforeRestart(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-post-check"

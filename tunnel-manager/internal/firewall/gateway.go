@@ -22,11 +22,12 @@ type GatewayRule struct {
 }
 
 const (
-	ProtectAddress = "protect"
-	MarkListener   = "listener"
-	SaveMark       = "save-mark"
-	RestoreMark    = "restore-tunnel-mark"
-	blockPostUp    = "block-post-up"
+	ProtectAddress    = "protect"
+	MarkListener      = "listener"
+	SaveMark          = "save-mark"
+	RestoreMark       = "restore-tunnel-mark"
+	blockPostUp       = "block-post-up"
+	blockPostUpOutput = "block-post-up-output"
 )
 
 func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]string, error) {
@@ -37,6 +38,10 @@ func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]strin
 	case blockPostUp:
 		table, chain = "raw", "PREROUTING"
 		match = []string{"-i", name}
+		target = []string{"DROP"}
+	case blockPostUpOutput:
+		table, chain = "mangle", "POSTROUTING"
+		match = []string{"-o", name}
 		target = []string{"DROP"}
 	case ProtectAddress:
 		table, chain = "raw", "PREROUTING"

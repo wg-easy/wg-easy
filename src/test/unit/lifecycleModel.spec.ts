@@ -1,7 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { admissionFault } from '../helpers/admissionFaults';
 import {
@@ -106,6 +106,30 @@ test(
     await expect(run(true)).rejects.toThrow(
       /seed=42.*address.*expected=.*10\.8\.0\.42.*actual=.*10\.91\.0\.2.*replay=save,restart,disable$/
     );
+  }
+);
+
+test.each(['beforeWrite', 'lostAck'] as const)(
+  'requires an enabled peer for %s after a hook withdrawal',
+  (fault) => {
+    const scenario = {
+      phase: 'preDown',
+      resource: 'export',
+      seed: 13,
+    } as const;
+    const prefix = 'save,restart,release,restart,';
+    const tail = fault + ',maintain';
+    try {
+      vi.stubEnv('WG_LIFECYCLE_REPLAY', prefix + tail);
+      expect(() => sequence(scenario, 'long')).toThrow(
+        'Invalid WG_LIFECYCLE_REPLAY'
+      );
+      expect(sequence({ ...scenario, seed: 12 }, 'long')).toContain(fault);
+      vi.stubEnv('WG_LIFECYCLE_REPLAY', prefix + 'enable,' + tail);
+      expect(sequence(scenario, 'long')).toContain(fault);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   }
 );
 

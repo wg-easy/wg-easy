@@ -363,7 +363,12 @@ for (const phase of ['preDown', 'postDown'] as const) {
       ]);
     await app.stopProcess('TERM');
     await app.startProcess();
-    await expect(expectSilent).toPass({ timeout: 10_000 });
+    // The device is visible before startup finishes its SQLite transaction.
+    // Wait for publication before stage() installs its database trigger.
+    await expect(async () => {
+      await expectSilent();
+      expect((await request.get('/api/health')).status()).toBe(204);
+    }).toPass({ timeout: 10_000 });
     const original = await scenario.stage(
       phase,
       `rm ${journal} && ip route del ${route}`
@@ -1868,7 +1873,13 @@ test('recovers owned default rules only after the recorded link is gone', async 
         return false;
       }
       const current = JSON.parse(value);
-      return current.phase === 'ready' && current.gateway?.tag !== tag;
+      const next = current.gateway?.tag;
+      return (
+        current.phase === 'ready' &&
+        typeof next === 'string' &&
+        next.length > 0 &&
+        next !== tag
+      );
     })
     .toBe(true);
   expect(await mangle()).not.toContain(tag);
@@ -1959,6 +1970,10 @@ test('preserves an untracked userspace WireGuard interface until its owner stops
   await app.execServer(['test', '!', '-e', record]);
 
   await app.execServer(['ip', 'link', 'del', 'dev', 'wg0']);
+  // wireguard-go owns the public socket until its shutdown completes.
+  await expect(async () => {
+    await app.execServer(['test', '!', '-e', '/var/run/wireguard/wg0.sock']);
+  }).toPass({ timeout: 15_000 });
   await post(iface + '/restart');
   await expect(async () => {
     expect(await app.serverPublicKey()).toBe(publicKey);

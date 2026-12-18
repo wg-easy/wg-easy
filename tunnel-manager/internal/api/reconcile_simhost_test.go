@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -157,6 +158,16 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 	resume := func(name, token string, grants message) message {
 		return message{"name": name, "intent": "restart", "resume": message{"token": token, "grants": grants}}
 	}
+	// The old peer remains on this unfiltered device during a failed read.
+	// Keep both directions closed until a new grant snapshot is available.
+	failed := wait()
+	checkGrantGuards(t, true)
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": failed, "failure": "read failed"}})
+	if !strings.Contains(r.Error, "read failed") || !strings.Contains(r.Error, "listen port") || r.Outcome.AccessConfirmed || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
+		t.Fatalf("read failure lost original rejection or pending access: %+v", r)
+	}
+	checkPeers(1)
+	checkGrantGuards(t, true)
 	token := wait()
 	checkPeers(1)
 	if r := call("tunnel.ready", message{"name": "wg0"}); string(r.Result) != "false" {
@@ -182,7 +193,7 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		t.Fatal("accepted recovery while suspended")
 	}
 	checkPeers(1)
-	r := call("tunnel.reconcile", resume("wg0", token, base))
+	r = call("tunnel.reconcile", resume("wg0", token, base))
 	o := r.Outcome
 	if report := o.Terminal; report == nil || report.Scope != "startup" || report.State != "previous" || report.Network == nil || report.Network.Port != 51820 {
 		t.Fatalf("grant refresh lost the original operation or serving settings: %+v", report)
@@ -191,6 +202,7 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		t.Fatalf("lost rejection or access proof: %+v", r)
 	}
 	checkPeers(0)
+	checkGrantGuards(t, false)
 	base["clients"] = current
 	if r := call("tunnel.reconcile", resume("wg0", token, base)); r.Error == "" {
 		t.Fatal("accepted duplicate")
@@ -208,15 +220,7 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		t.Fatal("accepted previous session")
 	}
 	checkPeers(0)
-	// A failed read is a consumed answer too. Report the original rejection
-	// with access still outstanding and accept a fresh attempt.
 	base["clients"] = []message{}
-	failed := wait()
-	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": failed, "failure": "read failed"}})
-	if !strings.Contains(r.Error, "read failed") || !strings.Contains(r.Error, "listen port") || r.Outcome.AccessConfirmed || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
-		t.Fatalf("read failure lost original rejection or pending access: %+v", r)
-	}
-	checkPeers(0)
 	last := wait()
 	// The listener can change between the request and its answer. The
 	// previous observation must not authorize writes to an unverified link.
@@ -236,5 +240,18 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 	link, err = simhost.Read()
 	if err != nil || link == nil || link.Device.ListenPort != 51903 || len(link.Device.Peers) > 0 {
 		t.Fatalf("applied stale grants to a changed listener (%v)", err)
+	}
+}
+
+func checkGrantGuards(t *testing.T, want bool) {
+	t.Helper()
+	for _, table := range []string{"iptables", "ip6tables"} {
+		rules := hostLines(t, table)
+		for _, match := range []string{"INPUT -i", "FORWARD -i", "FORWARD -o", "OUTPUT -o"} {
+			guard := "-A " + match + ` wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
+			if slices.Contains(rules, guard) != want {
+				t.Fatalf("%s guard %s, want present=%t: %v", table, match, want, rules)
+			}
+		}
 	}
 }

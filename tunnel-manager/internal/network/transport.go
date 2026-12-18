@@ -47,8 +47,13 @@ func (a *admission) endpoints() error {
 		// Read eligible snapshots before persisting the admission result.
 		// Otherwise rewriting a cached hint makes it newer than a snapshot
 		// under a former name. A down hook may still repair a failed read.
-		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil && !r.HasDownHooks() {
-			return err
+		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil {
+			if !r.HasDownHooks() {
+				return err
+			}
+			// Leave the unreadable file for the down hooks. The proposal
+			// carries fresh observations until the mandatory release check.
+			a.deferredSnapshot = true
 		}
 		live, err := m.recoveredStats(m.sessionContext, r)
 		if err != nil {

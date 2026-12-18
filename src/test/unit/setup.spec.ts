@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
 import { databaseFixture } from '../helpers/database';
@@ -28,13 +31,14 @@ async function fixture() {
     ...database,
     ipInformation,
     up: manager.cold,
+    exported: () => readFile(join(manager.dir, 'wg0.conf'), 'utf8'),
     control: manager.control,
   };
 }
 
 describe('setup', () => {
   test('creates the first administrator and completes endpoint setup in order', async () => {
-    const { store, up } = await fixture();
+    const { store, up, exported } = await fixture();
     await expect(
       setup.configureEndpoint('vpn.example.com', 51820)
     ).rejects.toMatchObject({ status: 400 });
@@ -55,6 +59,7 @@ describe('setup', () => {
     });
     expect((await store.interfaces.get()).port).toBe(51900);
     expect(up.mock.lastCall?.[0].device.listenPort).toBe(51900);
+    expect(await exported()).toContain('ListenPort = 51900');
     expect(up.mock.lastCall?.[0].name).toBe('wg0');
     await expect(
       setup.configureEndpoint('changed', 51901)
@@ -62,7 +67,7 @@ describe('setup', () => {
   });
 
   test('retains a completed setup and retries the selected listener after a host failure', async () => {
-    const { up, control } = await fixture();
+    const { up, control, exported } = await fixture();
     await setup.createAdministrator('admin', 'a-long-password');
     await control('fault', 'before:bind');
     await expect(
@@ -72,6 +77,7 @@ describe('setup', () => {
     await control('fault');
     await maintain();
     expect(up).toHaveBeenCalledTimes(2);
+    expect(await exported()).toContain('ListenPort = 51830');
     expect(up.mock.calls[1]?.[0]).toMatchObject({
       device: { listenPort: 51830 },
       clients: [],
@@ -287,7 +293,7 @@ describe('setup', () => {
   ] as const)(
     'rejects %s on a disabled peer and rolls back the import',
     async (_, fields, field) => {
-      const { store, up } = await fixture();
+      const { store, up, exported } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const second = {
         ...peer,
@@ -308,6 +314,7 @@ describe('setup', () => {
       expect(await store.clients.getAll()).toEqual([]);
       expect((await setup.status()).step).toBe(3);
       expect(up).not.toHaveBeenCalled();
+      await expect(exported()).rejects.toMatchObject({ code: 'ENOENT' });
     }
   );
 
@@ -338,7 +345,7 @@ describe('setup', () => {
   test.each([false, true])(
     'preserves imported keys, client addresses, and the gateway (retry=%s)',
     async (failRestart) => {
-      const { store, up, control } = await fixture();
+      const { store, up, control, exported } = await fixture();
       await setup.createAdministrator('admin', 'a-long-password');
       const file = JSON.stringify(legacyBackup);
       if (failRestart) {
@@ -358,6 +365,11 @@ describe('setup', () => {
         network: { ipv4Cidr: '10.9.0.15/24' },
         clients: [{ publicKey: peer.publicKey }],
       });
+      const config = await exported();
+      expect(config).toContain('PrivateKey = ' + server.privateKey);
+      expect(config).toContain('Address = 10.9.0.15/24');
+      expect(config).toContain('PublicKey = ' + peer.publicKey);
+      expect(config).toContain('AllowedIPs = 10.9.0.1/32');
       expect((await store.interfaces.get()).ipv4Cidr).toBe('10.9.0.15/24');
       expect(await store.clients.getAll()).toMatchObject([
         { ipv4Address: '10.9.0.1', preSharedKey: peer.preSharedKey },

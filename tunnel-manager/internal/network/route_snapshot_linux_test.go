@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 	"golang.org/x/sys/unix"
 )
@@ -58,7 +60,7 @@ func TestRouteAddLostAcknowledgement(t *testing.T) {
 		if delay {
 			// Another add can trigger a rollback with a pre-write snapshot.
 			// A failed refresh must leave this cleanup obligation intact.
-			failures := table.removeStaleRoutes(batch, routeSnapshot{}, owned, nil)
+			_, failures := table.removeStaleRoutes(batch, routeSnapshot{}, owned, nil)
 			if _, ok := owned[prefix]; !ok || !errors.Is(errors.Join(failures...), context.Canceled) {
 				t.Fatalf("rollback lost unconfirmed add: %v (%v)", owned, failures)
 			}
@@ -99,5 +101,161 @@ func TestPartialRouteBatchKeepsServingSites(t *testing.T) {
 	link := m.generation(name).link
 	if !link.routes[table][site] || link.routePlan != plan || !link.watchSites {
 		t.Fatal("maintenance lost the successfully installed site")
+	}
+}
+
+func managedSites(t *testing.T, table routeTable, sites ...netip.Prefix) (*netlink.Dummy, *netlink.Dummy, map[netip.Prefix]bool) {
+	t.Helper()
+	EnterNetworkNamespace(t)
+	tunnel, wan := &netlink.Dummy{Name: "sites"}, &netlink.Dummy{Name: "wan"}
+	for _, dev := range []*netlink.Dummy{tunnel, wan} {
+		if err := netlink.LinkAdd(dev); err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkSetUp(dev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owned := make(map[netip.Prefix]bool)
+	for _, prefix := range sites {
+		if err := table.changeRoute(t.Context(), unix.RTM_NEWROUTE, tunnel.Index, prefix); err != nil {
+			t.Fatal(err)
+		}
+		owned[prefix] = true
+	}
+	return tunnel, wan, owned
+}
+
+// Change a route after a dump, while the link identity is verified.
+// Reconciliation must use every observed change, including a sibling site
+// that remains wanted while another is withdrawn.
+func TestRouteRefreshBeforeWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		ipv6, changeMTU bool
+		replaceAfter    int
+	}{
+		{"IPv4 initial dump", false, false, 1},
+		{"IPv6 changed MTU", true, true, 1},
+		{"IPv6 sibling notification", true, false, 2},
+	} {
+		stale, keep := netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24")
+		if tc.ipv6 {
+			stale, keep = netip.MustParsePrefix("2001:db8:1::/64"), netip.MustParsePrefix("2001:db8:2::/64")
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			table := routeTable{id: 100, ipv6: tc.ipv6}
+			tunnel, wan, owned := managedSites(t, table, stale, keep)
+			link := testLinkBatch(tunnel)
+			inspect := link.inspect
+			dumps := 0
+			link.inspect = func() (*Status, error) {
+				dumps++
+				if dumps == tc.replaceAfter {
+					dst := iputil.IPNetFromPrefix(keep)
+					if err := netlink.RouteReplace(&netlink.Route{LinkIndex: wan.Index, Dst: &dst, Table: int(table.id), Priority: int(table.metric()), Scope: netlink.Scope(table.scope())}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Replace the IPv6 route after the withdrawal dump. IPv6
+				// does not check the MTU in a route deletion request.
+				if tc.changeMTU && dumps == 2 {
+					dst := iputil.IPNetFromPrefix(stale)
+					if err := netlink.RouteReplace(&netlink.Route{LinkIndex: tunnel.Index, Dst: &dst, Table: int(table.id), Priority: int(table.metric()), Protocol: policy.RouteProtocol, MTU: 1400}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return inspect()
+			}
+			wanted := map[netip.Prefix]bool{keep: true}
+			pending, err := table.sync(link, owned, wanted, &routePlan{}, routeEndpoints{})
+			if err != nil || !errors.Is(pending, ErrRouteConflict) {
+				t.Errorf("missed WAN replacement: pending=%v, error=%v", pending, err)
+			}
+			current, err := table.read(t.Context(), tunnel.Index, false)
+			if err != nil || len(current[keep]) != 1 || !current[keep][0].offTunnel || len(owned) != 0 ||
+				tc.changeMTU && (len(current[stale]) != 1 || current[stale][0].managed) || !tc.changeMTU && len(current[stale]) != 0 {
+				t.Fatalf("changed operator route: %v, owned=%v (%v)", current, owned, err)
+			}
+		})
+	}
+}
+
+func TestPoolRetryDropsEarlierNotifications(t *testing.T) {
+	EnterNetworkNamespace(t)
+	dev := &netlink.Dummy{Name: "uplink"}
+	if err := netlink.LinkAdd(dev); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(dev); err != nil {
+		t.Fatal(err)
+	}
+	table := routeTable{id: mainTable}
+	prefix := netip.MustParsePrefix("192.0.2.0/24")
+	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:51820")}
+	for _, busy := range []bool{false, true} {
+		calls := 0
+		stable, err := stablePoolRoutes([]uint{unix.RTNLGRP_IPV4_ROUTE}, endpoints, func() error {
+			calls++
+			if calls == 1 || busy {
+				for _, op := range []int{unix.RTM_NEWROUTE, unix.RTM_DELROUTE} {
+					if err := table.changeRoute(t.Context(), op, dev.Index, prefix); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil || calls != 2 || stable == busy {
+			t.Errorf("busy=%t: stable=%t, calls=%d, error=%v", busy, stable, calls, err)
+		}
+	}
+}
+
+func TestWithdrawalRefreshRechecksPeerUplink(t *testing.T) {
+	table := routeTable{id: mainTable}
+	stale, site := netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24")
+	for _, reason := range []string{"stale route", "lost add acknowledgement", "uplink notification"} {
+		t.Run(reason, func(t *testing.T) {
+			sites := []netip.Prefix{site}
+			if reason == "stale route" {
+				sites = append(sites, stale)
+			} else if reason == "uplink notification" {
+				// IPv4 uses the watcher when withdrawing a batch.
+				sites = append(sites, stale, netip.MustParsePrefix("203.0.113.0/24"))
+			}
+			tunnel, wan, owned := managedSites(t, table, sites...)
+			if reason == "lost add acknowledgement" {
+				// The first refresh confirms the site without removing a route.
+				owned[site] = false
+			}
+			uplink := netip.MustParsePrefix("198.51.100.1/32")
+			if err := table.changeRoute(t.Context(), unix.RTM_NEWROUTE, wan.Index, uplink); err != nil {
+				t.Fatal(err)
+			}
+			link := testLinkBatch(tunnel)
+			inspect := link.inspect
+			dumps := 0
+			link.inspect = func() (*Status, error) {
+				dumps++
+				if reason == "uplink notification" && dumps == 1 {
+					return inspect()
+				}
+				link.inspect = inspect
+				if err := table.changeRoute(t.Context(), unix.RTM_DELROUTE, wan.Index, uplink); err != nil {
+					t.Fatal(err)
+				}
+				return inspect()
+			}
+			paths := routeEndpoints{endpoints: []netip.AddrPort{netip.AddrPortFrom(uplink.Addr(), 51820)}}
+			pending, err := table.sync(link, owned, map[netip.Prefix]bool{site: true}, &routePlan{}, paths)
+			if !errors.Is(pending, ErrRouteConflict) || err != nil || len(owned) != 0 {
+				t.Fatalf("site captured peer after losing its uplink: owned=%v, pending=%v, err=%v", owned, pending, err)
+			}
+			current, err := table.read(t.Context(), tunnel.Index, false)
+			if err != nil || len(current[site]) != 0 {
+				t.Fatalf("wanted site still routes through the tunnel: %v (%v)", current[site], err)
+			}
+		})
 	}
 }

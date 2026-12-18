@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -33,7 +34,21 @@ func WalkRouteTable(ctx context.Context, family uint8, table uint32, visit func(
 	req.AddData(&nl.RtMsg{Family: family})
 	req.AddData(nl.NewRtAttr(unix.RTA_TABLE, nl.Uint32Attr(table)))
 	err := withSocket(ctx, req, unix.NETLINK_ROUTE, true, func() error {
-		return req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, visit)
+		// ExecuteIter drains a shared socket even on false. Our socket is
+		// private, so stop the receive as soon as the answer is known.
+		stopped := false
+		err := req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(data []byte) bool {
+			if visit(data) {
+				return true
+			}
+			stopped = true
+			req.Sockets[unix.NETLINK_ROUTE].Socket.Close()
+			return false
+		})
+		if stopped {
+			return ctx.Err()
+		}
+		return err
 	})
 	if err != nil {
 		return err
@@ -73,32 +88,88 @@ func withSocket(ctx context.Context, req *nl.NetlinkRequest, protocol int, stric
 	return err
 }
 
-// AddrList owns its decoder and socket. Bound each receive on a private
-// handle so a stalled dump cannot consume the whole shutdown budget.
-func AddrList(ctx context.Context, index, family int) ([]netlink.Addr, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	handle, err := netlink.NewHandle(unix.NETLINK_ROUTE)
+// Address is the local assignment. Point-to-point prefixes belong to the
+// peer and must never confirm a gateway on this interface.
+type Address struct {
+	netip.Prefix
+	LinkIndex    int
+	Flags        uint32
+	PointToPoint bool
+}
+
+// AddrList uses the same interruptible dump as device and route queries.
+// A zero index requests all interfaces.
+func AddrList(ctx context.Context, index, family int) ([]Address, error) {
+	// Preserve the shutdown budget even for a detached cleanup. This is
+	// one deadline for the whole dump, including all its fragments.
+	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	req := nl.NewNetlinkRequest(unix.RTM_GETADDR, unix.NLM_F_DUMP)
+	req.AddData(nl.NewIfAddrmsg(family))
+	messages, err := Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWADDR)
 	if err != nil {
 		return nil, err
 	}
-	defer handle.Close()
-	timeout := 250 * time.Millisecond
-	if deadline, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(deadline))
-		if timeout < time.Microsecond {
-			return nil, context.DeadlineExceeded
+	var addresses []Address
+	for _, data := range messages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(data) < unix.SizeofIfAddrmsg {
+			return nil, io.ErrUnexpectedEOF
+		}
+		msg := nl.DeserializeIfAddrmsg(data)
+		if index != 0 && int(msg.Index) != index || family != unix.AF_UNSPEC && int(msg.Family) != family ||
+			msg.Family != unix.AF_INET && msg.Family != unix.AF_INET6 {
+			continue
+		}
+		address, err := decodeAddress(msg, data[msg.Len():])
+		if err != nil {
+			return nil, err
+		}
+		addresses = append(addresses, address)
+	}
+	return addresses, ctx.Err()
+}
+
+func decodeAddress(msg *nl.IfAddrmsg, data []byte) (Address, error) {
+	attrs, err := nl.ParseRouteAttr(data)
+	if err != nil {
+		return Address{}, err
+	}
+	addr := Address{LinkIndex: int(msg.Index), Flags: uint32(msg.Flags)}
+	var local, destination netip.Addr
+	for _, attr := range attrs {
+		switch attr.Attr.Type {
+		case unix.IFA_LOCAL, unix.IFA_ADDRESS:
+			ip, ok := netip.AddrFromSlice(attr.Value)
+			if !ok || ip.Is6() != (msg.Family == unix.AF_INET6) {
+				return Address{}, errors.New("invalid interface address family")
+			}
+			if attr.Attr.Type == unix.IFA_LOCAL {
+				local = ip
+			} else {
+				destination = ip
+			}
+		case unix.IFA_FLAGS:
+			if len(attr.Value) != 4 {
+				return Address{}, io.ErrUnexpectedEOF
+			}
+			addr.Flags = nl.NativeEndian().Uint32(attr.Value)
 		}
 	}
-	if err := handle.SetSocketTimeout(timeout); err != nil {
-		return nil, err
+	if !local.IsValid() {
+		local = destination
 	}
-	addresses, err := handle.AddrList(&netlink.Device{Index: index}, family)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	addr.Prefix = netip.PrefixFrom(local, int(msg.Prefixlen))
+	if !addr.IsValid() {
+		return Address{}, errors.New("invalid interface address prefix")
 	}
-	return addresses, err
+	if destination.IsValid() && local != destination {
+		addr.PointToPoint = true
+		addr.Prefix = netip.PrefixFrom(local, local.BitLen())
+	}
+	return addr, nil
 }
 
 // LinkList includes down interfaces, including VRFs with empty tables.

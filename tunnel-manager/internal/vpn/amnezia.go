@@ -15,6 +15,7 @@ import (
 // AmneziaSettings uses the field names and range notation of an AWG configuration.
 // A nil field leaves the kernel default in place on a newly started device.
 type AmneziaSettings struct {
+	observedPackets        [5]string           `json:"-"`
 	PacketFormats          map[string][]string `json:"packetFormats,omitempty"`
 	Jc, Jmin, Jmax         *int
 	S1, S2, S3, S4         *int
@@ -49,8 +50,12 @@ func (d *Device) CheckSavedAmnezia(s AmneziaSettings) error {
 // ProbeAmnezia applies the proposed transport to a disposable, unconfigured
 // userspace device. A custom build can accept a grammar its metadata omits.
 func (d *Device) ProbeAmnezia(s AmneziaSettings) error {
+	// A disposable control can test the actual write. Never promote
+	// this assumption to the serving control.
+	probe := *d
+	probe.control.HeaderRanges = true
 	var cfg wgtypes.Config
-	restart, err := d.savedAmneziaChanges(s, &cfg)
+	restart, err := probe.savedAmneziaChanges(s, &cfg)
 	if err != nil {
 		return err
 	}
@@ -125,6 +130,9 @@ func (d *Device) TransportSettings() AmneziaSettings {
 	}
 	s.Jc, s.Jmin, s.Jmax = new(d.Jc), new(d.Jmin), new(d.Jmax)
 	s.I1, s.I2, s.I3, s.I4, s.I5 = new(d.I1), new(d.I2), new(d.I3), new(d.I4), new(d.I5)
+	// A hook can install signatures that differ from the saved snapshot.
+	// The device itself is evidence for rollback on this same backend.
+	s.observedPackets = [5]string{d.I1, d.I2, d.I3, d.I4, d.I5}
 	headers := [...]**string{&s.H1, &s.H2, &s.H3, &s.H4}
 	for i, r := range [...]wgtypes.UintRange{d.H1, d.H2, d.H3, d.H4} {
 		// Modern daemons report their defaults and omit an explicit zero.

@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -21,7 +20,8 @@ function probe(env: NodeJS.ProcessEnv) {
 }
 
 async function tempDir() {
-  const dir = await mkdtemp(join(tmpdir(), 'wg-health-'));
+  // A long TMPDIR can exceed sockaddr_un.sun_path on macOS and Linux.
+  const dir = await mkdtemp('/tmp/wg-health-');
   onTestFinished(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -42,6 +42,13 @@ test('probes the Nitro TCP listener and mounted route, requiring a 204', async (
   const paths: (string | undefined)[] = [];
   const server = createServer((request, response) => {
     paths.push(request.url);
+    if (request.url === '/healthy') {
+      response.writeHead(204).end();
+      return;
+    }
+    if (status === 302) {
+      response.setHeader('Location', '/healthy');
+    }
     response.writeHead(status).end();
   });
   await listen(server);

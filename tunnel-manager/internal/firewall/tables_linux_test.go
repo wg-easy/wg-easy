@@ -92,6 +92,25 @@ func TestCheckReplyCleansUpAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestReplyProbeCanceledBeforeCreate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("#!/bin/sh\n[ \"$3\" = -S ]\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var records []string
+	err := CheckReply(ctx, t.Context(), "IPv4", func(chain string) error {
+		records = append(records, chain)
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || len(records) != 2 || !probeName.MatchString(records[0]) || records[1] != "" {
+		t.Fatalf("canceled before -N: %v, records %q", err, records)
+	}
+}
+
 func TestReplyProbeRequiresDurableIntent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "iptables")
@@ -158,7 +177,7 @@ esac
 	want := []string{"-S", "-N " + chain, "-A " + chain, "-S", "--noflush"}
 	switch action {
 	case "-N":
-		want = []string{"-S", "-N " + chain, "-X " + chain}
+		want = []string{"-S", "-N " + chain, "-S", "-X " + chain}
 	case "-S":
 		want = slices.Insert(want, 3, "-S")
 	case "--noflush":
@@ -186,6 +205,11 @@ func TestBlockOwnedTriesBothFamiliesAfterDisconnect(t *testing.T) {
 
 func testBlockOwnedAtDisconnect(t *testing.T, late bool) {
 	dir := t.TempDir()
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	v4 := filepath.Join(dir, "iptables-restore")
 	v6 := filepath.Join(dir, "ip6tables-restore")
 	// The wrapper waits for a child holding the output pipe. Both processes
@@ -242,6 +266,11 @@ echo "-A FORWARD $INPUT_SELECTOR -m comment --comment \"operator change\" -j WG_
 			"clients":  {rule},
 		}}
 		return (table{name: "wg0"}).referencesTunnel(listing, "FORWARD", make(map[string]bool))
+	}
+	for _, match := range []string{"-m string --string \"-i\" --algo bm", "-m string --hex-string -i --algo kmp", "-m other --unknown -i value", "-m comment --comment -i"} {
+		if !reachable(match+" -j WG_CLIENTS_wg0") || reachable("-i eth0 "+match+" -j WG_CLIENTS_wg0") {
+			t.Errorf("%q changed the input selector", match)
+		}
 	}
 	for _, selector := range []string{"-i wg1", "-i eth+", "! -i wg+"} {
 		if reachable(selector + ` -m comment --comment "managed by \"ops\"" -j WG_CLIENTS_wg0`) {

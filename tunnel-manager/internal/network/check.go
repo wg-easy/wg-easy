@@ -38,7 +38,7 @@ func (m *Manager) CheckStart(name, kind string, families []string, input Startup
 		return err
 	}
 	s.replyFamilies = slices.Clone(families)
-	plan := startPlan{next: s, routes: routes, addressPlan: input.AddressPlan}
+	plan := proposalPlan(s, routes, input)
 	if err := m.admitColdStart(name, kind, &plan, input.ResolveEndpoints); err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	u, err := m.generation(name).planUpdate(name, saved)
+	u, err := m.planUpdate(name, saved)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +161,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if prepare {
 		next.replyFamilies = slices.Clone(families)
 	}
-	candidate := startPlan{next: next, routes: nextPlan, addressPlan: input.AddressPlan}
+	candidate := proposalPlan(next, nextPlan, input)
 	if err := m.checkRestart(r, &candidate, prepare); err != nil {
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 			return nil, m.rejectSettings(name, running, err)
@@ -170,9 +170,6 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	}
 	if !prepare {
 		return nil, nil
-	}
-	if err := m.rememberLearned(r, nextPlan.learned); err != nil {
-		return nil, m.rejectSettings(name, running, err)
 	}
 	proposal := &preparedRestart{Ticket: rand.Text(), running: running, startPlan: candidate}
 	m.generation(name).replacement.prepare(proposal)

@@ -134,14 +134,10 @@ for (const model of scenarios('short')) {
           const status = await api.json(iface);
           const health = (await request.get('/api/health')).status();
           expect([204, 503]).toContain(health);
-          if (gateway) {
-            if (action === 'save' || action === 'release') {
-              expect(await defaults()).toEqual([]);
-            } else {
-              expect(await defaults()).toEqual([
-                expect.stringMatching(rejected ? /\bdev lo\b/ : /\bdev wg0\b/),
-              ]);
-            }
+          const routes = gateway ? await defaults() : [];
+          expect(routes.length).toBeLessThanOrEqual(1);
+          if (routes.length) {
+            expect(routes[0]).toMatch(/\bdev (?:lo|wg0)\b/);
           }
           const peers = (await app.show('allowed-ips'))
             .split('\n')
@@ -154,6 +150,12 @@ for (const model of scenarios('short')) {
             ...(await scenario.allocation()),
             profile: profileAddresses(await api.download(client)),
             peers,
+            defaultTable: routes.some((route) => /\bdev wg0\b/.test(route))
+              ? 600
+              : null,
+            operatorTable: routes.some((route) => /\bdev lo\b/.test(route))
+              ? 600
+              : null,
             port: Number(await app.show('listen-port')),
             generation: await generation(app),
             gateways: await gateways(app),

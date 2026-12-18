@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-const spawnSync = vi.hoisted(() => vi.fn());
-vi.mock('node:child_process', () => ({ spawnSync }));
+const { execFile, runningTunnelKind } = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  runningTunnelKind: vi.fn(),
+}));
+vi.mock('node:child_process', () => ({ execFile }));
+vi.mock('#server/utils/serverLock', () => ({ runningTunnelKind }));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -12,10 +16,6 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-async function kind() {
-  return (await import('#server/utils/config')).WG_ENV.WG_KIND;
-}
-
 test.each([
   ['false', 'awg', 'wireguard'],
   ['true', 'AWG', 'amneziawg'],
@@ -25,31 +25,43 @@ test.each([
   async (flag, override, expected) => {
     vi.stubEnv('EXPERIMENTAL_AWG', flag);
     vi.stubEnv('OVERRIDE_AUTO_AWG', override);
-    expect(await kind()).toBe(expected);
-    expect(spawnSync).not.toHaveBeenCalled();
+    const { resolveTunnelKind, WG_ENV } = await import('#server/utils/config');
+    expect(await resolveTunnelKind()).toBe(expected);
+    expect(WG_ENV.WG_KIND).toBe(expected);
+    expect(execFile).not.toHaveBeenCalled();
   }
 );
 
-test.each(['amneziawg', 'wireguard'])(
-  'uses the detected kind %s',
-  async (detected) => {
-    spawnSync.mockReturnValue({ status: 0, stdout: detected + '\n' });
-    expect(await kind()).toBe(detected);
-    expect(spawnSync).toHaveBeenCalledExactlyOnceWith(
-      'tunnel-manager',
-      ['--detect-kind'],
-      {
-        encoding: 'utf8',
-      }
-    );
-  }
-);
+test('the CLI skips detection on a serving volume', async () => {
+  runningTunnelKind.mockReturnValueOnce('amneziawg');
+  const { cliTunnelKind } = await import('#server/utils/config');
+  expect(await cliTunnelKind('wg1')).toBe('amneziawg');
+  expect(runningTunnelKind).toHaveBeenCalledWith('wg1');
+  expect(execFile).not.toHaveBeenCalled();
+});
 
 test.each([
-  { status: null, stdout: null },
-  { status: 1, stdout: 'amneziawg\n' },
-  { status: 0, stdout: 'unexpected\n' },
-])('falls back to WireGuard for an unsuccessful probe %j', async (result) => {
-  spawnSync.mockReturnValue(result);
-  expect(await kind()).toBe('wireguard');
-});
+  [null, 'amneziawg\n', 'amneziawg'],
+  [null, 'wireguard\n', 'wireguard'],
+  [new Error('timeout'), 'amneziawg\n', 'wireguard'],
+  [new Error('missing'), '', 'wireguard'],
+  [null, 'unexpected\n', 'wireguard'],
+] as const)(
+  'selects one protocol after a bounded probe (%s, %j)',
+  async (error, output, expected) => {
+    const { resolveTunnelKind, WG_ENV } = await import('#server/utils/config');
+    const first = resolveTunnelKind();
+    const second = resolveTunnelKind();
+    expect(() => WG_ENV.WG_KIND).toThrow('not yet resolved');
+    expect(execFile).toHaveBeenCalledExactlyOnceWith(
+      'tunnel-manager',
+      ['--detect-kind'],
+      { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL' },
+      expect.any(Function)
+    );
+    execFile.mock.lastCall![3](error, output);
+    expect(await first).toBe(expected);
+    expect(await second).toBe(expected);
+    expect(WG_ENV.WG_KIND).toBe(expected);
+  }
+);

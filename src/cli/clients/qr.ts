@@ -80,7 +80,7 @@ export default defineCommand({
 
     const clientConfig = generateClientConfig(wgInterface, userConfig, client, {
       enableIpv6,
-      amnezia: cliTunnelKind(interfaceName) === 'amneziawg',
+      amnezia: (await cliTunnelKind(interfaceName)) === 'amneziawg',
     });
 
     consola.log(encodeQRCodeTerm(clientConfig));

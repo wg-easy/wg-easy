@@ -64,6 +64,14 @@ services:
       timeout: 5s
       retries: 33
 
+  # CLI reads only the mounted volume, without a server's environment.
+  volume-cli:
+    profiles: [cli]
+    image: ${E2E_IMAGE:-wg-easy-e2e:local}
+    network_mode: none
+    volumes:
+      - wireguard:/etc/wireguard
+
   vpn-client:
     image: ${E2E_IMAGE:-wg-easy-e2e:local}
     command: ["dumb-init", "sleep", "infinity"]

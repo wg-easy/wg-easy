@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+// A broken client deadline must fail the test before the suite timeout.
+// Leave the normal cancellation path enough time to close the connection.
+const protocolWatchdog = 3 * time.Second
 
 func TestColdRecoveryBoundsProtocolProbeOnDisconnect(t *testing.T) {
 	t.Run("disconnect grace", func(t *testing.T) { testColdRecoveryProbe(t, false) })
@@ -82,6 +87,11 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 		for first := true; ; first = false {
 			conn, err := listener.Accept()
 			if err != nil {
+				return
+			}
+			if err := conn.SetDeadline(time.Now().Add(protocolWatchdog)); err != nil {
+				_ = conn.Close()
+				t.Errorf("bound stalled server: %v", err)
 				return
 			}
 			stop := context.AfterFunc(server, func() { _ = conn.Close() })
@@ -163,7 +173,11 @@ func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	var server sync.WaitGroup
+	defer func() {
+		_ = listener.Close()
+		server.Wait()
+	}()
 	private := vpn.UserspaceSocketPath(vpn.WireGuard, ":"+socketID(record.Owner, name)[1:])
 	if err := os.Link(public, private); err != nil {
 		t.Fatal(err)
@@ -185,19 +199,25 @@ func TestRecordedDeviceChecksUseStepBudget(t *testing.T) {
 	step, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer stop()
 	probed := make(chan bool, 1)
-	go func() {
+	server.Go(func() {
 		conn, err := listener.Accept()
 		if err != nil {
 			probed <- false
 			return
 		}
 		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(protocolWatchdog)); err != nil {
+			t.Errorf("bound stalled server: %v", err)
+			return
+		}
 		var req [7]byte
 		_, err = io.ReadFull(conn, req[:])
 		probed <- err == nil && string(req[:]) == "get=1\n\n"
-		// Let cancellation interrupt the client read, not a server EOF.
-		_, _ = io.Copy(io.Discard, conn)
-	}()
+		// Only the client should interrupt this read.
+		if _, err := io.Copy(io.Discard, conn); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Error("recorded device probe reached the server watchdog")
+		}
+	})
 	used := false
 	stats, _, err := withRecordedDevice(step, m, record, func(vpn.Control) (*vpn.DeviceStats, error) {
 		used = true

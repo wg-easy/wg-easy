@@ -11,7 +11,7 @@ To test and build it from the repository root, run
 ```sh
 cd tunnel-manager
 go test ./...
-go test -tags=simhost ./internal/api ./internal/network ./internal/supervisor
+go test -tags=simhost ./...
 go build -o tunnel-manager ./cmd/manager
 ```
 
@@ -47,7 +47,9 @@ The ticket expires with the manager session. Go marks a proposed generation as u
 
 When clients need new addresses, an address plan fingerprints the proposed SQLite changes. TypeScript recomputes the plan, verifies the fingerprint, updates the addresses and checks the resulting rows in one transaction. Before committing, it calls `tunnel.verifyPublication` with the pending request token. The lifecycle worker rechecks the live generation without consuming that token. Go checks the generation again when it receives the acknowledgement, including for starts without address changes. Only then can the device report public readiness.
 
-After a lost reply or failed transaction, [publication recovery](internal/network/publication.go) checks the journal against the live generation before cleanup. Go requests publication again through `tunnel.reconcile`. TypeScript compares the original fingerprint and, for a managed generation, the expected post-commit fingerprint. An exact match for the latter needs no writes. Go consumes the journal proof on acknowledgement and requests a live sync for a reusable generation.
+A change in peer eligibility also invalidates a ticket. Go uses the earliest expiry among the selected peers to bound device writes during startup and restoration. It checks expiry again before acknowledging the generation. When addresses change, hooks read a private file and bidirectional packet guards stay in place until SQLite commits, even with client filtering disabled. Restoration also holds those guards until the application supplies fresh grants after the hooks. PostUp can insert rules ahead of filter guards, so the manager also blocks incoming traffic in raw PREROUTING and outgoing traffic in mangle POSTROUTING during that hook.
+
+After a lost reply or failed transaction, [publication recovery](internal/network/publication.go) checks the journal against the live generation before cleanup. Go requests publication again through `tunnel.reconcile`. TypeScript compares the original fingerprint and, for a managed generation, the expected post-commit fingerprint. An exact match for the latter needs no writes. Go consumes the journal proof on acknowledgement and requests a live sync for a reusable generation. If the rename succeeded but the directory sync failed, the same worker can retry the sync after matching the full journal and rechecking the live generation.
 
 Pending revocations take precedence over a publication retry. When discarding an unpublished generation, Go saves the latest endpoint hints, withdraws unconfirmed peers and verifies their removal before running shutdown hooks. This applies to inherited links too. A failed device read leaves recovery pending. Older records without a proof remain recoverable and cannot authorize publication. Linux, hook effects and SQLite still have separate failure modes.
 
@@ -127,7 +129,9 @@ After installing dependencies in `src`, run the portable checks from the reposit
 node scripts/test-tunnel.mjs
 ```
 
-This runs `go vet` for the Linux driver and simulator even on macOS, then runs the Go tests, simulator, mutation checks and application lifecycle tests. CI uses `--go-only` because it runs the full application suite separately. The [mutation checks](../scripts/test-tunnel.mjs) first require a passing test, then compile a known regression using a temporary Go overlay. The same test must fail at the intended assertion. When refactoring a matched expression, update the corresponding mutation to keep testing the same behavior.
+This runs `go vet` for the Linux driver and simulator even on macOS, then runs the Go tests, simulator, mutation checks and the complete application unit suite. CI uses `--go-only` because it runs the full application suite separately. The [mutation checks](../scripts/test-tunnel.mjs) first require a passing test, then compile a known regression using a temporary Go overlay. The same test must fail at the intended assertion. When refactoring a matched expression, update the corresponding mutation to keep testing the same behavior.
+
+The [publication tests](internal/network/publication_simhost_test.go) advance a virtual clock across the acknowledgement and simulate a visible rename followed by a failed directory sync. The [application tests](../src/test/unit/publication.spec.ts) abort a real SQLite update and inspect the public file and packet guards before retry. Extend both tests when changing the boundary between the two managers. Check the same failure with client filtering on and off.
 
 The [failure sweeps](internal/api/effects_simhost_test.go) record the host writes for a filtered start with a default route and for removal of a live peer. They inject a failure before and after each write. Startup must clean up the failed generation. Removal must leave the retired peer absent or the link down. The tests check the removal proof before retrying and verify that service recovers without the retired peer. Use `simhost.Effect` for new simulated writes so the sweeps discover them. Trace only nonsecret details.
 

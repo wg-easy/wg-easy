@@ -149,6 +149,7 @@
             <FormNumberField
               id="persistentKeepalive"
               v-model="data.persistentKeepalive"
+              :min="0"
               :description="
                 $t('clients.fields.persistentKeepalive.description')
               "
@@ -161,18 +162,21 @@
             <FormNullNumberField
               id="jC"
               v-model="data.jC"
+              :saved-value="savedClient?.jC"
               :label="$t('wireguard.obfuscation.jC.label')"
               :description="$t('wireguard.obfuscation.jC.description')"
             />
             <FormNullNumberField
               id="Jmin"
               v-model="data.jMin"
+              :saved-value="savedClient?.jMin"
               :label="$t('wireguard.obfuscation.jMin.label')"
               :description="$t('wireguard.obfuscation.jMin.description')"
             />
             <FormNullNumberField
               id="Jmax"
               v-model="data.jMax"
+              :saved-value="savedClient?.jMax"
               :label="$t('wireguard.obfuscation.jMax.label')"
               :description="$t('wireguard.obfuscation.jMax.description')"
             />

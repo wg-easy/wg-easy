@@ -230,24 +230,52 @@ test.each(['wireguard', 'amneziawg'] as const)(
   }
 );
 
-test('allows an unchanged fractional client Jc but rejects a new or stale fractional value', async () => {
-  const store = await settingsFixture('amneziawg');
-  await store.clients.update(1, { jC: 7.5 });
-  const form = { ...(await store.clients.getPublic(1)), name: 'Renamed' };
-  await updateClient(post('client/1', form));
-  expect(await store.clients.getPublic(1)).toMatchObject({
-    name: 'Renamed',
-    jC: 7.5,
-  });
-  await expect(
-    updateClient(post('client/1', { ...form, jC: 8.5 }))
-  ).rejects.toMatchObject({ status: 400 });
-  await updateClient(post('client/1', { ...form, jC: 7 }));
-  await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
-    status: 400,
-  });
-  expect((await store.clients.getPublic(1))?.jC).toBe(7);
-});
+test.each([
+  ['jC', 'defaultJC', 7],
+  ['jMin', 'defaultJMin', 30],
+  ['jMax', 'defaultJMax', 1000],
+] as const)(
+  'only allows fractional %s and %s while unchanged',
+  async (field, defaultField, value) => {
+    const store = await settingsFixture('amneziawg');
+    const legacy = value + 0.5;
+    await store.clients.update(1, { jMin: 0, jMax: 1100, [field]: legacy });
+    await store.userConfigs.update({
+      defaultJMin: 0,
+      defaultJMax: 1100,
+      [defaultField]: legacy,
+    });
+    const form = { ...(await store.clients.getPublic(1)), name: 'Renamed' };
+    const defaults = {
+      ...(await store.userConfigs.get()),
+      host: 'new.example',
+    };
+    const client = (n: number) =>
+      updateClient(post('client/1', { ...form, [field]: n }));
+    const config = (n: number) =>
+      updateDefaults(
+        post('admin/userconfig', { ...defaults, [defaultField]: n })
+      );
+
+    await client(legacy);
+    await config(legacy);
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      name: form.name,
+      [field]: legacy,
+    });
+    expect(await store.userConfigs.get()).toMatchObject({
+      host: defaults.host,
+      [defaultField]: legacy,
+    });
+    for (const edit of [client, config]) {
+      await expect(edit(legacy + 1)).rejects.toMatchObject({ status: 400 });
+      await edit(value);
+      await expect(edit(legacy)).rejects.toMatchObject({ status: 400 });
+    }
+    expect((await store.clients.getPublic(1))?.[field]).toBe(value);
+    expect((await store.userConfigs.get())[defaultField]).toBe(value);
+  }
+);
 
 test('allows an active AmneziaWG interface to retain legacy values while changing other fields', async () => {
   const store = await settingsFixture('amneziawg');

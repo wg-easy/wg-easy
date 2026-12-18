@@ -246,7 +246,13 @@ func CheckRemoval(ctx context.Context, name string, ipv6 bool, id uint64) error 
 func CheckRules(ctx context.Context, name string, ipv6 bool, cfg *Config) error {
 	for _, t := range tables(name, ipv6) {
 		batch := newFilterBatch()
-		if cfg != nil {
+		// Guard-only starts also depend on being able to inspect both
+		// families, even when no client chain belongs to this generation.
+		if cfg == nil {
+			if _, err := t.list(ctx); err != nil {
+				return err
+			}
+		} else {
 			rules, err := cfg.rules(name, t.ipv6)
 			if err != nil {
 				return err
@@ -377,15 +383,19 @@ func (b *filterBatch) rule(action, chain string, args ...string) {
 // Keep locally generated and forwarded traffic away from peers during a
 // revocation. Put ingress first so no hook jump can bypass either direction.
 func (t table) placeGuards(b *filterBatch, listing filterListing) {
-	for _, parent := range []string{"OUTPUT", "FORWARD"} {
-		guard := t.outboundGuard()
+	t.placeOutboundGuards(b, listing)
+	for _, parent := range parents {
+		guard := t.guard()
 		for range countRule(listing.rules[parent], guard) {
 			b.rule("-D", parent, guard...)
 		}
 		b.rule("-I", parent, guard...)
 	}
-	for _, parent := range parents {
-		guard := t.guard()
+}
+
+func (t table) placeOutboundGuards(b *filterBatch, listing filterListing) {
+	for _, parent := range []string{"OUTPUT", "FORWARD"} {
+		guard := t.outboundGuard()
 		for range countRule(listing.rules[parent], guard) {
 			b.rule("-D", parent, guard...)
 		}
@@ -428,13 +438,16 @@ func BlockOwned(session, cleanupCtx context.Context, name string, ipv6 bool, id 
 			batch.rule("-D", parent, t.jump()...)
 			batch.rule("-I", parent, t.jump()...)
 		}
-		for _, parent := range []string{"OUTPUT", "FORWARD"} {
-			batch.rule("-I", parent, t.outboundGuard()...)
-		}
 		// A stuck helper for one family must leave time to block the other.
 		graceCtx, release := shutdown.Share(session, cleanupCtx, len(families)-i)
 		familyCtx, cancel := context.WithTimeout(graceCtx, 5*time.Second)
-		err = errors.Join(err, batch.restore(familyCtx, t))
+		// Reserve time for the ownership-checked restore. Even if listing
+		// fails, blocking takes precedence over deduplicating old guards.
+		readCtx, finish := shutdown.Share(session, familyCtx, 2)
+		listing, readErr := t.list(readCtx)
+		finish()
+		t.placeOutboundGuards(batch, listing)
+		err = errors.Join(err, readErr, batch.restore(familyCtx, t))
 		cancel()
 		release()
 	}
@@ -503,6 +516,27 @@ func (t table) placePolicy(batch *filterBatch, rules [][]string, listing filterL
 	}
 }
 
+// ReleaseGuards removes only the temporary bidirectional drop rules.
+// An unfiltered address change never owns a client chain.
+func ReleaseGuards(ctx context.Context, name string, ipv6 bool) error {
+	families := tables(name, ipv6)
+	if err := removeGuards(ctx, families); err != nil {
+		return err
+	}
+	for _, t := range families {
+		listing, err := t.list(ctx)
+		if err != nil {
+			return err
+		}
+		for _, parent := range []string{"INPUT", "FORWARD", "OUTPUT"} {
+			if countRule(listing.rules[parent], t.guard())+countRule(listing.rules[parent], t.outboundGuard()) != 0 {
+				return fmt.Errorf("%s traffic guard for %s survived release", t.binary(), name)
+			}
+		}
+	}
+	return nil
+}
+
 func removeGuards(ctx context.Context, families []table) error {
 	for _, t := range families {
 		listing, err := t.list(ctx)
@@ -538,6 +572,25 @@ func (t table) removalBatch(listing filterListing, id uint64) *filterBatch {
 	return batch
 }
 
+// iptables -S emits the built-in selectors before match extensions. Only
+// a verified input selector can prove that a foreign rule excludes us.
+func (t table) matchesInput(args []string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "!", "-f":
+		case "-s", "-d", "-o", "-p":
+			i++ // Skip the selector value, even if it looks like an option.
+		case "-i":
+			pattern := args[i+1]
+			matches := pattern == t.name || strings.HasSuffix(pattern, "+") && strings.HasPrefix(t.name, strings.TrimSuffix(pattern, "+"))
+			return matches != (i > 0 && args[i-1] == "!")
+		default:
+			return true
+		}
+	}
+	return true
+}
+
 // A host dispatcher may still reach an unverified chain. Follow both jumps
 // and gotos, excluding only rules whose input selector rules out the tunnel.
 func (t table) referencesTunnel(listing filterListing, parent string, seen map[string]bool) bool {
@@ -554,22 +607,13 @@ func (t table) referencesTunnel(listing filterListing, parent string, seen map[s
 				args = fields[len(fields)-2:]
 			}
 		}
-		// With no input selector the jump also applies to the tunnel.
-		input, target := true, ""
-		for i := 0; i+1 < len(args); i++ {
-			switch args[i] {
-			case "-i":
-				pattern := args[i+1]
-				input = pattern == t.name || (strings.HasSuffix(pattern, "+") && strings.HasPrefix(t.name, strings.TrimSuffix(pattern, "+")))
-				if i > 0 && args[i-1] == "!" {
-					input = !input
-				}
-			case "-j", "-g":
-				target = args[i+1]
-			case "--comment":
-				i++
-			}
+		// A jump to a user chain has no target options. Match arguments
+		// can themselves be "-i" or "-j", including for unknown extensions.
+		if len(args) < 2 || args[len(args)-2] != "-j" && args[len(args)-2] != "-g" {
+			continue
 		}
+		target := args[len(args)-1]
+		input := t.matchesInput(args[:len(args)-2])
 		if input && target != "" && (target == t.chain() || t.referencesTunnel(listing, target, seen)) {
 			return true
 		}
@@ -682,7 +726,11 @@ func CheckReply(ctx, cleanupCtx context.Context, family string, record func(stri
 		exit, exited := errors.AsType[*exec.ExitError](err)
 		if (exited && exit.ExitCode() == -1) || errors.Is(err, ctx.Err()) || errors.Is(err, exec.ErrWaitDelay) {
 			deleteErr := cleanup(func(ctx context.Context) error {
-				_, err := t.run(ctx, "-X", chain)
+				listing, err := t.list(ctx)
+				if err != nil || !listing.declared[chain] {
+					return err
+				}
+				_, err = t.run(ctx, "-X", chain)
 				return err
 			})
 			if deleteErr != nil {

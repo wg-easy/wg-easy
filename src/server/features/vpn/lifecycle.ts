@@ -372,10 +372,16 @@ async function currentGrants(database: DatabaseStore, host: Host) {
 // source addresses, and the allocator visits clients in stable ID order.
 function planId(
   saved: Saved,
-  changes: ReturnType<typeof replacementAddresses>
+  changes: ReturnType<typeof replacementAddresses>,
+  now = Date.now()
 ) {
+  // Allocation is independent of eligibility. Bind the proposal to both so
+  // a clock crossing an expiry invalidates the ticket without any row edit.
+  const grants = activeClients(saved.clients, now).map(({ id }) => id);
   return createHash('sha256')
-    .update(JSON.stringify([options(), snapshotFields(saved), [...changes]]))
+    .update(
+      JSON.stringify([options(), snapshotFields(saved), [...changes], grants])
+    )
     .digest('hex');
 }
 
@@ -433,6 +439,10 @@ async function publishStartedPlan(
     // The worker still owns this continuation until the commit is acknowledged.
     await manager.verifyPublication(name, token, addressPlan);
     assertActive();
+    // Reject inside the transaction so every renumber rolls back together.
+    if (planId(next, new Map()) !== plan.publishedFingerprint) {
+      throw staleEdit();
+    }
     return next;
   });
 }
@@ -482,7 +492,10 @@ function snapshots(
         });
       }
       const now = Date.now();
-      const { changes, next, ...fingerprints } = planStartupAddresses(saved);
+      const { changes, next, ...fingerprints } = planStartupAddresses(
+        saved,
+        now
+      );
       const proposed = currentSettings(host, next, { now });
       candidate = next;
       return {
@@ -711,15 +724,17 @@ function withReplacementAddresses(
     : saved;
 }
 
-function planStartupAddresses(saved: Saved) {
+function planStartupAddresses(saved: Saved, now = Date.now()) {
   assertSubnetCapacity(saved.network, saved.clients.length);
   const changes = replacementAddresses(saved.clients, saved.network);
-  const fingerprint = planId(saved, changes);
+  const fingerprint = planId(saved, changes, now);
   const next = withReplacementAddresses(saved, changes);
   return {
     changes,
     next,
-    publishedFingerprint: changes.size ? planId(next, new Map()) : undefined,
+    publishedFingerprint: changes.size
+      ? planId(next, new Map(), now)
+      : undefined,
     fingerprint,
     addressPlan: changes.size ? fingerprint : undefined,
   };
@@ -749,9 +764,12 @@ function validateChange(
   previous: ReturnType<typeof repairState> | undefined,
   now: number
 ) {
+  // A recovered generation can request a live sync during this save. Only
+  // validation and reply checks may use uncommitted startup addresses.
+  let preview = saved;
   if (previous) {
     const next = repairState(saved, now);
-    saved = next.preview;
+    preview = next.preview;
     // Allow an admin to repair a saved address manually while another peer
     // still prevents startup.
     if (
@@ -761,10 +779,10 @@ function validateChange(
         (next.savedProblems.size < previous.savedProblems.size &&
           next.savedProblems.isSubsetOf(previous.savedProblems)))
     ) {
-      return { saved, remainingProblems: [...next.blockers] };
+      return { saved, preview, remainingProblems: [...next.blockers] };
     }
   }
-  return { saved, settings: tunnelSettings(saved, options(), now) };
+  return { saved, preview, settings: tunnelSettings(preview, options(), now) };
 }
 
 function savedReplyFamilies(saved: Saved, now: number) {
@@ -866,7 +884,7 @@ export function commit<T>(
       }
       assertOpen(database);
       const next = validateChange(await readSettings(tx), previous, now);
-      const added = savedReplyFamilies(next.saved, now).difference(before);
+      const added = savedReplyFamilies(next.preview, now).difference(before);
       if (checked) {
         assertSameSnapshot(checked.proposed, next.saved);
         if (!isDeepStrictEqual(checked.families, added)) {
@@ -1067,7 +1085,7 @@ export function commitInterface(
         filterTables: true,
         disableIpv6: WG_ENV.DISABLE_IPV6,
       });
-      const added = savedReplyFamilies(next.saved, now).difference(
+      const added = savedReplyFamilies(next.preview, now).difference(
         savedReplyFamilies(repair?.preview ?? previous, now)
       );
       await checkReplies(manager, name, added);
@@ -1143,9 +1161,11 @@ export function maintain() {
       }
       return expired;
     });
+    const host = hosts.get(database);
     if (expired.length) {
-      await applyRevocation(database, expired.length, expired);
-    } else if (hosts.has(database)) {
+      const targets = host?.access.maintenanceTargets(expired) ?? expired;
+      await applyRevocation(database, expired.length, targets);
+    } else if (host) {
       await reconcile(database);
     }
   });

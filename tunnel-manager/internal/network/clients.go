@@ -12,6 +12,7 @@ import (
 
 // ClientSettings carries the saved fields of one enabled wg-easy client.
 type ClientSettings struct {
+	GrantExpiresAt int64 `json:"grantExpiresAt,omitempty"`
 	firewall.Client
 	ServerAllowedIPs []string `json:"serverAllowedIps"`
 	PreSharedKey     *string  `json:"preSharedKey"`

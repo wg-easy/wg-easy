@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -51,7 +53,10 @@ func detectTunnelKind(modulePath string) string {
 	if _, err := os.Stat(modulePath); err == nil {
 		return vpn.AmneziaWG
 	}
-	if exec.Command("modinfo", vpn.AmneziaWG).Run() == nil {
+	// Reap modinfo before the server's five second probe deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if exec.CommandContext(ctx, "modinfo", vpn.AmneziaWG).Run() == nil {
 		return vpn.AmneziaWG
 	}
 	return vpn.WireGuard

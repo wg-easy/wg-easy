@@ -2,11 +2,16 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
 func completion(req *request, result any) completedRequest {
@@ -150,4 +155,56 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 			t.Errorf("canceled %s must not confirm any effects: %+v", entry.intent, o)
 		}
 	}
+}
+
+func TestEOFClosesAdmissionBeforeDispatchReceivesIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, disconnect := context.WithCancel(t.Context())
+		defer disconnect()
+		input := make(chan readResult)
+		go readRequests(strings.NewReader(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"restart"}}`+"\n"), input, t.Context().Done(), disconnect)
+		queued := <-input
+		// The dispatcher can still select the queued command before EOF.
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Fatal("reader waited to disconnect until dispatch received EOF")
+		}
+		got := handle(ctx, queued.req, network.NewManager(t.TempDir()))
+		if got.Status != 503 || got.ID != 7 || got.Outcome == nil || got.Outcome.Intent != "restart" || got.Outcome.Generation != network.Unknown || got.Outcome.Next != network.Recover {
+			t.Fatalf("admitted a queued command after disconnect: %+v", got)
+		}
+		if end := <-input; end.req != nil || end.err != io.EOF {
+			t.Fatalf("expected EOF, got %+v", end)
+		}
+	})
+}
+
+type interruptedWriter struct{ interrupt, returned chan struct{} }
+
+func (w interruptedWriter) Write([]byte) (int, error) {
+	<-w.interrupt
+	time.Sleep(time.Millisecond)
+	close(w.returned)
+	return 0, context.DeadlineExceeded
+}
+
+func (w interruptedWriter) SetWriteDeadline(time.Time) error {
+	close(w.interrupt)
+	return nil
+}
+
+func TestDispatchJoinsInterruptedWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		input := make(chan readResult, 1)
+		input <- readResult{req: &request{ID: 1, Method: reconcileMethod}, err: io.EOF}
+		w := interruptedWriter{make(chan struct{}), make(chan struct{})}
+		if err := dispatch(input, nil, nil, nil, nil, w, nil); err != context.DeadlineExceeded {
+			t.Fatalf("stalled reply: %v", err)
+		}
+		select {
+		case <-w.returned:
+		default:
+			t.Fatal("dispatch returned before the interrupted write completed")
+		}
+	})
 }

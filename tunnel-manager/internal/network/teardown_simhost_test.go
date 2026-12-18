@@ -163,7 +163,7 @@ func TestLegacyRemovalWithoutValidKeys(t *testing.T) {
 }
 
 func TestSimulatedAdmissionCancellation(t *testing.T) {
-	_, input := simulatedTunnel(t)
+	m, input := simulatedTunnel(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := create(ctx, "wg0", vpn.WireGuard, "", 1, &restartDriver{kind: vpn.WireGuard}, nil); !errors.Is(err, context.Canceled) {
@@ -178,6 +178,28 @@ func TestSimulatedAdmissionCancellation(t *testing.T) {
 	}
 	if err := s.checkInitialMTU(ctx, "wg0", &mtuInputs{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled MTU probe: %v", err)
+	}
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	b, err := m.linkBatch("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookupContext(ctx, 0, "wg0"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+	if err := ensureAddress(ctx, b.index, defaultIPv4); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled address: %v", err)
+	}
+	if _, err := (routeTable{id: 600}).read(ctx, b.index, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled dump: %v", err)
+	}
+	b.ctx = ctx
+	if _, err := new(routePlan).syncRoutes(b, nil, routeState{{600, false}: {defaultIPv4: true}}, routeEndpoints{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled route: %v", err)
+	}
+	l, err := simhost.Read()
+	if err != nil || l == nil || len(l.Defaults) != 0 || len(l.Addresses) != 2 {
+		t.Fatalf("canceled effects changed the host: %v", err)
 	}
 }
 

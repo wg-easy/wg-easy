@@ -34,6 +34,9 @@ func (d *DeviceStats) Endpoints() []netip.AddrPort {
 	return endpoints
 }
 
+// Stats returns the public observations from the same configuration read.
+func (d *Device) Stats() *DeviceStats { return publicStats(d.Device) }
+
 func publicStats(device *wgtypes.Device) *DeviceStats {
 	stats := DeviceStats{ListenPort: device.ListenPort, FirewallMark: device.FirewallMark, TransportPadding: device.S4, Peers: make([]PeerStat, 0, len(device.Peers))}
 	for _, p := range device.Peers {

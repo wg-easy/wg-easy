@@ -78,6 +78,11 @@ const reconcileMethod = "tunnel.reconcile"
 const verifyMethod = "tunnel.verifyPublication"
 
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
+	// The command session ends at EOF. Accepted polls use their separate
+	// context until the read grace expires.
+	if ctx.Err() != nil {
+		return closingReply(req)
+	}
 	op, run := req.lifecycle()
 	var result any
 	var err error
@@ -227,10 +232,15 @@ func decodeRequest(line []byte) *request {
 	return req
 }
 
-func readRequests(input io.Reader, requests chan<- readResult, done <-chan struct{}) {
+func readRequests(input io.Reader, requests chan<- readResult, done <-chan struct{}, disconnect context.CancelFunc) {
 	reader := bufio.NewReader(input)
 	for {
 		line, err := reader.ReadBytes('\n')
+		// Dispatch may hand off a queued command while we are delivering EOF.
+		// Close admission as soon as the disconnect is observable.
+		if err != nil {
+			disconnect()
+		}
 		var req *request
 		if len(line) != 0 {
 			req = decodeRequest(line)
@@ -249,7 +259,9 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 // Serve keeps lifecycle operations in input order on the caller's OS thread.
 // Readiness and peer statistics each have a worker in the same network namespace.
 // Serve closes input when the session ends. Callers that reuse the process
-// must supply a stream whose Close interrupts a pending Read.
+// must supply an input whose Close interrupts a pending Read. If output
+// does not support write deadlines, a stalled Write can outlive Serve.
+// Such output must be discarded on error and never reused for a new session.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
 	defer func() { err = errors.Join(err, input.Close()) }()
 	ctx, cancelSession := context.WithCancel(context.Background())
@@ -291,8 +303,7 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	}
 	inputs := make(chan readResult)
 	go func() {
-		readRequests(input, inputs, done)
-		cancelSession()
+		readRequests(input, inputs, done, cancelSession)
 		// EOF drains one accepted poll per reader. Give responsive devices time
 		// to reply while keeping stalled reads within the shutdown budget.
 		select {

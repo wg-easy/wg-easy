@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -149,6 +150,29 @@ func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfi
 	return a
 }
 
+func (m *Manager) observeDefaults(r *state.HookRecord, allowDown bool) (*vpn.DeviceStats, error) {
+	base := &m.generation(r.Name).base
+	base.operatorDefaults = nil
+	device, final, err := m.recordedDevice(r)
+	if err != nil {
+		return nil, err
+	}
+	if !final.Up && !allowDown {
+		return nil, ErrRebuildRequired
+	}
+	owners := make(vpn.SourceOwners)
+	for _, peer := range device.Peers {
+		for _, ip := range peer.AllowedIPs {
+			prefix := iputil.PrefixFromIPNet(ip).Masked()
+			if prefix.Bits() == 0 {
+				owners[prefix] = peer.PublicKey
+			}
+		}
+	}
+	base.operatorDefaults = owners
+	return device.Stats(), nil
+}
+
 func (a *attempt) observe() Generation {
 	m, name := a.m, a.Name
 	if !validName(name) || !m.owner.Held() {
@@ -177,7 +201,14 @@ func (a *attempt) observe() Generation {
 	}
 	// Check the supervisor's private control identity as well as the raw link
 	// on both sides of a fresh device read. A name match alone is insufficient.
-	stats, err := m.readDeviceStats(m.sessionContext, name)
+	var stats *vpn.DeviceStats
+	if g.base.table.id == 0 {
+		// With Table=off the kernel route table cannot identify the current
+		// default peer. Capture ownership alongside the grant observation.
+		stats, err = m.observeDefaults(r, false)
+	} else {
+		stats, err = m.readDeviceStats(m.sessionContext, name)
+	}
 	if err != nil || stats.ListenPort != int(g.base.port) {
 		return Unknown
 	}

@@ -141,7 +141,12 @@ func TestRestorationPreservesRejectedFieldsBeforeRefresh(t *testing.T) {
 	grants["exportFields"] = message{"1": message{"endpoint": "bad-address", "invalidSites": []string{"bad-site"}}}
 	r := resume(grants)
 	token := requestToken(t, r, "grants")
+	checkGrantGuards(t, true)
 	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "failure": "refresh failed"}})
+	if r.Outcome.Ready || !r.Outcome.SyncPending || r.Outcome.AccessConfirmed {
+		t.Fatalf("published restoration without fresh grants: %+v", r)
+	}
+	checkGrantGuards(t, true)
 	if !strings.Contains(r.Error, "refresh failed") || r.Outcome.Generation != network.Restored {
 		t.Fatalf("expected a failed refresh after restoration: %+v", r)
 	}

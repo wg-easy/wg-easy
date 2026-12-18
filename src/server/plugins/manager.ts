@@ -6,8 +6,18 @@ import { setDatabase } from '#db';
 import * as vpn from '#server/features/vpn/lifecycle';
 import { initialize } from '#server/features/setup';
 import { startMaintenance } from '#server/jobs/maintenance';
-import { RELEASE, OLD_ENV, WG_ENV, WG_INITIAL_ENV } from '#server/utils/config';
+import {
+  RELEASE,
+  OLD_ENV,
+  WG_ENV,
+  WG_INITIAL_ENV,
+  resolveTunnelKind,
+} from '#server/utils/config';
 import { lockServerVolume } from '#server/utils/serverLock';
+
+// Nitro runs plugin callbacks synchronously. Finish detection before locking
+// the volume so startup cannot serve requests with an undecided protocol.
+await resolveTunnelKind();
 
 export default defineNitroPlugin((nitroApp) => {
   console.log(`
@@ -72,7 +82,11 @@ export default defineNitroPlugin((nitroApp) => {
     }
   });
   async function closeServer() {
-    const database = await connection;
+    // connect closes its own client on failure. Startup reports that error.
+    const database = await connection.catch(() => undefined);
+    if (!database) {
+      return;
+    }
     console.log('Shutting down');
     const draining = Promise.allSettled([startup, stopMaintenance?.()]);
     try {

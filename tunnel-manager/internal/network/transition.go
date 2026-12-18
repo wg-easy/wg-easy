@@ -146,6 +146,7 @@ type admission struct {
 	checkOnly        bool    // A standalone Check cannot run hooks to free host resources.
 	resolve          bool
 	previousPort     int
+	deferredSnapshot bool
 	mark             uint32 // Predicted socket selector for this admission only.
 	peers            []vpn.PeerStat
 	configured       []netip.AddrPort
@@ -160,7 +161,10 @@ func (m *Manager) checkRestart(old *state.HookRecord, plan *startPlan, prepare b
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
 	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan, checkOnly: !prepare}
-	return a.validate()
+	if err := a.validate(); err != nil || !prepare || a.deferredSnapshot {
+		return err
+	}
+	return m.rememberLearned(old, plan.routes.learned)
 }
 
 // Recheck only the consumers still ahead. A hook checkpoint is authoritative

@@ -1,3 +1,5 @@
+//go:build linux || simhost
+
 package firewall
 
 import (
@@ -10,6 +12,8 @@ import (
 	"strings"
 )
 
+var errRuleMissing = errors.New("firewall rule does not exist")
+
 func (g *GatewayFilter) run(ctx context.Context, name string, r GatewayRule, action string) (string, error) {
 	args, err := r.args(name, g, action)
 	if err != nil {
@@ -21,6 +25,9 @@ func (g *GatewayFilter) run(ctx context.Context, name string, r GatewayRule, act
 
 func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, removing bool) (bool, error) {
 	out, err := g.run(ctx, name, r, "-C")
+	if errors.Is(err, errRuleMissing) {
+		return false, nil
+	}
 	exit, ok := errors.AsType[*exec.ExitError](err)
 	if !ok || (exit.ExitCode() != 1 && !(removing && exit.ExitCode() == 2)) {
 		return err == nil, err
@@ -162,24 +169,26 @@ func (g *GatewayFilter) remove(ctx context.Context, name string, apply bool) err
 
 // Keep incoming packets out of the filter table while PostUp may be
 // inserting rules above the manager's INPUT and FORWARD guards.
-func postUpGuard(id uint64, ipv6 bool) *GatewayFilter {
-	g := &GatewayFilter{
-		Tag:     fmt.Sprintf("wg-easy-post-up-%016x", id),
-		Filters: []GatewayRule{{Kind: blockPostUp}},
-	}
-	if ipv6 {
-		g.Filters = append(g.Filters, GatewayRule{Kind: blockPostUp, IPv6: true})
+func postUpGuard(id uint64, ipv6, outbound bool) *GatewayFilter {
+	g := &GatewayFilter{Tag: fmt.Sprintf("wg-easy-post-up-%016x", id)}
+	for _, t := range tables("", ipv6) {
+		g.Filters = append(g.Filters, GatewayRule{Kind: blockPostUp, IPv6: t.ipv6})
+		// An address change must also block traffic to the new owner
+		// when PostUp inserts an OUTPUT or FORWARD accept.
+		if outbound {
+			g.Filters = append(g.Filters, GatewayRule{Kind: blockPostUpOutput, IPv6: t.ipv6})
+		}
 	}
 	return g
 }
 
-func CheckPostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64) error {
+func CheckPostUpGuard(ctx context.Context, name string, ipv6, outbound bool, id uint64) error {
 	for _, t := range tables("", ipv6) {
 		if _, err := t.run(ctx, "-t", "raw", "-S", "PREROUTING"); err != nil {
 			return err
 		}
 	}
-	g := postUpGuard(id, ipv6)
+	g := postUpGuard(id, ipv6, outbound)
 	return g.CheckInstall(ctx, name, g.Filters)
 }
 
@@ -198,11 +207,11 @@ func CheckGatewayTables(ctx context.Context, ipv4, ipv6 bool) error {
 	return nil
 }
 
-func InstallPostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64, save func() error) error {
-	g := postUpGuard(id, ipv6)
+func InstallPostUpGuard(ctx context.Context, name string, ipv6, outbound bool, id uint64, save func() error) error {
+	g := postUpGuard(id, ipv6, outbound)
 	return g.Install(ctx, name, g.Filters, save)
 }
 
-func RemovePostUpGuard(ctx context.Context, name string, ipv6 bool, id uint64) error {
-	return postUpGuard(id, ipv6).Remove(ctx, name)
+func RemovePostUpGuard(ctx context.Context, name string, ipv6, outbound bool, id uint64) error {
+	return postUpGuard(id, ipv6, outbound).Remove(ctx, name)
 }

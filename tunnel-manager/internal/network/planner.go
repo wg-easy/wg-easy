@@ -69,7 +69,22 @@ func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
 	if err != nil {
 		return savePlan{}, err
 	}
-	return a.m.generation(a.Name).planUpdate(a.Name, saved)
+	return a.m.planUpdate(a.Name, saved)
+}
+
+// A failed observation is not evidence that an operator default is
+// absent. Retry on the live generation before planning a table change.
+func (m *Manager) planUpdate(name string, saved tunnelConfig) (savePlan, error) {
+	g := m.generation(name)
+	if r := g.runtime.record; r != nil && g.base.table.id == 0 && saved.RoutingTable != "off" &&
+		(saved.explicitSites[defaultIPv4] || saved.explicitSites[defaultIPv6]) {
+		// A suspended generation still holds the owner map until
+		// stopForReplacement removes the link.
+		if _, err := m.observeDefaults(r, g.base.rebuild); err != nil {
+			return savePlan{}, err
+		}
+	}
+	return g.planUpdate(name, saved)
 }
 
 func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, error) {
@@ -90,7 +105,7 @@ func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, erro
 	if u.routeErr == nil {
 		table = u.routes.table
 	}
-	live := current.servingGrants(base.defaults, table)
+	live := current.servingGrants(base, table)
 	if r := g.runtime.record; r.HasDownHooks() {
 		down := live
 		down.cleanupSettings(base, r)
@@ -128,35 +143,35 @@ func (u savePlan) retryAfterRebuild(base configuredTunnel) bool {
 // Access reconciliation can change peer keys, source ownership and
 // filtering. It never submits transport, endpoint or route changes.
 type grantSettings struct {
-	peers  []vpn.Peer
-	filter *firewall.Config
+	deadline int64
+	peers    []vpn.Peer
+	filter   *firewall.Config
 }
 
 // Even if a full save could change tables immediately, an access-only
 // write cannot. Always project its grants against the retained table.
 func (g *generation) accessPolicy(s tunnelConfig) grantSettings {
-	s = s.servingGrants(g.base.defaults, g.base.table)
+	s = s.servingGrants(g.base, g.base.table)
 	peers := make([]vpn.Peer, len(s.peers))
 	for i, p := range s.peers {
 		peers[i] = vpn.Peer{ID: p.ID, PublicKey: p.PublicKey, PreSharedKey: p.PreSharedKey, AllowedIPs: p.AllowedIPs}
 	}
-	return grantSettings{peers: peers, filter: s.Firewall}
+	return grantSettings{peers: peers, filter: s.Firewall, deadline: s.grantDeadline()}
 }
 
 // A pending default must not widen a peer's AllowedIPs or its firewall
 // sources before that family is enabled. Removing an existing grant is
 // immediate. Keep the saved peer list intact for the export and restart.
-func (s tunnelConfig) servingGrants(running defaultRoutes, effective tableSetting) tunnelConfig {
+func (s tunnelConfig) servingGrants(base configuredTunnel, effective tableSetting) tunnelConfig {
 	// Only a live Table=off leaves default grants under operator control.
 	if s.RoutingTable == "off" && effective.id == 0 {
 		return s
 	}
-	v4 := s.explicitSites[defaultIPv4] && !running.families.IPv4
-	v6 := s.explicitSites[defaultIPv6] && !running.families.IPv6
+	v4 := s.explicitSites[defaultIPv4] && !base.defaults.families.IPv4
+	v6 := s.explicitSites[defaultIPv6] && !base.defaults.families.IPv6
 	if !v4 && !v6 {
 		return s
 	}
-	pending := func(prefix netip.Prefix) bool { return v4 && prefix == defaultIPv4 || v6 && prefix == defaultIPv6 }
 	s.peers = slices.Clone(s.peers)
 	filter := *s.Firewall
 	filter.Clients = slices.Clone(filter.Clients)
@@ -164,6 +179,13 @@ func (s tunnelConfig) servingGrants(running defaultRoutes, effective tableSettin
 	var peers strings.Builder
 	for i := range s.peers {
 		p := &s.peers[i]
+		// A table change alone must not break an existing operator route.
+		// Match the key as well as the family so a staged change cannot
+		// transfer that grant to a different peer.
+		owns := base.operatorDefaults.ForPeer(p.PublicKey)
+		pending := func(prefix netip.Prefix) bool {
+			return (v4 && prefix == defaultIPv4 || v6 && prefix == defaultIPv6) && (base.table.id != 0 || !owns(prefix))
+		}
 		p.AllowedIPs = slices.DeleteFunc(slices.Clone(p.AllowedIPs), pending)
 		allowed := make([]string, len(p.AllowedIPs))
 		for j, prefix := range p.AllowedIPs {
@@ -205,7 +227,7 @@ func (g *generation) remainingSites(live tunnelConfig, verified vpn.SourceOwners
 // A rollback can never authorize publication of the proposed client addresses.
 func (s tunnelConfig) forServingStart(name string, base configuredTunnel, recorded hooks.Environment) (tunnelConfig, *routePlan, error) {
 	export := s.config
-	s = s.servingGrants(base.defaults, base.table)
+	s = s.servingGrants(base, base.table)
 	s.RoutingTable = base.table.spelling(s.RoutingTable, recorded.Table)
 	s.MTU, s.Hooks = base.mtu, s.hookTemplates
 	device := *s.Device

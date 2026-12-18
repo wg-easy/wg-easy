@@ -2,7 +2,9 @@ package network
 
 import (
 	"errors"
+	"reflect"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -11,13 +13,40 @@ import (
 // Check the journal before running any hooks or deleting the link that can
 // prove activation. No previous session's token can authorize this retry.
 func (m *Manager) recoverPublication(p *continuation) error {
-	r, err := m.publicationRecord(p.Name)
+	j, err := m.publicationJournal(p.Name)
+	if err != nil || j == nil {
+		p.unpublished = m.generation(p.Name).runtime.unpublished != nil
+		return err
+	}
+	defer j.Release()
+	r, err := j.Read(p.Name)
 	if err != nil {
 		return err
 	}
 	// A new worker can inherit a proof, while a managed generation can
 	// still owe withdrawal after its proof has been invalidated.
-	a := m.generation(p.Name).runtime.unpublished
+	runtime := &m.generation(p.Name).runtime
+	a := runtime.unpublished
+	// A rename can consume the proof before sync fails. Only the original
+	// worker knows both the verified generation and the exact committed write.
+	if expected := runtime.consuming; expected != nil && runtime.record != nil && reflect.DeepEqual(r, expected) {
+		plan, err := m.livePlan(runtime.record)
+		if err != nil {
+			return err
+		}
+		if plan != nil && plan.Managed {
+			if err := j.Sync(); err != nil {
+				return err
+			}
+			if grantsExpired(plan.grantsExpireAt) {
+				p.unpublished = true
+				return nil
+			}
+			runtime.published(r)
+			p.current.published = &publishedActivation{managed: true}
+			return nil
+		}
+	}
 	p.unpublished = a != nil || (r != nil && (r.Unpublished || r.AddressPlan != ""))
 	if r == nil || r.AddressPlan == "" {
 		return nil
@@ -101,7 +130,8 @@ func (m *Manager) VerifyPublication(name, token string) (string, error) {
 
 // Consume the proof durably before acknowledging publication. A later edit
 // can recreate the original source snapshot without authorizing a replay.
-func (m *Manager) consumePublication(name string, plan *StartedPlan) error {
+func (m *Manager) consumePublication(name string, a *verifiedActivation) error {
+	plan := a.plan
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
@@ -121,14 +151,50 @@ func (m *Manager) consumePublication(name string, plan *StartedPlan) error {
 	if live == nil || *live != *plan {
 		return ErrStaleSnapshot
 	}
+	runtime := &m.generation(name).runtime
+	// Recovery immediately syncs the latest settings. Never replay a
+	// candidate export from the earlier session over a subsequent edit.
+	if a.operation != recoverOperation && runtime.pendingExport != "" {
+		if err := m.owner.WriteConfig(name, runtime.pendingExport); err != nil {
+			return err
+		}
+	}
+	if r.AddressPlan != "" && !r.HasDownHooks() {
+		if err := j.ClearDownConfig(name); err != nil {
+			return err
+		}
+	}
+	// SQLite has committed. An inherited link is about to be retired. Keep
+	// its guards for teardown instead of opening a traffic window.
+	if r.GrantGuard && plan.Managed {
+		ctx, cancel := grantContext(m.sessionContext, r.GrantsExpireAt)
+		defer cancel()
+		if err := firewall.ReleaseGuards(ctx, name, !r.Env.DisableIPv6); err != nil {
+			return err
+		}
+		r.GrantGuard = false
+	}
+	if grantsExpired(r.GrantsExpireAt) {
+		return ErrStaleSnapshot
+	}
+	return runtime.persistPublication(r, plan.Managed, j.Save)
+}
+
+func (runtime *tunnelRuntime) persistPublication(r *state.HookRecord, managed bool, save saveHook) error {
 	r.AddressPlan, r.AddressProof, r.Gateways, r.Unpublished = "", "", nil, false
-	if err := j.Save(r, state.HookReady); err != nil {
+	r.GrantsExpireAt = 0
+	if !managed {
+		return save(r, state.HookReady)
+	}
+	if err := save(r, state.HookReady); err != nil {
+		runtime.consuming = r
 		return err
 	}
-	if plan.Managed {
-		runtime := &m.generation(name).runtime
-		runtime.unpublished = nil
-		*runtime.record = *r
-	}
+	runtime.published(r)
 	return nil
+}
+
+func (runtime *tunnelRuntime) published(r *state.HookRecord) {
+	runtime.unpublished, runtime.consuming, runtime.pendingExport = nil, nil, ""
+	*runtime.record = *r
 }

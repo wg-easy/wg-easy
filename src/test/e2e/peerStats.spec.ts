@@ -10,18 +10,21 @@ test('starts a new traffic sample when returning from the client editor', async 
   const list = await api.json('/api/client');
   const peer = list.clients[0];
   Object.assign(peer, { transferRx: 100, transferTx: 200 });
+  const initial = structuredClone(list);
   const nextPoll = Promise.withResolvers<undefined>();
   const checked = Promise.withResolvers<undefined>();
   let samples = 0;
   await page.route(/\/api\/client\?/, async (route) => {
-    if (peer.transferRx !== 100) {
-      // Serve the navigation baseline and next sample exactly once each.
-      const sample = samples++;
-      if (sample === 1) {
-        await nextPoll.promise;
-      } else if (sample > 1) {
-        await checked.promise;
-      }
+    if (route.request().headers()['x-wg-sample'] !== 'return') {
+      await route.fulfill({ json: initial });
+      return;
+    }
+    // Serve the navigation baseline and next sample exactly once each.
+    const sample = samples++;
+    if (sample === 1) {
+      await nextPoll.promise;
+    } else if (sample > 1) {
+      await checked.promise;
     }
     await route.fulfill({ json: list });
   });
@@ -32,6 +35,8 @@ test('starts a new traffic sample when returning from the client editor', async 
   await card.getByRole('link', { name, exact: true }).click();
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue(name);
   await page.clock.setFixedTime(new Date('2030-01-01T00:05:00Z'));
+  // A delayed poll from the previous page has no return marker.
+  await page.setExtraHTTPHeaders({ 'x-wg-sample': 'return' });
   Object.assign(peer, { transferRx: 900, transferTx: 800 });
   try {
     await page.getByRole('main').getByRole('link', { name: 'Clients' }).click();

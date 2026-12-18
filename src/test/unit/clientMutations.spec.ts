@@ -450,6 +450,31 @@ describe('client mutation sequencing', () => {
     expect(manager.reply.mock.lastCall?.[0].outcome.operation).toBe('routes');
   });
 
+  test('maintenance requires one proof covering both deferred removals and new expirations', async () => {
+    manager.servingReply.mockRejectedValueOnce(
+      new Error('Lost peer update reply')
+    );
+    await expect(deleteClient(clientEvent())).rejects.toMatchObject({
+      status: 503,
+    });
+    const previous = manager.servingReply.mock.lastCall![0].outcome.accessProof;
+    expect(previous?.kind).toBe('removed');
+    await clients.update(2, { expiresAt: '2000-01-01' });
+    manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
+      outcome.accessProof = previous;
+    });
+    await expect(maintain()).rejects.toMatchObject({ status: 503 });
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys?.toSorted()).toEqual(
+      [testKey(31), testKey(32)].sort()
+    );
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys?.toSorted()).toEqual(
+      [testKey(31), testKey(32)].sort()
+    );
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
+  });
+
   test('a saved re-enable replaces the pending removal even if live synchronization still fails', async () => {
     manager.servingReply.mockRejectedValueOnce(
       new Error('Lost peer update reply')

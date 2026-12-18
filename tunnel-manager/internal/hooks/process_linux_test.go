@@ -15,6 +15,45 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestCompletedShellWinsSimultaneousDisconnect(t *testing.T) {
+	reader, lifetime, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer lifetime.Close()
+	sh := exec.CommandContext(t.Context(), "sh", "-c", "exit 0")
+	if err := sh.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sh.Wait(); err != nil {
+			t.Errorf("shell result: %v", err)
+		}
+	}()
+	// Make both events observable in the very first poll, without racing
+	// the child or allowing the kernel to reuse its PID.
+	pid := sh.Process.Pid
+	waitHookState(t, pid, "Z")
+	if err := lifetime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForShell(int(reader.Fd()), pid, -1); err != nil {
+		t.Errorf("waitid lost shell completion: %v", err)
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err == unix.ENOSYS || err == unix.EPERM {
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := waitForShell(int(reader.Fd()), pid, fd); err != nil {
+		t.Errorf("pidfd lost shell completion: %v", err)
+	}
+}
+
 func TestWaitForShellWithoutPidfd(t *testing.T) {
 	for _, cancel := range []bool{false, true} {
 		reader, lifetime, err := os.Pipe()

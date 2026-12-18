@@ -486,6 +486,9 @@ func checkDefaultGrants(t *testing.T, serving, saved string, existing bool) {
 		t.Fatal(err)
 	}
 	g := generation{base: configuredTunnel{network: input.Network, port: 51820, table: routes.table, defaults: routes.defaults}}
+	if serving == "off" && existing {
+		g.base.operatorDefaults = vpn.SourceOwners{defaultIPv4: wgtypes.Key{1}}
+	}
 	input.RoutingTable = saved
 	input.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0", "::/0"}
 	proposed, err := input.parseConfig()
@@ -506,7 +509,7 @@ func checkDefaultGrants(t *testing.T, serving, saved string, existing bool) {
 			return slices.Contains(peers[0].AllowedIPs, prefix) == want &&
 				slices.Contains(filter.Clients[0].SitePrefixes, prefix) == want
 		}
-		running := existing && serving != "off" && prefix == defaultIPv4
+		running := existing && prefix == defaultIPv4
 		retained := running || serving == "off" && saved == "off"
 		if !granted(access.peers, access.filter, retained) {
 			t.Fatalf("unexpected %s default grant while serving %s and saving %s", family, serving, saved)

@@ -1,9 +1,17 @@
 import type { RequestEvent } from 'nuxt/server';
-import type { ZodType } from 'zod';
+import { z, type ZodType } from 'zod';
 
 import { validateZod } from '#server/http/validation';
 import { WG_ENV } from '#server/utils/config';
 import type { CheckSavedSettings } from '#server/features/vpn/tunnelSettings';
+
+// Older forms allowed fractional junk settings on clients and defaults.
+// Use only with validateTunnelUpdate's authorized, unchanged-value check.
+export const savedJunk = {
+  jC: z.number().min(1).max(128).nullable(),
+  jMin: z.number().max(1279).nullable(),
+  jMax: z.number().max(1280).nullable(),
+};
 
 type SettingsSchema<T> = ZodType<T> & { shape: Record<string, unknown> };
 

@@ -22,10 +22,12 @@ async function readLink(dir: string) {
 }
 
 test("checks a global endpoint's zone against the selected replacement driver", async () => {
+  // A primary interface name cannot occupy all 16 bytes of IFNAMSIZ.
+  const missingZone = 'wg-absent-fixture';
   await checkSequence(12, earlyConflict, async () => {
     const { driver, control, store, dir } = await simulatedHost('', {
       backend: 'userspace',
-      rejectMessage: 'wg-absent09',
+      rejectMessage: missingZone,
     });
     await control('driver', 'kernel');
     return {
@@ -37,7 +39,7 @@ test("checks a global endpoint's zone against the selected replacement driver", 
         const result = await driver.step(action);
         if (action === 'save') {
           await store.clients.update(1, {
-            serverEndpoint: '[2001:db8::1%wg-absent09]:51821',
+            serverEndpoint: `[2001:db8::1%${missingZone}]:51821`,
           });
         }
         if (action === 'restart' && !result.rejected) {
