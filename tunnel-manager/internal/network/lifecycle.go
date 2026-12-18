@@ -153,7 +153,7 @@ func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfi
 func (m *Manager) observeDefaults(r *state.HookRecord, allowDown bool) (*vpn.DeviceStats, error) {
 	base := &m.generation(r.Name).base
 	base.operatorDefaults = nil
-	device, final, err := m.recordedDevice(r)
+	device, final, err := m.recordedDevice(m.sessionContext, r)
 	if err != nil {
 		return nil, err
 	}

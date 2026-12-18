@@ -211,6 +211,15 @@ func Fault(name string) error {
 	if name == "probe" && fault == "lookup-after-probe" {
 		return os.WriteFile(filepath.Join(Dir, "fault"), []byte("lookup"), 0600)
 	}
+	if (name == "read-addresses" && fault == "change-peer-on-address-read") ||
+		(name == "after:iptables" && fault == "change-peer-on-release") {
+		link, err := Read()
+		if err != nil || link == nil || len(link.Device.Peers) == 0 {
+			return err
+		}
+		link.Device.Peers[0].AllowedIPs = nil
+		return link.Write()
+	}
 	return nil
 }
 

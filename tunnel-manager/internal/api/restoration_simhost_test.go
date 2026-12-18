@@ -15,10 +15,15 @@ import (
 
 func waitForPostDown(t *testing.T, call func(string, message) reply) (*simhost.Link, func(message) reply) {
 	t.Helper()
+	return waitForPostDownWithTable(t, call, "off")
+}
+
+func waitForPostDownWithTable(t *testing.T, call func(string, message) reply, table string) (*simhost.Link, func(message) reply) {
+	t.Helper()
 	base := message{"name": "wg0", "kind": "wireguard",
 		"device":       message{"privateKey": "Hx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8=", "listenPort": 51820},
 		"network":      message{"ipv4Cidr": "10.8.0.0/24", "ipv6Cidr": "fd08::/64"},
-		"routingTable": "off", "firewall": message{"enabled": false},
+		"routingTable": table, "firewall": message{"enabled": false},
 		"clients": []message{},
 		"hooks":   message{"postDown": `echo 51901 > "$WG_TEST_HOST/occupied"`},
 	}

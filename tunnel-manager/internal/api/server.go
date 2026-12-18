@@ -264,11 +264,10 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 // Such output must be discarded on error and never reused for a new session.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
 	defer func() { err = errors.Join(err, input.Close()) }()
-	ctx, cancelSession := context.WithCancel(context.Background())
-	defer cancelSession()
+	ctx, cancelSession, endSession := manager.OpenSession()
+	defer endSession()
 	reads, cancelReads := context.WithCancel(context.Background())
 	defer cancelReads()
-	defer manager.BeginSession(ctx)()
 	done := make(chan struct{})
 	commands, stats, probes := make(chan *request), make(chan *request), make(chan *request)
 	replies := make(chan completedRequest)

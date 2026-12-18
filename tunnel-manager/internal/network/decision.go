@@ -66,6 +66,7 @@ type event struct {
 	interrupted, cancelled, ready bool
 	invalid, readFailed           bool
 	discardedProposal             bool // Journal recovery began with a pending allocation.
+	liveChanged                   bool // The grant read observed live changes after restoration.
 	unpublished, preDownCompleted bool
 	network                       *servingNetwork
 	prepared                      *preparedActivation
@@ -228,9 +229,9 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
 		}
-		if e.step == refresh && r.revoked != nil {
-			// A rebuild can omit a reassigned key until the application
-			// receives this removal proof. Fetch the full grants next time.
+		if e.liveChanged || (e.step == refresh && r.revoked != nil) {
+			// A full sync applies post-hook edits and can restore a reassigned
+			// key once the application receives its removal proof.
 			o.requestSync()
 		}
 	case inspectJournal:

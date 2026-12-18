@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"errors"
 	"reflect"
 
@@ -46,7 +47,7 @@ func (m *Manager) inspectPublication(p *continuation, j *state.HookJournal, r *s
 	if r == nil || r.AddressPlan == "" {
 		return nil
 	}
-	plan, err := m.livePlan(r)
+	plan, err := m.livePlan(m.sessionContext, r)
 	if err != nil {
 		return err
 	}
@@ -139,7 +140,7 @@ func (m *Manager) consumePublication(name string, a *verifiedActivation) (*publi
 	if r == nil {
 		return nil, ErrStaleSnapshot
 	}
-	live, err := m.livePlan(r)
+	live, err := m.livePlan(m.sessionContext, r)
 	if err != nil {
 		return nil, err
 	}
@@ -158,16 +159,6 @@ func (m *Manager) consumePublication(name string, a *verifiedActivation) (*publi
 		if err := j.ClearDownConfig(name); err != nil {
 			return nil, err
 		}
-	}
-	// SQLite has committed. An inherited link is about to be retired. Keep
-	// its guards for teardown instead of opening a traffic window.
-	if r.GrantGuard && plan.Managed {
-		ctx, cancel := grantContext(m.sessionContext, r.GrantsExpireAt)
-		defer cancel()
-		if err := firewall.ReleaseGuards(ctx, name, !r.Env.DisableIPv6); err != nil {
-			return nil, err
-		}
-		r.GrantGuard = false
 	}
 	if grantsExpired(r.GrantsExpireAt) {
 		return nil, ErrStaleSnapshot
@@ -195,8 +186,8 @@ func (runtime *tunnelRuntime) persistPublication(r *state.HookRecord, managed bo
 // its grants. Only post-sync evidence can authorize reuse of this generation.
 func (m *Manager) confirmPublication(j *state.HookJournal, r, proof *state.HookRecord) (*publishedActivation, error) {
 	var receipt publishedActivation
-	err := j.ConfirmGrants(r, func() error {
-		plan, err := m.livePlan(proof)
+	err := m.confirmGrants(j, r, proof.GrantsExpireAt, func(ctx context.Context) error {
+		plan, err := m.livePlan(ctx, proof)
 		if err != nil {
 			return err
 		}
@@ -218,4 +209,63 @@ func (m *Manager) confirmPublication(j *state.HookJournal, r, proof *state.HookR
 		*runtime.record = *r
 	}
 	return &receipt, nil
+}
+
+// Publication and both post-hook refreshes commit through this one path.
+// Stage the journal before the host checks, keeping packet guards through
+// all file syncs. An inherited link keeps its guards until teardown.
+func (m *Manager) confirmGrants(j *state.HookJournal, r *state.HookRecord, deadline int64, verify func(context.Context) error) error {
+	release := r.GrantGuard && m.generation(r.Name).runtime.record != nil
+	err := j.ConfirmGrants(r, release, func(rename func() error) (err error) {
+		// Once the first guard opens, a blocked read must not delay
+		// containment until the device's own timeout.
+		op, stop := m.operationContext(m.lifetime(r.Name))
+		defer stop()
+		ctx, cancel := grantContext(op, deadline)
+		defer cancel()
+		if err := verify(ctx); err != nil {
+			return err
+		}
+		if release {
+			if grantsExpired(deadline) {
+				return ErrStaleSnapshot
+			}
+			// A partial release can leave one direction or family open.
+			// Contain it before the journal tries to unlink the staged file.
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, m.guardBeforeTeardown(r))
+				}
+			}()
+			if err := firewall.ReleaseGuards(ctx, r.Name, !r.Env.DisableIPv6); err != nil {
+				return err
+			}
+			// Waiting on the firewall can outlive the observed device.
+			if err := verify(ctx); err != nil {
+				return err
+			}
+		}
+		return m.commitGrants(r.Name, deadline, rename)
+	})
+	if errors.Is(err, context.DeadlineExceeded) && grantsExpired(deadline) {
+		return errors.Join(ErrStaleSnapshot, err)
+	}
+	return err
+}
+
+// Only the final decision and rename exclude disconnect. A daemon's
+// lifetime ends before its crash reaches the dispatcher.
+func (m *Manager) commitGrants(name string, deadline int64, rename func() error) error {
+	m.grantCommit.Lock()
+	defer m.grantCommit.Unlock()
+	if err := m.sessionContext.Err(); err != nil {
+		return err
+	}
+	if err := m.lifetime(name).Err(); err != nil {
+		return err
+	}
+	if grantsExpired(deadline) {
+		return ErrStaleSnapshot
+	}
+	return rename()
 }

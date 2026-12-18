@@ -279,7 +279,7 @@ func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
 	if err != nil || r == nil || r.AddressPlan == "" {
 		return nil, err
 	}
-	return m.livePlan(r)
+	return m.livePlan(m.sessionContext, r)
 }
 
 func (m *Manager) publicationJournal(name string) (*state.HookJournal, error) {
@@ -299,12 +299,12 @@ func (m *Manager) publicationJournal(name string) (*state.HookJournal, error) {
 
 // Validate the same evidence for recovery, the final SQLite check and
 // acknowledgement. Failed observations leave the proof available for retry.
-func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
+func (m *Manager) livePlan(ctx context.Context, r *state.HookRecord) (*StartedPlan, error) {
 	name := r.Name
 	if r.AddressProof == "" || r.Phase != state.HookReady || r.PostUpGuard || r.Failed != "" || r.LinkGroup == 0 {
 		return nil, nil
 	}
-	link, same, err := m.linkForTeardown(m.sessionContext, r)
+	link, same, err := m.linkForTeardown(ctx, r)
 	if errors.Is(err, ErrForeignLink) && m.generation(name).runtime.unpublished == nil {
 		return nil, nil
 	}
@@ -317,29 +317,27 @@ func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
 		if active.AddressProof != r.AddressProof {
 			return nil, nil
 		}
-		if ready, err := m.checkReady(m.sessionContext, name, false); err != nil || !ready {
+		if ready, err := m.checkReady(ctx, name, false); err != nil || !ready {
 			return nil, err
 		}
 	}
-	device, final, err := m.recordedDevice(r)
-	// A failed observation is not a mismatch. Preserve the journal and
-	// serving link until the caller can retry the failed host read.
-	if err != nil {
-		return nil, err
-	}
-	if !final.Up || addressProof(r, device) != r.AddressProof || len(r.Gateways) == 0 {
+	if len(r.Gateways) == 0 {
 		return nil, nil
 	}
-	if err := verifyGateways(m.sessionContext, r.Index, r.Gateways); err != nil {
+	if err := verifyGateways(ctx, r.Index, r.Gateways); err != nil {
 		if errors.Is(err, errMissingGateway) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	// Addresses can survive a link going down during the gateway dump.
-	link, same, err = m.linkForTeardown(m.sessionContext, r)
-	if err != nil || !same || link == nil || !link.Up || grantsExpired(r.GrantsExpireAt) {
+	// Peer grants can change during the gateway dump. Read them afterwards.
+	// recordedDevice also rechecks link ownership and state after the read.
+	device, final, err := m.recordedDevice(ctx, r)
+	if err != nil {
 		return nil, err
+	}
+	if !final.Up || addressProof(r, device) != r.AddressProof || grantsExpired(r.GrantsExpireAt) {
+		return nil, nil
 	}
 	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed, proof: r.AddressProof, grantsExpireAt: r.GrantsExpireAt}, nil
 }

@@ -15,16 +15,32 @@ import (
 
 var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation")
 
+// A withdrawal or partial update may leave new peers waiting for DNS.
+// Pin the exact subset used for the firewall and routes through confirmation.
+func (g *grantSettings) observeAccess(ctx context.Context, m *Manager, name string) (vpn.SourceOwners, error) {
+	device, err := vpn.OpenDevice(ctx, m, name)
+	if err != nil {
+		return nil, err
+	}
+	device.Release()
+	sources, present, err := device.ObservedAccess(g.peers)
+	if err != nil {
+		return nil, err
+	}
+	g.peers = present
+	return sources, nil
+}
+
 // Removing a host can reveal a different peer's site at the same prefix.
 // Recompute all retained grants under the packet guards. A new peer still
 // waiting for its endpoint must wait for a full sync before it can join.
 func (m *Manager) withdrawGrants(name string, grants grantSettings) (vpn.SourceOwners, error) {
 	var sources vpn.SourceOwners
-	err := m.updatePeers(name, grants, func(beforePeers func(bool) error) error {
+	err := m.updatePeers(name, &grants, func(beforePeers func(bool) error) error {
 		if err := m.applyPeerAccess(name, grants, beforePeers, true); err != nil {
 			return err
 		}
-		verified, err := vpn.VerifiedSources(m.sessionContext, m, name, grants.peers)
+		verified, err := grants.observeAccess(m.sessionContext, m, name)
 		if err != nil {
 			return err
 		}
@@ -49,7 +65,7 @@ func (m *Manager) reconcileRejectedUpdate(name string, policy grantSettings, cau
 	if r == nil {
 		return cause
 	}
-	err := m.updatePeers(name, policy, func(beforePeers func(bool) error) error {
+	err := m.updatePeers(name, &policy, func(beforePeers func(bool) error) error {
 		return m.applyPeerAccess(name, policy, beforePeers, false)
 	})
 	if err != nil {
@@ -158,19 +174,32 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	if err != nil {
 		return err
 	}
-	return m.rejectSettings(name, u.live, nil)
+	return m.restrictAccess(r, u.live, nil)
 }
 
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
+	return m.restrictAccess(reconciliation{Name: name}, s, cause)
+}
+
+func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) error {
 	// Admission may have waited for DNS or hooks. A stale snapshot
 	// cannot add grants or replace the last known serving export.
 	if grantsExpired(s.grantDeadline()) {
 		return errors.Join(cause, ErrStaleSnapshot)
 	}
-	err := m.reconcileRejectedUpdate(name, m.generation(name).accessPolicy(s), cause)
-	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
+	g := m.generation(r.Name)
+	policy := g.accessPolicy(s)
+	if r.revoked != nil && g.runtime.record != nil {
+		// A fallback read or route error cannot authorize adding a peer
+		// whose endpoint is still pending. Leave routes for the live retry.
+		_, err := m.withdrawGrants(r.Name, policy)
+		cause = errors.Join(cause, err)
+	} else {
+		cause = m.reconcileRejectedUpdate(r.Name, policy, cause)
+	}
+	return errors.Join(cause, m.exportLiveUpdate(r.Name, s, nil, true))
 }
 
 // All guards match by name. An intervening hook, host edit or failed
@@ -189,7 +218,7 @@ func (m *Manager) guardRecordedLink(ctx context.Context, r *state.HookRecord) er
 // updatePeers guards source-address reassignment and filtering as one IPC
 // operation. When filtering is involved, apply must call beforePeers before
 // its first write and whenever partial verification reduces the saved policy.
-func (m *Manager) updatePeers(name string, grants grantSettings, apply func(beforePeers func(ownershipMatches bool) error) error) error {
+func (m *Manager) updatePeers(name string, grants *grantSettings, apply func(beforePeers func(ownershipMatches bool) error) error) error {
 	r := m.generation(name).runtime.record
 	cfg := grants.filter
 	enabled, err := cfg.Filtering()
@@ -206,7 +235,7 @@ func (m *Manager) updatePeers(name string, grants grantSettings, apply func(befo
 		if err := apply(nil); err != nil || !refresh {
 			return err
 		}
-		return m.confirmGrantRefresh(r, grants.deadline)
+		return m.confirmGrantRefresh(r, *grants)
 	}
 	stop := func(cause error) error {
 		m.setReady(name, false)
@@ -288,22 +317,21 @@ func (m *Manager) updatePeers(name string, grants grantSettings, apply func(befo
 		}
 	}
 	if refresh {
-		return m.confirmGrantRefresh(r, grants.deadline)
+		return m.confirmGrantRefresh(r, *grants)
 	}
 	m.setReady(name, !m.generation(name).runtime.preDownCompleted)
 	return nil
 }
 
 // A rejected restart can require fresh grants with or without packet guards.
-func (m *Manager) confirmGrantRefresh(r *state.HookRecord, deadline int64) (err error) {
+func (m *Manager) confirmGrantRefresh(r *state.HookRecord, grants grantSettings) (err error) {
 	m.setReady(r.Name, false)
 	defer func() {
 		if err == nil {
 			m.setReady(r.Name, !m.generation(r.Name).runtime.preDownCompleted)
-		} else if r.GrantGuard || r.Filtering {
-			// A timeout or failed rename can follow a partial release.
+		} else if !r.GrantGuard && r.Filtering {
 			err = errors.Join(err, m.guardBeforeTeardown(r))
-		} else if grantsExpired(deadline) {
+		} else if !r.GrantGuard {
 			err = errors.Join(err, m.suspendPeerAccess(r.Name, r), m.stopForRebuild(r.Name))
 		}
 	}()
@@ -319,38 +347,17 @@ func (m *Manager) confirmGrantRefresh(r *state.HookRecord, deadline int64) (err 
 			return err
 		}
 	}
-	confirm := func() error {
-		if _, err := m.activeLink(r.Name); err != nil {
+	return m.confirmGrants(j, r, grants.deadline, func(ctx context.Context) error {
+		device, link, err := m.recordedDevice(ctx, r)
+		if err != nil {
 			return err
 		}
-		if grantsExpired(deadline) {
-			return ErrStaleSnapshot
+		if !link.Up {
+			m.generation(r.Name).base.rebuild = true
+			return ErrRebuildRequired
 		}
-		if r.GrantGuard {
-			ctx, cancel := grantContext(m.sessionContext, deadline)
-			defer cancel()
-			if err := firewall.ReleaseGuards(ctx, r.Name, !r.Env.DisableIPv6); err != nil {
-				return err
-			}
-		}
-		if grantsExpired(deadline) {
-			return ErrStaleSnapshot
-		}
-		return nil
-	}
-	next := *r
-	next.GrantGuard = false
-	if r.Unpublished {
-		err = j.ConfirmGrants(&next, confirm)
-	} else if err = confirm(); err == nil {
-		// PreDown completed on a previously published link.
-		err = j.Save(&next, r.Phase)
-	}
-	if err != nil {
-		return err
-	}
-	*r = next
-	return nil
+		return device.VerifyPeerAccess(grants.peers)
+	})
 }
 
 func (m *Manager) recordFiltering(r *state.HookRecord, enabled bool) error {
