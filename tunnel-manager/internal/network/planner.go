@@ -69,18 +69,21 @@ func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
 	if err != nil {
 		return savePlan{}, err
 	}
-	return a.m.planUpdate(a.Name, saved)
+	// A retry after an inconclusive observation requests fresh grants
+	// before it can prepare the replacement.
+	replacing := a.operation == access && (a.Intent == restart || a.Intent == boot)
+	return a.m.planUpdate(a.Name, saved, replacing)
 }
 
 // A failed observation is not evidence that an operator default is
 // absent. Retry on the live generation before planning a table change.
-func (m *Manager) planUpdate(name string, saved tunnelConfig) (savePlan, error) {
+func (m *Manager) planUpdate(name string, saved tunnelConfig, replacing bool) (savePlan, error) {
 	g := m.generation(name)
 	if r := g.runtime.record; r != nil && g.base.table.id == 0 && saved.RoutingTable != "off" &&
 		(saved.explicitSites[defaultIPv4] || saved.explicitSites[defaultIPv6]) {
-		// A suspended generation still holds the owner map until
-		// stopForReplacement removes the link.
-		if _, err := m.observeDefaults(r, g.base.rebuild); err != nil {
+		// An owned down link still holds the operator's grants. Read
+		// them for replacement or rebuild without assuming readiness.
+		if _, err := m.observeDefaults(r, replacing || g.base.rebuild); err != nil {
 			return savePlan{}, err
 		}
 	}

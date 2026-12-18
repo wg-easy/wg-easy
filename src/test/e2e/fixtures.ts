@@ -26,6 +26,7 @@ export type App = {
   connectClient: (configuration: string, index?: number) => Promise<void>;
   execClient: (args: string[], index?: number) => Promise<string>;
   execServer: (args: string[]) => Promise<string>;
+  sqlite: (script: string, ...args: string[]) => Promise<string>;
   volumeCli: (args: string[]) => Promise<string>;
   shell: (script: string) => Promise<string>;
   read: (path: string) => Promise<string>;
@@ -215,6 +216,17 @@ export const test = base.extend<{
           serverPublicKey: () => show('public-key'),
           execClient,
           execServer,
+          // Maintenance can briefly own the SQLite writer. Run these scripts
+          // independently of hooks, which must never wait on their caller.
+          sqlite: (script, ...args) =>
+            execServer([
+              'node',
+              '-e',
+              `const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { timeout: 5000 });
+               ${script}`,
+              '--',
+              ...args,
+            ]),
           volumeCli: (args) =>
             compose([
               'run',

@@ -277,8 +277,17 @@ const { pause, resume } = useTimeoutPoll(() => refresh(), 5000, {
 });
 onMounted(() => {
   watch(
-    () => status.value?.restartReason ?? status.value?.syncReason,
-    (reason) => (reason ? resume() : pause()),
+    () => {
+      const current = status.value;
+      // Startup can require a restart before the manager reports a reason.
+      // Staged settings alone wait for an explicit restart.
+      return (
+        !!current?.syncReason ||
+        !!current?.restartReason ||
+        (current?.restartRequired && current.pendingFields.length === 0)
+      );
+    },
+    (pending) => (pending ? resume() : pause()),
     { immediate: true }
   );
 });

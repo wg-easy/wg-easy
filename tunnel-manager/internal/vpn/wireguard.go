@@ -28,8 +28,8 @@ type LiveDeviceChecks struct {
 	BeforePaddingIncrease func() error
 }
 
-// ApplySaved reconciles the complete saved snapshot. A backend setting that
-// requires a fresh link requests a restart after the peer updates finish.
+// ApplySaved reconciles the complete saved snapshot. Once a backend setting
+// requires a fresh link, report the restart even if the remaining updates fail.
 // The peer callback guards source ownership before any write.
 func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checks *LiveDeviceChecks) (restart bool, err error) {
 	if peers == nil {
@@ -40,6 +40,10 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 		return false, err
 	}
 	defer d.Release()
+	return d.applySaved(ctx, settings, peers, beforePeers, checks)
+}
+
+func (d *Device) applySaved(ctx context.Context, settings DeviceSettings, peers []Peer, beforePeers func(bool) error, checks *LiveDeviceChecks) (bool, error) {
 	desired, err := d.preparePeers(peers, fullPeerConfig, beforePeers)
 	if err != nil {
 		return false, err
@@ -51,43 +55,47 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 		d.control.HeaderRanges = true
 	}
 	cfg, restart, err := d.deviceChanges(settings, desired)
-	if err != nil {
-		return false, err
+	if err == nil && checks != nil {
+		err = checks.BeforeDevice(d, restart)
 	}
+	if err != nil {
+		return restart, err
+	}
+	// Once planned, the restart requirement is independent of every
+	// device write, endpoint resolution and cancellation that follows.
+	return restart, d.configureWithPeers(ctx, cfg, peers, desired, checks)
+}
+
+func (d *Device) configureWithPeers(ctx context.Context, cfg wgtypes.Config, peers []Peer, desired *desiredPeerSet, checks *LiveDeviceChecks) error {
 	var transport *wgtypes.Config
-	if checks != nil {
-		if err := checks.BeforeDevice(d, restart); err != nil {
-			return false, err
-		}
-		if cfg.S4 != nil && *cfg.S4 > d.S4 {
-			// A new endpoint can support padding that would exceed the old
-			// path even at the IPv6 minimum. Move peers at the lower padding.
-			// Change the key first in case a peer uses the old device key.
-			transport = new(cfg)
-			transport.PrivateKey, transport.ListenPort = nil, nil
-			cfg = wgtypes.Config{PrivateKey: cfg.PrivateKey, ListenPort: cfg.ListenPort}
-		}
+	if checks != nil && cfg.S4 != nil && *cfg.S4 > d.S4 {
+		// A new endpoint can support padding that would exceed the old
+		// path even at the IPv6 minimum. Move peers at the lower padding.
+		// Change the key first in case a peer uses the old device key.
+		transport = new(cfg)
+		transport.PrivateKey, transport.ListenPort = nil, nil
+		cfg = wgtypes.Config{PrivateKey: cfg.PrivateKey, ListenPort: cfg.ListenPort}
 	}
 	if err := d.configureDevice(ctx, cfg); err != nil {
-		return false, err
+		return err
 	}
 	d.control.ResolveEndpoints(ctx, peers)
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return err
 	}
 	peerErr := d.applyPeers(ctx, desired)
 	if transport != nil {
 		if err := checks.BeforePaddingIncrease(); err != nil {
-			return false, errors.Join(err, peerErr)
+			return errors.Join(err, peerErr)
 		}
 		if err := d.configureDevice(ctx, *transport); err != nil {
-			return false, errors.Join(err, peerErr)
+			return errors.Join(err, peerErr)
 		}
 	}
 	if peerErr != nil {
-		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, peerErr)
+		return fmt.Errorf("%w: %w", ErrPartialPeerUpdate, peerErr)
 	}
-	return restart, nil
+	return nil
 }
 
 func (d *Device) deviceChanges(settings DeviceSettings, desired *desiredPeerSet) (cfg wgtypes.Config, restart bool, err error) {

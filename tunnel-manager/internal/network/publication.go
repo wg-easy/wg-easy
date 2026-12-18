@@ -23,31 +23,26 @@ func (m *Manager) recoverPublication(p *continuation) error {
 	if err != nil {
 		return err
 	}
+	return m.inspectPublication(p, r, j.Sync)
+}
+
+func (m *Manager) inspectPublication(p *continuation, r *state.HookRecord, syncDir func() error) error {
 	// A new worker can inherit a proof, while a managed generation can
 	// still owe withdrawal after its proof has been invalidated.
 	runtime := &m.generation(p.Name).runtime
 	a := runtime.unpublished
+	p.unpublished = a != nil || (r != nil && (r.Unpublished || r.AddressPlan != ""))
 	// A rename can consume the proof before sync fails. Only the original
 	// worker knows both the verified generation and the exact committed write.
 	if expected := runtime.consuming; expected != nil && runtime.record != nil && reflect.DeepEqual(r, expected) {
-		plan, err := m.livePlan(runtime.record)
-		if err != nil {
+		if err := syncDir(); err != nil {
 			return err
 		}
-		if plan != nil && plan.Managed {
-			if err := j.Sync(); err != nil {
-				return err
-			}
-			if grantsExpired(plan.grantsExpireAt) {
-				p.unpublished = true
-				return nil
-			}
-			runtime.published(r)
-			p.current.published = &publishedActivation{managed: true}
-			return nil
-		}
+		receipt, err := m.confirmPublication(r)
+		p.current.published = receipt
+		p.unpublished = receipt == nil
+		return err
 	}
-	p.unpublished = a != nil || (r != nil && (r.Unpublished || r.AddressPlan != ""))
 	if r == nil || r.AddressPlan == "" {
 		return nil
 	}
@@ -130,38 +125,38 @@ func (m *Manager) VerifyPublication(name, token string) (string, error) {
 
 // Consume the proof durably before acknowledging publication. A later edit
 // can recreate the original source snapshot without authorizing a replay.
-func (m *Manager) consumePublication(name string, a *verifiedActivation) error {
+func (m *Manager) consumePublication(name string, a *verifiedActivation) (*publishedActivation, error) {
 	plan := a.plan
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer j.Release()
 	r, err := j.Read(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r == nil {
-		return ErrStaleSnapshot
+		return nil, ErrStaleSnapshot
 	}
 	live, err := m.livePlan(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if live == nil || *live != *plan {
-		return ErrStaleSnapshot
+		return nil, ErrStaleSnapshot
 	}
 	runtime := &m.generation(name).runtime
 	// Recovery immediately syncs the latest settings. Never replay a
 	// candidate export from the earlier session over a subsequent edit.
 	if a.operation != recoverOperation && runtime.pendingExport != "" {
 		if err := m.owner.WriteConfig(name, runtime.pendingExport); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if r.AddressPlan != "" && !r.HasDownHooks() {
 		if err := j.ClearDownConfig(name); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// SQLite has committed. An inherited link is about to be retired. Keep
@@ -170,31 +165,40 @@ func (m *Manager) consumePublication(name string, a *verifiedActivation) error {
 		ctx, cancel := grantContext(m.sessionContext, r.GrantsExpireAt)
 		defer cancel()
 		if err := firewall.ReleaseGuards(ctx, name, !r.Env.DisableIPv6); err != nil {
-			return err
+			return nil, err
 		}
 		r.GrantGuard = false
 	}
 	if grantsExpired(r.GrantsExpireAt) {
-		return ErrStaleSnapshot
+		return nil, ErrStaleSnapshot
 	}
-	return runtime.persistPublication(r, plan.Managed, j.Save)
+	if err := runtime.persistPublication(r, plan.Managed, j.Save); err != nil {
+		return nil, err
+	}
+	if !plan.Managed {
+		return &publishedActivation{}, nil
+	}
+	return m.confirmPublication(r)
 }
 
 func (runtime *tunnelRuntime) persistPublication(r *state.HookRecord, managed bool, save saveHook) error {
 	r.AddressPlan, r.AddressProof, r.Gateways, r.Unpublished = "", "", nil, false
 	r.GrantsExpireAt = 0
-	if !managed {
-		return save(r, state.HookReady)
-	}
-	if err := save(r, state.HookReady); err != nil {
+	if managed {
 		runtime.consuming = r
-		return err
 	}
-	runtime.published(r)
-	return nil
+	return save(r, state.HookReady)
 }
 
-func (runtime *tunnelRuntime) published(r *state.HookRecord) {
+// Both the initial save and a directory-sync retry can outlive the link or
+// its grants. Only post-sync evidence can authorize reuse of this generation.
+func (m *Manager) confirmPublication(r *state.HookRecord) (*publishedActivation, error) {
+	runtime := &m.generation(r.Name).runtime
+	plan, err := m.livePlan(runtime.record)
+	if err != nil || plan == nil || !plan.Managed {
+		return nil, err
+	}
 	runtime.unpublished, runtime.consuming, runtime.pendingExport = nil, nil, ""
 	*runtime.record = *r
+	return &publishedActivation{managed: true}, nil
 }

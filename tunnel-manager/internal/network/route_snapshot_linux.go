@@ -54,8 +54,8 @@ func (t routeTable) readRoutes(ctx context.Context, index int, options routeRead
 	return live, errors.Join(err, parseErr)
 }
 
-// Drain notifications without waiting. An overflow, truncated datagram or busy
-// producer falls back to ordinary dumps for the rest of this withdrawal batch.
+// Drain notifications without waiting. An overflow, truncated datagram or
+// busy producer means the changes cannot be trusted to be complete.
 func (t routeTable) collectRouteChanges(ctx context.Context, watch *nl.NetlinkSocket, index int, changed map[netip.Prefix]bool) bool {
 	return readRouteChanges(watch, func(msg syscall.NetlinkMessage) bool {
 		updated := make(routeSnapshot)

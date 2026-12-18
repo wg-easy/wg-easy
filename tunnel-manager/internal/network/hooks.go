@@ -187,6 +187,13 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	// A proposal admitted in this same request already checked both.
 	for _, old := range names {
 		g := m.generation(old)
+		if old != name {
+			// A ticket can only prepare its own name. Re-admitting the
+			// old proposal would consolidate and retire the destination
+			// snapshot before the two sets of hints have been merged.
+			g.replacement.clear()
+			continue
+		}
 		proposal := g.replacement.resume()
 		if g.runtime.record == nil || proposal == nil || proposal == fresh {
 			continue
@@ -417,15 +424,30 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestar
 	if r.Name == replacement || len(hints) == 0 {
 		return nil
 	}
-	existing, err := j.ReadLearned(replacement, r.Namespace)
+	// Even a failed PreDown or an interrupted deletion can hand this
+	// work to Close. Keep the destination until both snapshots are merged.
+	m.generation(r.Name).renameTarget = replacement
+	return x.saveRenamedEndpoints(hints, r.HasDownHooks() || mode == shutdownTeardown)
+}
+
+func (x *teardown) saveRenamedEndpoints(hints map[string]netip.AddrPort, canRepair bool) error {
+	j, r := x.journal, x.record
+	existing, err := j.ReadLearned(x.replacement, r.Namespace)
 	if err != nil {
+		// The serving copy survives an interrupted rename. Leave the
+		// destination untouched for a down hook and merge before release.
+		if canRepair {
+			x.pendingRename = hints
+			return nil
+		}
 		return err
 	}
+	x.pendingRename = nil
 	if existing != nil {
 		maps.Copy(existing, hints)
 		hints = existing
 	}
-	return j.SaveLearned(replacement, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
+	return j.SaveLearned(x.replacement, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
 }
 
 func (m *Manager) Stop(name string) error {
@@ -468,11 +490,15 @@ type teardown struct {
 	hadPreDown       bool
 	configDir        string
 	hints            map[string]netip.AddrPort
+	pendingRename    map[string]netip.AddrPort
 	servingPort      int
 	noLowerBroadcast bool
 }
 
 func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *preparedRestart) error {
+	if mode == shutdownTeardown || mode == resumeRecordedTeardown {
+		replacement = cmp.Or(m.generation(name).renameTarget, replacement)
+	}
 	x := teardown{m: m, name: name, mode: mode, replacement: replacement, proposal: proposal}
 	return x.execute(lifecycleSteps())
 }
@@ -485,6 +511,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	defer func() {
 		if err == nil {
 			m.generation(name).cleanup = nil
+			m.generation(name).renameTarget = ""
 		}
 	}()
 	owner, err := m.owner.Claim()
@@ -509,6 +536,14 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	}
 	if err := m.generation(name).resumeCheckpoint(record, journal.Save, journal.Sync); err != nil {
 		return err
+	}
+	// Shutdown or revocation can bypass publication retry. Restore the
+	// withdrawal obligation before a failed teardown can lose this worker.
+	if sameHookGeneration(record, m.generation(name).runtime.consuming) && record.Phase == state.HookReady && !hasUnpublishedGrants(record) {
+		record.Unpublished = true
+		if err := journal.Save(record, state.HookReady); err != nil {
+			return m.journalFailure(name, err)
+		}
 	}
 	if old := m.generation(name).cleanup; old != nil {
 		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
@@ -755,6 +790,11 @@ func (x *teardown) delete() error {
 
 func (x *teardown) release() error {
 	m, name, journal, record := x.m, x.name, x.journal, x.record
+	if x.pendingRename != nil {
+		if err := x.saveRenamedEndpoints(x.pendingRename, false); err != nil {
+			return err
+		}
+	}
 	manual, alreadyHeld := x.mode == manualTeardown || x.mode == manualOtherNameTeardown, x.alreadyHeld
 	if record.Failed == "" || (manual && alreadyHeld) {
 		if ours, err := journal.OwnsLegacyHook(record); err != nil {

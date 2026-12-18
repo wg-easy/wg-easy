@@ -205,12 +205,7 @@ export async function restartScenario(
 
   async function arm(phase: 'preDown' | 'postDown', command: string) {
     clientEdits = 0;
-    // Maintenance can briefly own the SQLite writer even after startup.
-    await app.execServer([
-      'node',
-      '-e',
-      `new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { timeout: 5000 }).exec(${JSON.stringify(watchPublications(peer.id))})`,
-    ]);
+    await app.sqlite('db.exec(process.argv[1])', watchPublications(peer.id));
     await app.shell(': > /tmp/runs');
     await api.post('/api/admin/hooks', {
       ...hooks,

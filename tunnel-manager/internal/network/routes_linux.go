@@ -342,11 +342,16 @@ func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned
 		if t.ipv6 {
 			group = unix.RTNLGRP_IPV6_ROUTE
 		}
-		watch, _ = nl.Subscribe(unix.NETLINK_ROUTE, group)
+		var err error
+		watch, err = nl.Subscribe(unix.NETLINK_ROUTE, group)
+		if err != nil && t.ipv6 {
+			return refreshed, []error{fmt.Errorf("watch IPv6 routes for withdrawal: %w", err)}
+		}
 		if watch != nil {
 			defer watch.Close()
 		}
 	}
+withdraw:
 	for i, prefix := range sortedPrefixes(stale) {
 		if i == 0 || watch == nil {
 			if err := refresh(); err != nil {
@@ -355,16 +360,29 @@ func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned
 		} else if err := link.verify(); err != nil {
 			return refreshed, append(failures, err)
 		}
-		// Check notifications after the link check, even for one IPv6
-		// prefix. Linux does not compare the MTU in an IPv6 delete.
-		if watch != nil {
+		// IPv6 deletes ignore MTU. Drain notifications after the link
+		// check, including the check inside a notification-triggered dump.
+		for retry := false; watch != nil; retry = true {
 			if !t.collectRouteChanges(link.ctx, watch, link.index, changed) {
-				watch = nil // Lost notifications: refresh before each delete.
+				watch = nil
+			} else if !changed[prefix] {
+				break
 			}
-			if watch == nil || changed[prefix] {
-				if err := refresh(); err != nil {
-					return refreshed, append(failures, err)
+			if err := refresh(); err != nil {
+				return refreshed, append(failures, err)
+			}
+			if !t.ipv6 {
+				break // IPv4 can fall back to a dump before each delete.
+			}
+			if watch == nil {
+				return refreshed, append(failures, fmt.Errorf("lost IPv6 route notifications in table %d during withdrawal", t.id))
+			}
+			if retry {
+				// Leave a repeatedly changing route for maintenance.
+				if owned[prefix] {
+					failures = append(failures, fmt.Errorf("route %s in table %d kept changing during withdrawal", prefix, t.id))
 				}
+				continue withdraw
 			}
 		}
 		if !owned[prefix] {

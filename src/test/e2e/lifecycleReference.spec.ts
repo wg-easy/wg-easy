@@ -42,15 +42,13 @@ for (const [backend, phase] of [
         phase,
         phase === 'postDown' ? revoke + ' && ' + occupy : occupy
       );
-      await app.execServer([
-        'node',
-        '-e',
-        `${db}.exec(\`
-          CREATE TABLE b_assignments (address TEXT);
-          CREATE TRIGGER record_b AFTER UPDATE OF ipv4_address ON clients_table
-          WHEN NEW.id = ${peer.id}
-          BEGIN INSERT INTO b_assignments VALUES (NEW.ipv4_address); END;\`)`,
-      ]);
+      await app.sqlite(
+        'db.exec(process.argv[1])',
+        `CREATE TABLE b_assignments (address TEXT);
+         CREATE TRIGGER record_b AFTER UPDATE OF ipv4_address ON clients_table
+         WHEN NEW.id = ${peer.id}
+         BEGIN INSERT INTO b_assignments VALUES (NEW.ipv4_address); END;`
+      );
       const checkProfile = async (expected: string) => {
         // Keep private profiles and QR codes out of assertion failures.
         const actual = await api.download(a.client);

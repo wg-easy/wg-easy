@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,70 @@ func TestStagedAutoRoutingPreservesOnlyServingDefaultOwners(t *testing.T) {
 				if !maps.Equal(owners, step.want) {
 					t.Fatalf("%s: live default owners %v, want %v", step.name, owners, step.want)
 				}
+			}
+		})
+	}
+}
+
+func TestRestartDownLinkWithStagedDefault(t *testing.T) {
+	for _, mode := range []string{"direct", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			m, input := simulatedTunnel(t)
+			input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+			original, err := simhost.Read()
+			if err != nil || original == nil {
+				t.Fatalf("read serving link: %v", err)
+			}
+			original.Up = false
+			if err := original.Write(); err != nil {
+				t.Fatal(err)
+			}
+			input.RoutingTable = "600"
+			input.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
+			saved := savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard}
+			proposal := restartProposal{coldProposal: coldProposal{savedSettings: saved, Fingerprint: strings.Repeat("a", 64)}}
+			send := func(answer *dataResponse) any {
+				t.Helper()
+				result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart, Resume: answer})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			request := send(nil).(dataRequest)
+			if mode == "retry" {
+				fault := filepath.Join(simhost.Dir, "fault")
+				if err := os.WriteFile(fault, []byte("read-device"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				response := dataResponse{Token: request.Token, Replacement: &proposal}
+				_, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart, Resume: &response})
+				if err == nil || !strings.Contains(err.Error(), "read-device") || m.Outcome("wg0").Next != Recover {
+					t.Fatalf("unverified device admitted: %v", err)
+				}
+				if err := os.Remove(fault); err != nil {
+					t.Fatal(err)
+				}
+				request = send(nil).(dataRequest)
+				grants := saved.grants()
+				request = send(&dataResponse{Token: request.Token, Grants: &grants}).(dataRequest)
+				link, err := simhost.Read()
+				if err != nil || link == nil || link.Group != original.Group || link.Up || len(link.Device.Peers) != 1 {
+					t.Fatalf("expected the original down link before replacement: %v", err)
+				}
+				for _, ip := range link.Device.Peers[0].AllowedIPs {
+					if ip.String() == "0.0.0.0/0" {
+						t.Fatal("granted the pending default before replacement")
+					}
+				}
+			}
+			request = send(&dataResponse{Token: request.Token, Replacement: &proposal}).(dataRequest)
+			verified := send(&dataResponse{Token: request.Token, Operation: activate, Snapshot: proposal.Fingerprint}).(verifiedLink)
+			send(&dataResponse{Token: verified.Request.Token, Operation: activate, Snapshot: proposal.Fingerprint})
+			link, err := simhost.Read()
+			if err != nil || link == nil || link.Group == original.Group || !link.Up || link.Defaults[defaultIPv4] == 0 || !m.ServingReady(t.Context(), "wg0") {
+				t.Fatalf("expected a published replacement with a managed default: %v", err)
 			}
 		})
 	}
@@ -230,6 +295,109 @@ func TestPostDownRepairsServingEndpointSnapshot(t *testing.T) {
 			if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.Device.ListenPort != 51901 ||
 				len(link.Device.Peers) != 1 || link.Device.Peers[0].Endpoint != nil {
 				t.Fatalf("expected a passive peer on the new listener: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoverRenamedEndpointSnapshot(t *testing.T) {
+	const path = `"$WG_TEST_HOST/.wg-easy/go-learned-wg-new"`
+	const observe = `cat ` + path + ` >> "$WG_TEST_HOST/hook"`
+	const repair = observe + ` && mv "$WG_TEST_HOST/repaired" ` + path
+	const corrupt = `printf '{' > ` + path
+	for _, tc := range []struct {
+		name, preDown, postDown                 string
+		prepared, unrepaired, closeBeforeRepair bool
+	}{
+		{name: "PreDown", preDown: repair},
+		{name: "PostDown", postDown: repair},
+		{name: "prepared PreDown", preDown: repair, prepared: true},
+		{name: "prepared PostDown", postDown: repair, prepared: true},
+		{name: "during PreDown", preDown: corrupt, postDown: repair, prepared: true},
+		{name: "unrepaired", postDown: observe, unrepaired: true},
+		{name: "unrepaired PostDown close", postDown: observe, unrepaired: true, closeBeforeRepair: true},
+		{name: "unrepaired PreDown close", preDown: observe, unrepaired: true, closeBeforeRepair: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, input := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			input.Hooks = hooks.Commands{PreDown: tc.preDown, PostDown: tc.postDown}
+			peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+			other := simulatedPeer(2, "10.8.0.3", "fd08::3")
+			input.Clients = []ClientSettings{peer, other}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+			original, err := simhost.Read()
+			if err != nil || original == nil || len(original.Device.Peers) != 2 {
+				t.Fatalf("read serving peers: %v", err)
+			}
+			roamed := netip.MustParseAddrPort("198.51.100.8:51821")
+			original.Device.Peers[0].Endpoint = net.UDPAddrFromAddrPort(roamed)
+			if err := original.Write(); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-new")
+			if tc.preDown != corrupt {
+				if err := os.WriteFile(snapshot, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hints := state.LearnedEndpoints{Namespace: original.Namespace, Peers: map[string]netip.AddrPort{
+				other.PublicKey: netip.MustParseAddrPort("198.51.100.9:51821"),
+			}}
+			data, err := json.Marshal(hints)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repairedFile := filepath.Join(simhost.Dir, "repaired")
+			if err := os.WriteFile(repairedFile, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			input.Hooks = hooks.Commands{}
+			// A previously admitted proposal can still be present when
+			// recovery selects another name. Its ticket will be discarded.
+			if tc.prepared {
+				if _, err := m.PrepareRestart("wg0", nil, input); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = m.Recover("wg-new", true)
+			if tc.unrepaired {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("unrepaired snapshot accepted: %v", err)
+				}
+				if err := m.Recover("wg-new", true); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("retry ignored the failed repair: %v", err)
+				}
+				if tc.closeBeforeRepair {
+					if err := m.Close(); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Fatal(err)
+					}
+					m = NewManager(simhost.Dir)
+					t.Cleanup(func() {
+						if err := m.Close(); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				if err := os.Rename(repairedFile, snapshot); err != nil {
+					t.Fatal(err)
+				}
+				err = m.Recover("wg-new", true)
+			}
+			if ran, readErr := os.ReadFile(filepath.Join(simhost.Dir, "hook")); readErr != nil || string(ran) != "{" {
+				t.Fatalf("hook did not see the unreadable snapshot exactly once: %q, %v (recovery: %v)", ran, readErr, err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartTunnel("wg-new", vpn.WireGuard, input); err != nil {
+				t.Fatal(err)
+			}
+			hints.Peers[peer.PublicKey] = roamed
+			data, err = os.ReadFile(snapshot)
+			var got state.LearnedEndpoints
+			if err != nil || json.Unmarshal(data, &got) != nil || !maps.Equal(got.Peers, hints.Peers) {
+				t.Fatalf("renamed tunnel lost endpoint hints: %v (%v)", got.Peers, err)
 			}
 		})
 	}

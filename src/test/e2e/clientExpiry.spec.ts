@@ -27,14 +27,11 @@ for (const { scenario, legacy, cardTime, displayed, edited } of [
     const name = 'Legacy expiry';
     const url = await api.create(name);
     const id = url.split('/').at(-1)!;
-    await app.execServer([
-      'node',
-      '-e',
-      `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-     db.prepare('UPDATE clients_table SET expires_at = ? WHERE id = ?').run(...process.argv.slice(1));`,
+    await app.sqlite(
+      `db.prepare('UPDATE clients_table SET expires_at = ? WHERE id = ?').run(...process.argv.slice(1));`,
       legacy,
-      id,
-    ]);
+      id
+    );
     // Login mounts a fresh client card in the browser. The packaged server uses UTC.
     await login(page);
     const card = clientCard(page, name);

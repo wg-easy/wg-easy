@@ -90,14 +90,11 @@ for (const [field, invalid, message] of [
       expect(pending).toContain(message);
     } else {
       // Simulate malformed legacy data that the current API rejects.
-      await app.execServer([
-        'node',
-        '-e',
-        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-         db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
+      await app.sqlite(
+        `db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
         invalid,
-        String(saved.id),
-      ]);
+        String(saved.id)
+      );
     }
     const result = await request.post(revoke + '/disable', { headers });
     expect(await result.json()).toMatchObject({ success: true });
@@ -194,13 +191,6 @@ test.describe('partial rotation', () => {
     const witness = await api.create('Unresolvable endpoint');
     const other = await api.json(witness);
     const iface = '/api/admin/interface';
-    const sql = (statement: string) =>
-      app.execServer([
-        'node',
-        '-e',
-        `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-      ${statement}`,
-      ]);
     const invalid = await request.post(witness, {
       headers: api.headers,
       data: { ...other, serverEndpoint: 'unavailable.invalid:51820' },
@@ -221,7 +211,7 @@ test.describe('partial rotation', () => {
 
     await api.post(scenario.client + '/disable');
     expect(
-      await sql(
+      await app.sqlite(
         `console.log(db.prepare("SELECT enabled FROM clients_table WHERE id=?").get(${scenario.peer.id}).enabled)`
       )
     ).toBe('0');
@@ -230,7 +220,7 @@ test.describe('partial rotation', () => {
     expect((await api.json(iface)).syncReason).toContain('resolve endpoint');
     // Repair the row directly so a successful live save cannot rewrite the
     // shutdown snapshot between the partial update and PostDown.
-    await sql(
+    await app.sqlite(
       `db.prepare("UPDATE clients_table SET server_endpoint=NULL WHERE id=?").run(${other.id})`
     );
     await api.post(iface + '/restart');

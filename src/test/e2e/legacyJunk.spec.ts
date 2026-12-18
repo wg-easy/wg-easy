@@ -10,13 +10,10 @@ test('preserves fractional junk settings on unrelated edits and requires integer
 }) => {
   const client = await api.create('Legacy client');
   const defaults = '/api/admin/userconfig';
-  await app.execServer([
-    'node',
-    '-e',
-    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-     db.exec('UPDATE clients_table SET j_c=7.5, j_min=10.5, j_max=900.5');
-     db.exec('UPDATE user_configs_table SET default_j_c=7.5, default_j_min=10.5, default_j_max=900.5');`,
-  ]);
+  await app.sqlite(`
+    db.exec('UPDATE clients_table SET j_c=7.5, j_min=10.5, j_max=900.5');
+    db.exec('UPDATE user_configs_table SET default_j_c=7.5, default_j_min=10.5, default_j_max=900.5');
+  `);
   const save = page.getByRole('button', { name: 'Save', exact: true });
   const count = page.locator('#jC');
   await login(page);
@@ -49,12 +46,9 @@ test('preserves fractional junk settings on unrelated edits and requires integer
     });
 
   // On reload, a fractional value attribute can become the browser's step base.
-  await app.execServer([
-    'node',
-    '-e',
-    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-     db.exec('UPDATE user_configs_table SET default_persistent_keepalive=1.5');`,
-  ]);
+  await app.sqlite(
+    `db.exec('UPDATE user_configs_table SET default_persistent_keepalive=1.5');`
+  );
   await reload(page);
   const keepalive = page.locator('#defaultPersistentKeepalive');
   await expect(keepalive).toHaveValue('1.5');

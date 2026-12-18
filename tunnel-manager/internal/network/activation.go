@@ -197,14 +197,13 @@ func (m *Manager) acknowledge(name string, a *verifiedActivation, response *data
 	if grantsExpired(a.plan.grantsExpireAt) {
 		return nil, nil
 	}
-	err := m.consumePublication(name, a)
-	if grantsExpired(a.plan.grantsExpireAt) {
-		return nil, nil
-	}
-	if err != nil {
+	receipt, err := m.consumePublication(name, a)
+	if receipt == nil {
+		if grantsExpired(a.plan.grantsExpireAt) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	receipt := &publishedActivation{managed: a.plan.Managed}
 	if a.link != nil {
 		receipt.pendingRoutes = a.link.PendingRoutes
 	}

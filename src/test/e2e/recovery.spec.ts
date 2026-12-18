@@ -1063,15 +1063,8 @@ test('retries both client addresses on the same generation after SQLite aborts t
     await api.post(url, { ...peer, ipv4Address: manual });
     peers.push({ url, ...peer, manual, next });
   }
-  const sqlite = (command: string) =>
-    app.execServer([
-      'node',
-      '-e',
-      'const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db");' +
-        command,
-    ]);
   const checkAllocation = async (version: 'manual' | 'next') => {
-    const rows = await sqlite(
+    const rows = await app.sqlite(
       'console.log(JSON.stringify(db.prepare("SELECT ipv4_address FROM clients_table ORDER BY id").all()))'
     );
     expect(JSON.parse(rows)).toEqual(
@@ -1108,7 +1101,7 @@ test('retries both client addresses on the same generation after SQLite aborts t
   const fault = `CREATE TRIGGER reject_second BEFORE UPDATE OF ipv4_address ON clients_table
     WHEN OLD.ipv4_address = '10.8.0.43' AND EXISTS (SELECT 1 FROM clients_table WHERE ipv4_address = '10.91.0.2')
     BEGIN SELECT RAISE(ABORT, 'second update blocked'); END`;
-  await sqlite(`db.exec(${JSON.stringify(fault)})`);
+  await app.sqlite('db.exec(process.argv[1])', fault);
   await expect(api.post(iface + '/restart')).rejects.toThrow();
   // Nitro hides unhandled SQLite errors in the HTTP response.
   await expect
@@ -1117,7 +1110,7 @@ test('retries both client addresses on the same generation after SQLite aborts t
   const replacement = await generation(app);
   expect(replacement.linkGroup).not.toBe(original.linkGroup);
   await checkAllocation('manual');
-  await sqlite('db.exec("DROP TRIGGER reject_second")');
+  await app.sqlite('db.exec("DROP TRIGGER reject_second")');
   await api.post(iface + '/restart');
   expect(await generation(app)).toEqual(replacement);
   await checkAllocation('next');
@@ -1138,11 +1131,7 @@ for (const disable of ['API', 'SQLite']) {
       postDown: '',
     });
     const sql = (statement: string) =>
-      app.execServer([
-        'node',
-        '-e',
-        `new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db").exec(${JSON.stringify(statement)})`,
-      ]);
+      app.sqlite('db.exec(process.argv[1])', statement);
     await sql(
       "CREATE TRIGGER reject_address BEFORE UPDATE OF ipv4_address ON clients_table BEGIN SELECT RAISE(ABORT, 'blocked'); END"
     );
@@ -1887,6 +1876,39 @@ test('recovers owned default rules only after the recorded link is gone', async 
   expect(await rules()).toContain('lookup 741');
   expect((await rules()).match(/not .*fwmark/g)).toHaveLength(1);
   expect(JSON.parse(await readRecord()).gateway.tag).not.toBe(tag);
+});
+
+test('refreshes the restart notice when a boot hook fails after page load', async ({
+  app,
+  page,
+  api: { post },
+}) => {
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp:
+      'touch /tmp/boot-hook; while ! test -f /tmp/release-hook; do sleep 0.1; done; false',
+    preDown: '',
+    postDown: '',
+  });
+  await app.stopProcess('TERM');
+  await app.startProcess();
+  const notice = page
+    .getByRole('status')
+    .filter({ hasText: 'Restart required' });
+  const port = page.getByLabel('Port', { exact: true });
+  try {
+    await expect(async () => {
+      await app.execServer(['test', '-f', '/tmp/boot-hook']);
+    }).toPass({ timeout: 10_000 });
+    await admin(page.request, app.url);
+    await goto(page, '/admin/interface');
+    await expect(notice).toHaveText('Restart required');
+    await port.fill('51830');
+  } finally {
+    await app.execServer(['touch', '/tmp/release-hook']);
+  }
+  await expect(notice).toContainText('PostUp failed for wg0');
+  await expect(port).toHaveValue('51830');
 });
 
 test('keeps a failed boot hook stopped across container replacement until an admin restarts it', async ({

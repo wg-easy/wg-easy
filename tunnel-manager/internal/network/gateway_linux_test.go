@@ -388,6 +388,29 @@ func TestGatewayPreDownRestoresCleanupExtension(t *testing.T) {
 
 func TestRestartChecksGatewaySourceMark(t *testing.T) {
 	t.Run("IPv4 listener target", func(t *testing.T) { testGatewayExtension(t, "MARK", "0.0.0.0/0") })
+	t.Run("down operator link", func(t *testing.T) {
+		enterNetworkNamespace(t)
+		setNamespaceSysctl(t, "sys/net/ipv4/conf/all/src_valid_mark", "1")
+		const name = "wg-down"
+		m := testManager(t, t.TempDir())
+		s := testStartup(t)
+		s.Clients = testClients(testKey(t))
+		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+		runCommand(t, "ip", "link", "set", name, "down")
+		s.RoutingTable = "auto"
+		s.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
+		if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRebuildRequired) {
+			t.Fatalf("live update on down link: %v", err)
+		}
+		if err := replace(m, name, "wireguard", s); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCommand(t, "ip", "route", "get", "192.0.2.1"); !strings.Contains(got, "dev "+name) {
+			t.Fatal("automatic default missing:", got)
+		}
+	})
 	enterNetworkNamespace(t)
 	const knob = "sys/net/ipv4/conf/all/src_valid_mark"
 	setNamespaceSysctl(t, knob, "0")

@@ -122,7 +122,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	u, err := m.planUpdate(name, saved)
+	u, err := m.planUpdate(name, saved, prepare)
 	if err != nil {
 		return nil, err
 	}

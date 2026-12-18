@@ -63,6 +63,20 @@ const mutations = [
     diagnostic: 'lost committed generation after rename',
   },
   {
+    file: 'network/publication.go',
+    from: 'plan, err := m.livePlan(runtime.record)',
+    to: 'plan, err := &StartedPlan{Managed: true}, error(nil)',
+    test: 'network/TestPublicationBarrier/link-down',
+    diagnostic: 'accepted stale publication after sync',
+  },
+  {
+    file: 'network/hooks.go',
+    from: 'if err := journal.Save(record, state.HookReady); err != nil {',
+    to: 'if err := journal.Sync(); err != nil {',
+    test: 'network/TestPublicationBarrier/interrupted-shutdown',
+    diagnostic: 'unconfirmed peers reached PreDown',
+  },
+  {
     file: 'network/replacement.go',
     from: 'confirmed.GrantsExpireAt = x.next.grantDeadline()',
     to: 'confirmed.GrantsExpireAt = 0',
