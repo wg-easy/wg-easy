@@ -138,6 +138,8 @@ export function interfaceStatus(saved: InterfaceType) {
     restartReason: failure?.message ?? stagedReason ?? host?.pendingRestart,
     routingRestartReason:
       failure?.kind === 'routing' ? failure.message : undefined,
+    // A restart rejection can leave live work without a separate error.
+    syncPending: host?.state.phase === 'serving' && host.state.syncPending,
     syncReason:
       host?.syncFailure ??
       (host?.access.removalPending

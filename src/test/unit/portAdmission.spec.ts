@@ -342,7 +342,10 @@ test.each(['keep', 'disable', 'expire'])(
           ready: false,
           accessConfirmed: true,
           restartRequired: true,
-          next: 'routes',
+          // A grant refresh removes the key immediately. Its host routes
+          // still need a live sync, even after another rejected restart.
+          syncPending: change !== 'keep',
+          next: change === 'keep' ? 'routes' : 'sync',
         },
       });
       expect(await live()).toEqual({
@@ -352,6 +355,7 @@ test.each(['keep', 'disable', 'expire'])(
       });
       expect(await observe()).toMatchObject({
         ready: false,
+        syncPending: change !== 'keep',
         address: '10.8.0.42',
         profile: [`Address = 10.8.0.42/32, ${driver.ipv6}/128`],
         publications: 0,
@@ -363,6 +367,15 @@ test.each(['keep', 'disable', 'expire'])(
       );
       expect(restartReason).toContain('listen port');
       expect(restartReason).toContain('PreDown');
+    }
+    if (change === 'disable') {
+      await lifecycle.maintain();
+      expect(await observe()).toMatchObject({
+        syncPending: false,
+        restartRequired: true,
+        ready: false,
+        hookRuns: 1,
+      });
     }
     await driver.step('release');
     await restartAndVerify(driver, grants('10.91.0.2'));

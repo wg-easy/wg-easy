@@ -289,8 +289,12 @@ func TestCheckReplyRetriesTransientCleanup(t *testing.T) {
 case "$3" in
     -N) echo "-N $4" > "$0.table" ;;
     -S) if [ -f "$0.table" ]; then read -r line < "$0.table"; echo "$line"; fi ;;
-    --noflush) if [ ! -f "$0.first" ]; then : > "$0.first"; exit 4; fi
-        : > "$0.deleted" ;;
+    --noflush)
+        status=4
+        if [ -f "$0.batches" ]; then status=0; fi
+        # Read through EOF before exiting so the writer cannot race a closed pipe.
+        while IFS= read -r line; do printf '%s\n' "$line"; done >> "$0.batches"
+        exit "$status" ;;
 esac
 `
 	binary := filepath.Join(dir, "iptables")
@@ -299,10 +303,17 @@ esac
 			t.Fatal(err)
 		}
 	}
-	if err := CheckReply(t.Context(), t.Context(), "IPv4", func(string) error { return nil }); err != nil {
+	var probe string
+	if err := CheckReply(t.Context(), t.Context(), "IPv4", func(chain string) error {
+		if chain != "" {
+			probe = chain
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(binary + "-restore.deleted"); err != nil {
-		t.Fatal(err)
+	batch := "*filter\n-X " + probe + "\nCOMMIT\n"
+	if got, err := os.ReadFile(binary + "-restore.batches"); err != nil || string(got) != batch+batch {
+		t.Fatalf("cleanup attempts = %q, %v, want two copies of %q", got, err, batch)
 	}
 }

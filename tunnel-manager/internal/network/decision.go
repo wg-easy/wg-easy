@@ -66,7 +66,6 @@ type event struct {
 	interrupted, cancelled, ready bool
 	invalid, readFailed           bool
 	discardedProposal             bool // Journal recovery began with a pending allocation.
-	liveChanged                   bool // The grant read observed live changes after restoration.
 	unpublished, preDownCompleted bool
 	network                       *servingNetwork
 	prepared                      *preparedActivation
@@ -229,9 +228,9 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
 		}
-		if e.liveChanged || (e.step == refresh && r.revoked != nil) {
-			// A full sync applies post-hook edits and can restore a reassigned
-			// key once the application receives its removal proof.
+		if e.step == refresh && r.revoked != nil {
+			// A full sync can restore a reassigned key after the application
+			// receives its removal proof.
 			o.requestSync()
 		}
 	case inspectJournal:
@@ -242,7 +241,8 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		fallthrough
 	case confirmStart, publishRecovered:
 		if e.err == nil && e.published != nil && e.published.managed && r.Intent != revoke {
-			c.serving, c.hold, c.transportPending = true, nil, false
+			c.serving, c.hold = true, nil
+			c.transportPending, c.defaultsPending = false, false
 			c.report.State = "published"
 			if routes := e.published.pendingRoutes; routes != nil {
 				c.report.PendingRoutes = routes.Error()
@@ -432,7 +432,10 @@ func (o Outcome) observed(f observation) Outcome {
 		o.StagedOnly = f.staged && !pending && !f.preDownCompleted
 		o.SyncPending = f.retryLive || !o.Generation.survived() || (f.err != nil && !OnlyPendingRestart(f.err))
 	case o.Operation == access:
-		o.SyncPending = o.SyncPending || f.err != nil
+		if f.staged && !o.RestartRequired {
+			o.RestartRequired, o.StagedOnly = true, true
+		}
+		o.SyncPending = o.SyncPending || f.retryLive || f.err != nil
 	}
 	o.SyncPending = o.SyncPending || errors.Is(f.err, ErrAccessPending) || errors.Is(f.err, ErrRebuildRequired)
 	if f.err == nil && (o.Operation == recoverOperation || o.Operation == prepare) {

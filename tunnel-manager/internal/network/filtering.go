@@ -174,13 +174,22 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	if err != nil {
 		return err
 	}
+	// A failed link observation can defer the refresh to a new intent.
+	// Without the pre-hook settings, key and endpoint changes are unknown.
+	deferred := r.beforeHooks == nil && needsGrantRefresh(g.runtime.record)
+	a.retryLive = deferred || m.retryAfterAccess(name, u, r.beforeHooks)
 	return m.restrictAccess(r, u.live, nil)
 }
 
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
-func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
-	return m.restrictAccess(reconciliation{Name: name}, s, cause)
+func (m *Manager) rejectSettings(name string, u savePlan, cause error) error {
+	// Even an early rejection can withdraw a peer before any hook runs.
+	// Carry the remaining live work through the preparation error.
+	if m.retryAfterAccess(name, u, nil) {
+		cause = liveUpdateFailure{cause}
+	}
+	return m.restrictAccess(reconciliation{Name: name}, u.live, cause)
 }
 
 func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) error {
@@ -199,7 +208,10 @@ func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) 
 	} else {
 		cause = m.reconcileRejectedUpdate(r.Name, policy, cause)
 	}
-	return errors.Join(cause, m.exportLiveUpdate(r.Name, s, nil, true))
+	if err := m.exportLiveUpdate(r.Name, s, nil, true); err != nil {
+		return errors.Join(cause, liveUpdateFailure{err})
+	}
+	return cause
 }
 
 // All guards match by name. An intervening hook, host edit or failed
@@ -215,6 +227,12 @@ func (m *Manager) guardRecordedLink(ctx context.Context, r *state.HookRecord) er
 	return firewall.Guard(ctx, r.Name, !r.Env.DisableIPv6)
 }
 
+// Only the publication path can consume a pending startup proof and release
+// its guards. Other guarded generations need a fresh access check.
+func needsGrantRefresh(r *state.HookRecord) bool {
+	return r != nil && (r.GrantGuard || r.Unpublished) && r.AddressProof == "" && r.AddressPlan == ""
+}
+
 // updatePeers guards source-address reassignment and filtering as one IPC
 // operation. When filtering is involved, apply must call beforePeers before
 // its first write and whenever partial verification reduces the saved policy.
@@ -228,9 +246,7 @@ func (m *Manager) updatePeers(name string, grants *grantSettings, apply func(bef
 	if r == nil {
 		return errors.New("use tunnel.start before enabling per-client filtering")
 	}
-	// A live update can invalidate a pending startup proof. Only the
-	// publication path can consume it and release its guards.
-	refresh := (r.GrantGuard || r.Unpublished) && r.AddressProof == "" && r.AddressPlan == ""
+	refresh := needsGrantRefresh(r)
 	if !enabled && !r.Filtering {
 		if err := apply(nil); err != nil || !refresh {
 			return err

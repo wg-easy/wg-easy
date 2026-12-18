@@ -25,6 +25,7 @@ export type TunnelState =
       phase: 'serving';
       current: Serving;
       ready: boolean;
+      syncPending: boolean;
       restartRequired: boolean;
     };
 
@@ -32,7 +33,7 @@ export type TunnelState =
 // save can refresh the template cache without changing the serving pools.
 export function afterOutcome(
   previous: TunnelState,
-  { ready, restartRequired, stagedOnly, terminal }: TerminalOutcome,
+  { ready, restartRequired, stagedOnly, next, terminal }: TerminalOutcome,
   candidate?: Saved
 ): TunnelState {
   const { state, network } = terminal;
@@ -56,6 +57,7 @@ export function afterOutcome(
   return {
     phase: 'serving',
     ready,
+    syncPending: next === 'sync',
     restartRequired: !ready || (restartRequired && !stagedOnly),
     current: {
       network: active,

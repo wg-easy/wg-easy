@@ -54,7 +54,9 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
           ready: true,
           accessConfirmed: true,
           restartRequired: true,
-          next: 'routes',
+          // Only PostUp removes a peer already in the restored route plan.
+          syncPending: change === 'postUp',
+          next: change === 'postUp' ? 'sync' : 'routes',
         },
       });
       const serving = await live();
@@ -69,15 +71,23 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
         namespace: driver.original.namespace,
         protocol: driver.original.protocol,
       });
-      expect(await observe()).toMatchObject(
-        unpublishedAfterDown(original.profile, true)
-      );
+      expect(await observe()).toMatchObject({
+        ...unpublishedAfterDown(original.profile, true),
+        syncPending: change === 'postUp',
+      });
       expect(await up()).toBe(restored);
       const { restartReason } = lifecycle.interfaceStatus(
         await store.interfaces.get()
       );
       expect(restartReason).toContain('listen port');
       expect(restartReason).toContain('51820');
+    }
+    if (change === 'postUp') {
+      await lifecycle.maintain();
+      expect(await observe()).toMatchObject({
+        ...unpublishedAfterDown(original.profile, true),
+        syncPending: false,
+      });
     }
     await driver.step('release');
     const next = await restartAndVerify(driver, grants('10.91.0.2'));

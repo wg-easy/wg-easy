@@ -2,6 +2,7 @@ package network
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -143,40 +144,41 @@ func (u savePlan) retryAfterRebuild(base configuredTunnel) bool {
 	return u.live.MTU != base.mtu || !reflect.DeepEqual(u.live.Device.Amnezia, base.amnezia) || u.routes.table != base.table
 }
 
-// A restoration hook may have edited the saved settings while the manager
-// was outside SQLite. The refresh applies grants and filtering immediately.
-// Only a full sync can change transport, endpoints and managed routes.
-func (s desiredConfig) retryAfterRefresh(previous *desiredConfig, base configuredTunnel) bool {
-	if previous == nil {
-		return false
-	}
-	_, currentDevice := s.deviceFor(base)
-	_, previousDevice := previous.deviceFor(base)
-	if s.MTU != previous.MTU || s.RoutingTable != previous.RoutingTable || !reflect.DeepEqual(currentDevice, previousDevice) {
+// An access write leaves the transport and route plan untouched. Compare
+// the full save plan with the serving generation, even when both SQLite
+// reads agree: restoration can retain the old MTU and table.
+func (m *Manager) retryAfterAccess(name string, u savePlan, before *desiredConfig) bool {
+	g := m.generation(name)
+	if u.routeErr != nil || u.retryAfterRebuild(g.base) {
 		return true
 	}
-	// Restoration uses the serving table even if the saved table is off.
-	managed := base.table.id != 0 || s.RoutingTable != "off"
-	old := make(map[string]*ClientSettings, len(previous.Clients))
-	for i := range previous.Clients {
-		c := &previous.Clients[i]
-		old[c.PublicKey] = c
-	}
-	for _, c := range s.Clients {
-		before := old[c.PublicKey]
-		if before == nil || !reflect.DeepEqual(c.ServerEndpoint, before.ServerEndpoint) {
+	if g.base.table.id != 0 {
+		// Include generated host routes and sites unmasked by a withdrawal.
+		// Kernel ownership alone omits hosts covered by a connected pool.
+		running := g.link.routePlan
+		if running == nil || !reflect.DeepEqual(u.routes.entries, running.entries) ||
+			!maps.Equal(u.routes.explicitSites, running.explicitSites) {
 			return true
 		}
-		if managed && (c.IPv4Address != before.IPv4Address || c.IPv6Address != before.IPv6Address ||
-			!slices.Equal(c.ServerAllowedIPs, before.ServerAllowedIPs)) {
-			return true
-		}
-		delete(old, c.PublicKey)
 	}
-	// Removing a peer alone completes its withdrawal. Its managed sites
-	// still need a new route plan.
-	for _, removed := range old {
-		if managed && len(removed.ServerAllowedIPs) != 0 {
+	// A staged default keeps the serving routes even when a hook added
+	// or withdrew it. Sync only if the routing notice needs to change.
+	if (u.pending != nil) != m.controller(name).defaultsPending {
+		return true
+	}
+	if before == nil {
+		return false
+	}
+	if u.live.RoutingTable != before.RoutingTable || u.live.Device.PrivateKey != before.Device.PrivateKey {
+		return true
+	}
+	// A roaming address cannot identify an edit to the configured endpoint.
+	endpoints := make(map[string]*string, len(before.Clients))
+	for _, c := range before.Clients {
+		endpoints[c.PublicKey] = c.ServerEndpoint
+	}
+	for _, c := range u.live.Clients {
+		if old, ok := endpoints[c.PublicKey]; !ok || !reflect.DeepEqual(c.ServerEndpoint, old) {
 			return true
 		}
 	}

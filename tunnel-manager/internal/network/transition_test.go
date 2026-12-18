@@ -118,7 +118,7 @@ func TestPlanRechecksRemainingConsumers(t *testing.T) {
 			}
 			if !tc.recovery {
 				x.proposal = &preparedRestart{}
-				x.proposal.running.Device = &vpn.DeviceSettings{ListenPort: 51820}
+				x.proposal.running.live.Device = &vpn.DeviceSettings{ListenPort: 51820}
 				x.proposal.next.driver = &restartDriver{kind: vpn.WireGuard}
 			}
 			if tc.shutdown {

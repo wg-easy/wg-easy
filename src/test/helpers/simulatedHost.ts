@@ -190,7 +190,7 @@ export async function simulatedHost(
       profile: profileAddresses((await download(admin, 1)).contents),
       ready: response.status === 204,
       restartRequired: status.restartRequired,
-      syncPending: !!status.syncReason,
+      syncPending: status.syncPending || !!status.syncReason,
       hookRuns: (await readFile(join(dir, 'runs'), 'utf8'))
         .split('\n')
         .filter(Boolean).length,

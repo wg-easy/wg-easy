@@ -20,11 +20,12 @@ type ReconcileRequest struct {
 // scheduler and every host attempt share the same canonical removal targets.
 // A new snapshot can change grants, never which keys must stay absent.
 type reconciliation struct {
-	Name      string
-	Intent    Intent
-	Unchanged bool
-	revoked   removalTargets
-	current   *event // Receives host observations only while this command runs.
+	Name        string
+	Intent      Intent
+	Unchanged   bool
+	revoked     removalTargets
+	beforeHooks *desiredConfig // Saved key and endpoint settings going into replacement or restoration.
+	current     *event         // Receives host observations only while this command runs.
 }
 
 func (r ReconcileRequest) operation() reconciliation {
@@ -100,7 +101,6 @@ type continuation struct {
 	verified    *verifiedActivation
 	request     dataRequest
 	kind        string
-	restored    *desiredConfig
 }
 
 var ErrInvalidReconcile = errors.New("invalid or stale tunnel reconciliation request")
@@ -132,7 +132,6 @@ func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)
 	default:
-		p.current.liveChanged = grants.retryAfterRefresh(p.restored, m.generation(p.Name).base)
 		return m.applyAccess(p.reconciliation, *grants)
 	}
 	check.finish(&err)

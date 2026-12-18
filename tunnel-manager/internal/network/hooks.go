@@ -711,7 +711,7 @@ func (x *teardown) guard() error {
 				previous.executable = executable
 			}
 		}
-		proposal.running.driver = previous
+		proposal.running.live.driver = previous
 	}
 	return nil
 }
@@ -842,12 +842,12 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 		if err != nil || !same || link != nil {
 			return errors.Join(cause, err, ErrForeignLink)
 		}
-		restore := &restoration{driver: x.proposal.running.driver, env: record.Env, learned: x.proposal.routes.learned}
+		restore := &restoration{driver: x.proposal.running.live.driver, env: record.Env, learned: x.proposal.routes.learned}
 		if x.proposal.refreshGrants {
 			m.generation(name).restore = restore
 			return cause
 		}
-		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running, false)
+		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running.live, false)
 		if err != nil {
 			return errors.Join(cause, err)
 		}

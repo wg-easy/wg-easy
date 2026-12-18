@@ -204,7 +204,7 @@ func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error
 	case afterPostDown:
 		a.name, a.kind = x.record.Name, x.proposal.next.driver.kind
 		a.departed, a.journal = x.record, x.journal
-		a.previousPort = int(x.proposal.running.Device.ListenPort)
+		a.previousPort = int(x.proposal.running.live.Device.ListenPort)
 		a.noLowerBroadcast = x.noLowerBroadcast
 	}
 	if err := remaining.admit(&a); err != nil {
