@@ -48,8 +48,10 @@ test('stages the listener and uplink until restart and replaces their hook-insta
   expect(await download(witness)).toContain(
     'Endpoint = vpn.example.test:51820'
   );
-  expect(await app.read('/etc/wireguard/wg0.conf')).toContain(
-    'ListenPort = 51830'
+  const exported = await app.read('/etc/wireguard/wg0.conf');
+  expect(exported).toContain('ListenPort = 51830');
+  expect(exported).toContain(
+    'PreDown = iptables -D INPUT -i lo -p udp --dport 51830 -m comment --comment cutover-new -j ACCEPT'
   );
 
   await post(iface + '/restart');
@@ -85,8 +87,41 @@ test('reloads saved settings and shows Restart required until they match the run
   await expect(port).toHaveValue('51830');
   await expect(device).toHaveValue('lo');
   await expect(notice).toBeVisible();
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Restart required' })
+  ).toContainText('Port and Device');
   await port.fill('51820');
   await device.fill('eth0');
   await save.click();
   await expect(notice).toBeHidden();
+});
+
+test('polls and clears the retry notice when only syncPending signals unfinished work', async ({
+  app,
+  page,
+}) => {
+  const iface = '/api/admin/interface';
+  const { json } = await admin(page.request, app.url);
+  const settings = await json(iface);
+  expect(settings).toMatchObject({
+    restartRequired: false,
+    syncPending: false,
+  });
+  expect(settings.syncReason).toBeUndefined();
+
+  // Navigate client-side so the browser controls the first status response.
+  // Hold the flag until the notice is visible, independent of server maintenance.
+  await page.clock.install();
+  await page.route(iface, (route) =>
+    route.fulfill({ json: { ...settings, syncPending: true } })
+  );
+  await goto(page, '/admin');
+  await page.getByRole('link', { name: 'Interface', exact: true }).click();
+  const retrying = page
+    .getByRole('status')
+    .filter({ hasText: 'Retrying saved changes' });
+  await expect(retrying).toBeVisible();
+  await page.unroute(iface);
+  await page.clock.fastForward(5_000);
+  await expect(retrying).toBeHidden();
 });

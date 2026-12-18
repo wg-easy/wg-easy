@@ -1,0 +1,312 @@
+package state
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var ErrConfigBusy = errors.New("configuration file is busy")
+
+// WriteConfig atomically publishes the rendered server file.
+func (o *Owner) WriteConfig(name, contents string) error {
+	if !o.Held() {
+		return errors.New("writing a configuration file requires the volume lease")
+	}
+	dir, err := os.Open(o.Dir)
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	return o.configWriteError(name, writeAtomic(dir, o.id, name+".conf", io.NopCloser(strings.NewReader(contents))))
+}
+
+func (o *Owner) configWriteError(name string, err error) error {
+	if errors.Is(err, syscall.EBUSY) {
+		return fmt.Errorf("%w. Mount %s as a writable directory so wg-easy can replace %s.conf atomically: %w", ErrConfigBusy, o.Dir, name, err)
+	}
+	return err
+}
+
+const downConfigs = "down-configs"
+
+// Retrying a snapshot or retirement must keep the original file and finish
+// a rename whose directory sync failed, even after removing the last peer.
+func durableSnapshot(dir *os.File, file string) (bool, error) {
+	f, err := openPrivate(filepath.Join(fdPath(dir), file), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, errors.Join(f.Close(), dir.Sync())
+}
+
+func (j *HookJournal) openDownConfigs() (*os.File, error) {
+	path := filepath.Join(j.path, downConfigs)
+	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	// A previous attempt can leave the entry visible before Sync succeeds.
+	if err := j.Sync(); err != nil {
+		return nil, err
+	}
+	return openPrivate(path, true)
+}
+
+// WriteDownConfig publishes the running settings when the public export
+// advertises a port or uplink staged for the next explicit restart.
+func (j *HookJournal) WriteDownConfig(name, contents string) error {
+	dir, err := j.openDownConfigs()
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	return writeAtomic(dir, j.owner, name+".conf", io.NopCloser(strings.NewReader(contents)))
+}
+
+// PreserveDownConfig saves the export that was in place before the first
+// deferred restart. Later saves can replace the public file any number of times.
+func (j *HookJournal) PreserveDownConfig(name string) error {
+	dir, err := j.openDownConfigs()
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	if saved, err := durableSnapshot(dir, name+".conf"); err != nil {
+		return err
+	} else if saved {
+		return nil
+	}
+	file := name + ".conf"
+	f, err := j.openExport(file)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(dir, j.owner, file, f)
+}
+
+func (j *HookJournal) openExport(file string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(j.Name()), file), os.O_RDONLY|ownerOpenFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
+	}
+	return f, nil
+}
+
+// WithdrawDownPeers retains the original interface and cleanup commands
+// when recovery removes all unconfirmed grants. A new worker has no SQLite
+// snapshot for this generation, only the manager's rendered configuration.
+func (j *HookJournal) WithdrawDownPeers(name string) error {
+	dir, err := j.DownConfigDir(name)
+	if err != nil {
+		return err
+	}
+	f, err := openPrivate(filepath.Join(dir, name+".conf"), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // A hook already removed the file.
+	}
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(f)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	server, _, found := bytes.Cut(data, []byte("\n[Peer]"))
+	if !found {
+		return nil
+	}
+	server, _, _ = bytes.Cut(server, []byte("\n# Client: "))
+	return j.WriteDownConfig(name, string(server)+"\n")
+}
+
+// DownConfigDir keeps the original basename for commands such as wg-quick strip.
+func (j *HookJournal) DownConfigDir(name string) (string, error) {
+	public := filepath.Dir(j.Name())
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return public, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer closeDirectory(dir)
+	if saved, err := durableSnapshot(dir, name+".conf"); !saved || err != nil {
+		return public, err
+	}
+	return filepath.Join(j.Name(), downConfigs), nil
+}
+
+func (j *HookJournal) ClearDownConfig(name string) error {
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	return removeAndSync(dir, name+".conf")
+}
+
+// Retry the directory sync even if a previous attempt already unlinked the file.
+func removeAndSync(dir *os.File, name string) error {
+	if err := os.Remove(filepath.Join(fdPath(dir), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return dir.Sync()
+}
+
+// writeAtomic takes ownership of contents and closes it before publishing.
+func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error {
+	if err := replaceAtomic(dir, owner, name, contents, nil); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+// replaceAtomic syncs the file before handing the rename to the caller.
+// Callers that require a durable directory entry must also sync dir.
+func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, commit func(rename func() error) error) error {
+	path := fdPath(dir)
+	f, err := os.CreateTemp(path, ".go-tmp-"+owner+"-*")
+	if err != nil {
+		return errors.Join(err, contents.Close())
+	}
+	_, err = io.Copy(f, contents)
+	err = errors.Join(err, contents.Close())
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		target := filepath.Join(path, name)
+		rename := func() error { return os.Rename(f.Name(), target) }
+		if commit != nil {
+			err = commit(rename)
+		} else {
+			err = rename()
+		}
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	return nil
+}
+
+// Keep passive peer addresses across teardown while routes depend on them.
+// The files are private to the volume and the addresses belong to a network namespace.
+type LearnedEndpoints struct {
+	Namespace string                    `json:"namespace"`
+	Peers     map[string]netip.AddrPort `json:"peers"`
+}
+
+const learnedPrefix = "go-learned-"
+
+// The application runs one interface per volume. After a clean stop its hook
+// journal is gone, but its last observation still applies after WG_INTERFACE
+// changes. Older versions can have snapshots under several former names.
+func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+	entries, err := os.ReadDir(j.path)
+	if err != nil {
+		return nil, err
+	}
+	var newest string
+	var written time.Time
+	var hints map[string]netip.AddrPort
+	var obsolete []string
+	for _, entry := range entries {
+		old, ok := strings.CutPrefix(entry.Name(), learnedPrefix)
+		if !ok || old == "" {
+			continue
+		}
+		if old != name {
+			// A generation still awaiting teardown owns its separate snapshot.
+			if _, err := os.Lstat(filepath.Join(j.path, hookPrefix+old)); err == nil {
+				continue
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+		}
+		peers, err := j.ReadLearned(old, namespace)
+		if err != nil {
+			return nil, err
+		}
+		if peers == nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil, err
+		}
+		if newest == "" || info.ModTime().After(written) || (info.ModTime().Equal(written) && old == name) {
+			newest, written, hints = old, info.ModTime(), peers
+		}
+		if old != name {
+			obsolete = append(obsolete, old)
+		}
+	}
+	// Publish before removing any older copy. A failed start can retry under
+	// this name or another name. An empty later generation cannot resurrect
+	// a stale observation under a previous name.
+	if newest != "" && newest != name {
+		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: namespace, Peers: hints}); err != nil {
+			return nil, err
+		}
+	}
+	for _, old := range obsolete {
+		if err := os.Remove(filepath.Join(j.path, learnedPrefix+old)); err != nil {
+			return nil, err
+		}
+	}
+	// A retry may see no obsolete names after a failed directory sync.
+	return hints, j.Sync()
+}
+
+func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+	file, err := openPrivate(filepath.Join(j.path, learnedPrefix+name), false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var record LearnedEndpoints
+	if err := errors.Join(json.NewDecoder(file).Decode(&record), file.Close()); err != nil {
+		return nil, err
+	}
+	if record.Namespace != namespace {
+		return nil, nil
+	}
+	return record.Peers, nil
+}
+
+func (j *HookJournal) SaveLearned(name string, record LearnedEndpoints) error {
+	file := learnedPrefix + name
+	if len(record.Peers) == 0 {
+		return removeAndSync(j.File, file)
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(j.File, j.owner, file, io.NopCloser(bytes.NewReader(data)))
+}

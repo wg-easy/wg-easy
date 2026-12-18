@@ -2,6 +2,9 @@ import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
 
+// scripts/test-upgrade.sh builds the two historical snapshots before Vitest starts.
+const suite = process.env.WG_UPGRADE_DIR ? 'upgrade' : 'unit';
+
 export default defineConfig({
   test: {
     projects: [
@@ -17,8 +20,8 @@ export default defineConfig({
           },
         },
         test: {
-          name: 'unit',
-          include: ['test/unit/*.{test,spec}.ts'],
+          name: suite,
+          include: [`test/${suite}/*.{test,spec}.ts`],
           environment: 'node',
         },
       },

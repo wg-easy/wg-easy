@@ -49,6 +49,7 @@
         <FormNumberField
           id="defaultPersistentKeepalive"
           v-model="data.defaultPersistentKeepalive"
+          :min="0"
           :label="$t('wireguard.fields.persistentKeepalive')"
           :description="$t('admin.config.persistentKeepalive.description')"
         />
@@ -59,18 +60,21 @@
         <FormNullNumberField
           id="jC"
           v-model="data.defaultJC"
+          :saved-value="saved?.defaultJC"
           :label="$t('wireguard.obfuscation.jC.label')"
           :description="$t('wireguard.obfuscation.jC.description')"
         />
         <FormNullNumberField
           id="jMin"
           v-model="data.defaultJMin"
+          :saved-value="saved?.defaultJMin"
           :label="$t('wireguard.obfuscation.jMin.label')"
           :description="$t('wireguard.obfuscation.jMin.description')"
         />
         <FormNullNumberField
           id="jMax"
           v-model="data.defaultJMax"
+          :saved-value="saved?.defaultJMax"
           :label="$t('wireguard.obfuscation.jMax.label')"
           :description="$t('wireguard.obfuscation.jMax.description')"
         />
@@ -120,11 +124,14 @@ import { $fetch } from '#imports';
 
 const globalStore = useGlobalStore();
 
-const { data: _data, refresh } = await useFetch(`/api/admin/userconfig`, {
+const { data: saved, refresh } = await useFetch(`/api/admin/userconfig`, {
   method: 'get',
 });
 
-const data = toRef(_data.value);
+function savedForm() {
+  return saved.value && { ...saved.value };
+}
+const data = ref(savedForm());
 
 const _submit = useSubmit(
   (data) =>
@@ -141,6 +148,6 @@ function submit() {
 
 async function revert() {
   await refresh();
-  data.value = toRef(_data.value).value;
+  data.value = savedForm();
 }
 </script>

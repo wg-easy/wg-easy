@@ -1,0 +1,237 @@
+//go:build simhost
+
+package network
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+func simulatedTunnel(t *testing.T) (*Manager, Startup) {
+	t.Helper()
+	dir := t.TempDir()
+	previous := simhost.Dir
+	simhost.Dir = dir
+	t.Cleanup(func() { simhost.Dir = previous })
+	m := NewManager(dir)
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	input := Startup{
+		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
+		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
+		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
+	}
+	return m, input
+}
+
+func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *preparedRestart) {
+	t.Helper()
+	const name = "wg0"
+	m, input := simulatedTunnel(t)
+	original, err := m.StartTunnel(name, vpn.WireGuard, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Device.ListenPort = 51901
+	proposal, err := m.PrepareRestart(name, nil, input)
+	if err != nil || proposal == nil {
+		t.Fatalf("warm restart preparation: %v", err)
+	}
+	return m, original, input, proposal
+}
+
+func TestRestartRetriesAdmissionAfterTeardownLookupFailure(t *testing.T) {
+	m, original, input, proposal := prepareSimulatedRestart(t)
+	name := original.Name
+	// Fail the first observation in teardown, after admission has passed.
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := m.recover(name, true, proposal)
+	if clearErr := os.Remove(fault); clearErr != nil {
+		t.Fatal(clearErr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "lookup") {
+		t.Fatalf("expected teardown lookup failure: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "occupied"), []byte("51901"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ticket, err := m.PrepareStart(name, vpn.WireGuard, true, true, nil, input); ticket != "" || !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("retry skipped the new port conflict: ticket %q, error %v", ticket, err)
+	}
+	link, err := simhost.Read()
+	if err != nil || link == nil || link.Group != original.group || link.Device.ListenPort != 51820 || !m.Ready(t.Context(), name) {
+		t.Fatalf("retry lost the original listener: %v", err)
+	}
+}
+
+func TestUnreadableJournalStillSuspendsWarmRestart(t *testing.T) {
+	m, original, _, proposal := prepareSimulatedRestart(t)
+	name := original.Name
+	path := filepath.Join(simhost.Dir, ".wg-easy", "go-hooks-"+name)
+	record, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = m.recover(name, true, proposal)
+	if restoreErr := os.WriteFile(path, record, 0600); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	if err == nil || m.Ready(t.Context(), name) || m.generation(name).runtime.record != nil {
+		t.Fatalf("unreadable journal must leave teardown pending: %v", err)
+	}
+	if link, err := simhost.Read(); err != nil || link == nil || link.Group != original.group || link.Up {
+		t.Fatalf("original generation was not suspended: %v", err)
+	}
+	if err := m.Recover(name, false); err != nil {
+		t.Fatalf("could not resume the repaired journal: %v", err)
+	}
+}
+
+// The caller owns the wire buffer. Reusing its slice while the worker waits
+// for SQLite must not change the targeted keys or authorize a retired grant.
+func TestReconciliationPinsRemovalTargets(t *testing.T) {
+	const name = "wg0"
+	const retired = "Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4="
+	m, input := simulatedTunnel(t)
+	StartPublishedForTest(t, m, name, vpn.WireGuard, input)
+	keys := []string{retired}
+	result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain, RevokedKeys: keys})
+	request, ok := result.(dataRequest)
+	if err != nil || !ok || request.Kind != requestServing {
+		t.Fatalf("expected serving settings request: %v (%v)", result, err)
+	}
+	keys[0] = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	input.Clients = []ClientSettings{{Client: firewall.Client{
+		ID: 1, PublicKey: retired, IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
+	}}}
+	answer := ReconcileRequest{Name: name, Intent: maintain, Resume: &dataResponse{
+		Token: request.Token, Serving: &savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard},
+	}}
+	replacement := answer
+	replacement.RevokedKeys = keys
+	if _, err := m.Reconcile(replacement); !errors.Is(err, ErrInvalidReconcile) {
+		t.Fatalf("resume replaced the removal targets: %v", err)
+	}
+	_, err = m.Reconcile(answer)
+	if !errors.Is(err, errRetiredGrant) || !errors.Is(err, ErrAccessPending) {
+		t.Fatalf("expected conflicting grant to be rejected: %v", err)
+	}
+	if o := m.Outcome(name); o.AccessConfirmed || o.AccessProof != nil || o.Ready {
+		t.Fatalf("retired grant was confirmed: %+v", o)
+	}
+	if link, err := simhost.Read(); err != nil || link == nil || link.Up || len(link.Device.Peers) != 0 {
+		t.Fatalf("expected suspended generation with no grants: %v", err)
+	}
+}
+
+// A legacy row may supply no usable WireGuard keys. The application still
+// needs a proof covering that exact empty set before it can retire the row.
+func TestLegacyRemovalWithoutValidKeys(t *testing.T) {
+	const name = "wg0"
+	m, _ := simulatedTunnel(t)
+	_, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain, RevokedKeys: []string{"legacy invalid"}})
+	sum := sha256.Sum256([]byte("removed\n"))
+	want := AccessProof{Kind: "removed", Fingerprint: hex.EncodeToString(sum[:])}
+	o := m.Outcome(name)
+	if err != nil || o.Terminal == nil || o.Generation != Absent || !o.AccessConfirmed || o.AccessProof == nil || *o.AccessProof != want {
+		t.Fatalf("expected proof for empty removal set: %+v (%v)", o, err)
+	}
+	result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: maintain})
+	if req, ok := result.(dataRequest); err != nil || !ok || req.Kind != requestCold || m.Outcome(name).AccessProof != nil {
+		t.Fatalf("expected a fresh cold request without the old proof: %v (%v)", result, err)
+	}
+}
+
+func TestSimulatedAdmissionCancellation(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := create(ctx, "wg0", vpn.WireGuard, "", 1, &restartDriver{kind: vpn.WireGuard}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled creation: %v", err)
+	}
+	if files, err := os.ReadDir(simhost.Dir); err != nil || len(files) != 0 {
+		t.Fatalf("canceled creation changed the host: %v (%v)", files, err)
+	}
+	s, err := input.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkInitialMTU(ctx, "wg0", &mtuInputs{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled MTU probe: %v", err)
+	}
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	b, err := m.linkBatch("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lookupContext(ctx, 0, "wg0"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+	if err := ensureAddress(ctx, b.index, defaultIPv4); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled address: %v", err)
+	}
+	if _, err := (routeTable{id: 600}).read(ctx, b.index, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled dump: %v", err)
+	}
+	b.ctx = ctx
+	if _, err := new(routePlan).syncRoutes(b, nil, routeState{{600, false}: {defaultIPv4: true}}, routeEndpoints{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled route: %v", err)
+	}
+	l, err := simhost.Read()
+	if err != nil || l == nil || len(l.Defaults) != 0 || len(l.Addresses) != 2 {
+		t.Fatalf("canceled effects changed the host: %v", err)
+	}
+}
+
+func TestSimulatedDefaultWithdrawal(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	link, err := m.linkBatch("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "default-table"), []byte("601"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	desired := routeState{{600, false}: {defaultIPv4: true}, {600, true}: {defaultIPv6: true}}
+	p := routePlan{entries: desired}
+	for _, withdraw := range []bool{false, true} {
+		if withdraw {
+			delete(desired, routeTable{600, false})
+		}
+		if pending, err := p.syncRoutes(link, nil, desired, routeEndpoints{}); err != nil || pending != nil {
+			t.Fatalf("sync: %v / %v", pending, err)
+		}
+		l, err := simhost.Read()
+		if err != nil || l == nil {
+			t.Fatalf("missing link: %v", err)
+		}
+		v4, exists := l.Defaults[defaultIPv4]
+		if exists == withdraw || (exists && v4 != 600) || l.Defaults[defaultIPv6] != 600 {
+			t.Fatalf("defaults after withdrawal=%t: %v", withdraw, l.Defaults)
+		}
+		if table, err := simhost.DefaultTable(); err != nil || table != 601 {
+			t.Fatalf("operator default moved: %d (%v)", table, err)
+		}
+	}
+}

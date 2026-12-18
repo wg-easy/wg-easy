@@ -1,11 +1,12 @@
 import { Resolver } from 'node:dns/promises';
 import { networkInterfaces } from 'node:os';
 
-import { normalizeIp, parseIp, stringifyIp } from 'ip-bigint';
+import { ipVersion, normalizeIp, parseIp, stringifyIp } from 'ip-bigint';
 import { createError } from 'nuxt/server';
 import { parseCidr } from 'cidr-tools';
 
 import { cacheFunction } from '#server/utils/cache';
+import { gatewayNumber } from '#shared/utils/ip';
 import type { InterfaceCidrUpdateType } from '#shared/contracts/interface';
 import type { ClientNextIpType } from '#db/repositories/client/types';
 
@@ -24,17 +25,11 @@ export function normalizeAddress(address: string) {
   return normalizeIp(address, { hexify: true });
 }
 
-function gatewayNumber(cidr: ParsedCidr) {
-  const { number } = parseIp(cidr.ip);
-  // Network-address CIDRs keep the first host as the gateway for older setups.
-  return number === cidr.start ? cidr.start + 1n : number;
-}
-
-export function getGatewayAddress(cidr: ParsedCidr) {
-  return stringifyIp(
-    { number: gatewayNumber(cidr), version: cidr.version },
-    { hexify: true }
-  );
+/** Only usable, unscoped addresses in a saved row can reserve a client IP. */
+export function normalizeStoredAddress(address: string) {
+  if (!address.includes('%') && ipVersion(address)) {
+    return normalizeIp(address, { hexify: true, validate: false });
+  }
 }
 
 export function assertSubnetCapacity(
@@ -43,11 +38,7 @@ export function assertSubnetCapacity(
 ) {
   for (const value of [cidrs.ipv4Cidr, cidrs.ipv6Cidr]) {
     const pool = parseCidr(value);
-    const reserved = new Set([pool.start, pool.end]);
-    const gateway = gatewayNumber(pool);
-    if (gateway <= pool.end) {
-      reserved.add(gateway);
-    }
+    const reserved = new Set([pool.start, pool.end, gatewayNumber(pool)]);
     if (BigInt(count) > pool.end - pool.start + 1n - BigInt(reserved.size)) {
       throw createError({
         status: 422,
@@ -70,34 +61,41 @@ export function isClientAddress(address: string, cidr: ParsedCidr) {
 
 export function nextIP(cidr: ParsedCidr, clients: ClientNextIpType[]) {
   const usedAddresses = new Set(
-    clients.map((client) =>
-      normalizeAddress(client[`ipv${cidr.version}Address`])
-    )
+    clients
+      .map((client) =>
+        normalizeStoredAddress(client[`ipv${cidr.version}Address`])
+      )
+      .filter((address) => address !== undefined)
   );
 
-  return nextIPFromUsedAddresses(cidr, usedAddresses);
+  const allocate = createClientAddressAllocator(cidr, usedAddresses);
+  return allocate();
 }
 
-export function nextIPFromUsedAddresses(
+export function createClientAddressAllocator(
   cidr: ParsedCidr,
-  usedAddresses: Set<string>
+  usedAddresses: ReadonlySet<string>
 ) {
   const { version } = cidr;
   const gateway = gatewayNumber(cidr);
-  for (let i = cidr.start + 1n; i < cidr.end; i++) {
-    if (i === gateway) {
-      continue;
-    }
-    const currentIp = stringifyIp({ number: i, version }, { hexify: true });
+  let next = cidr.start + 1n;
+  return () => {
+    while (next < cidr.end) {
+      const number = next++;
+      if (number === gateway) {
+        continue;
+      }
+      const address = stringifyIp({ number, version }, { hexify: true });
 
-    if (!usedAddresses.has(currentIp)) {
-      return currentIp;
+      if (!usedAddresses.has(address)) {
+        return address;
+      }
     }
-  }
 
-  throw new Error('Maximum number of clients reached', {
-    cause: `IPv${version} Address Pool exhausted`,
-  });
+    throw new Error('Maximum number of clients reached', {
+      cause: `IPv${version} Address Pool exhausted`,
+    });
+  };
 }
 
 // use opendns to get public ip

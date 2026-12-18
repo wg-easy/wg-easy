@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest';
+import { beforeEach, expect, test, vi } from 'vitest';
 
 import { requestEvent } from '../helpers/request';
 
@@ -6,6 +6,15 @@ import setupMiddleware from '#server/middleware/setup';
 import { status } from '#server/features/setup';
 
 vi.mock('#server/features/setup', () => ({ status: vi.fn() }));
+const app = vi.hoisted(() => ({ baseURL: '/' }));
+vi.mock('nuxt/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('nuxt/server')>()),
+  useRuntimeConfig: () => ({ app }),
+}));
+
+beforeEach(() => {
+  app.baseURL = '/';
+});
 
 test.each(['/api/auth/methods', '/_i18n/en/messages.json'])(
   'passes %s through without reading setup state',
@@ -15,6 +24,30 @@ test.each(['/api/auth/methods', '/_i18n/en/messages.json'])(
     expect(status).not.toHaveBeenCalled();
   }
 );
+
+test('uses the mounted path for setup exemptions and redirects', async () => {
+  app.baseURL = '/admin/vpn/';
+  vi.mocked(status).mockClear().mockResolvedValue({ step: 1, done: false });
+  const visit = async (path: string) => {
+    const event = requestEvent(`https://vpn.example${path}`);
+    await setupMiddleware(event);
+    return event.res.headers.get('location');
+  };
+  expect(await visit('/admin/vpn/api/health')).toBeNull();
+  expect(await visit('/admin/vpn/_i18n/en/messages.json')).toBeNull();
+  expect(status).not.toHaveBeenCalled();
+
+  expect(await visit('/admin/vpn/setup/2')).toBeNull();
+  for (const path of [
+    '/admin/vpn/api-page',
+    '/admin/vpn-extra/api/health',
+    '/admin/vpn/page/api/health',
+  ]) {
+    expect(await visit(path)).toBe('/admin/vpn/setup/1');
+  }
+  app.baseURL = '/setup/2';
+  expect(await visit('/setup/2')).toBe('/setup/2/setup/1');
+});
 
 test.each([
   ['/', 1, '/setup/1'],

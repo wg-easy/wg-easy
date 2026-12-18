@@ -1,16 +1,18 @@
-import { getDatabase } from '#db';
-import { wg } from '#server/utils/wgHelper';
-import { mergeClientStatuses } from '#server/utils/clientStatus';
+import { peerStats } from './lifecycle';
+
 import { isPeerConnected } from '#shared/utils/time';
+import { getDatabase } from '#db';
+import { mergeClientStatuses } from '#server/utils/clientStatus';
 
 async function read() {
-  const { network, clients } = await getDatabase().transaction(async (tx) => ({
-    network: await tx.interfaces.get(),
-    clients: await tx.clients.getAllPublic(),
-  }));
-  const peers = await wg.dump(network.name);
+  const db = getDatabase();
+  const [network, clients] = await Promise.all([
+    db.interfaces.get(),
+    db.clients.getAllPublic(),
+  ]);
+  const peers = await peerStats(network.name).catch(() => null);
   const now = Date.now();
-  const status = mergeClientStatuses(clients, peers);
+  const status = mergeClientStatuses(clients, peers, now);
   return {
     interfaceName: network.name,
     clients: status,
@@ -18,9 +20,11 @@ async function read() {
     counts: {
       wireguard_configured_peers: status.length,
       wireguard_enabled_peers: status.filter((client) => client.enabled).length,
-      wireguard_connected_peers: status.filter((client) =>
-        isPeerConnected(client, now)
-      ).length,
+      wireguard_stats_available: Number(peers !== null),
+      wireguard_connected_peers:
+        peers === null
+          ? null
+          : status.filter((client) => isPeerConnected(client, now)).length,
     },
   };
 }
@@ -45,6 +49,24 @@ export async function json() {
 
 export async function prometheus() {
   const { interfaceName, clients, counts, now } = await read();
+  const id = formatPrometheusLabels({ interface: interfaceName });
+  const saved = [
+    '# HELP wireguard_configured_peers',
+    '# TYPE wireguard_configured_peers gauge',
+    `wireguard_configured_peers{${id}} ${counts.wireguard_configured_peers}`,
+    '',
+    '# HELP wireguard_enabled_peers',
+    '# TYPE wireguard_enabled_peers gauge',
+    `wireguard_enabled_peers{${id}} ${counts.wireguard_enabled_peers}`,
+    '',
+    '# HELP wireguard_stats_available Whether the manager returned live peer statistics',
+    '# TYPE wireguard_stats_available gauge',
+    `wireguard_stats_available{${id}} ${counts.wireguard_stats_available}`,
+    '',
+  ];
+  if (counts.wireguard_connected_peers === null) {
+    return saved.join('\n');
+  }
   const wireguardSentBytes = [];
   const wireguardReceivedBytes = [];
   const wireguardLatestHandshakeSeconds = [];
@@ -80,16 +102,8 @@ export async function prometheus() {
     }
   }
 
-  const id = formatPrometheusLabels({ interface: interfaceName });
-
   const returnText = [
-    '# HELP wireguard_configured_peers',
-    '# TYPE wireguard_configured_peers gauge',
-    `wireguard_configured_peers{${id}} ${counts.wireguard_configured_peers}`,
-    '',
-    '# HELP wireguard_enabled_peers',
-    '# TYPE wireguard_enabled_peers gauge',
-    `wireguard_enabled_peers{${id}} ${counts.wireguard_enabled_peers}`,
+    ...saved,
     '',
     '# HELP wireguard_connected_peers',
     '# TYPE wireguard_connected_peers gauge',

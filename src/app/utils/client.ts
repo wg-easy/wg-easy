@@ -7,6 +7,7 @@ type ApiClient = TypedInternalResponse<
   'get'
 >['clients'][number];
 type TrafficSeries = { name: string; data: number[] }[];
+type TrafficSampleOptions = { updateCharts: boolean; elapsedSeconds: number };
 
 export type LocalClient = ApiClient & {
   avatar?: string;
@@ -16,15 +17,36 @@ export type LocalClient = ApiClient & {
   transferTxSeries: TrafficSeries;
 };
 
+function trafficBaseline(client: ApiClient, previous?: LocalClient) {
+  if (
+    !previous ||
+    previous.transferRx === null ||
+    previous.transferTx === null
+  ) {
+    return;
+  }
+  // WireGuard resets both counters when it recreates a peer.
+  if (
+    client.publicKey !== previous.publicKey ||
+    (client.transferRx !== null && client.transferRx < previous.transferRx) ||
+    (client.transferTx !== null && client.transferTx < previous.transferTx)
+  ) {
+    return { transferRx: 0, transferTx: 0 };
+  }
+  return { transferRx: previous.transferRx, transferTx: previous.transferTx };
+}
+
 function sampleTraffic(
   name: string,
   total: number | null,
-  previousTotal: number | null | undefined,
+  previousTotal: number | undefined,
   previousSeries: TrafficSeries = [],
-  updateCharts: boolean
+  { updateCharts, elapsedSeconds }: TrafficSampleOptions
 ) {
   const current =
-    previousTotal === undefined ? 0 : (total ?? 0) - (previousTotal ?? 0);
+    total === null || previousTotal === undefined || elapsedSeconds <= 0
+      ? 0
+      : (total - previousTotal) / elapsedSeconds;
   if (!updateCharts) {
     return { current, series: previousSeries };
   }
@@ -36,7 +58,7 @@ function sampleTraffic(
 export function toLocalClients(
   clients: ApiClient[],
   previousClients: LocalClient[] | null,
-  updateCharts: boolean
+  options: TrafficSampleOptions
 ): LocalClient[] {
   // Only the displayed page supplies baselines; returning to a page starts fresh.
   const previousById = new Map(
@@ -44,19 +66,20 @@ export function toLocalClients(
   );
   return clients.map((client) => {
     const previous = previousById.get(client.id);
+    const baseline = trafficBaseline(client, previous);
     const rx = sampleTraffic(
       'Rx',
       client.transferRx,
-      previous?.transferRx,
+      baseline?.transferRx,
       previous?.transferRxSeries,
-      updateCharts
+      options
     );
     const tx = sampleTraffic(
       'Tx',
       client.transferTx,
-      previous?.transferTx,
+      baseline?.transferTx,
       previous?.transferTxSeries,
-      updateCharts
+      options
     );
     const avatar =
       client.name.includes('@') && client.name.includes('.')

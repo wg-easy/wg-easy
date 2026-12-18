@@ -20,6 +20,7 @@
     "cli:build": "node cli/build.js",
     "cli:dev": "tsx cli/index.ts",
     "test:unit": "vitest run --project unit",
+    "test:upgrade": "bash ../scripts/test-upgrade.sh",
     "test:e2e": "bash ../scripts/test-e2e.sh",
     "test:e2e:typecheck": "tsc -p test/e2e/tsconfig.json"
   },
