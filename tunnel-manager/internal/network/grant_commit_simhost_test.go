@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -48,8 +49,47 @@ func retainedAfterPreDown(t *testing.T, filtering bool) (*Manager, grantSettings
 	return m, m.generation("wg0").accessPolicy(config)
 }
 
+// Target only the IPv6 release, so recovery can write both families again.
+func interruptIPv6Release(t *testing.T, when string) func(error) {
+	t.Helper()
+	trace := func(name string) []string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(simhost.Dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.FieldsFunc(string(data), func(r rune) bool { return r == '\n' })
+	}
+	release := []string{"iptables commit", "ip6tables commit"}
+	// Selectors use the one-based position in the full attempt log.
+	index := len(trace("attempts")) + len(release)
+	start := len(trace("effects"))
+	fault := fmt.Sprintf("%s:ip6tables@%d", when, index)
+	path := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(path, []byte(fault), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if when == "before" {
+		release = release[:len(release)-1]
+	}
+	return func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), fault) {
+			t.Fatalf("expected an interrupted guard release at %s: %v", fault, err)
+		}
+		effects := trace("effects")
+		stop := slices.Index(effects, "fault "+fault)
+		if stop < start || !slices.Equal(effects[start:stop], release) {
+			t.Fatalf("expected completed release writes %v at fault %s, got trace %v", release, fault, effects)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRetainedGrantCommit(t *testing.T) {
-	for _, change := range []string{"expiry", "filtered", "late-expiry", "blocked-read", "rename", "partial-release"} {
+	for _, change := range []string{"expiry", "filtered", "late-expiry", "blocked-read", "rename", "partial-release", "lost-release-ack"} {
 		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, grants := retainedAfterPreDown(t, change == "filtered")
@@ -67,11 +107,13 @@ func TestRetainedGrantCommit(t *testing.T) {
 					}
 					if guarded {
 						checkPacketGuards(t)
+					} else {
+						checkReleasedGuards(t)
 					}
 				}
 				check(true)
 				deadline := time.Now().Add(time.Hour).UnixMilli()
-				fault := filepath.Join(simhost.Dir, "fault")
+				var checkRelease func(error)
 				staged := false
 				err = m.confirmGrants(j, r, deadline, func(ctx context.Context) error {
 					if staged {
@@ -101,29 +143,23 @@ func TestRetainedGrantCommit(t *testing.T) {
 					case "rename":
 						return os.Remove(files[0])
 					case "partial-release":
-						attempts, err := os.ReadFile(filepath.Join(simhost.Dir, "attempts"))
-						if err != nil {
-							return err
-						}
-						// Fail the second family once so recovery can close both.
-						fail := fmt.Sprintf("before:ip6tables@%d", strings.Count(string(attempts), "\n")+2)
-						return os.WriteFile(fault, []byte(fail), 0600)
+						checkRelease = interruptIPv6Release(t, "before")
+					case "lost-release-ack":
+						checkRelease = interruptIPv6Release(t, "after")
 					default:
 						time.Sleep(time.Hour)
-						return nil
 					}
+					return nil
 				})
 				switch change {
+				case "partial-release", "lost-release-ack":
+					if checkRelease == nil {
+						t.Fatalf("failed before staging the guard release: %v", err)
+					}
+					checkRelease(err)
 				case "rename":
 					if !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("expected a failed rename: %v", err)
-					}
-				case "partial-release":
-					if err == nil || !strings.Contains(err.Error(), "before:ip6tables") {
-						t.Fatalf("expected an interrupted guard release: %v", err)
-					}
-					if err := os.Remove(fault); err != nil {
-						t.Fatal(err)
 					}
 				default:
 					if !errors.Is(err, ErrStaleSnapshot) {
@@ -180,6 +216,11 @@ func TestRetainedGrantWorkerLoss(t *testing.T) {
 	if err := fresh.Recover("wg0", false); err != nil {
 		t.Fatal(err)
 	}
+	checkReleasedGuards(t)
+}
+
+func checkReleasedGuards(t *testing.T) {
+	t.Helper()
 	for _, table := range []string{"iptables", "ip6tables"} {
 		rules, err := os.ReadFile(filepath.Join(simhost.Dir, table))
 		if err != nil || strings.Contains(string(rules), "wg-easy rebuild wg0") {

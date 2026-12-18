@@ -126,35 +126,34 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	running := u.live
 	// A standalone check asks whether the host supports a save now.
 	// Only a prepared replacement can run hooks before installing policy.
 	if !prepare {
 		if err := m.checkReplyFamilies(ctx, families); err != nil {
-			return nil, m.rejectSettings(name, running, err)
+			return nil, m.rejectSettings(name, u, err)
 		}
 	}
 	if u.routeErr != nil {
-		return nil, m.rejectSettings(name, running, u.routeErr)
+		return nil, m.rejectSettings(name, u, u.routeErr)
 	}
 	// Explicit restart uses the saved port, addresses and hook expansion.
 	if input.ReplacementClients != nil {
 		input.Clients = input.ReplacementClients
 		saved, err = input.parseConfig()
 		if err != nil {
-			return nil, m.rejectSettings(name, running, err)
+			return nil, m.rejectSettings(name, u, err)
 		}
 	}
 	next, err := saved.forGeneration(name, configuredTunnel{})
 	if err != nil {
-		return nil, m.rejectSettings(name, running, err)
+		return nil, m.rejectSettings(name, u, err)
 	}
 	if err := vpn.ValidatePeers(next.peers); err != nil {
-		return nil, m.rejectSettings(name, running, err)
+		return nil, m.rejectSettings(name, u, err)
 	}
 	nextPlan, err := next.routePlan()
 	if err != nil {
-		return nil, m.rejectSettings(name, running, err)
+		return nil, m.rejectSettings(name, u, err)
 	}
 	// Masked sites can become active after expiry. Use the families the
 	// caller computed against the proposed addresses throughout admission.
@@ -164,14 +163,14 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	candidate := proposalPlan(next, nextPlan, input)
 	if err := m.checkRestart(r, &candidate, prepare); err != nil {
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
-			return nil, m.rejectSettings(name, running, err)
+			return nil, m.rejectSettings(name, u, err)
 		}
 		return nil, m.reconcileLive(r, u, err)
 	}
 	if !prepare {
 		return nil, nil
 	}
-	proposal := &preparedRestart{Ticket: rand.Text(), running: running, startPlan: candidate}
+	proposal := &preparedRestart{Ticket: rand.Text(), running: u, startPlan: candidate}
 	m.generation(name).replacement.prepare(proposal)
 	return proposal, nil
 }

@@ -204,7 +204,7 @@ func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err error) {
 	name := r.Name
 	a := m.beginUpdate(r, rebuild, input.desiredConfig)
-	defer func() { a.finish(&err) }()
+	defer a.finish(&err)
 	g := m.generation(name)
 	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
 		a.restoring = true
@@ -314,7 +314,7 @@ func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
 				}
 				return err
 			}
-			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: plan.next, startPlan: *plan})
+			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: savePlan{live: plan.next, routes: plan.routes}, startPlan: *plan})
 		}
 	}
 	return m.stop(name, resumeRecordedTeardown)

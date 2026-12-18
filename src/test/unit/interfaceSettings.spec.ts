@@ -245,6 +245,7 @@ describe('interface settings', () => {
       ...before,
       pendingFields: [],
       restartRequired: false,
+      syncPending: false,
       privateKey: undefined,
     });
     expect(await store.interfaces.get()).toEqual(before);

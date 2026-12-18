@@ -1,6 +1,9 @@
 package network
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Report is present only on the terminal response, including a rejected
 // intent. Scope describes the work that succeeded or failed, even when the
@@ -54,8 +57,11 @@ func (c *controller) complete(e event) {
 		r.Scope = "access"
 	}
 	// A joined failure also needs an error response and another live attempt.
-	if (r.Scope == "live" || e.step == withdraw) && OnlyPendingRestart(err) {
-		r.RestartReason, err = err.Error(), nil
+	if (r.Scope == "live" || e.step == withdraw) && (err == nil || OnlyPendingRestart(err)) {
+		c.defaultsPending = errors.Is(err, ErrPendingDefaultRoutes)
+		if err != nil {
+			r.RestartReason, err = err.Error(), nil
+		}
 	}
 	switch {
 	case c.last.InspectionHold:

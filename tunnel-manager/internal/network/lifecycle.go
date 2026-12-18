@@ -89,6 +89,7 @@ type Outcome struct {
 // interface across stopLink, creation and restoration of a different generation.
 type controller struct {
 	transportPending bool  // Only a live transport check or publication can clear a driver reset.
+	defaultsPending  bool  // The last successful update reported a staged gateway change.
 	serving          bool  // A published generation, even while its teardown is interrupted.
 	repair           bool  // Saved validation failed before cold preparation.
 	hold             error // Preserve the original diagnostic until acknowledged.
@@ -132,9 +133,9 @@ type attempt struct {
 	device    *vpn.DeviceStats
 }
 
-func (m *Manager) begin(r reconciliation, op Operation, clients []ClientSettings) attempt {
+func (m *Manager) begin(r reconciliation, op Operation, clients []ClientSettings) *attempt {
 	name := r.Name
-	a := attempt{m: m, reconciliation: r, operation: op, clients: clients}
+	a := &attempt{m: m, reconciliation: r, operation: op, clients: clients}
 	if record := m.generation(name).runtime.record; record != nil {
 		before := *record
 		a.before = &before
@@ -144,7 +145,7 @@ func (m *Manager) begin(r reconciliation, op Operation, clients []ClientSettings
 	return a
 }
 
-func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfig) attempt {
+func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfig) *attempt {
 	a := m.begin(r, op, input.Clients)
 	a.staged = input.stagesNetwork(m.generation(r.Name).base)
 	return a
@@ -300,7 +301,8 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 	return len(expected) == 0
 }
 
-func (a attempt) finish(err *error) {
+// Read the final attempt, including observations made after deferring finish.
+func (a *attempt) finish(err *error) {
 	c := a.m.controller(a.Name)
 	generation := a.observe()
 	confirmed, proof := a.accessProof(generation, *err)

@@ -11,9 +11,11 @@
         }}
       </span>
     </p>
-    <p v-if="status?.syncReason" role="status" class="callout mb-4">
+    <p v-if="retrying" role="status" class="callout mb-4">
       <span>{{ $t('admin.interface.retryingChanges') }}</span>
-      <span class="block">{{ status.syncReason }}</span>
+      <span v-if="status?.syncReason" class="block">
+        {{ status.syncReason }}
+      </span>
     </p>
     <FormElement @submit.prevent="submit">
       <FormGroup>
@@ -261,6 +263,9 @@ const { data: _data, refresh } = await useFetch(`/api/admin/interface`, {
 const data = toRef(_data.value);
 // Refresh the notice while maintenance retries, preserving the editable form.
 const status = computed(() => _data.value ?? data.value);
+const retrying = computed(
+  () => status.value?.syncPending || !!status.value?.syncReason
+);
 const pendingSettings = computed(() => {
   const labels = {
     port: 'wireguard.fields.port',
@@ -282,7 +287,7 @@ onMounted(() => {
       // Startup can require a restart before the manager reports a reason.
       // Staged settings alone wait for an explicit restart.
       return (
-        !!current?.syncReason ||
+        retrying.value ||
         !!current?.restartReason ||
         (current?.restartRequired && current.pendingFields.length === 0)
       );

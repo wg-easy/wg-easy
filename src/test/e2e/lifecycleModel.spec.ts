@@ -161,7 +161,7 @@ for (const model of scenarios('short')) {
             gateways: await gateways(app),
             ready: health === 204,
             restartRequired: status.restartRequired,
-            syncPending: !!status.syncReason,
+            syncPending: status.syncPending || !!status.syncReason,
             hookRuns: (await app.read('/tmp/runs')).split('\n').filter(Boolean)
               .length,
             rejected,

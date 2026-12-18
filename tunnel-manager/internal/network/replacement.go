@@ -75,7 +75,7 @@ func servingPlan(s tunnelConfig, routes *routePlan) startPlan {
 type preparedRestart struct {
 	Ticket        string
 	refreshGrants bool
-	running       tunnelConfig
+	running       savePlan
 	startPlan
 }
 
@@ -181,7 +181,7 @@ func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, familie
 func (m *Manager) activate(r reconciliation, kind, ticket string) (link *Status, err error) {
 	name := r.Name
 	a := m.begin(r, activate, nil)
-	defer func() { a.finish(&err) }()
+	defer a.finish(&err)
 	plan, err := m.generation(name).replacement.activate(kind, ticket)
 	if err != nil {
 		return nil, err

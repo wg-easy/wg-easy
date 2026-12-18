@@ -13,16 +13,30 @@ import (
 )
 
 func TestRestorationLiveChange(t *testing.T) {
-	for _, change := range []string{"site", "staged-table", "private-key", "mtu"} {
+	for _, change := range []string{"site", "staged-table", "private-key", "mtu", "post-down-mtu", "post-down-table",
+		"remove-host", "unchanged", "unmanaged", "default-from-off", "default-after-restore", "default-managed"} {
 		t.Run(change, func(t *testing.T) {
 			call, _ := session(t, simulatedManager(t))
-			_, restore := waitForPostDownWithTable(t, call, "100")
+			table := "100"
+			if change == "unmanaged" || change == "default-from-off" || change == "default-after-restore" {
+				table = "off"
+			}
+			_, restore := waitForPostDownWithTable(t, call, table)
 			grants := servingSettings()
 			delete(grants, "name")
-			grants["routingTable"], grants["mtu"] = "100", 1400
+			grants["routingTable"] = table
 			client := grants["clients"].([]message)[0]
 			site := []string{"192.0.2.0/24"}
-			if change == "staged-table" {
+			switch change {
+			case "default-managed":
+				client["serverAllowedIps"] = []string{"0.0.0.0/0"}
+			case "default-after-restore":
+				grants["routingTable"] = "auto"
+			case "post-down-mtu":
+				grants["mtu"] = 1300
+			case "post-down-table":
+				grants["routingTable"] = "101"
+			case "staged-table":
 				// Restoration continues serving on 100 even though the saved
 				// settings request disabling route management.
 				grants["routingTable"] = "off"
@@ -30,6 +44,11 @@ func TestRestorationLiveChange(t *testing.T) {
 			}
 			token := requestToken(t, restore(grants), "grants")
 			switch change {
+			case "default-from-off", "default-after-restore":
+				grants["routingTable"] = "auto"
+				client["serverAllowedIps"] = []string{"0.0.0.0/0"}
+			case "remove-host", "unmanaged":
+				grants["clients"] = []message{}
 			case "site":
 				client["serverAllowedIps"] = site
 			case "staged-table":
@@ -41,14 +60,31 @@ func TestRestorationLiveChange(t *testing.T) {
 			}
 			r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart",
 				"resume": message{"token": token, "grants": grants}})
+			if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Restored || !r.Outcome.AccessConfirmed {
+				t.Fatalf("lost the original rejection or fresh grants: %+v", r)
+			}
+			if change == "unmanaged" || change == "unchanged" {
+				if !r.Outcome.Ready || r.Outcome.SyncPending || r.Outcome.Next != network.Maintain {
+					t.Fatalf("unnecessary sync after refresh: %+v", r)
+				}
+				return
+			}
 			if !r.Outcome.Ready || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
-				t.Fatalf("restore ignored a live change after PostUp: %+v", r)
+				t.Fatalf("restore ignored pending live work: %+v", r)
 			}
 			token = begin(t, call, "maintain", "serving")
 			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
 				"resume": message{"token": token, "serving": grants}})
 			if r.Error != "" || !r.Outcome.Ready || r.Outcome.SyncPending {
 				t.Fatalf("live change did not converge: %+v", r)
+			}
+			if strings.HasPrefix(change, "default-") && (!r.Outcome.RestartRequired || r.Outcome.RestartCause != network.Routing) {
+				t.Fatalf("lost the pending default route: %+v", r)
+			}
+			if change == "mtu" || change == "post-down-mtu" {
+				if link, err := simhost.Read(); err != nil || link == nil || link.MTU != 1300 {
+					t.Fatalf("maintenance missed the MTU edit: %v", err)
+				}
 			}
 		})
 	}
@@ -61,7 +97,6 @@ func TestRestorationEndpointChange(t *testing.T) {
 			_, restore := waitForPostDown(t, call)
 			grants := servingSettings()
 			delete(grants, "name")
-			grants["mtu"] = 1400
 			token := requestToken(t, restore(grants), "grants")
 			// PostUp changed SQLite after the restored device was configured.
 			clients := grants["clients"].([]message)
@@ -99,6 +134,57 @@ func TestRestorationEndpointChange(t *testing.T) {
 	}
 }
 
+func TestRetainedLiveChange(t *testing.T) {
+	for _, change := range []string{"mtu", "endpoint", "unchanged"} {
+		t.Run(change, func(t *testing.T) {
+			call, _ := session(t, simulatedManager(t))
+			s := servingSettings()
+			s["mtu"] = 1400
+			s["hooks"] = message{"preDown": `echo 51901 > "$WG_TEST_HOST/occupied"`}
+			startServing(t, call, s)
+			delete(s, "name")
+			delete(s, "hooks")
+			s["device"].(message)["listenPort"] = 51901
+			s["fingerprint"] = strings.Repeat("a", 64)
+			token := begin(t, call, "restart", "replacement")
+			r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart",
+				"resume": message{"token": token, "replacement": s}})
+			token = requestToken(t, r, "grants")
+			delete(s, "fingerprint")
+			switch change {
+			case "mtu":
+				s["mtu"] = 1300
+			case "endpoint":
+				s["clients"].([]message)[0]["serverEndpoint"] = "192.0.2.1:51820"
+			}
+			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "restart",
+				"resume": message{"token": token, "grants": s}})
+			o := r.Outcome
+			if !strings.Contains(r.Error, "listen port") || o.Generation != network.Retained || !o.AccessConfirmed || o.Ready || !o.RestartRequired {
+				t.Fatalf("lost the PreDown rejection: %+v", r)
+			}
+			if change == "unchanged" {
+				if o.SyncPending || o.Next != network.Maintain {
+					t.Fatalf("staging a port scheduled a live change: %+v", r)
+				}
+				return
+			}
+			if !o.SyncPending || o.Next != network.Sync {
+				t.Fatalf("retained link lost a PreDown edit: %+v", r)
+			}
+			token = begin(t, call, "maintain", "serving")
+			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
+				"resume": message{"token": token, "serving": s}})
+			link, err := simhost.Read()
+			if r.Error != "" || r.Outcome.Ready || r.Outcome.SyncPending || !r.Outcome.RestartRequired ||
+				err != nil || link == nil || link.Device.ListenPort != 51820 || len(link.Device.Peers) != 1 ||
+				link.MTU != s["mtu"] || change == "endpoint" && link.Device.Peers[0].Endpoint.String() != "192.0.2.1:51820" {
+				t.Fatalf("maintenance missed the edit or activated the proposal: %+v (%v)", r, err)
+			}
+		})
+	}
+}
+
 // IPv4 opens first. If IPv6 fails both during release and while restoring
 // the guards, suspension leaves a down link that a grant write cannot raise.
 func TestRebuildAfterFailedGuardRelease(t *testing.T) {
@@ -109,7 +195,6 @@ func TestRebuildAfterFailedGuardRelease(t *testing.T) {
 			_, restore := waitForPostDown(t, call)
 			grants := servingSettings()
 			delete(grants, "name")
-			grants["device"].(message)["listenPort"] = 51901
 			token := requestToken(t, restore(grants), "grants")
 			checkGrantGuards(t, true)
 
@@ -132,13 +217,16 @@ func TestRebuildAfterFailedGuardRelease(t *testing.T) {
 				"resume": message{"token": token, "serving": grants}})
 			token = requestToken(t, r, "grants")
 			checkGrantGuards(t, true)
-			// A fresh snapshot can withdraw the peer while the rebuild runs.
+			// A fresh snapshot can withdraw a peer and stage a port while
+			// the rebuild runs. Neither change requires another live write.
+			grants["device"].(message)["listenPort"] = 51901
 			grants["clients"] = []message{}
 			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
 				"resume": message{"token": token, "grants": grants}})
 			up, err := simhost.Read()
 			if err != nil || up == nil || !up.Up || up.Group == down.Group || up.Device.ListenPort != 51820 || len(up.Device.Peers) != 0 ||
-				r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || !m.ServingReady(t.Context(), "wg0") {
+				r.Error != "" || !r.Outcome.RestartRequired || !r.Outcome.StagedOnly || r.Outcome.SyncPending ||
+				!r.Outcome.Ready || !r.Outcome.AccessConfirmed || !m.ServingReady(t.Context(), "wg0") {
 				t.Fatalf("maintenance failed to restore the previous listener with current grants: %+v (%v)", r, err)
 			}
 			checkGrantGuards(t, false)

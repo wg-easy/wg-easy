@@ -402,7 +402,13 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     const failed =
       lostRemoval ||
       ['failSync', 'beforeWrite', 'lostAck', 'lostRotation'].includes(action);
-    if (failed) {
+    // A surviving link can have unfinished work after a rejected restart.
+    // The export must be rewritten, or the removed peer's routes withdrawn.
+    const retryLive =
+      blocked &&
+      ((resource === 'export' && conflict !== 'postDown') ||
+        (driver.revokeInHook && conflict === 'preDown' && !ran && enabled));
+    if (failed || retryLive) {
       syncPending = true;
     } else if (
       action !== 'release' &&
