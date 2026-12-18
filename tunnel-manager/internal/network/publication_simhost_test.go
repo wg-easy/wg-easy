@@ -13,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -59,12 +58,6 @@ func interruptedPublication(t *testing.T, m *Manager, s Startup) (savedSettings,
 	r, err := j.Read("wg0")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if r.GrantGuard {
-		if err := firewall.ReleaseGuards(t.Context(), r.Name, !r.Env.DisableIPv6); err != nil {
-			t.Fatal(err)
-		}
-		r.GrantGuard = false
 	}
 	lost := errors.New("directory sync failed")
 	err = runtime.persistPublication(r, true, func(record *state.HookRecord, phase state.HookPhase) error {
@@ -301,7 +294,7 @@ func TestGrantDeadline(t *testing.T) {
 				checkPacketGuards(t)
 				g := m.generation("wg0")
 				grants := g.accessPolicy(config)
-				err = m.updatePeers("wg0", grants, func(before func(bool) error) error {
+				err = m.updatePeers("wg0", &grants, func(before func(bool) error) error {
 					if err := m.applyPeerAccess("wg0", grants, before, false); err != nil {
 						return err
 					}

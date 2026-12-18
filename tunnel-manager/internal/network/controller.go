@@ -187,6 +187,7 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 		return m.resumeActivation(p, r)
 	case restoreRejected:
 		if r.Grants != nil {
+			p.restored = &r.Grants.desiredConfig
 			return m.recoverServing(p.reconciliation, *r.Grants)
 		}
 		fallthrough
@@ -202,6 +203,7 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 	case update, withdraw:
 		return m.applyServing(p.reconciliation, *r.Serving, p.step)
 	case restore:
+		p.restored = &r.Serving.desiredConfig
 		return m.recoverServing(p.reconciliation, r.Serving.grants())
 	case cold, replace:
 		return m.prepareActivation(p, r)

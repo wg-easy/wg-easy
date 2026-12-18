@@ -1,6 +1,7 @@
 package network
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -29,8 +30,12 @@ func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startu
 
 // Host fixtures exercise individual operations directly. The running manager
 // creates the reconciliation only when accepting an intent.
+func (m *Manager) BeginSession(ctx context.Context) func() {
+	return m.beginSession(ctx)
+}
+
 func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(func(bool) error) error) error {
-	return m.updatePeers(name, grantSettings{filter: cfg}, apply)
+	return m.updatePeers(name, &grantSettings{filter: cfg}, apply)
 }
 
 func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {

@@ -268,9 +268,9 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 	return stats, err
 }
 
-func (m *Manager) recordedDevice(r *state.HookRecord) (*vpn.Device, *Status, error) {
-	return withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
-		live, err := control.Open(m.sessionContext, r.Name)
+func (m *Manager) recordedDevice(ctx context.Context, r *state.HookRecord) (*vpn.Device, *Status, error) {
+	return withRecordedDevice(ctx, m, r, func(control vpn.Control) (*vpn.Device, error) {
+		live, err := control.Open(ctx, r.Name)
 		if err == nil {
 			live.Release()
 		}
@@ -670,7 +670,9 @@ func (m *Manager) unpublishForTeardown(name string) {
 func (x *teardown) guard() error {
 	m, name, record, journal := x.m, x.name, x.record, x.journal
 	link, sameNamespace, proposal := x.link, x.sameNamespace, x.proposal
-	if link != nil && record.Filtering && record.Phase == state.HookReady {
+	// A worker may have released the guards on a retained link just
+	// before dying. Its peers survive until deletion, even without a filter.
+	if link != nil && record.Phase == state.HookReady && (record.Filtering || record.GrantGuard && !record.Unpublished) {
 		if err := m.guardBeforeTeardown(record); err != nil {
 			return err
 		}
@@ -859,6 +861,11 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 		return errors.Join(cause, err, m.suspendGeneration(name, record))
 	}
 	// PreDown completed. Keep its effects and never run it twice.
+	// Both filtered and unfiltered links must keep their guards through
+	// the next grant check, even if that check disables filtering.
+	if x.proposal.refreshGrants {
+		record.GrantGuard = true
+	}
 	if err := x.journal.Save(record, state.HookReady); err != nil {
 		return errors.Join(cause, err, m.suspendGeneration(name, record))
 	}
@@ -868,13 +875,6 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 	cause = errors.Join(cause, ErrRestartRejected)
 	if x.proposal.refreshGrants {
 		// PreDown may have removed the guard along with other filter rules.
-		// Keep traffic blocked until the caller supplies current grants.
-		if !record.Filtering {
-			record.GrantGuard = true
-			if err := x.journal.Save(record, state.HookReady); err != nil {
-				return errors.Join(cause, err, m.suspendGeneration(name, record))
-			}
-		}
 		return errors.Join(cause, m.guardBeforeTeardown(record))
 	}
 	return m.rejectSettings(name, x.proposal.running, cause)
@@ -1015,6 +1015,12 @@ func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
 	ctx, cancel := m.operationContext(m.lifetime(record.Name))
 	defer cancel()
 	if err := m.guardRecordedLink(ctx, record); err != nil {
+		// A grant refresh cannot bring a suspended link back up. Only a
+		// serving generation has a baseline for automatic rebuild.
+		g := m.generation(record.Name)
+		if g.runtime.record == record && g.runtime.unpublished == nil && g.base.kind != "" {
+			g.base.rebuild = true
+		}
 		return errors.Join(err, m.suspendGeneration(record.Name, record))
 	}
 	return nil

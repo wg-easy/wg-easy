@@ -100,6 +100,7 @@ type continuation struct {
 	verified    *verifiedActivation
 	request     dataRequest
 	kind        string
+	restored    *desiredConfig
 }
 
 var ErrInvalidReconcile = errors.New("invalid or stale tunnel reconciliation request")
@@ -131,6 +132,7 @@ func (m *Manager) reconcileGrants(p *continuation, response *dataResponse) error
 		// the host while awaiting SQLite. Reverify before the first write.
 		err = errors.Join(ErrAccessPending, ErrForeignLink)
 	default:
+		p.current.liveChanged = grants.retryAfterRefresh(p.restored, m.generation(p.Name).base)
 		return m.applyAccess(p.reconciliation, *grants)
 	}
 	check.finish(&err)

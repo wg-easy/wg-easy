@@ -435,25 +435,27 @@ func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
 	return nil
 }
 
-// ConfirmGrants promotes a durable record with no replayable startup proof.
-// Stage and sync the file before checking the live grants. The rename is the
-// commit point: a failed check or rename leaves withdrawal armed. No further
-// directory sync is required for safety. After power loss either record denies
-// replay, and the older one conservatively withdraws peers before down hooks.
-func (j *HookJournal) ConfirmGrants(r *HookRecord, verify func() error) error {
-	if verify == nil || r.Phase != HookReady || !r.Unpublished || r.AddressPlan != "" || r.AddressProof != "" {
-		return fmt.Errorf("expected provisional grants without a startup proof for %s", r.Name)
+// ConfirmGrants stages the record before the last grant checks. The caller
+// commits by returning the result of rename. A failed check or rename leaves
+// the previous cleanup obligations intact. No fallible sync follows commit:
+// after power loss the older entry can only add cleanup, never replay a proof.
+func (j *HookJournal) ConfirmGrants(r *HookRecord, release bool, commit func(rename func() error) error) error {
+	if commit == nil || r.Phase != HookReady || !(r.Unpublished || release && r.GrantGuard) || r.AddressPlan != "" || r.AddressProof != "" {
+		return fmt.Errorf("expected pending grants without a startup proof for %s", r.Name)
 	}
 	if err := r.validate(r.Name, j.owner); err != nil {
 		return err
 	}
 	next := *r
 	next.Unpublished = false
+	if release {
+		next.GrantGuard = false
+	}
 	data, err := json.Marshal(&next)
 	if err != nil {
 		return err
 	}
-	if err := replaceAtomic(j.File, j.owner, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data)), verify); err != nil {
+	if err := replaceAtomic(j.File, j.owner, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data)), commit); err != nil {
 		return err
 	}
 	*r = next

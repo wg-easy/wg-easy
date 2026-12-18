@@ -174,6 +174,19 @@ func (desired *desiredPeerSet) ownershipMatches(liveCount int) bool {
 	return true
 }
 
+// VerifyPeerAccess checks the exact grants selected for this refresh.
+func (d *Device) VerifyPeerAccess(peers []Peer) error {
+	desired, err := desiredPeers(peers, peerAccessOnly)
+	if err != nil {
+		return err
+	}
+	d.matchLivePeers(peers, desired)
+	if !desired.ownershipMatches(len(d.Peers)) {
+		return errors.New("live peer access differs from the refreshed grants")
+	}
+	return nil
+}
+
 // VerifyActivation checks the device after up hooks, including unfiltered
 // peers. A successful write alone cannot confirm a replacement allocation.
 func (d *Device) VerifyActivation(settings DeviceSettings, peers []Peer) error {
@@ -337,6 +350,28 @@ func VerifiedSources(ctx context.Context, manager Controller, name string, peers
 	}
 	d.Release()
 	return d.VerifiedSources(peers)
+}
+
+// ObservedAccess returns source ownership and the requested peers present
+// in the same snapshot. Keep the requested grants for each present key so
+// a later VerifyPeerAccess still rejects an incorrect PSK or AllowedIPs.
+func (d *Device) ObservedAccess(peers []Peer) (SourceOwners, []Peer, error) {
+	desired, err := desiredPeers(peers, peerAccessOnly)
+	if err != nil {
+		return nil, nil, err
+	}
+	sources, err := desired.verifiedSources(d.Peers)
+	if err != nil {
+		return nil, nil, err
+	}
+	d.matchLivePeers(peers, desired)
+	present := make([]Peer, 0, len(d.Peers))
+	for i := range desired.ordered {
+		if desired.ordered[i].live != nil {
+			present = append(present, peers[i])
+		}
+	}
+	return sources, present, nil
 }
 
 // VerifiedSources checks peer ownership in this device snapshot.

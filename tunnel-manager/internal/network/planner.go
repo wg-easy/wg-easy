@@ -143,6 +143,46 @@ func (u savePlan) retryAfterRebuild(base configuredTunnel) bool {
 	return u.live.MTU != base.mtu || !reflect.DeepEqual(u.live.Device.Amnezia, base.amnezia) || u.routes.table != base.table
 }
 
+// A restoration hook may have edited the saved settings while the manager
+// was outside SQLite. The refresh applies grants and filtering immediately.
+// Only a full sync can change transport, endpoints and managed routes.
+func (s desiredConfig) retryAfterRefresh(previous *desiredConfig, base configuredTunnel) bool {
+	if previous == nil {
+		return false
+	}
+	_, currentDevice := s.deviceFor(base)
+	_, previousDevice := previous.deviceFor(base)
+	if s.MTU != previous.MTU || s.RoutingTable != previous.RoutingTable || !reflect.DeepEqual(currentDevice, previousDevice) {
+		return true
+	}
+	// Restoration uses the serving table even if the saved table is off.
+	managed := base.table.id != 0 || s.RoutingTable != "off"
+	old := make(map[string]*ClientSettings, len(previous.Clients))
+	for i := range previous.Clients {
+		c := &previous.Clients[i]
+		old[c.PublicKey] = c
+	}
+	for _, c := range s.Clients {
+		before := old[c.PublicKey]
+		if before == nil || !reflect.DeepEqual(c.ServerEndpoint, before.ServerEndpoint) {
+			return true
+		}
+		if managed && (c.IPv4Address != before.IPv4Address || c.IPv6Address != before.IPv6Address ||
+			!slices.Equal(c.ServerAllowedIPs, before.ServerAllowedIPs)) {
+			return true
+		}
+		delete(old, c.PublicKey)
+	}
+	// Removing a peer alone completes its withdrawal. Its managed sites
+	// still need a new route plan.
+	for _, removed := range old {
+		if managed && len(removed.ServerAllowedIPs) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Access reconciliation can change peer keys, source ownership and
 // filtering. It never submits transport, endpoint or route changes.
 type grantSettings struct {

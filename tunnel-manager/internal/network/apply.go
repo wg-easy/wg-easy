@@ -170,7 +170,7 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 		return err
 	}
 	if u.routeErr != nil {
-		return m.rejectSettings(name, u.live, u.routeErr)
+		return m.restrictAccess(r, u.live, u.routeErr)
 	}
 	if step == withdraw {
 		return m.reconcileWithdrawal(g.runtime.record, u)
@@ -232,7 +232,7 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 		return err
 	}
 	if u.routeErr != nil {
-		return m.rejectSettings(name, u.live, u.routeErr)
+		return m.restrictAccess(r, u.live, u.routeErr)
 	}
 	// Planning can refresh default owners on a suspended device.
 	base := g.base
@@ -343,7 +343,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	var rollback *vpn.AmneziaSettings
 	var deviceApplied bool
 	grants := grantSettings{filter: s.Firewall, peers: s.peers, deadline: s.grantDeadline()}
-	err = m.updatePeers(r.Name, grants, func(beforePeers func(bool) error) error {
+	err = m.updatePeers(r.Name, &grants, func(beforePeers func(bool) error) error {
 		op, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
 		ctx, expire := grantContext(op, grants.deadline)
@@ -393,7 +393,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 		if invalid || (!partial && !filtering) {
 			return applyErr
 		}
-		verified, verifyErr := vpn.VerifiedSources(ctx, m, r.Name, s.peers)
+		verified, verifyErr := grants.observeAccess(ctx, m, r.Name)
 		if verifyErr != nil {
 			return errors.Join(applyErr, verifyErr)
 		}

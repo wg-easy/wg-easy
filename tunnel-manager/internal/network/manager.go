@@ -124,6 +124,7 @@ func (m *Manager) generation(name string) *generation {
 
 type Manager struct {
 	writeMTU       func(*Status, int) error
+	grantCommit    sync.Mutex // Orders session cancellation with the final journal rename.
 	sessionContext context.Context
 	cleanupContext context.Context
 	closeDeadline  time.Time
@@ -151,9 +152,25 @@ func NewManager(configDir string) *Manager {
 
 const shutdownBudget = 8 * time.Second
 
-// BeginSession cancels lifecycle operations on disconnect. Final reads,
+// OpenSession lets the dispatcher cancel work on EOF or a daemon exit.
+// The lifecycle worker calls end once all requests have stopped.
+func (m *Manager) OpenSession() (ctx context.Context, disconnect context.CancelFunc, end func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	finish := m.beginSession(ctx)
+	disconnect = func() {
+		m.grantCommit.Lock()
+		defer m.grantCommit.Unlock()
+		cancel()
+	}
+	return ctx, disconnect, func() {
+		finish()
+		disconnect()
+	}
+}
+
+// beginSession cancels lifecycle operations on disconnect. Final reads,
 // short cleanup grace and Close all spend the same shutdown budget.
-func (m *Manager) BeginSession(ctx context.Context) func() {
+func (m *Manager) beginSession(ctx context.Context) func() {
 	// A reused manager retains its journal checkpoints, but a new caller
 	// must prepare its own proposal from a fresh SQLite snapshot.
 	discardProposals := func() {

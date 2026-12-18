@@ -183,9 +183,9 @@ func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error
 	return dir.Sync()
 }
 
-// replaceAtomic syncs the file and runs the final check immediately before
-// rename. Callers that require a durable directory entry must also sync dir.
-func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, check func() error) error {
+// replaceAtomic syncs the file before handing the rename to the caller.
+// Callers that require a durable directory entry must also sync dir.
+func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, commit func(rename func() error) error) error {
 	path := fdPath(dir)
 	f, err := os.CreateTemp(path, ".go-tmp-"+owner+"-*")
 	if err != nil {
@@ -197,11 +197,14 @@ func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, che
 		err = f.Sync()
 	}
 	err = errors.Join(err, f.Close())
-	if err == nil && check != nil {
-		err = check()
-	}
 	if err == nil {
-		err = os.Rename(f.Name(), filepath.Join(path, name))
+		target := filepath.Join(path, name)
+		rename := func() error { return os.Rename(f.Name(), target) }
+		if commit != nil {
+			err = commit(rename)
+		} else {
+			err = rename()
+		}
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(f.Name()))
