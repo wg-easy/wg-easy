@@ -235,6 +235,11 @@ export async function completeSecondFactor(
   }
   return getDatabase().transaction(async ({ users }) => {
     const user = await users.get(login.userId);
+    // A reset or disablement after the first factor was accepted bumps the
+    // version and invalidates the pending login. Legacy challenges carry none.
+    if (user && user.sessionVersion !== (login.sessionVersion ?? 0)) {
+      return { status: 'PENDING_LOGIN_REVOKED' as const };
+    }
     if (
       !user ||
       !user.totpVerified ||
@@ -245,10 +250,6 @@ export async function completeSecondFactor(
     }
     if (!user.enabled) {
       return { status: 'USER_DISABLED' as const };
-    }
-    // A reset after the first factor was accepted invalidates the pending login.
-    if (user.sessionVersion !== login.sessionVersion) {
-      return { status: 'PENDING_LOGIN_REVOKED' as const };
     }
     return {
       status: 'success' as const,

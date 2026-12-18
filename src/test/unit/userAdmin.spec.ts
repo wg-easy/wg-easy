@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { requestEvent } from '../helpers/request';
 import { databaseFixture } from '../helpers/database';
@@ -12,6 +12,7 @@ import updateUser from '#server/api/admin/users/[id]/index.post';
 import deleteUser from '#server/api/admin/users/[id]/index.delete';
 import * as schema from '#db/schema';
 import { hasPermissions, roles } from '#shared/utils/permissions';
+import { WG_ENV } from '#server/utils/config';
 
 const { getCurrentUser } = vi.hoisted(() => ({ getCurrentUser: vi.fn() }));
 
@@ -413,6 +414,38 @@ describe('deleting users who own clients', () => {
   });
 });
 
+describe('deletion with OAuth auto-registration', () => {
+  afterEach(() => {
+    delete (WG_ENV as Record<string, unknown>).OAUTH_AUTO_REGISTER;
+  });
+  async function linked() {
+    const id = await admin.create(adminActor, newUser);
+    await fixture.store.users.update(id, {
+      oauthProvider: 'oidc',
+      oauthId: 'subject',
+    });
+    return id;
+  }
+  async function emailOnly() {
+    return admin.create(adminActor, { ...newUser, password: null });
+  }
+  test.each([
+    ['a linked user', linked],
+    ['an email-only passwordless client', emailOnly],
+  ])('is refused for %s when enabled', async (_name, make) => {
+    const id = await make();
+    (WG_ENV as Record<string, unknown>).OAUTH_AUTO_REGISTER = true;
+    await expect(
+      admin.remove(adminActor, id, undefined)
+    ).rejects.toMatchObject({ status: 409 });
+    expect(await fixture.store.users.get(id)).toBeDefined();
+  });
+  test('still succeeds when disabled', async () => {
+    const id = await linked();
+    await admin.remove(adminActor, id, undefined);
+    expect(await fixture.store.users.get(id)).toBeUndefined();
+  });
+});
 describe('user routes', () => {
   test('create validates the body and returns the new id', async () => {
     const body = { ...newUser };
