@@ -13,9 +13,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
 	"golang.org/x/sys/unix"
 )
@@ -53,13 +51,13 @@ func ensureAddress(ctx context.Context, index int, prefix netip.Prefix) error {
 // Hooks may add other addresses. Only the exact gateway prefixes assigned
 // to this link can confirm a startup or an interrupted address publication.
 func verifyGateways(ctx context.Context, index int, gateways []netip.Prefix) error {
-	addresses, err := netlinkctx.AddrList(ctx, index, netlink.FAMILY_ALL)
+	addresses, err := netlinkctx.AddrList(ctx, index, unix.AF_UNSPEC)
 	if err != nil {
 		return err
 	}
 	for _, prefix := range gateways {
-		if !slices.ContainsFunc(addresses, func(address netlink.Addr) bool {
-			return address.Peer == nil && address.IPNet != nil && iputil.PrefixFromIPNet(*address.IPNet) == prefix
+		if !slices.ContainsFunc(addresses, func(address netlinkctx.Address) bool {
+			return !address.PointToPoint && address.Prefix == prefix
 		}) {
 			return fmt.Errorf("%w address %s on link %d", errMissingGateway, prefix, index)
 		}
@@ -77,7 +75,7 @@ func (m *Manager) observePoolBroadcast(name string, addresses []netip.Prefix) fu
 		if !base.Is4() || prefix.Bits() >= 31 || base.IsUnspecified() || prefix.Addr() == base {
 			continue
 		}
-		existing, err := netlinkctx.AddrList(m.sessionContext, index, netlink.FAMILY_V4)
+		existing, err := netlinkctx.AddrList(m.sessionContext, index, unix.AF_INET)
 		if err != nil || len(existing) != 0 {
 			break
 		}
@@ -202,12 +200,7 @@ func checkCoveredPool(ctx context.Context, index int, gateway netip.Prefix, path
 		// without sending a route notification.
 		groups = append(groups, unix.RTNLGRP_NEXTHOP)
 	}
-	watch, err := nl.Subscribe(unix.NETLINK_ROUTE, groups...)
-	if err != nil {
-		return err
-	}
-	defer watch.Close()
-	for range 2 {
+	stable, err := stablePoolRoutes(groups, paths.endpoints, func() error {
 		live, err := table.readAfterTeardown(ctx, index, hookRoutes, inspectHops)
 		if err != nil {
 			return err
@@ -216,23 +209,46 @@ func checkCoveredPool(ctx context.Context, index int, gateway netip.Prefix, path
 			return err
 		}
 		if len(wanted) > 0 {
-			if err := numeric.checkPoolEndpoints(ctx, index, paths, wanted); err != nil {
-				return err
-			}
+			return numeric.checkPoolEndpoints(ctx, index, paths, wanted)
 		}
-		if readRouteChanges(watch, func(event syscall.NetlinkMessage) bool {
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !stable {
+		return fmt.Errorf("%w: routes covering address pool %s changed during preflight", ErrRouteConflict, gateway.Masked())
+	}
+	return nil
+}
+
+// Subscribe before each snapshot. A failed observation can leave arbitrary
+// datagrams queued, none of which can invalidate the next pass.
+func stablePoolRoutes(groups []uint, endpoints []netip.AddrPort, check func() error) (bool, error) {
+	for range 2 {
+		watch, err := nl.Subscribe(unix.NETLINK_ROUTE, groups...)
+		if err != nil {
+			return false, err
+		}
+		if err := check(); err != nil {
+			watch.Close()
+			return false, err
+		}
+		stable := readRouteChanges(watch, func(event syscall.NetlinkMessage) bool {
 			if len(event.Data) < unix.SizeofRtMsg {
 				return false
 			}
 			route, err := parseMTURoute(event.Data, nl.DeserializeRtMsg(event.Data))
-			return err == nil && !slices.ContainsFunc(paths.endpoints, func(ep netip.AddrPort) bool {
+			return err == nil && !slices.ContainsFunc(endpoints, func(ep netip.AddrPort) bool {
 				return route.prefix.Contains(ep.Addr().WithZone(""))
 			})
-		}) {
-			return nil
+		})
+		watch.Close()
+		if stable {
+			return true, nil
 		}
 	}
-	return fmt.Errorf("%w: routes covering address pool %s changed during preflight", ErrRouteConflict, gateway.Masked())
+	return false, nil
 }
 
 func checkPoolSnapshot(ctx context.Context, index int, gateway netip.Prefix, paths routeEndpoints, forwardingMayChange bool, live routeSnapshot, table routeTable) error {

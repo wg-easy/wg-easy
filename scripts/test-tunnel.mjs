@@ -19,20 +19,10 @@ for (const tags of [[], ['-tags=simhost']]) {
   });
 }
 execFileSync('go', ['test', './...'], { cwd, stdio: 'inherit' });
-execFileSync(
-  'go',
-  [
-    'test',
-    '-tags=simhost',
-    './internal/api',
-    './internal/network',
-    './internal/supervisor',
-  ],
-  {
-    cwd,
-    stdio: 'inherit',
-  }
-);
+execFileSync('go', ['test', '-tags=simhost', './...'], {
+  cwd,
+  stdio: 'inherit',
+});
 
 // Replay known regressions against the real tests. Go overlays leave the
 // checkout untouched. Require a passing control and a specific failed check.
@@ -50,6 +40,34 @@ const mutations = [
     to: 'if s.RoutingTable == "off" {',
     test: 'network/TestPendingDefaultGrants/auto-to-off',
     diagnostic: 'unexpected IPv6 default grant',
+  },
+  {
+    file: 'network/planner.go',
+    from: 'base.table.id != 0 || !owns(prefix)',
+    to: 'base.table.id == 0 || !owns(prefix)',
+    test: 'network/TestPendingDefaultGrants/off-to-auto',
+    diagnostic: 'unexpected IPv4 default grant',
+  },
+  {
+    file: 'network/startup_filter.go',
+    from: 'return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0',
+    to: 'return p.addressPlan != "" && *p.next.Firewall.Enabled',
+    test: 'network/TestGrantDeadline/acknowledge',
+    diagnostic: 'unpublished peers not contained',
+  },
+  {
+    file: 'network/publication.go',
+    from: 'runtime.consuming = r',
+    to: 'runtime.consuming = nil',
+    test: 'network/TestPublicationCheckpoint/renamed',
+    diagnostic: 'lost committed generation after rename',
+  },
+  {
+    file: 'network/replacement.go',
+    from: 'confirmed.GrantsExpireAt = x.next.grantDeadline()',
+    to: 'confirmed.GrantsExpireAt = 0',
+    test: 'network/TestGrantDeadline/acknowledge',
+    diagnostic: 'expired proof still accepted',
   },
   {
     file: 'network/reconcile.go',
@@ -150,22 +168,7 @@ try {
 if (!args.length) {
   execFileSync(
     'pnpm',
-    [
-      'test:unit',
-      '--coverage.enabled=false',
-      'test/unit/lifecycleModel.spec.ts',
-      'test/unit/lifecycleReference.spec.ts',
-      'test/unit/interfaceSettings.spec.ts',
-      'test/unit/clientKeys.spec.ts',
-      'test/unit/publication.spec.ts',
-      'test/unit/activation.spec.ts',
-      'test/unit/accessUpdate.spec.ts',
-      'test/unit/portAdmission.spec.ts',
-      'test/unit/gatewayAdmission.spec.ts',
-      'test/unit/filterAdmission.spec.ts',
-      'test/unit/clientMutations.spec.ts',
-      'test/unit/tunnelManager.spec.ts',
-    ],
+    ['test:unit', '--coverage.enabled=false', '--maxWorkers=4'],
     { cwd: join(root, 'src'), stdio: 'inherit' }
   );
 }

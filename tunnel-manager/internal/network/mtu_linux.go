@@ -243,8 +243,12 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 				return 0, fmt.Errorf("read replacement routing policy for MTU detection: %w", err)
 			}
 		}
+		replies, err := rules.IncludingReplies(ctx, inputs.departingIndex)
+		if err != nil {
+			return 0, fmt.Errorf("read reply sources for MTU detection: %w", err)
+		}
 		for _, ep := range masked[family] {
-			limit, fallback, err := routes.afterRemoval(ctx, tables, rules, ep, &inputs)
+			limit, fallback, err := routes.afterRemoval(ctx, tables, rules, replies, ep, &inputs)
 			if err != nil {
 				return 0, err
 			}
@@ -383,7 +387,7 @@ func (r mtuRoute) compare(other mtuRoute) int {
 	)
 }
 
-func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLookups, rules policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool, err error) {
+func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLookups, rules, replies policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool, err error) {
 	socket := netip.AddrPortFrom(ep.addr, ep.port)
 	matching := make(map[uint32]mtuPaths)
 	preferred := make(map[uint32]mtuRoute)
@@ -444,7 +448,7 @@ func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLook
 		}
 	}
 	// Bound both the first packet and replies with a selected source.
-	rules.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
+	replies.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
 		if table == 0 {
 			fallback = true // The routing policy rejects this lookup.
 			return true
@@ -491,53 +495,19 @@ func sourceMatches(sources []mtuSource, prefix netip.Prefix, link *netlink.LinkA
 // Collect usable addresses on surviving links for lookups after source
 // selection. For point-to-point links IFA_ADDRESS names the peer.
 func readMTUSources(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs map[int]uint32, family int) ([]mtuSource, error) {
-	req := nl.NewNetlinkRequest(unix.RTM_GETADDR, unix.NLM_F_DUMP)
-	req.AddData(nl.NewIfAddrmsg(family))
-	messages, err := netlinkctx.Execute(ctx, req, unix.NETLINK_ROUTE, unix.RTM_NEWADDR)
+	addresses, err := netlinkctx.AddrList(ctx, 0, family)
 	if err != nil {
 		return nil, err
 	}
-	sources := make([]mtuSource, 0, len(messages))
-	for _, data := range messages {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if len(data) < unix.SizeofIfAddrmsg {
-			return nil, io.ErrUnexpectedEOF
-		}
-		msg := nl.DeserializeIfAddrmsg(data)
-		if int(msg.Family) != family || links[int(msg.Index)] == nil {
-			continue
-		}
-		attrs, err := nl.ParseRouteAttr(data[msg.Len():])
-		if err != nil {
-			return nil, err
-		}
-		flags := uint32(msg.Flags)
-		var local, address []byte
-		for _, attr := range attrs {
-			switch attr.Attr.Type {
-			case unix.IFA_LOCAL:
-				local = attr.Value
-			case unix.IFA_ADDRESS:
-				address = attr.Value
-			case unix.IFA_FLAGS:
-				if len(attr.Value) != 4 {
-					return nil, io.ErrUnexpectedEOF
-				}
-				flags = nl.NativeEndian().Uint32(attr.Value)
-			}
-		}
-		if local == nil {
-			local = address
-		}
-		if addr, ok := netip.AddrFromSlice(local); ok && flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 {
-			link := links[int(msg.Index)]
+	sources := make([]mtuSource, 0, len(addresses))
+	for _, address := range addresses {
+		link := links[address.LinkIndex]
+		if link != nil && address.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 {
 			domain := cmp.Or(vrfs[link.Index], vrfs[link.MasterIndex])
-			sources = append(sources, mtuSource{addr.Unmap(), domain})
+			sources = append(sources, mtuSource{address.Addr(), domain})
 		}
 	}
-	return sources, nil
+	return sources, ctx.Err()
 }
 
 // Read each family's eligible uplink paths once for all masked and roaming peers.

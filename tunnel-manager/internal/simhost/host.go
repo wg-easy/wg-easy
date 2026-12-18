@@ -39,7 +39,16 @@ func DisableIPv6(name string) (string, error) {
 	return value, err
 }
 
-func OnCreate(name string) error {
+func (l *Link) Create() error {
+	return Effect("create", l.Device.Name, func() error {
+		if err := initialize(l.Device.Name); err != nil {
+			return err
+		}
+		return l.Write()
+	})
+}
+
+func initialize(name string) error {
 	// Each interface inherits the namespace default only at creation.
 	value, err := DisableIPv6("default")
 	if err != nil {

@@ -94,36 +94,44 @@ func (a *admission) filterRemoval() error {
 	return proposalBlocker(firewall.CheckRemoval(a.ctx, r.Name, !r.Env.DisableIPv6, r.FilterID))
 }
 
-func (s tunnelConfig) checkStartFirewall(ctx context.Context, name string, filterID uint64) error {
-	if !*s.Firewall.Enabled {
+func (p startPlan) checkStartFirewall(ctx context.Context, name string, filterID uint64) error {
+	s := p.next
+	if *s.Firewall.Enabled {
+		if err := firewall.Check(ctx, name, !s.DisableIPv6, filterID); err != nil {
+			return err
+		}
+	} else if !p.needsGrantGuard() {
 		return nil
 	}
-	if err := firewall.Check(ctx, name, !s.DisableIPv6, filterID); err != nil {
-		return err
-	}
 	if s.Hooks.PostUp != "" {
-		return firewall.CheckPostUpGuard(ctx, name, !s.DisableIPv6, filterID)
+		return firewall.CheckPostUpGuard(ctx, name, !s.DisableIPv6, p.needsGrantGuard(), filterID)
 	}
 	return nil
 }
 
+// Renumbering needs a commit. Restoration needs a post-hook refresh.
+// Keep both directions closed until the caller confirms current grants.
+func (p startPlan) needsGrantGuard() bool {
+	return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0
+}
+
 func (a *admission) guards() error {
 	s, old := a.next, a.old
-	if !*s.Firewall.Enabled {
+	if !*s.Firewall.Enabled && !a.needsGrantGuard() {
 		return nil
 	}
 	var id uint64
 	if old != nil {
 		id = old.FilterID
 	}
-	if err := s.checkStartFirewall(a.ctx, a.name, id); err != nil {
+	if err := a.checkStartFirewall(a.ctx, a.name, id); err != nil {
 		return proposalBlocker(err)
 	}
 	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !s.DisableIPv6, nil))
 }
 
 func (x *startup) guards() error {
-	return x.next.checkStartFirewall(x.ctx, x.name, x.record.FilterID)
+	return x.checkStartFirewall(x.ctx, x.name, x.record.FilterID)
 }
 
 // The first client policy is installed after PreUp and before PostUp.
@@ -147,7 +155,7 @@ func (x *startup) clientRules() error {
 }
 
 func (x *startup) guardStartingLink() error {
-	if !x.record.Filtering {
+	if !x.record.Filtering && !x.record.GrantGuard {
 		return nil
 	}
 	return x.m.guardRecordedLink(x.ctx, x.record)
@@ -156,10 +164,7 @@ func (x *startup) guardStartingLink() error {
 // PostUp can replace the link or reassign a source prefix or preshared key.
 // Keep packet guards in place until the saved grants have been verified.
 func (x *startup) checkPostUpSources() error {
-	if !x.record.Filtering {
-		return nil
-	}
-	if err := x.guardStartingLink(); err != nil {
+	if err := x.guardStartingLink(); err != nil || !x.record.Filtering {
 		return err
 	}
 	verified, err := vpn.VerifiedSources(x.ctx, x.m, x.name, x.next.peers)
@@ -176,7 +181,7 @@ func releasePostUpGuard(ctx context.Context, journal *state.HookJournal, record 
 	if !record.PostUpGuard {
 		return nil
 	}
-	if err := firewall.RemovePostUpGuard(ctx, record.Name, !record.Env.DisableIPv6, record.FilterID); err != nil {
+	if err := firewall.RemovePostUpGuard(ctx, record.Name, !record.Env.DisableIPv6, record.GrantGuard, record.FilterID); err != nil {
 		return err
 	}
 	record.PostUpGuard = false
@@ -185,14 +190,17 @@ func releasePostUpGuard(ctx context.Context, journal *state.HookJournal, record 
 
 func (x *startup) installFilter() error {
 	r, s := x.record, x.next
-	if !r.Filtering {
+	if !r.Filtering && !r.GrantGuard {
 		return nil
 	}
 	apply := firewall.Apply
+	if r.GrantGuard {
+		apply = firewall.ApplyGuarded
+	}
 	if s.Hooks.PostUp != "" && !r.PostUpGuard {
 		// A hook can prepend ACCEPT rules ahead of INPUT and FORWARD.
 		// Keep an earlier drop until its changes have been reconciled.
-		err := firewall.InstallPostUpGuard(x.ctx, x.name, !s.DisableIPv6, r.FilterID, func() error {
+		err := firewall.InstallPostUpGuard(x.ctx, x.name, !s.DisableIPv6, r.GrantGuard, r.FilterID, func() error {
 			r.PostUpGuard = true
 			return x.journal.Save(r, r.Phase)
 		})
@@ -201,12 +209,15 @@ func (x *startup) installFilter() error {
 		}
 		apply = firewall.ApplyGuarded
 	}
+	if !r.Filtering {
+		return x.guardStartingLink()
+	}
 	return apply(x.ctx, x.name, !s.DisableIPv6, r.FilterID, s.Firewall)
 }
 
 func (x *teardown) removeFilter() error {
 	m, r := x.m, x.record
-	if !r.Filtering {
+	if !r.Filtering && !r.GrantGuard {
 		return nil
 	}
 	if err := m.checkLinkGone(r.Name, "firewall cleanup"); err != nil {
@@ -215,9 +226,13 @@ func (x *teardown) removeFilter() error {
 	if err := releasePostUpGuard(m.cleanupContext, x.journal, r); err != nil {
 		return err
 	}
-	if err := firewall.Remove(m.cleanupContext, r.Name, !r.Env.DisableIPv6, r.FilterID); err != nil {
+	if r.Filtering {
+		if err := firewall.Remove(m.cleanupContext, r.Name, !r.Env.DisableIPv6, r.FilterID); err != nil {
+			return err
+		}
+	} else if err := firewall.ReleaseGuards(m.cleanupContext, r.Name, !r.Env.DisableIPv6); err != nil {
 		return err
 	}
-	r.Filtering = false
+	r.Filtering, r.GrantGuard = false, false
 	return x.journal.Save(r, r.Phase)
 }

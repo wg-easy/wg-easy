@@ -5,7 +5,11 @@ import { promisify } from 'node:util';
 
 import { expect, onTestFinished } from 'vitest';
 
-import type { ModelDriver, Scenario } from './lifecycleModel';
+import {
+  revokesInHook,
+  type ModelDriver,
+  type Scenario,
+} from './lifecycleModel';
 import { simulatedHost } from './simulatedHost';
 
 import { WG_ENV } from '#server/utils/config';
@@ -46,11 +50,7 @@ export async function admissionFault({
     throw new Error('Use the packaged resource adapter');
   }
   const [block, rejectMessage] = blocks[resource];
-  const revokeInHook =
-    phase !== 'early' &&
-    seed % 2 !== 0 &&
-    resource !== 'mtu' &&
-    resource !== 'dns';
+  const revokeInHook = revokesInHook({ phase, seed, resource });
   const command = ['cd "$WG_TEST_HOST"', block, revokeInHook ? disable : '']
     .filter(Boolean)
     .join(' && ');

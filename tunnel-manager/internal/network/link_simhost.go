@@ -22,7 +22,10 @@ func networkNamespace() (string, error) { return "simulated", nil }
 
 func newLinkGroup() uint32 { return simhost.NextGroup() }
 
-func lookupContext(_ context.Context, index int, name string) (*Status, error) {
+func lookupContext(ctx context.Context, index int, name string) (*Status, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := simhost.Fault("lookup"); err != nil {
 		return nil, err
 	}
@@ -66,9 +69,6 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 		}
 	}
 	ns, _ := networkNamespace()
-	if err := simhost.OnCreate(name); err != nil {
-		return nil, err
-	}
 	l := simhost.Link{MTU: 1420, Namespace: ns, Index: int(group) + 1, Group: group, Protocol: kind, Device: wgtypes.Device{Name: name, Type: wgtypes.LinuxKernel}}
 	if kind == vpn.AmneziaWG {
 		l.Device.IsAmnezia, l.Device.AmneziaVersion = true, wgtypes.AWG31
@@ -80,7 +80,7 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 		l.Device.Type = wgtypes.Userspace
 		return supervisor.StartSimulated(&l, control, driver.executable)
 	}
-	return nil, simhost.Effect("create", name, l.Write)
+	return nil, l.Create()
 }
 
 func removeCheckedLink(ctx context.Context, _ string, inspect func(context.Context) (*Status, error)) error {
@@ -138,7 +138,10 @@ func (m *Manager) suspendGeneration(name string, r *state.HookRecord) error {
 	return l.Write()
 }
 
-func ensureAddress(_ context.Context, index int, p netip.Prefix) error {
+func ensureAddress(ctx context.Context, index int, p netip.Prefix) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	l, err := linkAt(index)
 	if err != nil {
 		return err
@@ -199,6 +202,9 @@ func (*Manager) watchHookRoutes(string) func()                      { return fun
 func recoverLegacyStagedLink(context.Context, string, string) error { return nil }
 func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
 func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState, _ routeEndpoints) (error, error) {
+	if err := link.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := simhost.Fault("read-routes"); err != nil {
 		return nil, err
 	}
@@ -214,6 +220,9 @@ func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState
 	for _, prefix := range []netip.Prefix{defaultIPv4, defaultIPv6} {
 		table, installed := l.Defaults[prefix]
 		if installed && !desired[routeTable{table, prefix.Addr().Is6()}][prefix] {
+			if err := link.ctx.Err(); err != nil {
+				return nil, err
+			}
 			delete(l.Defaults, prefix)
 			if err := simhost.Effect("remove-default", prefix.String()+" "+strconv.Itoa(int(table)), l.Write); err != nil {
 				return nil, err
@@ -224,6 +233,9 @@ func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState
 		prefix := table.defaultPrefix()
 		if !desired[table][prefix] {
 			continue
+		}
+		if err := link.ctx.Err(); err != nil {
+			return nil, err
 		}
 		if err := l.AddDefault(prefix, table.id); err != nil {
 			return nil, err
@@ -238,6 +250,9 @@ func (*Manager) filterServingRoutes(*routePlan, *state.HookRecord, vpn.SourceOwn
 // A metric-zero default on the operator's uplink survives tunnel removal.
 // The production admission check decides whether this blocks the proposal.
 func (t routeTable) read(ctx context.Context, _ int, _ bool) (routeSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	id, err := simhost.DefaultTable()
 	if err != nil || id == 0 || t.ipv6 || id != t.id {
 		return nil, err

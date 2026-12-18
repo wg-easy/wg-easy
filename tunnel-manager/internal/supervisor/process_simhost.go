@@ -27,7 +27,7 @@ func StartSimulated(link *simhost.Link, control string, executable os.FileInfo) 
 	if err := removeSocket(staging, listener.inode); err != nil {
 		return nil, errors.Join(err, listener.Close(), listener.cleanup())
 	}
-	if err := link.Write(); err != nil {
+	if err := link.Create(); err != nil {
 		return nil, errors.Join(err, listener.Close(), listener.cleanup())
 	}
 	lifetime, cancel := context.WithCancel(context.Background())

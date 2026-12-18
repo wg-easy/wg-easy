@@ -41,9 +41,10 @@ type HookRecord struct {
 	Unpublished bool `json:"unpublished,omitempty"`
 	// Written only after the replacement has finished startup. HookReady
 	// alone means PostUp completed and the down hooks are armed.
-	AddressPlan  string         `json:"addressPlan,omitempty"`
-	AddressProof string         `json:"addressProof,omitempty"`
-	Gateways     []netip.Prefix `json:"gateways,omitempty"`
+	AddressPlan    string         `json:"addressPlan,omitempty"`
+	AddressProof   string         `json:"addressProof,omitempty"`
+	GrantsExpireAt int64          `json:"grantsExpireAt,omitempty"`
+	Gateways       []netip.Prefix `json:"gateways,omitempty"`
 
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
@@ -51,6 +52,7 @@ type HookRecord struct {
 	Namespace   string            `json:"namespace"`
 	Filtering   bool              `json:"filtering,omitempty"`
 	FilterID    uint64            `json:"filterId,omitempty,string"`
+	GrantGuard  bool              `json:"grantGuard,omitempty"`
 	PostUpGuard bool              `json:"postUpGuard,omitempty"`
 	Gateway     *policy.Gateway   `json:"gateway,omitempty"`
 	Phase       HookPhase         `json:"phase"`
@@ -348,7 +350,7 @@ func (j *HookJournal) CompletedTeardown() (*HookRecord, bool) {
 			return nil, false
 		}
 		held, err = j.Read(name)
-		if err != nil || held == nil || held.Phase != HookHeld || held.Filtering || held.PostUpGuard || held.Gateway != nil {
+		if err != nil || held == nil || held.Phase != HookHeld || held.Filtering || held.PostUpGuard || held.GrantGuard || held.Gateway != nil {
 			return nil, false
 		}
 	}
@@ -395,7 +397,7 @@ func (r *HookRecord) validate(name, owner string) error {
 	if r.Phase == HookCreating {
 		// The kernel chooses the index when the link is created. This intent
 		// can only authorize removal of a link with the recorded group.
-		if r.Index != 0 || r.LinkGroup == 0 || r.Filtering || r.FilterID != 0 || r.PostUpGuard ||
+		if r.Index != 0 || r.LinkGroup == 0 || r.Filtering || r.FilterID != 0 || r.PostUpGuard || r.GrantGuard ||
 			r.Gateway != nil || r.HasDownHooks() || r.Failed != "" {
 			return fmt.Errorf("invalid link creation record for %s", name)
 		}
@@ -447,37 +449,55 @@ func (j *HookJournal) Remove(name string) error {
 // outside its network namespace. A subsequent generation can reuse its name.
 func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	archive := "retired-" + j.generation(r)
-	if r.Phase == HookCreating || r.Phase == HookHeld {
-		// Creation can precede the config file, and a held record has finished its down hooks.
-		return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
-	}
-	// Publish the saved input before the journal. Removal can then clear the
-	// live copy without stranding a retired hook that read CONFIG_FILE.
-	if err := j.PreserveDownConfig(r.Name); err != nil {
+	if saved, err := durableSnapshot(j.File, archive); saved || err != nil {
 		return err
 	}
-	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
-	if err != nil {
-		return err
+	// Creation can precede the config file, and a held record has finished
+	// its down hooks. Otherwise publish any remaining input before the journal.
+	if r.Phase != HookCreating && r.Phase != HookHeld {
+		saved, err := j.archiveConfig(r.Name, archive+".conf")
+		if err != nil {
+			return err
+		}
+		if !saved {
+			// A hook may already have removed CONFIG_FILE. Keep its original
+			// instructions and make the absence explicit for the operator.
+			data, err := json.Marshal(struct {
+				*HookRecord
+				ConfigMissing bool `json:"configMissing"`
+			}{r, true})
+			if err != nil {
+				return err
+			}
+			return writeAtomic(j.File, j.owner, archive, io.NopCloser(bytes.NewReader(data)))
+		}
 	}
-	defer closeDirectory(dir)
-	if err := j.archiveFile(filepath.Join(fdPath(dir), r.Name+".conf"), archive+".conf"); err != nil {
-		return err
-	}
-	return j.archiveFile(filepath.Join(j.path, hookPrefix+r.Name), archive)
-}
-
-func (j *HookJournal) archiveFile(source, archive string) error {
-	f, err := openPrivate(filepath.Join(j.path, archive), false)
-	if err == nil {
-		return f.Close() // A retry must retain the original instructions.
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	f, err = openPrivate(source, false)
+	f, err := openPrivate(filepath.Join(j.path, hookPrefix+r.Name), false)
 	if err != nil {
 		return err
 	}
 	return writeAtomic(j.File, j.owner, archive, f)
+}
+
+func (j *HookJournal) archiveConfig(name, archive string) (bool, error) {
+	if saved, err := durableSnapshot(j.File, archive); saved || err != nil {
+		return saved, err
+	}
+	dir, err := j.DownConfigDir(name)
+	if err != nil {
+		return false, err
+	}
+	var f *os.File
+	if dir == filepath.Dir(j.Name()) {
+		f, err = j.openExport(name + ".conf")
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+	} else {
+		f, err = openPrivate(filepath.Join(dir, name+".conf"), false)
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, writeAtomic(j.File, j.owner, archive, f)
 }

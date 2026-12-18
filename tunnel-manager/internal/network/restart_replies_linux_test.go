@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,8 +33,10 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-ct"
 			private, module := privateXtablesModule(t, "libxt_conntrack.so")
-			remove := fmt.Sprintf("unlink %q", private)
-			restore := fmt.Sprintf("ln -sf %q %q", module, private)
+			t.Setenv("WG_TEST_MODULE", module)
+			t.Setenv("WG_TEST_PRIVATE", private)
+			remove := `unlink "$WG_TEST_PRIVATE"`
+			restore := `ln -sf "$WG_TEST_MODULE" "$WG_TEST_PRIVATE"`
 			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.Firewall.Enabled = new(!tc.unfiltered)
@@ -160,8 +163,16 @@ func TestStagedGatewayRechecksRoutedReplies(t *testing.T) {
 	// A hook restores the host filter snapshot, then removes the userspace
 	// match. Listings still work because the snapshot predates the tunnel.
 	snapshot := filepath.Join(t.TempDir(), "host.rules")
-	runCommand(t, "bash", "-ec", fmt.Sprintf("iptables-save -t filter > %q", snapshot))
-	s.Hooks.PreDown = fmt.Sprintf("iptables-restore < %q && unlink %q", snapshot, private)
+	saved, err := exec.Command("iptables-save", "-t", "filter").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapshot, saved, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WG_TEST_SNAPSHOT", snapshot)
+	t.Setenv("WG_TEST_PRIVATE", private)
+	s.Hooks.PreDown = `iptables-restore < "$WG_TEST_SNAPSHOT" && unlink "$WG_TEST_PRIVATE"`
 	serving, err := m.StartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +226,9 @@ func TestRoutedReplyHandoff(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-ct-repair"
 			private, module := privateXtablesModule(t, "libxt_conntrack.so")
-			repair := fmt.Sprintf("ln -s %q %q", module, private)
+			t.Setenv("WG_TEST_MODULE", module)
+			t.Setenv("WG_TEST_PRIVATE", private)
+			repair := `ln -s "$WG_TEST_MODULE" "$WG_TEST_PRIVATE"`
 			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.Firewall.Enabled = new(true)

@@ -88,8 +88,7 @@ func (x *startup) execute(steps lifecyclePlan) (_ *Status, err error) {
 	return x.link, nil
 }
 
-// A down hook may change the directory entry. The real atomic rename
-// precedes PreUp and can still fail after a successful target check.
+// A down hook can change the directory entry. Check again at export.
 func (a *admission) export() error {
 	if err := a.m.owner.CheckConfigTarget(a.name); err != nil {
 		return prerequisiteFailure{cause: err, shared: true}
@@ -98,9 +97,23 @@ func (a *admission) export() error {
 }
 
 func (x *startup) export() error {
-	var err error
-	x.configDir, err = x.m.writeStartupConfig(x.journal, x.name, x.next)
-	return err
+	s := x.next
+	x.configDir = x.m.owner.Dir
+	if s.hookConfig != "" && s.Hooks != (hooks.Commands{}) {
+		if err := x.journal.WriteDownConfig(x.name, s.hookConfig); err != nil {
+			return err
+		}
+		dir, err := x.journal.DownConfigDir(x.name)
+		if err != nil {
+			return err
+		}
+		x.configDir = dir
+	}
+	if x.addressPlan != "" && x.awaitPublication {
+		// Only hooks may see a proposal until SQLite commits it.
+		return x.m.owner.CheckConfigTarget(x.name)
+	}
+	return x.m.owner.WriteConfig(x.name, s.config)
 }
 
 func (x *startup) restoreEndpoints() error {
@@ -117,6 +130,7 @@ func (x *startup) restoreEndpoints() error {
 		// A crash or failed verification after configuring peers must not
 		// expose those grants to PreDown, even before a proof exists.
 		Unpublished: x.awaitPublication,
+		GrantGuard:  x.needsGrantGuard(),
 		Name:        name,
 		Index:       m.generation(name).link.index,
 		LinkGroup:   m.generation(name).link.group,
@@ -132,7 +146,7 @@ func (x *startup) restoreEndpoints() error {
 		PostDown:  s.Hooks.PostDown,
 	}
 
-	if record.Filtering {
+	if record.Filtering || record.GrantGuard && s.Hooks.PostUp != "" {
 		record.FilterID = rand.Uint64() | 1
 	}
 
@@ -145,7 +159,7 @@ func (x *startup) preUp() error {
 	if err := x.journal.Save(x.record, state.HookStarting); err != nil {
 		return err
 	}
-	if x.record.Filtering || x.routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
+	if x.record.Filtering || x.record.GrantGuard || x.routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
 		// The previous manager cannot recover host rules if this link disappears.
 		if err := x.journal.MarkLegacyHook(x.record); err != nil {
 			return err
@@ -280,17 +294,29 @@ func (x *startup) publish() error {
 	if err := saveLearned(x.journal, x.record, g.link.savedLearned); err != nil {
 		return err
 	}
-	if err := releasePostUpGuard(x.ctx, x.journal, x.record); err != nil {
+	// A hook can invalidate the gateways or grants. Verify both before
+	// releasing the raw guard, even when no allocation needs publication.
+	if err := x.checkGrants(); err != nil {
 		return err
 	}
-	// Verify every start, including restoration, before it can serve.
 	if err := x.confirmActivation(); err != nil {
 		return err
+	}
+	ctx, cancel := grantContext(x.ctx, x.next.grantDeadline())
+	defer cancel()
+	if err := releasePostUpGuard(ctx, x.journal, x.record); err != nil {
+		return err
+	}
+	if err := x.checkGrants(); err != nil {
+		return err
+	}
+	if x.addressPlan != "" && x.awaitPublication {
+		g.runtime.pendingExport = s.config
 	}
 	link.AddressPlan = x.record.AddressPlan
 	g.base, g.restore = base, nil
 	g.runtime.pendingRoutes = x.pendingRoutes != nil
-	x.m.setReady(x.name, true)
+	x.m.setReady(x.name, !x.awaitRefresh || !x.record.GrantGuard)
 	x.link = link
 	return nil
 }

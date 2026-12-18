@@ -17,7 +17,7 @@ import (
 
 var ErrConfigBusy = errors.New("configuration file is busy")
 
-// WriteConfig publishes the rendered server file before PreUp can read it.
+// WriteConfig atomically publishes the rendered server file.
 func (o *Owner) WriteConfig(name, contents string) error {
 	if !o.Held() {
 		return errors.New("writing a configuration file requires the volume lease")
@@ -39,15 +39,17 @@ func (o *Owner) configWriteError(name string, err error) error {
 
 const downConfigs = "down-configs"
 
-func hasDownConfig(dir *os.File, name string) (bool, error) {
-	f, err := openPrivate(filepath.Join(fdPath(dir), name+".conf"), false)
+// Retrying a snapshot or retirement must keep the original file and finish
+// a rename whose directory sync failed, even after removing the last peer.
+func durableSnapshot(dir *os.File, file string) (bool, error) {
+	f, err := openPrivate(filepath.Join(fdPath(dir), file), false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return true, f.Close()
+	return true, errors.Join(f.Close(), dir.Sync())
 }
 
 func (j *HookJournal) openDownConfigs() (*os.File, error) {
@@ -81,24 +83,32 @@ func (j *HookJournal) PreserveDownConfig(name string) error {
 		return err
 	}
 	defer closeDirectory(dir)
-	if saved, err := hasDownConfig(dir, name); err != nil {
+	if saved, err := durableSnapshot(dir, name+".conf"); err != nil {
 		return err
 	} else if saved {
-		return dir.Sync() // Finish an interrupted writeAtomic without replacing the snapshot.
+		return nil
 	}
 	file := name + ".conf"
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(j.Name()), file), os.O_RDONLY|ownerOpenFlags, 0)
+	f, err := j.openExport(file)
 	if err != nil {
 		return err
+	}
+	return writeAtomic(dir, j.owner, file, f)
+}
+
+func (j *HookJournal) openExport(file string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(j.Name()), file), os.O_RDONLY|ownerOpenFlags, 0)
+	if err != nil {
+		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		return errors.Join(err, f.Close())
+		return nil, errors.Join(err, f.Close())
 	}
 	if !info.Mode().IsRegular() {
-		return errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
+		return nil, errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
 	}
-	return writeAtomic(dir, j.owner, file, f)
+	return f, nil
 }
 
 // WithdrawDownPeers retains the original interface and cleanup commands
@@ -139,7 +149,7 @@ func (j *HookJournal) DownConfigDir(name string) (string, error) {
 		return "", err
 	}
 	defer closeDirectory(dir)
-	if saved, err := hasDownConfig(dir, name); !saved || err != nil {
+	if saved, err := durableSnapshot(dir, name+".conf"); !saved || err != nil {
 		return public, err
 	}
 	return filepath.Join(j.Name(), downConfigs), nil
@@ -239,13 +249,10 @@ func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.A
 			obsolete = append(obsolete, old)
 		}
 	}
-	if len(obsolete) == 0 {
-		return hints, nil
-	}
 	// Publish before removing any older copy. A failed start can retry under
 	// this name or another name. An empty later generation cannot resurrect
 	// a stale observation under a previous name.
-	if newest != name {
+	if newest != "" && newest != name {
 		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: namespace, Peers: hints}); err != nil {
 			return nil, err
 		}
@@ -255,6 +262,7 @@ func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.A
 			return nil, err
 		}
 	}
+	// A retry may see no obsolete names after a failed directory sync.
 	return hints, j.Sync()
 }
 

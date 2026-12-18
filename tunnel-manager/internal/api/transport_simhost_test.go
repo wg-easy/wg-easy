@@ -333,6 +333,53 @@ func TestPaddingIncreaseWaitsForPeerMove(t *testing.T) {
 	}
 }
 
+func TestRebuildPreservesPendingTransportReset(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	s := transportSettings()
+	s["kind"] = vpn.AmneziaWG
+	protected := message{"S4": 64, "HeaderProtectionKey": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+	s["device"].(message)["amnezia"] = protected
+	startServing(t, call, s)
+	s["device"].(message)["amnezia"] = message{}
+	if r := saveTransport(t, call, s, ""); r.Error != "" || !r.Outcome.RestartRequired || r.Outcome.RestartCause != network.Transport {
+		t.Fatalf("stage reset: %+v", r)
+	}
+
+	// A failed unfiltered withdrawal forces a rebuild on the old transport.
+	key := s["clients"].([]message)[0]["publicKey"].(string)
+	s["clients"] = []message{}
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("before:peers"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "revokedKeys": []string{key}})
+	token := requestToken(t, r, "serving")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "resume": message{"token": token, "serving": s}})
+	if !strings.Contains(r.Error, "before:peers") || r.Outcome.Next != network.Rebuild {
+		t.Fatalf("failed withdrawal: %+v", r)
+	}
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	token = begin(t, call, "maintain", "rebuild")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "resume": message{"token": token, "serving": s}})
+	token = requestToken(t, r, "grants")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "resume": message{"token": token, "grants": s}})
+	o := r.Outcome
+	if r.Error != "" || !o.Ready || !o.AccessConfirmed || o.Generation != network.Restored || o.Next != network.Sync ||
+		!o.RestartRequired || o.StagedOnly || o.RestartCause != network.Transport || o.Terminal == nil || o.Terminal.RestartReason != network.ErrPendingTransport.Error() {
+		t.Fatalf("lost pending transport reset after grant refresh: %+v, report %+v", r, o.Terminal)
+	}
+	live, err := simhost.Read()
+	if err != nil || live == nil || live.Device.HeaderProtectionKey == nil || live.Device.S4 != 64 || len(live.Device.Peers) != 0 {
+		t.Fatalf("expected the previous transport with current grants: %v", err)
+	}
+	s["device"].(message)["amnezia"] = protected
+	if r := saveTransport(t, call, s, ""); r.Error != "" || r.Outcome.RestartRequired || r.Outcome.RestartCause != "" || r.Outcome.Next != network.Maintain {
+		t.Fatalf("compatible live save left a pending reset: %+v", r)
+	}
+}
+
 func TestKernelHeaderRollbackRebuildKeepsRevocation(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	s := transportSettings()

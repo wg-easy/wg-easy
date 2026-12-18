@@ -58,7 +58,7 @@ func TestMTUReadCancellation(t *testing.T) {
 	check("replacement routes", err)
 	_, err = readMTUSources(ctx, nil, nil, unix.AF_INET6)
 	check("source addresses", err)
-	_, _, err = (mtuPaths{{}}).afterRemoval(ctx, policy.PrefixLookups{}, policy.SocketRules{}, mtuEndpoint{}, &mtuInputs{})
+	_, _, err = (mtuPaths{{}}).afterRemoval(ctx, policy.PrefixLookups{}, policy.SocketRules{}, policy.SocketRules{}, mtuEndpoint{}, &mtuInputs{})
 	check("post-removal matching", err)
 	_, err = (mtuPaths{{}}).smallest(ctx, policy.PrefixLookups{}, nil, true)
 	check("fallback matching", err)
@@ -164,12 +164,36 @@ func TestPaddedMTUAfterTerminalRoute(t *testing.T) {
 	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1376 {
 		t.Fatalf("surviving default: %d (%v)", mtu, err)
 	}
+	// A reply can have a selected IPv4 source. The first lookup does
+	// not, so the narrow reply path alone cannot prove reachability.
+	ip("rule", "add", "pref", "100", "from", "192.0.2.1", "lookup", "500")
+	ip("route", "add", "default", "table", "500", "dev", "wan", "mtu", "1410")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1286 {
+		t.Errorf("reply path via selected source: %d (%v)", mtu, err)
+	}
+	ip("route", "del", "default", "dev", "wan")
+	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Errorf("reply path hid missing initial route: %v", err)
+	}
+	ip("rule", "del", "pref", "100")
+	ip("route", "add", "default", "dev", "wan")
 	ip("route", "add", "throw", "198.51.100.0/24")
 	ip("rule", "add", "pref", "40000", "lookup", "600")
 	ip("route", "add", "198.51.100.0/24", "table", "600", "dev", "wan", "mtu", "1450")
 	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1326 {
 		t.Fatalf("throw did not reach later table: %d (%v)", mtu, err)
 	}
+	ip("rule", "add", "pref", "41000", "unreachable")
+	ip("rule", "add", "pref", "39999", "goto", "41000")
+	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
+		t.Errorf("goto skipped the only surviving lookup: %v", err)
+	}
+	ip("rule", "del", "pref", "39999")
+	ip("rule", "add", "pref", "39999", "ipproto", "tcp", "goto", "41000")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1326 {
+		t.Errorf("TCP goto affected UDP: %d (%v)", mtu, err)
+	}
+	ip("rule", "del", "pref", "39999")
 	ip("rule", "add", "pref", "39999", "unreachable")
 	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
 		t.Fatalf("masked terminal rule accepted: %v", err)

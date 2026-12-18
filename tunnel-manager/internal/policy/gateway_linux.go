@@ -39,6 +39,11 @@ func (f Families) Prepare(ctx context.Context, currentMark uint32, disableIPv6 b
 			return nil, nil, err
 		}
 		rules = previous.hostRules(rules, ipv6)
+		if currentMark != 0 && f != (Families{}) {
+			if err := checkSocketMark(ctx, currentMark, rules, ipv6, removingIndex); err != nil {
+				return nil, nil, err
+			}
+		}
 		host = append(host, rules...)
 		supported = append(supported, family(ipv6))
 		if f.wants(ipv6) {
@@ -94,11 +99,7 @@ func (g *Gateway) prepareFilters(ctx context.Context, index int, port uint16, de
 				return nil, err
 			}
 			for _, addr := range addrs {
-				ip, ok := netip.AddrFromSlice(addr.IP)
-				if !ok {
-					return nil, fmt.Errorf("invalid tunnel address %v", addr)
-				}
-				filters = append(filters, firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: ip.String()})
+				filters = append(filters, firewall.GatewayRule{IPv6: ipv6, Kind: firewall.ProtectAddress, Address: addr.Addr().String()})
 			}
 		}
 		for _, prefix := range deferred {
@@ -206,6 +207,10 @@ func (g *Gateway) verifyRouting(ctx context.Context, index int) error {
 	}
 	for _, ipv6 := range []bool{false, true} {
 		if !g.Families.wants(ipv6) {
+			// The socket mark also applies to the other outer family.
+			if err := g.verifyRules(ctx, ipv6); err != nil {
+				return err
+			}
 			continue
 		}
 		var valid bool
@@ -234,7 +239,13 @@ func (g *Gateway) verifyRouting(ctx context.Context, index int) error {
 func (g *Gateway) verifyRules(ctx context.Context, ipv6 bool) error {
 	live, err := readRules(ctx, ipv6)
 	if err != nil {
+		if ipv6 && !g.Families.IPv6 && (errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+			return nil
+		}
 		return err
+	}
+	if !g.Families.wants(ipv6) {
+		return checkSocketMark(ctx, g.Mark, live, ipv6, 0)
 	}
 	for _, r := range g.Rules {
 		if r.IPv6 != ipv6 {
@@ -254,7 +265,14 @@ func (g *Gateway) verifyRules(ctx context.Context, ipv6 bool) error {
 			return fmt.Errorf("routing rule at priority %d disappeared during installation", r.Priority)
 		}
 	}
-	pair, err := priorities(g.hostRules(live, ipv6), ipv6)
+	host := g.hostRules(live, ipv6)
+	if err := checkSocketMark(ctx, g.Mark, host, ipv6, 0); err != nil {
+		return err
+	}
+	if reservedTables(nil, host)[g.Table] {
+		return fmt.Errorf("%w: %s host rule references automatic gateway table %d", ErrRouteConflict, familyName(ipv6), g.Table)
+	}
+	pair, err := priorities(host, ipv6)
 	if err != nil {
 		return err
 	}

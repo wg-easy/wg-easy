@@ -255,8 +255,9 @@ func supervise() error {
 		}
 	}
 	shellErr := sh.Wait()
-	if waitErr == nil && shellErr == nil {
-		// A successful hook may deliberately leave background jobs running.
+	if shellErr == nil && (waitErr == nil || errors.Is(waitErr, context.Canceled)) {
+		// The shell can also exit between the last poll and Kill. Wait then
+		// proves success, and deliberate background jobs must survive.
 		return clearGroup()
 	}
 	if err := reapHookChildren(); err != nil {
@@ -343,14 +344,15 @@ func waitForShell(lifetime, pid, pidfd int) error {
 		} else if err != nil {
 			return fmt.Errorf("poll hook lifetime: %w", err)
 		}
-		if fds[0].Revents != 0 {
-			return context.Canceled
-		}
+		// Prefer a completed shell over a concurrent disconnect. Check
+		// waitid even with a pidfd if the lifetime pipe woke us first.
 		if pidfd >= 0 {
 			if fds[1].Revents&unix.POLLIN != 0 {
 				return nil
 			}
-			return fmt.Errorf("unexpected hook descriptor events: %d", fds[1].Revents)
+			if fds[0].Revents == 0 {
+				return fmt.Errorf("unexpected hook descriptor events: %d", fds[1].Revents)
+			}
 		}
 		var status unix.Siginfo
 		if err := unix.Waitid(unix.P_PID, pid, &status, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err == unix.EINTR {
@@ -360,6 +362,9 @@ func waitForShell(lifetime, pid, pidfd int) error {
 		}
 		if status.Signo != 0 {
 			return nil
+		}
+		if fds[0].Revents != 0 {
+			return context.Canceled
 		}
 	}
 }

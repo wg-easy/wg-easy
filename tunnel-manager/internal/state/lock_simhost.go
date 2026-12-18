@@ -3,6 +3,7 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -13,8 +14,20 @@ import (
 func fdPath(f *os.File) string { return f.Name() }
 
 func (o *Owner) CheckConfigTarget(name string) error {
+	// WriteConfig opens the directory and creates a temporary file before
+	// replacing the old entry, even when that entry is already writable.
+	if err := unix.Access(o.Dir, unix.R_OK|unix.W_OK|unix.X_OK); err != nil {
+		return &os.PathError{Op: "write directory", Path: o.Dir, Err: err}
+	}
 	path := filepath.Join(o.Dir, name+".conf")
-	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
 		return &os.PathError{Op: "replace", Path: path, Err: unix.EISDIR}
 	}
 	return nil

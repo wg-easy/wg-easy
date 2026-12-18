@@ -138,7 +138,12 @@ func (x *startup) create() error {
 }
 
 func (x *startup) configure() error {
-	restart, err := vpn.ApplySaved(x.ctx, x.m, x.name, *x.next.Device, x.next.peers, nil, nil)
+	if err := x.checkGrants(); err != nil {
+		return err
+	}
+	ctx, cancel := grantContext(x.ctx, x.next.grantDeadline())
+	defer cancel()
+	restart, err := vpn.ApplySaved(ctx, x.m, x.name, *x.next.Device, x.next.peers, nil, nil)
 	if err != nil {
 		return x.bindError(err)
 	}

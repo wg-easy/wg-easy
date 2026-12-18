@@ -83,6 +83,14 @@ export function scenarios(length: 'short' | 'long') {
   return selected;
 }
 
+export function revokesInHook({ phase, seed, resource }: Scenario) {
+  return (
+    phase !== 'early' &&
+    seed % 2 !== 0 &&
+    ['export', 'driver', 'socket', 'firewall'].includes(resource)
+  );
+}
+
 export function sequence(
   { seed, phase, resource }: Scenario,
   length: 'short' | 'long'
@@ -95,7 +103,12 @@ export function sequence(
     const actions = replay.split(',') as Action[];
     if (
       actions.some((action) => !allActions.includes(action)) ||
-      !valid(actions, resource, length)
+      !valid(
+        actions,
+        resource,
+        revokesInHook({ phase, seed, resource }),
+        length
+      )
     ) {
       throw new Error('Invalid WG_LIFECYCLE_REPLAY');
     }
@@ -168,7 +181,8 @@ export function sequence(
   // Disabling the sole peer also withdraws the proposed default. Keep
   // that grant in both gateway cases so the conflict persists on retry.
   if (resource === 'gateway') {
-    steps.push('release', coldRetry ? 'interrupt' : 'restart');
+    // Saving again must preserve the default installed by activation.
+    steps.push('release', coldRetry ? 'interrupt' : 'restart', 'save');
     return steps;
   }
   steps.splice(revokeAt, 0, 'disable');
@@ -314,7 +328,7 @@ function assertionSite(error: unknown) {
   }
   return (
     error.stack?.match(
-      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:lifecycleModel\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
+      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:(?:lifecycleModel|driverAdmission|pathAdmission|portAdmission)\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
     )?.[1] ?? null
   );
 }
@@ -473,7 +487,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
           ? [gateway]
           : [gateway, 'fdcc:ad94:bacf:61a4::cafe:1/112'],
       ...(ipv4Only ? { mtu } : {}),
-      ...(driver.simulated && resource === 'gateway'
+      ...(resource === 'gateway'
         ? {
             defaultTable: gatewayActive ? 600 : null,
             operatorTable:
@@ -547,9 +561,11 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
 function valid(
   actions: readonly Action[],
   resource?: Scenario['resource'],
+  revokeInHook = false,
   length: 'short' | 'long' = 'long'
 ) {
   const release = actions.indexOf('release');
+  const hookWithdrawal = revokeInHook ? actions.indexOf('restart') : -1;
   const blocked = actions.slice(1, release < 0 ? actions.length : release);
   // Keep a write paired with its retry and a checkpoint with the generation
   // that armed it. A failure prefix may end before the next step.
@@ -584,7 +600,10 @@ function valid(
     if (actions[i - 2] === 'lostRevoke' && action !== 'maintain') {
       return false;
     }
-    if (['disable', 'expire', 'lostRevoke'].includes(action)) {
+    if (
+      ['disable', 'expire', 'lostRevoke'].includes(action) ||
+      i === hookWithdrawal
+    ) {
       enabled = false;
     }
     if (action === 'enable') {
@@ -678,7 +697,7 @@ export async function checkSequence(
   ) {
     for (let i = 1; i + size <= failure.actions.length && budget > 0; i++) {
       const candidate: Action[] = failure.actions.toSpliced(i, size);
-      if (!valid(candidate, driver.resource)) {
+      if (!valid(candidate, driver.resource, driver.revokeInHook)) {
         continue;
       }
       budget--;

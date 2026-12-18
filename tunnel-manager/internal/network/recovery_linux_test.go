@@ -724,7 +724,7 @@ func TestRouteReplacementAfterSnapshot(t *testing.T) {
 			}
 		}
 		owned := map[netip.Prefix]bool{prefix: true}
-		if failures := table.removeStaleRoutes(testLinkBatch(link), live, owned, nil); len(failures) != 0 {
+		if _, failures := table.removeStaleRoutes(testLinkBatch(link), live, owned, nil); len(failures) != 0 {
 			t.Fatal(failures)
 		}
 		if owned[prefix] || len(live[prefix]) != 1 || live[prefix][0].managed {

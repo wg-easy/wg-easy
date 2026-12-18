@@ -67,8 +67,8 @@ func assertBlockedFilter(t *testing.T, name string) {
 			rules := strings.Split(strings.TrimSpace(string(out)), "\n")
 			guard := slices.Index(rules, fmt.Sprintf(`-A %s -o %s -m comment --comment "wg-easy rebuild %s" -j DROP`, parent, name, name))
 			accept := slices.Index(rules, "-A "+parent+" -o "+name+" -j ACCEPT")
-			if guard < 0 || accept <= guard {
-				t.Fatalf("%s %s outbound guard must precede ACCEPT: %s", tool, parent, out)
+			if guard < 0 || accept <= guard || slices.Contains(rules[guard+1:], rules[guard]) {
+				t.Fatalf("%s %s expected one outbound guard before ACCEPT: %s", tool, parent, out)
 			}
 		}
 	}
@@ -106,6 +106,10 @@ func TestUnavailableFilterLinkClosesOwnedPolicy(t *testing.T) {
 		return nil
 	}); err == nil {
 		t.Fatalf("missing lookup error: %v", err)
+	}
+	assertBlockedFilter(t, name)
+	if err := firewall.BlockOwned(ctx, ctx, name, true, owner); err != nil {
+		t.Fatal(err)
 	}
 	assertBlockedFilter(t, name)
 }

@@ -27,12 +27,31 @@ func command(ctx context.Context, binary, input string, args ...string) (string,
 		return "", err
 	}
 	tool := strings.TrimSuffix(binary, "-restore")
+	if len(args) >= 4 && args[0] == "-t" && (args[1] == "raw" || args[1] == "mangle") {
+		tool += "-" + args[1]
+		binary, args = tool, args[2:]
+	}
 	path := filepath.Join(simhost.Dir, tool)
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	lines := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\n' })
+	if len(args) > 1 && args[0] == "-C" {
+		if !slices.Contains(lines, "-A "+strings.Join(args[1:], " ")) {
+			return "", errRuleMissing
+		}
+		return "", nil
+	}
+	if len(args) == 2 && args[0] == "-S" {
+		var listing []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, "-A "+args[1]+" ") {
+				listing = append(listing, line)
+			}
+		}
+		return strings.Join(listing, "\n"), nil
+	}
 	if slices.Equal(args, []string{"-S"}) {
 		return string(data), nil
 	}

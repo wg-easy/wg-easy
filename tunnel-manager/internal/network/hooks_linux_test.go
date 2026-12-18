@@ -4,6 +4,7 @@ package network_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -413,14 +414,26 @@ func TestInterruptedServerHook(t *testing.T) {
 			enterNetworkNamespace(t)
 			dir := t.TempDir()
 			log := filepath.Join(dir, "effects")
-			child := exec.Command(os.Args[0], "-test.run=^TestInterruptedServerHook$")
+			// A supervisor still reaping children inherits stderr. A pipe
+			// would make Wait depend on that supervisor exiting too.
+			output, err := os.CreateTemp(dir, "manager-output-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInterruptedServerHook$")
 			child.Env = append(os.Environ(), "WG_TEST_CRASH_HOOK="+tc.phase, "WG_TEST_LOG="+log)
-			output, err := child.CombinedOutput()
+			child.Stdout, child.Stderr = output, output
+			err = child.Run()
+			closeTestResource(t, output)
 			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-				t.Fatalf("expected SIGKILL, got %v: %s", err, output)
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				data, _ := os.ReadFile(output.Name())
+				t.Fatalf("expected hook to kill the manager, got %v (%v): %s", err, ctx.Err(), data)
 			}
 			m := testManager(t, dir)
+			defer m.BeginSession(ctx)()
 			// The parent-death signal also kills the userspace daemon.
 			// Wait for its TUN descriptor to close before recovering the
 			// journal. A kernel interface must be recovered by the manager.
@@ -455,8 +468,8 @@ func TestInterruptedServerHook(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
-				t.Fatalf("interrupted hook child %d still exists after recovery: %v", pid, err)
+			if err := syscall.Kill(pid, 0); err != syscall.ESRCH || ctx.Err() != nil {
+				t.Fatalf("interrupted hook child %d after recovery: %v (deadline: %v)", pid, err, ctx.Err())
 			}
 			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err == nil {
 				t.Fatal("startup bypassed the hold")
@@ -485,6 +498,57 @@ func TestInterruptedServerHook(t *testing.T) {
 				t.Fatalf("effects = %q (%v), want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestRetireForeignPostDownWithoutConfig(t *testing.T) {
+	enterNetworkNamespace(t)
+	dir := t.TempDir()
+	const name = "wg-old"
+	const hook = `echo replayed >> "$CONFIG_FILE.log"`
+	withTestJournal(t, dir, func(j *state.HookJournal) {
+		r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", PostDown: hook}
+		if err := j.Save(r, state.HookPostDown); err != nil {
+			t.Fatal(err)
+		}
+	})
+	m := testManager(t, dir)
+	// An unsafe export must never be treated as a missing one.
+	export := filepath.Join(dir, name+".conf")
+	if err := os.Symlink("missing", export); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(name, true); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("unsafe export accepted for retirement: %v", err)
+	}
+	if err := os.Remove(export); err != nil {
+		t.Fatal(err)
+	}
+	// The first attempt retires the instructions but preserves the hold
+	// for the interrupted hook. Acknowledgement can then clear the hold.
+	if err := m.Recover(name, true); !errors.Is(err, network.ErrHookHold) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retiring interrupted PostDown: %v", err)
+	}
+	archives, err := filepath.Glob(filepath.Join(dir, ".wg-easy", "retired-wg-easy-*"))
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("expected only the archived record, got %v (%v)", archives, err)
+	}
+	var record struct {
+		state.HookRecord
+		ConfigMissing bool
+	}
+	before, err := os.ReadFile(archives[0])
+	if err != nil || json.Unmarshal(before, &record) != nil || record.Phase != state.HookPostDown || record.PostDown != hook || !record.ConfigMissing {
+		t.Fatalf("retired instructions: %s (%v)", before, err)
+	}
+	if err := m.Recover(name, true); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(archives[0]); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("acknowledgement changed the retired instructions: %s (%v)", after, err)
+	}
+	if _, err := os.Stat(export + ".log"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected replay of foreign PostDown: %v", err)
 	}
 }
 
@@ -785,27 +849,33 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			}
 			if !brokenOutput {
 				decoder := json.NewDecoder(&replies)
-				for _, id := range []int{2, 1} {
+				// Closing admission and interrupting the active hook race.
+				// Match each outcome by request ID in either completion order.
+				pending := map[int]bool{1: true, 2: true}
+				for len(pending) > 0 {
 					var reply struct {
 						ID      int
 						Status  int
 						Outcome *network.Outcome
 					}
-					if err := decoder.Decode(&reply); err != nil || reply.ID != id || reply.Status != 503 ||
-						reply.Outcome == nil || (id == 1 && reply.Outcome.Operation != "recover") || (id == 2 && reply.Outcome.Intent != "restart") {
+					if err := decoder.Decode(&reply); err != nil || !pending[reply.ID] || reply.Status != 503 || reply.Outcome == nil {
 						t.Fatalf("unexpected shutdown reply: %+v, %v", reply, err)
 					}
+					delete(pending, reply.ID)
 					o := reply.Outcome
-					if id == 2 && (o.Generation != network.Unknown || o.AccessConfirmed || o.Ready || o.Next != network.Recover) {
+					if reply.ID == 2 && (o.Intent != "restart" || o.Generation != network.Unknown || o.AccessConfirmed || o.Ready || o.Next != network.Recover) {
 						t.Fatalf("queued recovery claimed effects: %+v", o)
 					}
-					if id == 1 && (!o.InspectionHold || o.Next != network.Hold) {
+					if reply.ID == 1 && (o.Operation != "recover" || !o.InspectionHold || o.Next != network.Hold) {
 						t.Fatalf("interrupted recovery lost the inspection hold: %+v", o)
 					}
 				}
+				if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+					t.Fatalf("extra shutdown reply: %v", err)
+				}
 			}
-			if err := m.Close(); err != nil {
-				t.Fatal(err)
+			if err := m.Close(); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown") {
+				t.Fatalf("Close lost the interrupted PreDown hold: %v", err)
 			}
 			fresh := testManager(t, dir)
 			if err := fresh.Recover(name, false); !errors.Is(err, network.ErrHookHold) {

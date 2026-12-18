@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rmdir, unlink } from 'node:fs/promises';
+import { mkdir, readFile, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { createClient, LibsqlError } from '@libsql/client';
@@ -108,6 +108,44 @@ fs.appendFileSync(root+"/at-teardown",JSON.stringify({address,peers:peers?.lengt
   return { ...host, replacement, unpublished, teardown };
 }
 
+test.each([true, false])(
+  'blocks both traffic directions until publication succeeds (filter=%s)',
+  async (filtering) => {
+    const { dir, driver, replacement } = await interrupted(
+      undefined,
+      filtering
+    );
+    const check = async (blocked: boolean) => {
+      for (const table of ['iptables', 'ip6tables']) {
+        const rules = await readFile(join(dir, table), 'utf8');
+        for (const selector of [
+          'INPUT -i',
+          'FORWARD -i',
+          'FORWARD -o',
+          'OUTPUT -o',
+        ]) {
+          expect(
+            rules.includes(
+              `-A ${selector} wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
+            )
+          ).toBe(blocked);
+        }
+      }
+    };
+    const exported = () => readFile(join(dir, 'wg0.conf'), 'utf8');
+    expect(await exported()).toContain('10.8.0.42/32');
+    expect(await exported()).not.toContain('10.91.0.2/32');
+    await check(true);
+    expect(await driver.step('restart')).toMatchObject({
+      ...replacement,
+      publications: 1,
+      ready: true,
+    });
+    expect(await exported()).toContain('10.91.0.2/32');
+    await check(false);
+  }
+);
+
 test.each(['gateway', 'listener', 'grant', 'disable'])(
   'discards a pending allocation after a %s change',
   async (change) => {
@@ -143,7 +181,7 @@ test.each(['gateway', 'listener', 'grant', 'disable'])(
 test('a live export failure after recovered publication only needs a sync', async () => {
   const { dir, store, observe } = await interrupted();
   const config = join(dir, 'wg0.conf');
-  await rename(config, config + '.saved');
+  await unlink(config);
   await mkdir(config);
   try {
     await expect(lifecycle.restart()).rejects.toMatchObject({
@@ -162,9 +200,12 @@ test('a live export failure after recovered publication only needs a sync', asyn
     });
   } finally {
     await rmdir(config);
-    await rename(config + '.saved', config);
   }
   await lifecycle.maintain();
+  const exported = await readFile(config, 'utf8');
+  expect(exported).toContain('ListenPort = 51901');
+  expect(exported).toContain('Address = 10.91.0.1/24');
+  expect(exported).toContain('AllowedIPs = 10.91.0.2/32');
   expect(await observe()).toMatchObject({
     publications: 1,
     syncPending: false,

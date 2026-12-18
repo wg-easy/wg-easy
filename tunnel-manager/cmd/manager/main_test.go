@@ -70,6 +70,7 @@ func TestDetectTunnelKind(t *testing.T) {
 		{"installed", false, `[ "$#" -eq 1 ] && [ "$1" = amneziawg ]`, "amneziawg"},
 		{"missing module", false, "exit 1", "wireguard"},
 		{"missing modinfo", false, "", "wireguard"},
+		{"stalled probe", false, "exec /bin/sleep 8", "wireguard"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

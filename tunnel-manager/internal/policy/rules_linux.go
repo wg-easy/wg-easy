@@ -26,6 +26,8 @@ const (
 
 type rule struct {
 	destination               netip.Prefix
+	ipv4Source                netip.Prefix
+	gotoPriority              uint32
 	terminal                  bool
 	priority, table, protocol uint32
 	mark, mask, suppress      uint32
@@ -114,7 +116,7 @@ func readSocketRules(ctx context.Context, ipv6, initialSocket bool) ([]rule, err
 			knownFlags |= unix.FIB_RULE_IIF_DETACHED
 		}
 		r.excludesInitialSocket = initialSocket && msg.Tos != 0
-		r.unknownFlow = !r.lookup && !r.terminal || msg.Src_len != 0 && (!initialSocket || ipv6) ||
+		r.unknownFlow = !r.lookup && !r.terminal && msg.Type != nl.FR_ACT_GOTO || msg.Src_len != 0 && (!initialSocket || ipv6) ||
 			msg.Tos != 0 && !initialSocket || msg.Flags&^knownFlags != 0
 		r.unknownSelector = r.unknownFlow
 		otherSelector := !r.lookup || r.unknownFlow || msg.Dst_len != 0 || msg.Src_len != 0 || msg.Tos != 0
@@ -127,6 +129,8 @@ func readSocketRules(ctx context.Context, ipv6, initialSocket bool) ([]rule, err
 			switch attr.Attr.Type {
 			case nl.FRA_TABLE:
 				dest = &r.table
+			case nl.FRA_GOTO:
+				dest = &r.gotoPriority
 			case nl.FRA_PRIORITY:
 				dest = &r.priority
 			case nl.FRA_SUPPRESS_PREFIXLEN:
@@ -183,7 +187,7 @@ func readSocketRules(ctx context.Context, ipv6, initialSocket bool) ([]rule, err
 				} else if initialSocket && !ipv6 {
 					// The first IPv4 route lookup precedes source selection.
 					// Later replies can retain the received local address.
-					r.excludesInitialSocket = r.excludesInitialSocket || !prefix.Contains(netip.IPv4Unspecified())
+					r.ipv4Source = prefix
 				} else {
 					r.unknownSelector, r.unknownFlow = true, true
 				}
@@ -255,7 +259,7 @@ func SocketMarks(ctx context.Context, ipv4, ipv6 bool) ([]uint32, error) {
 		}
 		for _, rule := range rules {
 			// A mark-selected goto can bypass a lookup without its own selector.
-			if !rule.hasMark || rule.mask == 0 || rule.ipProtocol != 0 && rule.ipProtocol != unix.IPPROTO_UDP {
+			if !rule.usesUDPMark() {
 				continue
 			}
 			selector := markSelector{rule.mark & rule.mask, rule.mask}
@@ -324,7 +328,8 @@ func (p PrefixLookups) Match(table uint32, bits uint8, endpoint netip.AddrPort, 
 // A live socket has a known mark even for a passive peer. A startup hook
 // can choose any mark on a replacement. Linux inverts the entire match.
 func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPort, uid *uint32) bool {
-	matches := !r.excludesInitialSocket && (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP) &&
+	matches := !r.excludesInitialSocket && (!r.ipv4Source.IsValid() || r.ipv4Source.Contains(netip.IPv4Unspecified())) &&
+		(r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP) &&
 		r.sourcePort.matches(sourcePort) && r.destPort.matches(endpoint.Port()) &&
 		(!r.destination.IsValid() || !endpoint.IsValid() || r.destination.Contains(endpoint.Addr())) &&
 		(r.uidRange == nil || uid == nil || *uid >= r.uidRange.Start && *uid <= r.uidRange.End) &&
@@ -336,6 +341,57 @@ func (r rule) canMatchUDP(mark *uint32, sourcePort uint16, endpoint netip.AddrPo
 	return !matches || r.unknownSelector || r.uidRange != nil && uid == nil || r.l3mdev || (r.hasMark && mark == nil && r.mask != 0) ||
 		(r.sourcePort != (portSelector{}) && sourcePort == 0) ||
 		(!endpoint.IsValid() && (r.destination.IsValid() || r.destPort != (portSelector{})))
+}
+
+// A hook may route its own mark through a host table. Reject only a
+// definitive mark-based denial of nonlocal UDP traffic before any such
+// lookup. Inverting the entire selector tests whether an exception exists.
+func checkSocketMark(ctx context.Context, mark uint32, rules []rule, ipv6 bool, removingIndex int) error {
+	var lookups []rule
+	for i := 0; i < len(rules); i++ {
+		r := rules[i]
+		if !r.canMatchUDP(&mark, 0, netip.AddrPort{}, nil) || r.lookup && r.table == unix.RT_TABLE_LOCAL {
+			continue
+		}
+		if r.lookup && !r.l3mdev {
+			lookups = append(lookups, r)
+			continue
+		}
+		// An unconditional forward jump is deterministic. A conditional
+		// jump can still bypass the terminal rule for some destinations.
+		if !r.terminal {
+			r.invert = !r.invert
+			if r.gotoPriority <= r.priority || r.canMatchUDP(&mark, 0, netip.AddrPort{}, nil) {
+				return nil
+			}
+			i = forwardJump(rules, i)
+			continue
+		}
+		if !r.usesUDPMark() {
+			continue
+		}
+		r.invert = !r.invert
+		if !r.canMatchUDP(&mark, 0, netip.AddrPort{}, nil) {
+			// Only inspect earlier lookups if the alternative is a definite
+			// denial. A missing or empty table falls through to this rule.
+			for _, lookup := range lookups {
+				possible := false
+				err := walkTable(ctx, family(ipv6), lookup.table, func(route *nl.RtMsg, index int) bool {
+					possible = route.Type == unix.RTN_UNICAST && (removingIndex == 0 || index != removingIndex) &&
+						(lookup.suppress == math.MaxUint32 || uint32(route.Dst_len) > lookup.suppress)
+					return !possible
+				})
+				if err != nil && !errors.Is(err, unix.ENOENT) {
+					return err
+				}
+				if possible {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: %s rule at priority %d blocks UDP mark %d", ErrMark, familyName(ipv6), r.priority, mark)
+		}
+	}
+	return nil
 }
 
 func LookupPrefixes(ctx context.Context, ipv6 bool, vrfs []uint32, mark *uint32, sourcePort uint16) (PrefixLookups, error) {
@@ -431,17 +487,65 @@ func (g *Gateway) SocketRules(ctx context.Context, ipv6 bool) (SocketRules, erro
 	return result, err
 }
 
+// IncludingReplies broadens the initial IPv4 flow only where a surviving
+// local source would change the match. Keep the original snapshot intact
+// for proving that the first packet can reach the peer.
+func (rules SocketRules) IncludingReplies(ctx context.Context, departing int) (SocketRules, error) {
+	if !slices.ContainsFunc(rules.ordered, func(r rule) bool { return r.ipv4Source.IsValid() }) {
+		return rules, nil
+	}
+	addresses, err := netlinkctx.AddrList(ctx, 0, unix.AF_INET)
+	if err != nil {
+		return SocketRules{}, err
+	}
+	rules.ordered = slices.Clone(rules.ordered)
+	for i := range rules.ordered {
+		r := &rules.ordered[i]
+		if !r.ipv4Source.IsValid() {
+			continue
+		}
+		initial := r.ipv4Source.Contains(netip.IPv4Unspecified())
+		for _, addr := range addresses {
+			if addr.LinkIndex != departing && addr.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 && r.ipv4Source.Contains(addr.Addr()) != initial {
+				r.ipv4Source = netip.Prefix{}
+				r.unknownSelector, r.unknownFlow = true, true
+				break
+			}
+		}
+	}
+	return rules, ctx.Err()
+}
+
+// Skip to the next active target. Unresolved jumps fall through.
+func forwardJump(rules []rule, i int) int {
+	target := rules[i].gotoPriority
+	for j := i + 1; j < len(rules) && rules[j].priority <= target; j++ {
+		if !rules[j].departing && rules[j].priority == target {
+			return j - 1
+		}
+	}
+	return i
+}
+
 // VisitLookups follows the replacement socket's policy after the owned rules
 // depart. A definite route ends the search only when its rule must be reached
-// and matched. A terminal action visits table zero. A goto or an unknown
-// selector keeps later tables possible.
+// and matched. A terminal action visits table zero. A conditional goto
+// or an unknown selector keeps later tables possible.
 func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sourcePort uint16, vrf uint32, visit func(table, shortest uint32) bool) {
 	canStop := true
-	for _, r := range rules.ordered {
+	for i := 0; i < len(rules.ordered); i++ {
+		r := rules.ordered[i]
 		if r.departing || !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
 			continue
 		}
 		if !r.lookup && !r.terminal {
+			// A resolved forward jump skips every intervening lookup.
+			// An unresolved jump falls through, including when its only
+			// target is an owned gateway rule that will depart.
+			if canStop && r.gotoPriority > r.priority && !r.l3mdev && rules.knownFlow(r, sourcePort) {
+				i = forwardJump(rules.ordered, i)
+				continue
+			}
 			canStop = false
 			continue
 		}

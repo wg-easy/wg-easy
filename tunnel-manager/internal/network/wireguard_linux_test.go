@@ -1082,9 +1082,12 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
 
 	// Close inherits the parent's remaining budget. The stopped daemon cannot
-	// handle its interrupt. Force a retry even if SIGKILL leaves enough time
-	// to attempt PostDown before the deadline.
-	restore := breakHookInterpreter(t, dir)
+	// handle its interrupt. If there's still time to attempt PostDown, fail
+	// execve synchronously (Linux limits each string to 32 pages). Starting
+	// a supervisor and waiting for it to report a broken Bash can race the
+	// deadline, leaving the hook unconfirmed instead of safe to retry.
+	const blocker = "WG_TEST_BLOCK_HOOK_EXEC"
+	t.Setenv(blocker, strings.Repeat("x", 32*os.Getpagesize()))
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
 	end := m.BeginSession(ctx)
@@ -1104,7 +1107,7 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("stopping the daemon with 250ms remaining took %v", elapsed)
 	}
-	restore()
+	t.Setenv(blocker, "")
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("tunnel after close = %+v, %v", link, err)
 	}

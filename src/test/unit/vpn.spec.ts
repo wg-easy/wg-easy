@@ -45,59 +45,61 @@ describe('VPN operations', () => {
     }
   );
 
-  describe.each([
-    '2026-10-27',
-    '2026-10-27T00:00:00.000Z',
-    '2026-10-27T02:00:00+02:00',
-  ])('expiry represented as %s', (expiresAt) => {
-    test.each([-1, 0, 1])(
-      'startup, listing, enabling, and maintenance agree at deadline offset %i ms',
-      async (offset) => {
-        const { store, manager } = await vpnFixture();
-        vi.spyOn(Date, 'now').mockReturnValue(
-          Date.parse('2026-10-27T00:00:00Z') + offset
-        );
-        await store.interfaces.update({ firewallEnabled: true });
-        await store.clients.update(1, {
-          expiresAt,
-          serverAllowedIps: ['192.0.2.0/24'],
-        });
-        const expired = offset >= 0;
-
-        await vpn.start();
-        expect(manager.cold.mock.lastCall?.[0].clients).toHaveLength(
-          expired ? 0 : 1
-        );
-        expect(manager.cold.mock.lastCall?.[0].replyFamilies).toEqual(
-          expired ? [] : ['IPv4']
-        );
-        expect(manager.check).not.toHaveBeenCalled();
-
-        for (const expiry of ['expired', 'expiring'] as const) {
-          const result = await queries.list(
-            admin,
-            ClientQuerySchema.parse({ expiry })
+  // The Go manager checks its own wall clock. Keep the fixture in its
+  // future while stepping the application's clock across the deadline.
+  const day = `${new Date().getUTCFullYear() + 1}-10-27`;
+  describe.each([day, `${day}T00:00:00.000Z`, `${day}T02:00:00+02:00`])(
+    'expiry represented as %s',
+    (expiresAt) => {
+      test.each([-1, 0, 1])(
+        'startup, listing, enabling, and maintenance agree at deadline offset %i ms',
+        async (offset) => {
+          const { store, manager } = await vpnFixture();
+          vi.spyOn(Date, 'now').mockReturnValue(
+            Date.parse(`${day}T00:00:00Z`) + offset
           );
-          expect(result.clients.some(({ id }) => id === 1)).toBe(
-            expiry === 'expired' ? expired : !expired
-          );
-        }
+          await store.interfaces.update({ firewallEnabled: true });
+          await store.clients.update(1, {
+            expiresAt,
+            serverAllowedIps: ['192.0.2.0/24'],
+          });
+          const expired = offset >= 0;
 
-        for (const enable of [
-          () => clients.apply(admin, 1, 'enable'),
-          () => clients.bulk(admin, { action: 'enable', clientIds: [1] }),
-        ]) {
-          if (expired) {
-            await expect(enable()).rejects.toMatchObject({ status: 422 });
-          } else {
-            await enable();
+          await vpn.start();
+          expect(manager.cold.mock.lastCall?.[0].clients).toHaveLength(
+            expired ? 0 : 1
+          );
+          expect(manager.cold.mock.lastCall?.[0].replyFamilies).toEqual(
+            expired ? [] : ['IPv4']
+          );
+          expect(manager.check).not.toHaveBeenCalled();
+
+          for (const expiry of ['expired', 'expiring'] as const) {
+            const result = await queries.list(
+              admin,
+              ClientQuerySchema.parse({ expiry })
+            );
+            expect(result.clients.some(({ id }) => id === 1)).toBe(
+              expiry === 'expired' ? expired : !expired
+            );
           }
+
+          for (const enable of [
+            () => clients.apply(admin, 1, 'enable'),
+            () => clients.bulk(admin, { action: 'enable', clientIds: [1] }),
+          ]) {
+            if (expired) {
+              await expect(enable()).rejects.toMatchObject({ status: 422 });
+            } else {
+              await enable();
+            }
+          }
+          await vpn.maintain();
+          expect((await store.clients.get(1))?.enabled).toBe(!expired);
         }
-        await vpn.maintain();
-        expect((await store.clients.get(1))?.enabled).toBe(!expired);
-      }
-    );
-  });
+      );
+    }
+  );
 
   test('keeps CIDR and every address unchanged if allocation fails', async () => {
     const { manager, store } = await vpnFixture();

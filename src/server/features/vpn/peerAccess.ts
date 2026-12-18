@@ -49,6 +49,12 @@ export class PeerAccess {
     }
   }
 
+  // Maintenance retries every deferred identity, including deleted rows,
+  // even when new expirations turn the pass into a revoke request.
+  maintenanceTargets(expired: PeerIdentity[] = []) {
+    return [...this.pending.values(), ...expired];
+  }
+
   private keys({ id, publicKey }: PeerIdentity) {
     const requested = this.requested.get(id);
     return [
@@ -105,7 +111,7 @@ export class PeerAccess {
       intent.kind === 'revoke'
         ? intent.peers
         : intent.kind === 'maintain'
-          ? [...this.pending.values()]
+          ? this.maintenanceTargets()
           : [];
     const revokedKeys = targets.length
       ? [...new Set(targets.flatMap((peer) => this.keys(peer)))]

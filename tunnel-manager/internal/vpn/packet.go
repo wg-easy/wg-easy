@@ -51,7 +51,7 @@ func (syntax UserspacePacketSyntax) legacy() bool {
 
 func (s AmneziaSettings) checkPackets(live *wgtypes.Device, syntax UserspacePacketSyntax, applying bool) error {
 	var emptySlot string
-	for _, field := range [...]struct {
+	for i, field := range [...]struct {
 		name string
 		want *string
 		live string
@@ -71,7 +71,7 @@ func (s AmneziaSettings) checkPackets(live *wgtypes.Device, syntax UserspacePack
 		if live.AmneziaVersion < wgtypes.AWG20 {
 			return fmt.Errorf("%s requires AmneziaWG 2.0 or newer: %w", field.name, ErrPacketDescription)
 		}
-		if field.live == *field.want {
+		if field.live == *field.want || s.observedPackets[i] == *field.want {
 			continue
 		}
 		// The application parses the signature. Here we only know which

@@ -150,7 +150,7 @@ func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snaps
 	if r == nil || r.AddressPlan != snapshot.addressPlan || r.AddressProof == "" {
 		return errors.New("missing journal proof for the started tunnel")
 	}
-	a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof}
+	a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof, grantsExpireAt: r.GrantsExpireAt}
 	p.verified = a
 	return nil
 }
@@ -178,8 +178,14 @@ type publishedActivation struct {
 
 func (m *Manager) acknowledge(name string, a *verifiedActivation, response *dataResponse) (*publishedActivation, error) {
 	if response.Failure != "" {
-		// A failed commit leaves the journal proof and the serving link intact.
-		return nil, fmt.Errorf("confirm tunnel startup: %s", response.Failure)
+		err := fmt.Errorf("confirm tunnel startup: %s", response.Failure)
+		// A renumber has a guarded, recoverable proof. A failed ordinary
+		// confirmation cannot be replayed and hooks may have revoked access.
+		if a.plan.AddressPlan == "" && a.plan.Managed {
+			m.setReady(name, false)
+			return nil, errors.Join(err, m.suspendPeerAccess(name, m.generation(name).runtime.record))
+		}
+		return nil, err
 	}
 	if a.plan.AddressPlan != "" {
 		if response.Publication.Status != "committed" {
@@ -188,7 +194,14 @@ func (m *Manager) acknowledge(name string, a *verifiedActivation, response *data
 	} else if response.Snapshot != a.fingerprint {
 		return nil, nil
 	}
-	if err := m.consumePublication(name, a.plan); err != nil {
+	if grantsExpired(a.plan.grantsExpireAt) {
+		return nil, nil
+	}
+	err := m.consumePublication(name, a)
+	if grantsExpired(a.plan.grantsExpireAt) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	receipt := &publishedActivation{managed: a.plan.Managed}

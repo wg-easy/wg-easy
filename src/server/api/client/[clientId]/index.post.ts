@@ -4,7 +4,7 @@ import z from 'zod';
 import * as clients from '#server/features/vpn/clients';
 import { defineAuthenticatedEventHandler } from '#server/utils/handler';
 import { validateZod, getValidatedRouterParams } from '#server/http/validation';
-import { validateTunnelUpdate } from '#server/http/tunnelSettings';
+import { savedJunk, validateTunnelUpdate } from '#server/http/tunnelSettings';
 import { ClientGetSchema, clientUpdateSchemas } from '#shared/contracts/client';
 import { AllowedIpEntrySchema, t } from '#shared/contracts/validation';
 
@@ -21,11 +21,9 @@ const savedFields = {
 const updateSchemas = {
   wireguard: clientUpdateSchemas.wireguard.extend(savedFields),
   amneziawg: clientUpdateSchemas.amneziawg.safeExtend(savedFields),
-  // Older versions accepted a fractional Jc. The authorized row must
-  // match before the validator allows a form to echo it unchanged.
   savedAmnezia: clientUpdateSchemas.amneziawg.safeExtend({
     ...savedFields,
-    jC: z.number().min(1).max(128).nullable(),
+    ...savedJunk,
   }),
 };
 const changedExpiry = clientUpdateSchemas.wireguard.pick({ expiresAt: true });

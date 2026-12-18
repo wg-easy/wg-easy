@@ -38,6 +38,8 @@ func TestAvailableMark(t *testing.T) {
 		{"conflicting exemptions", []rule{inverted, {hasMark: true, invert: true, mark: 1, mask: 1}}, 0},
 		{"every mark excluded", []rule{{hasMark: true, mask: 1}, {hasMark: true, mark: 1, mask: 1}}, 0},
 		{"TCP-only rules", []rule{{hasMark: true, mask: 1, ipProtocol: unix.IPPROTO_TCP}, {hasMark: true, mark: 1, mask: 1, ipProtocol: unix.IPPROTO_TCP}}, preferred},
+		{"inverted TCP rules", []rule{{invert: true, hasMark: true, mask: 1, ipProtocol: unix.IPPROTO_TCP}, {invert: true, hasMark: true, mark: 1, mask: 1, ipProtocol: unix.IPPROTO_TCP}}, preferred},
+		{"inverted UDP rule", []rule{{invert: true, hasMark: true, mark: 1, mask: 1, ipProtocol: unix.IPPROTO_UDP}}, preferred | 1},
 		{"only zero allowed", []rule{{hasMark: true, invert: true, mask: math.MaxUint32}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

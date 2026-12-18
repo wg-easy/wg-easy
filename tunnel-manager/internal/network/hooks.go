@@ -261,6 +261,16 @@ func (m *Manager) recoveredStats(ctx context.Context, r *state.HookRecord) (*vpn
 	return stats, err
 }
 
+func (m *Manager) recordedDevice(r *state.HookRecord) (*vpn.Device, *Status, error) {
+	return withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
+		live, err := control.Open(m.sessionContext, r.Name)
+		if err == nil {
+			live.Release()
+		}
+		return live, err
+	})
+}
+
 // Use the same link and socket ownership checks for an inherited device's
 // routing observations, activation proof and grant withdrawal.
 func withRecordedDevice[T any](ctx context.Context, m *Manager, r *state.HookRecord, use func(vpn.Control) (*T, error)) (*T, *Status, error) {
@@ -357,11 +367,17 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestar
 			return prerequisiteFailure{cause: err, shared: true}
 		}
 	}
+	// If even the serving snapshot is unreadable, preserve it for
+	// PostDown to repair. Carry fresh observations through re-admission.
+	deferred := false
 	if proposal == nil || err != nil {
 		hints, err = j.ReadLearned(r.Name, r.Namespace)
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			if proposal == nil || r.PostDown == "" {
+				return err
+			}
+			deferred = true
+		}
 	}
 	if len(peers) > 0 {
 		serving := &m.generation(r.Name).link
@@ -388,8 +404,10 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestar
 			// Keep its passive hints current for maintenance and shutdown.
 			serving.hintsUncertain = true
 			serving.retainPassiveHints(peers)
-			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
-				return err
+			if !deferred {
+				if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -494,7 +512,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	}
 	if old := m.generation(name).cleanup; old != nil {
 		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
-			old.Gateway == nil && !old.Filtering && old.PostDown == "" && old.Failed == "" {
+			old.Gateway == nil && !old.Filtering && !old.GrantGuard && old.PostDown == "" && old.Failed == "" {
 			// Remove unlinked the journal before the directory sync failed.
 			return journal.Sync()
 		}
@@ -642,7 +660,7 @@ func (x *teardown) guard() error {
 	// Protect image-only rollback before either a down hook or link removal
 	// can leave partial effects that the previous manager cannot recover.
 	startupHookEffects := record.Phase == state.HookPreUp || record.Phase == state.HookPreUpDone || record.Phase == state.HookPostUp
-	if !x.alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
+	if !x.alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.GrantGuard || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
 		if err := journal.MarkLegacyHook(record); err != nil {
 			if link != nil {
 				return errors.Join(err, m.suspendGeneration(name, record))
@@ -764,9 +782,16 @@ func (x *teardown) release() error {
 	if err := journal.ClearDownConfig(name); err != nil {
 		return errors.Join(hookHold(name, record.Failed), err)
 	}
-	// All automatic cleanup is complete. Only an explicit restart can clear the hold.
+	// Close cannot rediscover this completed teardown after disconnect.
+	hold := hookHold(name, record.Failed)
+	// An interrupted startup reports its own failure. Only commands
+	// executed during this teardown contribute to the shutdown result.
+	if m.sessionContext.Err() != nil && !alreadyHeld &&
+		(strings.Contains(record.Failed, string(state.HookPreDown)) || strings.Contains(record.Failed, string(state.HookPostDown))) {
+		m.closeFailure = errors.Join(m.closeFailure, hold)
+	}
 	m.generation(name).cleanup = nil
-	return hookHold(name, record.Failed)
+	return hold
 }
 
 // A blocked proposal can retain the original link before deletion, or
@@ -788,7 +813,7 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 			m.generation(name).restore = restore
 			return cause
 		}
-		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running)
+		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running, false)
 		if err != nil {
 			return errors.Join(cause, err)
 		}
@@ -812,15 +837,18 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 	if x.proposal.refreshGrants {
 		// PreDown may have removed the guard along with other filter rules.
 		// Keep traffic blocked until the caller supplies current grants.
-		if record.Filtering {
-			return errors.Join(cause, m.guardBeforeTeardown(record))
+		if !record.Filtering {
+			record.GrantGuard = true
+			if err := x.journal.Save(record, state.HookReady); err != nil {
+				return errors.Join(cause, err, m.suspendGeneration(name, record))
+			}
 		}
-		return cause
+		return errors.Join(cause, m.guardBeforeTeardown(record))
 	}
 	return m.rejectSettings(name, x.proposal.running, cause)
 }
 
-func (m *Manager) restoreAfterPostDown(name string, restore *restoration, current tunnelConfig) (*Status, error) {
+func (m *Manager) restoreAfterPostDown(name string, restore *restoration, current tunnelConfig, refresh bool) (*Status, error) {
 	base := m.generation(name).base
 	s, routes, err := current.forServingStart(name, base, restore.env)
 	if err != nil {
@@ -838,6 +866,7 @@ func (m *Manager) restoreAfterPostDown(name string, restore *restoration, curren
 		routes.rememberEndpoint(key, addr)
 	}
 	plan := servingPlan(s, routes)
+	plan.awaitRefresh = refresh
 	if err := m.admitColdStart(name, base.kind, &plan, true); err != nil {
 		return nil, fmt.Errorf("restore serving tunnel: %w", err)
 	}
@@ -1010,13 +1039,7 @@ func (x *teardown) postDown() error {
 	if err := x.m.checkLinkGone(x.name, "PostDown"); err != nil {
 		return err
 	}
-	err := x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown, x.configDir)
-	// PostDown can now finish during the disconnect grace period instead
-	// of during Close. Preserve the same shutdown result in either case.
-	if err == nil && x.m.sessionContext.Err() != nil && x.record.Failed != "" {
-		x.m.closeFailure = hookHold(x.name, x.record.Failed)
-	}
-	return err
+	return x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown, x.configDir)
 }
 
 // Another process can reuse the interface name between teardown steps.

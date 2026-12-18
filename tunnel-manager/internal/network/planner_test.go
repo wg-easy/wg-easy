@@ -41,7 +41,7 @@ func TestClassifiedTunnelSettings(t *testing.T) {
 		PacketFormats Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4 I1 I2 I3 I4 I5
 		HeaderProtectionKey ContentPaddingAddition RekeyAfterTime RekeyTimeout
 		RejectAfterTime KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies`)
-	check(ClientSettings{}, "Client ServerAllowedIPs PreSharedKey ServerEndpoint")
+	check(ClientSettings{}, "Client ServerAllowedIPs PreSharedKey ServerEndpoint GrantExpiresAt")
 	check(firewall.Client{}, "PublicKey ID Name IPv4Address IPv6Address FirewallIPs AllowedIPs")
 	check(firewall.Config{}, "Enabled DefaultAllowedIPs")
 }

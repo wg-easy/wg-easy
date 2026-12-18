@@ -166,22 +166,40 @@ func (t routeTable) sync(link *linkBatch, owned, wanted map[netip.Prefix]bool, p
 	if err != nil {
 		return nil, fmt.Errorf("read routing table %d: %w", t.id, err)
 	}
-	var conflicts []error
-	if t.id == unix.RT_TABLE_MAIN && len(wanted) != 0 && len(paths.endpoints) != 0 {
-		if blocked := live.siteEndpointConflicts(link.ctx, link.index, wanted, paths, t); len(blocked) != 0 {
-			wanted = maps.Clone(wanted)
-			for _, prefix := range sortedPrefixes(blocked) {
-				delete(wanted, prefix)
-				conflicts = append(conflicts, routeInstallConflict{prefix, "to peer endpoint " + blocked[prefix].String()})
-			}
-		}
-	}
-	failures := t.removeStaleRoutes(link, live, owned, wanted)
+	wanted, conflicts, failures := t.withdrawSites(link, live, owned, wanted, paths)
 	if link.err != nil {
 		return errors.Join(conflicts...), errors.Join(failures...)
 	}
 	pending, err = t.addRoutes(link, live, owned, wanted, plan, paths)
 	return errors.Join(append(conflicts, pending)...), errors.Join(append(failures, err)...)
+}
+
+// A withdrawal may observe that the route protecting another peer has
+// disappeared. Re-evaluate the remaining sites against that same dump.
+// Each additional pass must drop at least one wanted prefix.
+func (t routeTable) withdrawSites(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool, paths routeEndpoints) (map[netip.Prefix]bool, []error, []error) {
+	var conflicts, failures []error
+	for first := true; ; first = false {
+		var blocked map[netip.Prefix]netip.Addr
+		if t.id == mainTable && len(wanted) > 0 && len(paths.endpoints) > 0 {
+			blocked = live.siteEndpointConflicts(link.ctx, link.index, wanted, paths, t)
+		}
+		if len(blocked) > 0 {
+			wanted = maps.Clone(wanted)
+			for _, prefix := range sortedPrefixes(blocked) {
+				delete(wanted, prefix)
+				conflicts = append(conflicts, routeInstallConflict{prefix, "to peer endpoint " + blocked[prefix].String()})
+			}
+		} else if !first {
+			break
+		}
+		refreshed, errs := t.removeStaleRoutes(link, live, owned, wanted)
+		failures = append(failures, errs...)
+		if link.err != nil || !refreshed {
+			break
+		}
+	}
+	return wanted, conflicts, failures
 }
 
 func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
@@ -229,22 +247,16 @@ func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted
 						delete(remaining, prefix)
 					}
 				}
-				failures = append(failures, t.removeStaleRoutes(link, live, owned, remaining)...)
+				_, errs := t.removeStaleRoutes(link, live, owned, remaining)
+				failures = append(failures, errs...)
 			}
 		} else {
-			if t.id == unix.RT_TABLE_MAIN && len(paths.endpoints) > 0 {
-				captured := current.siteEndpointConflicts(link.ctx, link.index, wanted, paths, t)
-				if len(captured) > 0 {
-					remaining := maps.Clone(wanted)
-					for _, prefix := range sortedPrefixes(captured) {
-						delete(remaining, prefix)
-						conflicts = append(conflicts, routeInstallConflict{prefix, "to peer endpoint " + captured[prefix].String()})
-					}
-					failures = append(failures, t.removeStaleRoutes(link, current, owned, remaining)...)
-				}
-			}
-			for _, prefix := range added {
-				if direct, _ := preferred(current[prefix]); owned[prefix] && !direct {
+			remaining, pending, withdrawErrs := t.withdrawSites(link, current, owned, wanted, paths)
+			conflicts = append(conflicts, pending...)
+			failures = append(failures, withdrawErrs...)
+			for prefix := range remaining {
+				match, routes := current.match(prefix, plan.table.automatic)
+				if direct, _ := preferred(routes); !direct || match != prefix && plan.explicitSites[prefix] {
 					blocked[prefix] = true
 				}
 			}
@@ -283,40 +295,49 @@ func (t routeTable) recordAdd(link *linkBatch, prefix netip.Prefix, owned map[ne
 	return nil
 }
 
-func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool) []error {
-	stale := make(map[netip.Prefix]bool)
-	var confirmed routeSnapshot
-	for prefix, known := range owned {
-		if !known {
-			// A rollback can have only the pre-add snapshot. Never use
-			// that snapshot to resolve a lost acknowledgement.
-			if confirmed == nil {
-				var err error
-				confirmed, err = t.readFor(link)
-				if err != nil {
-					return []error{err}
-				}
-			}
-			live[prefix] = confirmed[prefix]
+// A fresh dump can change the endpoint path even if it merely confirms
+// an earlier add and leaves the set of owned routes intact.
+func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned, wanted map[netip.Prefix]bool) (refreshed bool, failures []error) {
+	changed := make(map[netip.Prefix]bool)
+	// Every read supersedes the whole table, including sites the next
+	// phase intends to keep. Never merge a new prefix into a stale dump.
+	refresh := func() error {
+		current, err := t.readFor(link)
+		if err != nil {
+			return err
 		}
-		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
-		switch {
-		case entry < 0:
-			delete(owned, prefix) // A missing or replaced route is no longer ours.
-		case !wanted[prefix]:
+		clear(live)
+		maps.Copy(live, current)
+		live.confirmOwnership(owned)
+		clear(changed)
+		refreshed = true
+		return nil
+	}
+	// A rollback can have only the pre-add snapshot. Never use that
+	// snapshot to resolve a lost acknowledgement.
+	for _, known := range owned {
+		if !known {
+			if err := refresh(); err != nil {
+				return false, []error{err}
+			}
+			break
+		}
+	}
+	live.confirmOwnership(owned)
+	stale := make(map[netip.Prefix]bool)
+	for prefix := range owned {
+		if !wanted[prefix] {
 			stale[prefix] = true
-		default:
-			owned[prefix] = true
 		}
 	}
 	if len(stale) == 0 {
-		return nil
+		return refreshed, nil
 	}
 	// A route lookup returns only the winning entry. Subscribe before taking a
 	// fresh dump so batch withdrawals can revalidate each prefix, including all
 	// its competitors, without reading the whole table for every removal.
 	var watch *nl.NetlinkSocket
-	if len(stale) > 1 {
+	if len(stale) > 1 || t.ipv6 {
 		group := uint(unix.RTNLGRP_IPV4_ROUTE)
 		if t.ipv6 {
 			group = unix.RTNLGRP_IPV6_ROUTE
@@ -326,56 +347,63 @@ func (t routeTable) removeStaleRoutes(link *linkBatch, live routeSnapshot, owned
 			defer watch.Close()
 		}
 	}
-	var failures []error
-	var current routeSnapshot
-	changed := make(map[netip.Prefix]bool)
-	for _, prefix := range sortedPrefixes(stale) {
-		if watch != nil && !t.collectRouteChanges(link.ctx, watch, link.index, changed) {
-			watch = nil // Lost notifications: use a fresh dump before each delete.
+	for i, prefix := range sortedPrefixes(stale) {
+		if i == 0 || watch == nil {
+			if err := refresh(); err != nil {
+				return refreshed, append(failures, err)
+			}
+		} else if err := link.verify(); err != nil {
+			return refreshed, append(failures, err)
 		}
-		if current == nil || watch == nil || changed[prefix] {
-			clear(changed)
-			var err error
-			current, err = t.readFor(link)
-			if err != nil {
-				return append(failures, err)
+		// Check notifications after the link check, even for one IPv6
+		// prefix. Linux does not compare the MTU in an IPv6 delete.
+		if watch != nil {
+			if !t.collectRouteChanges(link.ctx, watch, link.index, changed) {
+				watch = nil // Lost notifications: refresh before each delete.
+			}
+			if watch == nil || changed[prefix] {
+				if err := refresh(); err != nil {
+					return refreshed, append(failures, err)
+				}
 			}
 		}
-		// Recheck attributes that the kernel cannot match during deletion,
-		// such as the MTU of an IPv6 route.
-		live[prefix] = current[prefix]
-		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
-		if entry < 0 {
-			delete(owned, prefix)
+		if !owned[prefix] {
 			continue
-		}
-		if err := link.verify(); err != nil {
-			return append(failures, err)
 		}
 		err := t.changeRoute(link.ctx, unix.RTM_DELROUTE, link.index, prefix)
 		if err != nil {
-			current, readErr := t.readFor(link)
-			if readErr != nil {
+			if readErr := refresh(); readErr != nil {
 				failures = append(failures, errors.Join(err, readErr))
 				if link.err != nil {
-					return failures
+					return refreshed, failures
 				}
-				continue
+			} else if owned[prefix] {
+				failures = append(failures, fmt.Errorf("remove %s in table %d: %w", prefix, t.id, err))
 			}
-			live[prefix] = current[prefix]
-			if !slices.ContainsFunc(live[prefix], func(r liveRoute) bool { return r.managed }) {
-				delete(owned, prefix)
-				continue
-			}
-		}
-		if err != nil {
-			failures = append(failures, fmt.Errorf("remove %s in table %d: %w", prefix, t.id, err))
 			continue
 		}
 		delete(owned, prefix)
+		entry := slices.IndexFunc(live[prefix], func(r liveRoute) bool { return r.managed })
 		live[prefix] = slices.Delete(live[prefix], entry, entry+1)
 	}
-	return failures
+	// Other notifications can invalidate a retained site or its peer's
+	// uplink. Refresh once for the batch before rechecking those paths.
+	if len(wanted) > 0 && len(changed) > 0 {
+		if err := refresh(); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return refreshed, failures
+}
+
+func (s routeSnapshot) confirmOwnership(owned map[netip.Prefix]bool) {
+	for prefix := range owned {
+		if slices.ContainsFunc(s[prefix], func(r liveRoute) bool { return r.managed }) {
+			owned[prefix] = true
+		} else {
+			delete(owned, prefix)
+		}
+	}
 }
 
 // An earlier rule may currently protect a pool peer through the very table

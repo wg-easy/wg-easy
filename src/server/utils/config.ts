@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 import { createDebug } from 'obug';
@@ -34,23 +34,39 @@ function configuredTunnelKind(): 'wireguard' | 'amneziawg' | undefined {
   }
 }
 
-function detectTunnelKind(): 'wireguard' | 'amneziawg' {
-  const probe = spawnSync('tunnel-manager', ['--detect-kind'], {
-    encoding: 'utf8',
+type TunnelKind = NonNullable<ReturnType<typeof configuredTunnelKind>>;
+const configuredKind = configuredTunnelKind();
+let selectedKind = configuredKind;
+let detection: Promise<TunnelKind> | undefined;
+
+export function resolveTunnelKind() {
+  if (selectedKind) {
+    return Promise.resolve(selectedKind);
+  }
+  detection ??= new Promise<TunnelKind>((resolve) => {
+    execFile(
+      'tunnel-manager',
+      ['--detect-kind'],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+      },
+      (error, stdout) => {
+        selectedKind =
+          !error && stdout.trim() === 'amneziawg' ? 'amneziawg' : 'wireguard';
+        resolve(selectedKind);
+      }
+    );
   });
-  return probe.status === 0 && probe.stdout.trim() === 'amneziawg'
-    ? 'amneziawg'
-    : 'wireguard';
+  return detection;
 }
 
-const configuredKind = configuredTunnelKind();
-let detectedKind: ReturnType<typeof detectTunnelKind> | undefined;
-
-export function cliTunnelKind(interfaceName: string) {
+export async function cliTunnelKind(interfaceName: string) {
   // A standalone CLI can mount a serving volume without the server's environment.
   const override =
     process.env.EXPERIMENTAL_AWG === undefined ? undefined : configuredKind;
-  return override ?? runningTunnelKind(interfaceName) ?? WG_ENV.WG_KIND;
+  return override ?? runningTunnelKind(interfaceName) ?? resolveTunnelKind();
 }
 
 export type OAuthConfig = {
@@ -138,7 +154,10 @@ export const WG_ENV = {
   /** Name of the WireGuard interface */
   WG_INTERFACE: parseInterfaceName(process.env.WG_INTERFACE),
   get WG_KIND() {
-    return configuredKind ?? (detectedKind ??= detectTunnelKind());
+    if (!selectedKind) {
+      throw new Error('Tunnel kind not yet resolved');
+    }
+    return selectedKind;
   },
   DISABLE_VERSION_CHECK: process.env.DISABLE_VERSION_CHECK === 'true',
   /** List of enabled and configured OAuth providers */

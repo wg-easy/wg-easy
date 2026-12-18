@@ -47,18 +47,22 @@ func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 	}
 	canceled := q.pending[keep:]
 	for _, req := range canceled {
-		reply := response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}
-		if op, _ := req.lifecycle(); op != "" {
-			reply.Outcome = unverified(op)
-			reply.Outcome.Intent = req.reconcile.Intent
-		}
-		if err := output.Encode(reply); err != nil {
+		if err := output.Encode(closingReply(req)); err != nil {
 			return 0, err
 		}
 	}
 	clear(canceled)
 	q.pending = q.pending[:keep]
 	return len(canceled), nil
+}
+
+func closingReply(req *request) response {
+	reply := response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}
+	if op, _ := req.lifecycle(); op != "" {
+		reply.Outcome = unverified(op)
+		reply.Outcome.Intent = req.reconcile.Intent
+	}
+	return reply
 }
 
 func unverified(op network.Operation) *network.Outcome {
@@ -95,7 +99,9 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 	defer func() {
 		if writing != nil {
 			if w, ok := stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
-				_ = w.SetWriteDeadline(time.Now())
+				if err := w.SetWriteDeadline(time.Now()); err == nil {
+					<-writing
+				}
 			}
 		}
 	}()

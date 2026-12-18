@@ -2,12 +2,14 @@ package network
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -22,7 +24,47 @@ type startPlan struct {
 	next             tunnelConfig
 	routes           *routePlan
 	addressPlan      string
+	awaitRefresh     bool // Restoration requires fresh grants after its hooks.
 	awaitPublication bool // Controller starts require a fresh SQLite acknowledgement.
+}
+
+func proposalPlan(s tunnelConfig, routes *routePlan, input Startup) startPlan {
+	// PreUp can depend on both the contents and the path of its file.
+	// Account for a private allocation during admission as well as startup.
+	if input.AddressPlan != "" && s.hookConfig == "" {
+		s.hookConfig = s.config
+	}
+	return startPlan{next: s, routes: routes, addressPlan: input.AddressPlan}
+}
+
+// Every start, including restoration after teardown, uses the deadline
+// of the actual selected peers. Live updates cannot carry an address plan.
+func (s tunnelConfig) grantDeadline() int64 {
+	var first int64
+	for _, c := range s.Clients {
+		if at := c.GrantExpiresAt; at != 0 && (first == 0 || at < first) {
+			first = at
+		}
+	}
+	return first
+}
+
+func grantContext(parent context.Context, deadline int64) (context.Context, context.CancelFunc) {
+	if deadline == 0 {
+		return parent, func() {}
+	}
+	return context.WithDeadline(parent, time.UnixMilli(deadline))
+}
+
+func grantsExpired(deadline int64) bool {
+	return deadline != 0 && time.Now().UnixMilli() >= deadline
+}
+
+func (p startPlan) checkGrants() error {
+	if grantsExpired(p.next.grantDeadline()) {
+		return ErrStaleSnapshot
+	}
+	return nil
 }
 
 // Restoration and live rebuilds carry only the serving settings.
@@ -152,16 +194,14 @@ func (m *Manager) activate(r reconciliation, kind, ticket string) (link *Status,
 // Manual restarts, live rebuilds and interrupted teardowns all recheck the
 // serving generation here before starting (or resuming) its down hooks.
 func (m *Manager) admitReplacement(r *state.HookRecord, plan *startPlan) error {
-	if err := m.checkRestart(r, plan, true); err != nil {
-		return err
-	}
-	return m.rememberLearned(r, plan.routes.learned)
+	return m.checkRestart(r, plan, true)
 }
 
 type StartedPlan struct {
-	AddressPlan string
-	Managed     bool
-	proof       string
+	AddressPlan    string
+	Managed        bool
+	proof          string
+	grantsExpireAt int64
 }
 
 // Bind a verified plan to its generation and cryptokey routing table.
@@ -172,6 +212,9 @@ func addressProof(r *state.HookRecord, device *vpn.Device) string {
 	fmt.Fprintf(h, "%q %q %q %d %d %s %s %d\n", r.AddressPlan, r.Namespace, r.Name, r.Index, r.LinkGroup,
 		recordedKind(r), device.PublicKey, device.ListenPort)
 	fmt.Fprintln(h, r.Gateways)
+	if r.GrantsExpireAt != 0 {
+		fmt.Fprintln(h, r.GrantsExpireAt)
+	}
 	peers := slices.Clone(device.Peers)
 	slices.SortFunc(peers, func(a, b wgtypes.Peer) int {
 		return bytes.Compare(a.PublicKey[:], b.PublicKey[:])
@@ -214,6 +257,7 @@ func (x *startup) confirmActivation() error {
 	}
 	confirmed := *r
 	confirmed.AddressPlan = x.addressPlan
+	confirmed.GrantsExpireAt = x.next.grantDeadline()
 	confirmed.Gateways = x.next.addresses
 	confirmed.AddressProof = addressProof(&confirmed, device)
 	if err := x.journal.Save(&confirmed, state.HookReady); err != nil {
@@ -226,14 +270,19 @@ func (x *startup) confirmActivation() error {
 // StartedPlan runs before recovery can remove a previous manager's link.
 // A journal alone cannot authorize a SQLite write after a lost reply.
 func (m *Manager) StartedPlan(name string) (*StartedPlan, error) {
-	r, err := m.publicationRecord(name)
+	j, err := m.publicationJournal(name)
+	if err != nil || j == nil {
+		return nil, err
+	}
+	defer j.Release()
+	r, err := j.Read(name)
 	if err != nil || r == nil || r.AddressPlan == "" {
 		return nil, err
 	}
 	return m.livePlan(r)
 }
 
-func (m *Manager) publicationRecord(name string) (*state.HookRecord, error) {
+func (m *Manager) publicationJournal(name string) (*state.HookJournal, error) {
 	if !validName(name) {
 		return nil, errInvalidName
 	}
@@ -245,11 +294,7 @@ func (m *Manager) publicationRecord(name string) (*state.HookRecord, error) {
 		// Recover handles suspension and explicit hook acknowledgement.
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer j.Release()
-	return j.Read(name)
+	return j, err
 }
 
 // Validate the same evidence for recovery, the final SQLite check and
@@ -276,13 +321,7 @@ func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
 			return nil, err
 		}
 	}
-	device, final, err := withRecordedDevice(m.sessionContext, m, r, func(control vpn.Control) (*vpn.Device, error) {
-		live, err := control.Open(m.sessionContext, name)
-		if err == nil {
-			live.Release()
-		}
-		return live, err
-	})
+	device, final, err := m.recordedDevice(r)
 	// A failed observation is not a mismatch. Preserve the journal and
 	// serving link until the caller can retry the failed host read.
 	if err != nil {
@@ -297,5 +336,10 @@ func (m *Manager) livePlan(r *state.HookRecord) (*StartedPlan, error) {
 		}
 		return nil, err
 	}
-	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed, proof: r.AddressProof}, nil
+	// Addresses can survive a link going down during the gateway dump.
+	link, same, err = m.linkForTeardown(m.sessionContext, r)
+	if err != nil || !same || link == nil || !link.Up || grantsExpired(r.GrantsExpireAt) {
+		return nil, err
+	}
+	return &StartedPlan{AddressPlan: r.AddressPlan, Managed: managed, proof: r.AddressProof, grantsExpireAt: r.GrantsExpireAt}, nil
 }

@@ -64,6 +64,8 @@ export function tunnelSettings(
     },
     clients: clients.map((client) => ({
       id: client.id,
+      // Hooks and DNS can outlive a peer on any startup or restoration.
+      ...(client.expiresAt && { grantExpiresAt: Date.parse(client.expiresAt) }),
       name: client.name,
       publicKey: client.publicKey,
       preSharedKey: client.preSharedKey,

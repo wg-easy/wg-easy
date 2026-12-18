@@ -103,22 +103,6 @@ func (s Startup) startConfig(name string) (tunnelConfig, error) {
 	return saved.forGeneration(name, configuredTunnel{})
 }
 
-// Publish the server export and return the directory hooks should read from.
-func (m *Manager) writeStartupConfig(journal *state.HookJournal, name string, s tunnelConfig) (string, error) {
-	dir := m.owner.Dir
-	if s.hookConfig != "" && s.Hooks != (hooks.Commands{}) {
-		if err := journal.WriteDownConfig(name, s.hookConfig); err != nil {
-			return "", err
-		}
-		var err error
-		dir, err = journal.DownConfigDir(name)
-		if err != nil {
-			return "", err
-		}
-	}
-	return dir, m.owner.WriteConfig(name, s.config)
-}
-
 // A file's server addresses and hook placeholders come from the same pools.
 // Whether the resulting addresses can be installed is a separate startup check.
 func (s *tunnelConfig) setPools(network *NetworkSettings, values *hooks.Variables) bool {

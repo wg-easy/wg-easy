@@ -207,7 +207,8 @@ for arg do
 	if [ "$arg" = "$MATCH_FIREWALL_ARG" ] && mkdir "$0.once" 2>/dev/null; then
 		ip -o link show > "$0.links" || exit 1
 		: > "$0.started"
-		exec sleep 3
+		sleep 3
+		: > "$0.completed"
 	fi
 done
 exec "$REAL_FIREWALL_TOOL" "$@"
@@ -267,6 +268,9 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 			sent := <-eof
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, err := os.Stat(path + ".completed"); !os.IsNotExist(err) {
+				t.Errorf("selected %s command ran to completion after EOF: %v", binary, err)
 			}
 			if elapsed := time.Since(sent); elapsed > 2*time.Second || !strings.Contains(output.String(), "context canceled") {
 				t.Errorf("request after EOF took %v and replied %s", elapsed, &output)

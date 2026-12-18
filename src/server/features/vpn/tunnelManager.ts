@@ -305,6 +305,12 @@ export function startTunnelManager(executable: string) {
     });
   });
 
+  function invalidateReads() {
+    // Recovery can retire a link under an earlier interface name.
+    observations.clear();
+    pendingProbes.clear();
+  }
+
   function ensureOpen() {
     if (failure || closing) {
       throw failure ?? new Error('Tunnel manager is closing');
@@ -359,16 +365,15 @@ export function startTunnelManager(executable: string) {
       );
     },
     exchange(name: string, command: Command) {
+      // Neither join pre-change reads during the exchange nor reuse
+      // observations of the intermediate state after it settles.
+      invalidateReads();
       return call(
         'tunnel.reconcile',
         { name, ...command },
         reconcileReply,
         command.intent
-      ).finally(() => {
-        // Recovery can retire a link under an earlier interface name.
-        observations.clear();
-        pendingProbes.clear();
-      });
+      ).finally(invalidateReads);
     },
     check(
       name: string,

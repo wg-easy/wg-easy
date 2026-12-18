@@ -295,7 +295,10 @@ ${source}`
     vi.useRealTimers();
     await manager.close().catch(() => {});
   });
-  return manager;
+  return {
+    ...manager,
+    release: () => writeFile(executable + '.mjs.release', ''),
+  };
 }
 
 const cancelled = {
@@ -313,22 +316,36 @@ const cancelled = {
 
 test('EOF cancellation rejects queued work without interrupting teardown at the request deadline', async () => {
   const manager = await fixtureManager(`
+import { existsSync } from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
 let id;
 for await (const line of createInterface({ input: process.stdin })) {
   id = JSON.parse(line).id;
 }
 console.log(JSON.stringify({ id, ...${JSON.stringify(cancelled)} }));
+setTimeout(() => process.exit(1), 10_000).unref();
+while (!existsSync(process.argv[1] + '.release')) await wait(10);
 `);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const result = manager
     .exchange('wg0', { intent: 'boot' })
     .catch((error: unknown) => error);
   vi.advanceTimersByTime(299_999);
-  const stopped = manager.close();
-  vi.advanceTimersByTime(2);
-  await stopped;
-  expect(await result).toMatchObject({ status: 503, message: cancelled.error });
-  expect(await result).not.toHaveProperty('outcome');
+  const closed = vi.fn();
+  const stopped = manager.close().then(closed);
+  try {
+    vi.advanceTimersByTime(2);
+    expect(await result).toMatchObject({
+      status: 503,
+      message: cancelled.error,
+    });
+    expect(await result).not.toHaveProperty('outcome');
+    expect(closed).not.toHaveBeenCalled();
+  } finally {
+    await manager.release();
+    await stopped;
+  }
+  expect(closed).toHaveBeenCalledOnce();
 });
 
 test('a stalled request rejects pending calls and exits the failed manager', async () => {
@@ -342,21 +359,56 @@ for await (const line of createInterface({ input: process.stdin })) {
   await expect(manager.ping()).resolves.toBe('pong');
   vi.runAllTimers();
   await expect(manager.ping()).resolves.toBe('pong');
-  const requests = Promise.allSettled([
-    manager.exchange('wg0', { intent: 'boot' }),
-    manager.peerStats('wg0'),
-  ]);
-  vi.runAllTimers();
-  for (const result of await requests) {
-    expect(result).toMatchObject({
-      status: 'rejected',
-      reason: new Error('Tunnel manager request timed out (tunnel.reconcile)'),
-    });
-  }
+  const exchangeFailed = vi.fn();
+  const readFailed = vi.fn();
+  const exchange = manager
+    .exchange('wg0', { intent: 'boot' })
+    .catch(exchangeFailed);
+  vi.advanceTimersByTime(1000);
+  const read = manager.peerStats('wg0').catch(readFailed);
+  // Only the exchange reaches its deadline. Its failure rejects both calls.
+  await vi.advanceTimersByTimeAsync(299_000);
+  const timeout = new Error(
+    'Tunnel manager request timed out (tunnel.reconcile)'
+  );
+  expect(exchangeFailed).toHaveBeenCalledExactlyOnceWith(timeout);
+  expect(readFailed).toHaveBeenCalledExactlyOnceWith(timeout);
+  await Promise.all([exchange, read]);
   await expect(manager.ping()).rejects.toThrow('timed out');
   expect(await manager.exited).toMatchObject({
     message: 'Tunnel manager request timed out (tunnel.reconcile)',
   });
+});
+
+test('reads started during a restart do not join observations of the retired tunnel', async () => {
+  const manager = await fixtureManager(`
+const held = [];
+let restarting = false;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'tunnel.reconcile') {
+    restarting = true;
+    held.push({ id, result: true, outcome: { ...${JSON.stringify(wireOutcome)}, intent: params.intent } });
+  } else if (method === 'ping') {
+    for (const reply of held.splice(0)) console.log(JSON.stringify(reply));
+    console.log(JSON.stringify({ id, result: 'pong' }));
+  } else {
+    held.push({ id, result: method === 'tunnel.ready' ? !restarting :
+      restarting ? [] : [{publicKey:'key',endpoint:null,latestHandshakeAt:null,transferRx:1,transferTx:0}] });
+  }
+}
+`);
+  const ready = manager.ready('wg0');
+  const peers = manager.peerStats('wg0');
+  const restarting = manager.exchange('wg0', { intent: 'restart' });
+  const during = manager.ready('wg0');
+  const stats = manager.peerStats('wg0');
+  await manager.ping();
+  await restarting;
+  expect(await ready).toBe(true);
+  expect(await peers).toHaveLength(1);
+  expect(await during).toBe(false);
+  expect(await stats).toEqual([]);
 });
 
 test('bounds stats and readiness independently while lifecycle commands can still complete', async () => {
@@ -564,7 +616,9 @@ test.each([false, true])(
     });
     expect(await addresses()).toEqual(['10.8.0.42']);
     expect(await lifecycle.tunnelReady()).toBe(false);
-    const unconfirmed = await manager.live();
+    // A failed confirmation cannot be replayed without an address plan.
+    // The generation must stay down until recovery withdraws its peers.
+    const unconfirmed = await manager.live(false);
     expect(unconfirmed.generation.linkGroup).not.toBe(
       original?.generation.linkGroup
     );
@@ -628,6 +682,45 @@ test('withholds public readiness and serving settings until publication complete
   expect(lifecycle.runningSettings(saved).port).toBe(51901);
   expect(await lifecycle.tunnelReady()).toBe(true);
 });
+
+test.each(['client', 'interface'])(
+  'keeps preview addresses out of a live %s save after a lost startup acknowledgement',
+  async (change) => {
+    const { store, manager, addresses } = await fileBackedVpn();
+    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+    // The manager can resume a published generation while the app still
+    // validates edits against a preview of the next startup allocation.
+    manager.reply.mockImplementation(async ({ result }) => {
+      if (result === true) {
+        throw new Error('lost acknowledgement');
+      }
+    });
+    await expect(lifecycle.restart()).rejects.toThrow('lost acknowledgement');
+    manager.reply.mockReset();
+    const original = await manager.live();
+    await lifecycle.stageCidrs({
+      ipv4Cidr: '10.9.0.0/24',
+      ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
+    });
+    if (change === 'client') {
+      await lifecycle.commitClient(admin, (tx) =>
+        tx.clients.update(1, { name: 'Updated' })
+      );
+    } else {
+      await interfaces.update(admin, {
+        ...(await store.interfaces.get()),
+        mtu: 1400,
+      });
+    }
+    expect(await addresses()).toEqual(['10.8.0.42']);
+    expect(await manager.live()).toEqual(original);
+    expect(manager.serving.mock.lastCall?.[0].clients[0]!.ipv4Address).toBe(
+      '10.8.0.42'
+    );
+    await lifecycle.restart();
+    expect(await addresses()).toEqual(['10.9.0.2']);
+  }
+);
 
 test('publishes a verified allocation while route reconciliation remains pending', async () => {
   const { store, manager, addresses } = await fileBackedVpn();
@@ -1152,7 +1245,7 @@ test('confirms expiry independently of a failed rotation, rejected restart and p
   expect((await manager.live()).peers).toEqual([]);
 });
 
-test('starts with the preflighted peers when an endpoint expires during teardown', async () => {
+test('discards the ticket when a peer expires during teardown', async () => {
   const { store, manager } = await vpnFixture();
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -1164,12 +1257,10 @@ test('starts with the preflighted peers when an endpoint expires during teardown
   manager.replacement.mockImplementationOnce(() => {
     clock.mockReturnValue(now + 61000);
   });
+  await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
+  expect(manager.replacement.mock.lastCall?.[0].clients).toHaveLength(1);
   await lifecycle.restart();
-  const checked = manager.replacement.mock.lastCall?.[0].clients;
-  expect(checked).toHaveLength(1);
-  expect((await manager.live()).peers).toHaveLength(1);
-  await lifecycle.maintain();
-  expect(manager.serving.mock.lastCall?.[0].clients).toEqual([]);
+  expect((await manager.live()).peers).toEqual([]);
 });
 
 test('rolls back invalid settings before any host preflight or apply', async () => {

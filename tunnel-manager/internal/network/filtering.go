@@ -60,7 +60,9 @@ func (m *Manager) reconcileRejectedUpdate(name string, policy grantSettings, cau
 }
 
 func (m *Manager) applyPeerAccess(name string, policy grantSettings, beforePeers func(bool) error, retainedOnly bool) error {
-	device, err := vpn.OpenDevice(m.sessionContext, m, name)
+	ctx, cancel := grantContext(m.sessionContext, policy.deadline)
+	defer cancel()
+	device, err := vpn.OpenDevice(ctx, m, name)
 	if err == nil {
 		err = device.ApplyPeerAccess(policy.peers, beforePeers, retainedOnly)
 		device.Release()
@@ -162,6 +164,11 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, s tunnelConfig, cause error) error {
+	// Admission may have waited for DNS or hooks. A stale snapshot
+	// cannot add grants or replace the last known serving export.
+	if grantsExpired(s.grantDeadline()) {
+		return errors.Join(cause, ErrStaleSnapshot)
+	}
 	err := m.reconcileRejectedUpdate(name, m.generation(name).accessPolicy(s), cause)
 	return errors.Join(err, m.exportLiveUpdate(name, s, nil, true))
 }
@@ -192,7 +199,14 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		return errors.New("use tunnel.start before enabling per-client filtering")
 	}
 	if !enabled && !r.Filtering {
-		return apply(nil)
+		if err := apply(nil); err != nil || !r.GrantGuard {
+			return err
+		}
+		if err := m.releaseGrantGuard(r); err != nil {
+			return err
+		}
+		m.setReady(name, !m.generation(name).runtime.preDownCompleted)
+		return nil
 	}
 	stop := func(cause error) error {
 		m.setReady(name, false)
@@ -264,7 +278,35 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 			return stop(err)
 		}
 	}
+	if r.GrantGuard {
+		if err := m.releaseGrantGuard(r); err != nil {
+			return err
+		}
+	}
 	m.setReady(name, !m.generation(name).runtime.preDownCompleted)
+	return nil
+}
+
+// A rejected restart can have closed an unfiltered generation while
+// awaiting current grants. A failed read or write must leave it closed.
+func (m *Manager) releaseGrantGuard(r *state.HookRecord) error {
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	if _, err := m.activeLink(r.Name); err != nil {
+		return err
+	}
+	if err := firewall.ReleaseGuards(m.sessionContext, r.Name, !r.Env.DisableIPv6); err != nil {
+		return err
+	}
+	next := *r
+	next.GrantGuard = false
+	if err := j.Save(&next, r.Phase); err != nil {
+		return err
+	}
+	*r = next
 	return nil
 }
 

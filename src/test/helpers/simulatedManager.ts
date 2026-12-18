@@ -125,9 +125,16 @@ export async function simulatedManager(backend = 'kernel') {
     const exited = vi.spyOn(console, 'error').mockImplementation(() => {});
     // The test drives recovery explicitly. Discard the reconnect timeout
     // scheduled on exit, then restore real time for SQLite contention.
+    // Arm an independent watchdog before freezing the reconnect timer.
+    // The trigger itself can stall before the process ever exits.
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => deadline.reject(new Error('Crash probe timed out')),
+      3000
+    );
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      await trigger();
+      await Promise.race([trigger(), deadline.promise]);
       await vi.waitFor(() =>
         expect(exited).toHaveBeenCalledWith(
           expect.stringContaining('Tunnel manager exited'),
@@ -141,6 +148,7 @@ export async function simulatedManager(backend = 'kernel') {
       });
     } finally {
       vi.useRealTimers();
+      clearTimeout(timer);
       exited.mockRestore();
     }
   }
