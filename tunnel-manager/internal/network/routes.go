@@ -80,7 +80,7 @@ func (t tableSetting) spelling(saved, recorded string) string {
 type routePlan struct {
 	learned             map[wgtypes.Key]netip.AddrPort // Routing-only endpoints inherited by a replacement link.
 	passive             map[wgtypes.Key]bool
-	configuredEndpoints map[wgtypes.Key]bool
+	configuredEndpoints map[wgtypes.Key]string // Saved endpoint spelling, independent of DNS and roaming.
 	entries             routeState
 	explicitSites       map[netip.Prefix]bool
 	table               tableSetting
@@ -121,7 +121,7 @@ func (s tunnelConfig) routePlan() (*routePlan, error) {
 func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, verified vpn.SourceOwners) (*routePlan, error) {
 	desired := &routePlan{
 		entries: make(routeState), table: table, explicitSites: s.explicitSites,
-		passive: make(map[wgtypes.Key]bool), configuredEndpoints: make(map[wgtypes.Key]bool),
+		passive: make(map[wgtypes.Key]bool), configuredEndpoints: make(map[wgtypes.Key]string),
 	}
 	for _, peer := range s.peers {
 		key, err := wgtypes.ParseKey(peer.PublicKey)
@@ -131,7 +131,7 @@ func (s tunnelConfig) desiredRoutes(table tableSetting, running *defaultRoutes, 
 		if peer.Endpoint == nil {
 			desired.passive[key] = true
 		} else {
-			desired.configuredEndpoints[key] = true
+			desired.configuredEndpoints[key] = *peer.Endpoint
 		}
 	}
 	if table.id == 0 {
@@ -269,6 +269,26 @@ func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.Add
 	return hints
 }
 
+// A hook or previous withdrawal can remove a peer. An access write may
+// recreate the same key without its endpoint, so check presence before the
+// write. Roaming and DNS changes never invalidate a configured address.
+func (p *routePlan) retainEndpointPolicy(peers []wgtypes.Peer) {
+	if p == nil {
+		return
+	}
+	present := make(map[wgtypes.Key]bool, len(peers))
+	for _, peer := range peers {
+		present[peer.PublicKey] = peer.Endpoint != nil
+	}
+	maps.DeleteFunc(p.configuredEndpoints, func(key wgtypes.Key, _ string) bool {
+		return !present[key]
+	})
+	maps.DeleteFunc(p.passive, func(key wgtypes.Key, _ bool) bool {
+		_, ok := present[key]
+		return !ok
+	})
+}
+
 // Access-only updates leave configured endpoints in place on retained peers.
 // Forget a removed peer's endpoint intent before its key can be reused.
 func (p *routePlan) observeConfiguredEndpoints(peers []wgtypes.Peer) map[wgtypes.Key]*string {
@@ -277,7 +297,7 @@ func (p *routePlan) observeConfiguredEndpoints(peers []wgtypes.Peer) map[wgtypes
 	}
 	endpoints := make(map[wgtypes.Key]*string, len(p.configuredEndpoints))
 	for _, peer := range peers {
-		if p.configuredEndpoints[peer.PublicKey] && peer.Endpoint != nil {
+		if _, ok := p.configuredEndpoints[peer.PublicKey]; ok && peer.Endpoint != nil {
 			endpoints[peer.PublicKey] = new(peer.Endpoint.String())
 		}
 	}

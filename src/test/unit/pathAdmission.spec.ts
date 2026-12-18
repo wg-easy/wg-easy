@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
 
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
-import { simulatedHost } from '../helpers/simulatedHost';
+import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { WG_ENV } from '#server/utils/config';
@@ -24,34 +24,50 @@ async function readLink(dir: string) {
 test("checks a global endpoint's zone against the selected replacement driver", async () => {
   // A primary interface name cannot occupy all 16 bytes of IFNAMSIZ.
   const missingZone = 'wg-absent-fixture';
-  await checkSequence(12, earlyConflict, async () => {
-    const { driver, control, store, dir } = await simulatedHost('', {
-      backend: 'userspace',
-      rejectMessage: missingZone,
-    });
-    await control('driver', 'kernel');
-    return {
-      ...driver,
-      async step(action) {
-        if (action === 'release') {
-          await control('driver', 'userspace');
-        }
-        const result = await driver.step(action);
-        if (action === 'save') {
-          await store.clients.update(1, {
-            serverEndpoint: `[2001:db8::1%${missingZone}]:51821`,
-          });
-        }
-        if (action === 'restart' && !result.rejected) {
-          expect((await readLink(dir)).Device.Peers[0].Endpoint).toMatchObject({
-            IP: '2001:db8::1',
-            Port: 51821,
-          });
-        }
-        return result;
-      },
-    };
+  const { driver, control, store, dir } = await simulatedHost('', {
+    backend: 'userspace',
+    rejectMessage: missingZone,
   });
+  await control('driver', 'kernel');
+  const staged = await driver.step('save');
+  // The endpoint is already saved when the first restart reads SQLite.
+  await store.clients.update(1, {
+    serverEndpoint: `[2001:db8::1%${missingZone}]:51821`,
+  });
+  const endpoint = async () => (await readLink(dir)).Device.Peers[0].Endpoint;
+  const serving = {
+    generation: driver.original,
+    port: 51820,
+    peers: staged.peers,
+    address: staged.address,
+    profile: staged.profile,
+    gateways: staged.gateways,
+    publications: 0,
+    hookRuns: 0,
+    ready: true,
+    restartRequired: true,
+  };
+  await expect(driver.step('restart')).resolves.toMatchObject({
+    ...serving,
+    rejected: true,
+    syncPending: true,
+  });
+  expect(await endpoint()).toBeNull();
+  // The serving userspace driver can apply the endpoint without the zone.
+  await expect(driver.step('maintain')).resolves.toMatchObject({
+    ...serving,
+    syncPending: false,
+  });
+  const applied = { IP: '2001:db8::1', Port: 51821 };
+  expect(await endpoint()).toMatchObject(applied);
+  await expect(driver.step('restart')).resolves.toMatchObject({
+    ...serving,
+    rejected: true,
+    syncPending: false,
+  });
+  await control('driver', 'userspace');
+  await restartAndVerify(driver);
+  expect(await endpoint()).toMatchObject(applied);
 });
 
 test.each([

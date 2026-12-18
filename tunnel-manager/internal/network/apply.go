@@ -2,6 +2,7 @@ package network
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"errors"
 	"net/netip"
 	"strings"
@@ -28,6 +29,7 @@ type configuredTunnel struct {
 	table            tableSetting
 	network          *NetworkSettings
 	port             uint16
+	keyDigest        [sha256.Size]byte
 	amnezia          *vpn.AmneziaSettings
 	mtu              int
 	autoMTU          *mtuInputs
@@ -173,7 +175,9 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 		return m.restrictAccess(r, u.live, u.routeErr)
 	}
 	if step == withdraw {
-		return m.reconcileWithdrawal(g.runtime.record, u)
+		err = m.reconcileWithdrawal(g.runtime.record, u)
+		a.retryLive = u.needsDeviceUpdate(g)
+		return err
 	}
 	return m.reconcileLive(g.runtime.record, u, nil)
 }
@@ -374,6 +378,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 			m.generation(r.Name).base.amnezia = s.Device.Amnezia
 		}
 		if applyErr == nil {
+			m.generation(r.Name).base.keyDigest = s.keyDigest()
 			// A route conflict must still allow verified peers' permissions.
 			serving = u.routes
 			routeErr = errors.Join(m.syncRoutePlan(r.Name, serving, r.Gateway))
