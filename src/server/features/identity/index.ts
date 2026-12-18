@@ -27,7 +27,12 @@ function publicUser(user: UserType): PublicUser {
   };
 }
 
-type Authenticated = { success: true; user: PublicUser };
+type Authenticated = {
+  success: true;
+  user: PublicUser;
+  /** Session version read in the transaction that accepted the credential. */
+  sessionVersion: number;
+};
 type Challenge = {
   success: false;
   error: 'TOTP_REQUIRED';
@@ -74,11 +79,16 @@ function authenticated(
         type,
         userId: user.id,
         remember,
+        sessionVersion: user.sessionVersion,
         expires_at: Date.now() + 5 * 60 * 1000,
       },
     };
   }
-  return { success: true, user: publicUser(user) };
+  return {
+    success: true,
+    user: publicUser(user),
+    sessionVersion: user.sessionVersion,
+  };
 }
 
 export function pending(login: PendingLogin | undefined) {
@@ -93,13 +103,25 @@ async function requireUser(id: number, users = getDatabase().users) {
   return user;
 }
 
-export async function sessionUser(id: number) {
+/**
+ * @param sessionVersion Version stored in the session cookie. When given, a
+ * mismatch means an administrator revoked the session.
+ */
+export async function sessionUser(id: number, sessionVersion?: number) {
   const user = await getDatabase().users.get(id);
   if (user && !user.enabled) {
     throw createError({ status: 403, statusText: 'User is disabled' });
   }
+  if (
+    user &&
+    sessionVersion !== undefined &&
+    user.sessionVersion !== sessionVersion
+  ) {
+    throw createError({ status: 401, statusText: 'Session revoked' });
+  }
   return user ? publicUser(user) : undefined;
 }
+
 
 export async function authenticateBasic(username: string, password: string) {
   assertPasswordEnabled();
@@ -190,7 +212,11 @@ export function loginWithOAuth(
     if (!created) {
       return { success: false, error: 'UNEXPECTED_ERROR' };
     }
-    return { success: true, user: publicUser(created) };
+    return {
+      success: true,
+      user: publicUser(created),
+      sessionVersion: created.sessionVersion,
+    };
   });
 }
 
@@ -209,6 +235,11 @@ export async function completeSecondFactor(
   }
   return getDatabase().transaction(async ({ users }) => {
     const user = await users.get(login.userId);
+    // A reset or disablement after the first factor was accepted bumps the
+    // version and invalidates the pending login. Legacy challenges carry none.
+    if (user && user.sessionVersion !== (login.sessionVersion ?? 0)) {
+      return { status: 'PENDING_LOGIN_REVOKED' as const };
+    }
     if (
       !user ||
       !user.totpVerified ||
@@ -220,7 +251,11 @@ export async function completeSecondFactor(
     if (!user.enabled) {
       return { status: 'USER_DISABLED' as const };
     }
-    return { status: 'success' as const, userId: user.id };
+    return {
+      status: 'success' as const,
+      userId: user.id,
+      sessionVersion: user.sessionVersion,
+    };
   });
 }
 

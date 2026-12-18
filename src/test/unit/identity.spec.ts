@@ -122,6 +122,7 @@ describe('identity', () => {
         type: 'password',
         userId: 1,
         remember: true,
+        sessionVersion: 0,
         expires_at: 1_300_000,
       },
     });
@@ -133,7 +134,7 @@ describe('identity', () => {
     ).toEqual({ status: 'INVALID_TOTP_CODE' });
     expect(
       await identity.completeSecondFactor(login.pendingLogin, '123456')
-    ).toEqual({ status: 'success', userId: 1 });
+    ).toEqual({ status: 'success', userId: 1, sessionVersion: 0 });
     await expect(
       identity.authenticateBasic('admin', 'old-password')
     ).rejects.toMatchObject({ status: 401 });
@@ -164,7 +165,13 @@ describe('identity', () => {
     await store.users.update(1, { enabled: false });
     expect(
       await identity.completeSecondFactor(
-        { type: 'oauth', userId: 1, remember: false, expires_at: 1_300_000 },
+        {
+          type: 'oauth',
+          userId: 1,
+          remember: false,
+          sessionVersion: 0,
+          expires_at: 1_300_000,
+        },
         '123456'
       )
     ).toEqual({ status: 'USER_DISABLED' });

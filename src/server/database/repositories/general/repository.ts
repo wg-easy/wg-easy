@@ -34,9 +34,25 @@ export class GeneralRepository {
   }
 
   async getConfig() {
-    const { sessionTimeout, metricsPrometheus, metricsJson, metricsPassword } =
-      await this.get();
-    return { sessionTimeout, metricsPrometheus, metricsJson, metricsPassword };
+    const {
+      sessionTimeout,
+      metricsPrometheus,
+      metricsJson,
+      metricsPassword,
+      userDeletePolicy,
+    } = await this.get();
+    return {
+      sessionTimeout,
+      metricsPrometheus,
+      metricsJson,
+      metricsPassword,
+      userDeletePolicy,
+    };
+  }
+
+  async getUserDeletePolicy() {
+    const { userDeletePolicy } = await this.get();
+    return userDeletePolicy;
   }
 
   async update(data: Partial<typeof general.$inferInsert>) {

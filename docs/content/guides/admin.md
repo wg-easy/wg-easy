@@ -2,14 +2,28 @@
 title: Admin Panel
 ---
 
-Open the user menu in the top-right corner and select **Admin Panel**. Choose **General**, **Config**, **Interface**, or **Hooks** in the sidebar. Use **Save** to apply form changes and **Revert** to discard unsaved changes.
+Open the user menu in the top-right corner and select **Admin Panel**. Choose **General**, **Users**, **Config**, **Interface**, or **Hooks** in the sidebar. Use **Save** to apply form changes and **Revert** to discard unsaved changes.
 
 ## General Settings
 
 - **Session Timeout**: Duration in seconds for the login cookie when **Remember me** is selected.
 - **Metrics → Password**: Optional bearer password shared by the metrics endpoints. Enter a password or an Argon2 hash. Requests must send the original password as `Authorization: Bearer <password>`. Leaving this empty allows access without authentication when an endpoint is enabled.
+- **Deleting users with clients**: Controls what happens when an administrator deletes a user who still owns clients. **Block** refuses the deletion until the clients are moved or deleted. **Reassign** moves the clients to the administrator who deletes the user.
 - **Prometheus**: Enable `/metrics/prometheus`. See the [Prometheus guide](../advanced/metrics/prometheus.md) for a scrape configuration.
 - **JSON**: Enable `/metrics/json` for peer counts and per-client connection and traffic statistics.
+
+## Users
+
+**Users** lists every account with its role, sign-in methods, two factor status and client count. Use the search field to filter by name, username or email.
+
+- **Create user**: Set a username, name, role and optionally an email and password. Leave the password empty for a user who signs in with OAuth only; the email must then match the OAuth account.
+- **Edit**: Change the name, email and role. The username cannot be changed.
+- **Enabled**: Disabled users cannot sign in and their active sessions end.
+- **Reset password**: Sets a new password without the old one and ends the user's active sessions.
+- **Reset two factor authentication**: Removes the authenticator from the account and ends the user's active sessions.
+- **Delete**: Follows the **Deleting users with clients** setting under **General**.
+
+You cannot disable, delete or change the role of your own account, and the last enabled administrator is always kept. Administrators choose the owner of a client when they create or edit it. Users with the **User** role see and manage only their own clients.
 
 ## Client Configuration
 

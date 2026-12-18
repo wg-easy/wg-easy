@@ -1,6 +1,11 @@
 <template>
-  <DialogRoot :modal="true" @update:open="updateOpen">
-    <DialogTrigger :class="triggerClass" :disabled="triggerDisabled">
+  <DialogRoot v-model:open="open" :modal="true">
+    <DialogTrigger
+      :class="triggerClass"
+      :disabled="triggerDisabled"
+      :title="triggerLabel"
+      :aria-label="triggerLabel"
+    >
       <slot name="trigger" />
     </DialogTrigger>
     <DialogPortal>
@@ -38,13 +43,13 @@
 <script lang="ts" setup>
 import { XIcon } from '@lucide/vue';
 
-defineProps<{ triggerClass?: string; triggerDisabled?: boolean }>();
-
-const emit = defineEmits<{
-  'update:open': [open: boolean];
+defineProps<{
+  triggerClass?: string;
+  triggerDisabled?: boolean;
+  /** Tooltip and accessible name for icon-only triggers. */
+  triggerLabel?: string;
 }>();
 
-function updateOpen(open: boolean) {
-  emit('update:open', open);
-}
+/** Optional `v-model:open` lets a parent keep the dialog open, e.g. until a request succeeds. */
+const open = defineModel<boolean>('open', { default: false });
 </script>

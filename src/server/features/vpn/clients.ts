@@ -81,6 +81,29 @@ async function assertDevicePublicKey(
   }
 }
 
+/**
+ * Only administrators may own clients on behalf of someone else, and the
+ * owner must be an existing, enabled user.
+ */
+async function resolveOwner(
+  tx: Repositories,
+  actor: Actor,
+  userId: number | undefined
+) {
+  const ownerId = userId ?? actor.id;
+  if (ownerId !== actor.id) {
+    authorize(actor, 'admin', 'any');
+    const owner = await tx.users.get(ownerId);
+    if (!owner) {
+      throw createError({ status: 422, statusText: 'Owner does not exist' });
+    }
+    if (!owner.enabled) {
+      throw createError({ status: 422, statusText: 'Owner is disabled' });
+    }
+  }
+  return ownerId;
+}
+
 export async function create(actor: Actor, data: ClientCreateType) {
   authorize(actor, 'clients', 'create');
   assertClientEnabled(true, data.expiresAt);
@@ -93,6 +116,7 @@ export async function create(actor: Actor, data: ClientCreateType) {
     : null;
   return commit(async (tx) => {
     assertClientEnabled(true, data.expiresAt);
+    const userId = await resolveOwner(tx, actor, data.userId);
     const saved = await tx.interfaces.get();
     const network = runningSettings(saved);
     if (data.publicKey) {
@@ -104,8 +128,7 @@ export async function create(actor: Actor, data: ClientCreateType) {
     const [created] = await tx.clients.insert({
       ...clientDefaults(config),
       ...data,
-      // Preserve existing ownership until user assignment is introduced.
-      userId: 1,
+      userId,
       interfaceId: network.name,
       ...keys,
       preSharedKey: preSharedKey || null,
@@ -217,15 +240,25 @@ export async function update(
   data: UpdateClientType
 ) {
   await commit(async (tx) => {
-    await clientForUpdate(tx, actor, clientId);
-    // TODO: Require admin approval for changes to serverAllowedIps because they affect host routing.
+    const existing = await clientForUpdate(tx, actor, clientId);
+    const userId =
+      data.userId === undefined || data.userId === existing.userId
+        ? existing.userId
+        : await resolveOwner(tx, actor, data.userId);
+    // serverAllowedIps feed peer AllowedIPs and host routes, so only administrators may change them.
+    if (
+      JSON.stringify(data.serverAllowedIps) !==
+      JSON.stringify(existing.serverAllowedIps)
+    ) {
+      authorize(actor, 'admin', 'any');
+    }
     assertClientEnabled(data.enabled, data.expiresAt);
     const addresses = assertClientAddresses(
       data,
       runningSettings(await tx.interfaces.get()),
       (await tx.clients.getAll()).filter((client) => client.id !== clientId)
     );
-    await tx.clients.update(clientId, { ...data, ...addresses });
+    await tx.clients.update(clientId, { ...data, ...addresses, userId });
   });
 }
 

@@ -16,11 +16,17 @@ const metricsPassword = z
   .pipe(safeStringRefine)
   .nullable();
 
+const userDeletePolicy = z.enum(['block', 'reassign'], {
+  message: t('validation.general.userDeletePolicy'),
+});
+
 export const GeneralUpdateSchema = z.object({
   sessionTimeout: sessionTimeout,
   metricsPrometheus: metricsEnabled,
   metricsJson: metricsEnabled,
   metricsPassword: metricsPassword,
+  // Optional so existing API clients that omit it keep working.
+  userDeletePolicy: userDeletePolicy.optional(),
 });
 
 export type GeneralUpdateType = z.infer<typeof GeneralUpdateSchema>;
