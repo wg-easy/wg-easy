@@ -20,7 +20,7 @@ var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation"
 // waiting for its endpoint must wait for a full sync before it can join.
 func (m *Manager) withdrawGrants(name string, grants grantSettings) (vpn.SourceOwners, error) {
 	var sources vpn.SourceOwners
-	err := m.UpdatePeers(name, grants.filter, func(beforePeers func(bool) error) error {
+	err := m.updatePeers(name, grants, func(beforePeers func(bool) error) error {
 		if err := m.applyPeerAccess(name, grants, beforePeers, true); err != nil {
 			return err
 		}
@@ -49,7 +49,7 @@ func (m *Manager) reconcileRejectedUpdate(name string, policy grantSettings, cau
 	if r == nil {
 		return cause
 	}
-	err := m.UpdatePeers(name, policy.filter, func(beforePeers func(bool) error) error {
+	err := m.updatePeers(name, policy, func(beforePeers func(bool) error) error {
 		return m.applyPeerAccess(name, policy, beforePeers, false)
 	})
 	if err != nil {
@@ -186,11 +186,12 @@ func (m *Manager) guardRecordedLink(ctx context.Context, r *state.HookRecord) er
 	return firewall.Guard(ctx, r.Name, !r.Env.DisableIPv6)
 }
 
-// UpdatePeers guards source-address reassignment and filtering as one IPC
+// updatePeers guards source-address reassignment and filtering as one IPC
 // operation. When filtering is involved, apply must call beforePeers before
 // its first write and whenever partial verification reduces the saved policy.
-func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(beforePeers func(ownershipMatches bool) error) error) error {
+func (m *Manager) updatePeers(name string, grants grantSettings, apply func(beforePeers func(ownershipMatches bool) error) error) error {
 	r := m.generation(name).runtime.record
+	cfg := grants.filter
 	enabled, err := cfg.Filtering()
 	if err != nil {
 		return err
@@ -198,15 +199,14 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 	if r == nil {
 		return errors.New("use tunnel.start before enabling per-client filtering")
 	}
+	// A live update can invalidate a pending startup proof. Only the
+	// publication path can consume it and release its guards.
+	refresh := (r.GrantGuard || r.Unpublished) && r.AddressProof == "" && r.AddressPlan == ""
 	if !enabled && !r.Filtering {
-		if err := apply(nil); err != nil || !r.GrantGuard {
+		if err := apply(nil); err != nil || !refresh {
 			return err
 		}
-		if err := m.releaseGrantGuard(r); err != nil {
-			return err
-		}
-		m.setReady(name, !m.generation(name).runtime.preDownCompleted)
-		return nil
+		return m.confirmGrantRefresh(r, grants.deadline)
 	}
 	stop := func(cause error) error {
 		m.setReady(name, false)
@@ -262,11 +262,20 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 		return errors.Join(applyErr, guardErr)
 	}
 	if guarded {
-		if enabled {
-			err = firewall.Apply(ctx, name, ipv6, r.FilterID, cfg)
-		} else {
-			err = firewall.Remove(ctx, name, ipv6, r.FilterID)
+		// A restoration must keep its packet guards through the hook
+		// snapshot write, even if the new grants disable filtering.
+		grantCtx, expire := grantContext(ctx, grants.deadline)
+		switch {
+		case enabled && r.GrantGuard:
+			err = firewall.ApplyGuarded(grantCtx, name, ipv6, r.FilterID, cfg)
+		case r.GrantGuard:
+			err = firewall.RemoveGuarded(grantCtx, name, ipv6, r.FilterID)
+		case enabled:
+			err = firewall.Apply(grantCtx, name, ipv6, r.FilterID, cfg)
+		default:
+			err = firewall.Remove(grantCtx, name, ipv6, r.FilterID)
 		}
+		expire()
 		if err != nil {
 			// A failure releasing the last guards must also fail closed.
 			if guardErr := m.guardRecordedLink(ctx, r); guardErr != nil {
@@ -278,32 +287,66 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(befo
 			return stop(err)
 		}
 	}
-	if r.GrantGuard {
-		if err := m.releaseGrantGuard(r); err != nil {
-			return err
-		}
+	if refresh {
+		return m.confirmGrantRefresh(r, grants.deadline)
 	}
 	m.setReady(name, !m.generation(name).runtime.preDownCompleted)
 	return nil
 }
 
-// A rejected restart can have closed an unfiltered generation while
-// awaiting current grants. A failed read or write must leave it closed.
-func (m *Manager) releaseGrantGuard(r *state.HookRecord) error {
+// A rejected restart can require fresh grants with or without packet guards.
+func (m *Manager) confirmGrantRefresh(r *state.HookRecord, deadline int64) (err error) {
+	m.setReady(r.Name, false)
+	defer func() {
+		if err == nil {
+			m.setReady(r.Name, !m.generation(r.Name).runtime.preDownCompleted)
+		} else if r.GrantGuard || r.Filtering {
+			// A timeout or failed rename can follow a partial release.
+			err = errors.Join(err, m.guardBeforeTeardown(r))
+		} else if grantsExpired(deadline) {
+			err = errors.Join(err, m.suspendPeerAccess(r.Name, r), m.stopForRebuild(r.Name))
+		}
+	}()
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
 	}
 	defer j.Release()
-	if _, err := m.activeLink(r.Name); err != nil {
-		return err
+	// Restoration hooks can revoke a peer. Leave a peer-free fallback
+	// until exportLiveUpdate installs the verified shutdown snapshot.
+	if r.Unpublished && r.HasDownHooks() {
+		if err := j.WithdrawDownPeers(r.Name); err != nil {
+			return err
+		}
 	}
-	if err := firewall.ReleaseGuards(m.sessionContext, r.Name, !r.Env.DisableIPv6); err != nil {
-		return err
+	confirm := func() error {
+		if _, err := m.activeLink(r.Name); err != nil {
+			return err
+		}
+		if grantsExpired(deadline) {
+			return ErrStaleSnapshot
+		}
+		if r.GrantGuard {
+			ctx, cancel := grantContext(m.sessionContext, deadline)
+			defer cancel()
+			if err := firewall.ReleaseGuards(ctx, r.Name, !r.Env.DisableIPv6); err != nil {
+				return err
+			}
+		}
+		if grantsExpired(deadline) {
+			return ErrStaleSnapshot
+		}
+		return nil
 	}
 	next := *r
 	next.GrantGuard = false
-	if err := j.Save(&next, r.Phase); err != nil {
+	if r.Unpublished {
+		err = j.ConfirmGrants(&next, confirm)
+	} else if err = confirm(); err == nil {
+		// PreDown completed on a previously published link.
+		err = j.Save(&next, r.Phase)
+	}
+	if err != nil {
 		return err
 	}
 	*r = next

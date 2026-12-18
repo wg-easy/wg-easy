@@ -342,10 +342,11 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 	var peerErr error
 	var rollback *vpn.AmneziaSettings
 	var deviceApplied bool
-	err = m.UpdatePeers(r.Name, s.Firewall, func(beforePeers func(bool) error) error {
+	grants := grantSettings{filter: s.Firewall, peers: s.peers, deadline: s.grantDeadline()}
+	err = m.updatePeers(r.Name, grants, func(beforePeers func(bool) error) error {
 		op, cancel := m.operationContext(m.lifetime(r.Name))
 		defer cancel()
-		ctx, expire := grantContext(op, s.grantDeadline())
+		ctx, expire := grantContext(op, grants.deadline)
 		defer expire()
 		checks := &vpn.LiveDeviceChecks{
 			BeforeDevice: func(device *vpn.Device, restart bool) error {

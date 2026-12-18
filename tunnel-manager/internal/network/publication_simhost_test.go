@@ -5,6 +5,7 @@ package network
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,14 +77,29 @@ func interruptedPublication(t *testing.T, m *Manager, s Startup) (savedSettings,
 		t.Fatal(err)
 	}
 	record, err := j.Read("wg0")
-	if err != nil || record == nil || hasUnpublishedGrants(record) {
+	if err != nil || record == nil || record.AddressPlan != "" || record.AddressProof != "" {
 		t.Fatalf("expected a visible consumed proof: %v", err)
 	}
 	return saved, record
 }
 
+func recoverAfterPublisherLoss(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(simhost.Dir, "at-hook")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected PreDown to wait for recovery: %v", err)
+	}
+	fresh := NewManager(simhost.Dir)
+	defer fresh.Close()
+	if err := fresh.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPublicationBarrier(t *testing.T) {
-	for _, change := range []string{"link-down", "changed-peers", "expired", "shutdown", "interrupted-shutdown"} {
+	for _, change := range []string{
+		"link-down", "changed-peers", "expired",
+		"shutdown", "interrupted-shutdown", "read-only-shutdown", "worker-loss",
+	} {
 		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, s := simulatedTunnel(t)
@@ -93,10 +109,15 @@ func TestPublicationBarrier(t *testing.T) {
 				peer.GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
 				s.Clients = []ClientSettings{peer}
 				_, r := interruptedPublication(t, m, s)
-				if !strings.HasSuffix(change, "shutdown") {
+				switch change {
+				case "link-down", "changed-peers", "expired":
 					p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{step: inspectJournal}}}
 					synced := false
-					err := m.inspectPublication(&p, r, func() error {
+					j, err := m.owner.OpenHookJournal(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = m.inspectPublication(&p, j, r, func() error {
 						synced = true
 						if change == "expired" {
 							time.Sleep(time.Hour)
@@ -113,13 +134,16 @@ func TestPublicationBarrier(t *testing.T) {
 						}
 						return link.Write()
 					})
+					j.Release()
 					if err != nil || !synced || p.current.published != nil || !p.unpublished {
 						t.Fatalf("accepted stale publication after sync: %v", err)
 					}
-				}
-				// Closing can bypass journal inspection entirely. The down hook
-				// must see neither live grants nor unconfirmed config entries.
-				if change == "interrupted-shutdown" {
+					fallthrough
+				case "shutdown":
+					if err := m.Close(); err != nil {
+						t.Fatal(err)
+					}
+				case "interrupted-shutdown":
 					fault := filepath.Join(simhost.Dir, "fault")
 					if err := os.WriteFile(fault, []byte("before:peers"), 0600); err != nil {
 						t.Fatal(err)
@@ -130,22 +154,48 @@ func TestPublicationBarrier(t *testing.T) {
 					if err := os.Remove(fault); err != nil {
 						t.Fatal(err)
 					}
-					fresh := NewManager(simhost.Dir)
-					defer fresh.Close()
-					if err := fresh.Recover("wg0", false); err != nil {
+					recoverAfterPublisherLoss(t)
+				case "read-only-shutdown":
+					// Allow journal reads but block writes before rename.
+					dir := filepath.Join(simhost.Dir, ".wg-easy")
+					if err := os.Chmod(dir, 0500); err != nil {
 						t.Fatal(err)
 					}
-				} else if err := m.Close(); err != nil {
-					t.Fatal(err)
+					err := m.Close()
+					if restoreErr := os.Chmod(dir, 0700); restoreErr != nil {
+						t.Fatal(restoreErr)
+					}
+					if err == nil && os.Geteuid() == 0 {
+						t.Skip("root can write through read-only directory permissions")
+					}
+					if !errors.Is(err, os.ErrPermission) {
+						t.Fatalf("expected a failed journal write on shutdown: %v", err)
+					}
+					recoverAfterPublisherLoss(t)
+				case "worker-loss":
+					// Drop the volume lease without giving teardown a chance to run.
+					if err := m.owner.Close(); err != nil {
+						t.Fatal(err)
+					}
+					recoverAfterPublisherLoss(t)
 				}
 				link, err := os.ReadFile(filepath.Join(simhost.Dir, "at-hook"))
+				if err != nil {
+					t.Fatal(err)
+				}
 				var atHook simhost.Link
-				if err != nil || json.Unmarshal(link, &atHook) != nil || len(atHook.Device.Peers) != 0 {
-					t.Fatalf("unconfirmed peers reached PreDown: %v", err)
+				if err := json.Unmarshal(link, &atHook); err != nil {
+					t.Fatal(err)
+				}
+				if len(atHook.Device.Peers) != 0 {
+					t.Errorf("unconfirmed peers reached PreDown (count %d)", len(atHook.Device.Peers))
 				}
 				config, err := os.ReadFile(filepath.Join(simhost.Dir, "hook.conf"))
-				if err != nil || strings.Contains(string(config), "[Peer]") {
-					t.Fatalf("unconfirmed config reached PreDown: %v", err)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(config), "[Peer]") {
+					t.Error("unconfirmed config reached PreDown")
 				}
 			})
 		})
@@ -153,7 +203,7 @@ func TestPublicationBarrier(t *testing.T) {
 }
 
 func TestPublicationCheckpoint(t *testing.T) {
-	for _, mode := range []string{"renamed", "different-journal", "different-link"} {
+	for _, mode := range []string{"renamed", "failed-verification", "different-journal", "different-link"} {
 		t.Run(mode, func(t *testing.T) {
 			m, s := simulatedTunnel(t)
 			saved, record := interruptedPublication(t, m, s)
@@ -174,7 +224,19 @@ func TestPublicationCheckpoint(t *testing.T) {
 			if m.ServingReady(t.Context(), "wg0") {
 				t.Fatal("ready before durable acknowledgement")
 			}
-			if mode != "renamed" {
+			if mode == "failed-verification" {
+				fault := filepath.Join(simhost.Dir, "fault")
+				if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{}}}
+				if err := m.recoverPublication(&p); err == nil || !strings.Contains(err.Error(), "lookup") || p.current.published != nil || !p.unpublished {
+					t.Fatalf("failed verification advanced publication: %v", err)
+				}
+				if err := os.Remove(fault); err != nil {
+					t.Fatal(err)
+				}
+			} else if mode != "renamed" {
 				if mode == "different-link" {
 					link, err := simhost.Read()
 					if err != nil {
@@ -197,14 +259,63 @@ func TestPublicationCheckpoint(t *testing.T) {
 				t.Fatalf("lost committed generation after rename: %v (%v)", next, err)
 			}
 			_, err = m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save, Resume: &dataResponse{Token: request.Token, Serving: &saved}})
-			if err != nil || runtime.record == nil || runtime.record.LinkGroup != before || runtime.record.AddressProof != "" || !m.ServingReady(t.Context(), "wg0") {
+			if err != nil || runtime.record == nil || runtime.record.LinkGroup != before || runtime.record.AddressProof != "" || runtime.record.Unpublished || !m.ServingReady(t.Context(), "wg0") {
 				t.Fatalf("did not resume the verified generation: %v", err)
 			}
 		})
 	}
 }
 
+func checkPacketGuards(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		rules, err := os.ReadFile(filepath.Join(simhost.Dir, tool))
+		if err != nil || strings.Count(string(rules), "wg-easy rebuild wg0") != 4 {
+			t.Fatalf("unpublished peers not contained by %s: %v", tool, err)
+		}
+	}
+}
+
 func TestGrantDeadline(t *testing.T) {
+	for _, filtering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refresh-filter=%t", filtering), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, s := simulatedTunnel(t)
+				s.Firewall.Enabled = &filtering
+				peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+				peer.GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+				s.Clients = []ClientSettings{peer}
+				config, err := s.startConfig("wg0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				routes, err := config.routePlan()
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan := servingPlan(config, routes)
+				plan.awaitRefresh = true
+				if _, err := m.executeStart("wg0", vpn.WireGuard, plan); err != nil {
+					t.Fatal(err)
+				}
+				checkPacketGuards(t)
+				g := m.generation("wg0")
+				grants := g.accessPolicy(config)
+				err = m.updatePeers("wg0", grants, func(before func(bool) error) error {
+					if err := m.applyPeerAccess("wg0", grants, before, false); err != nil {
+						return err
+					}
+					// The device accepted the grant, but confirmation took too long.
+					time.Sleep(time.Hour)
+					return nil
+				})
+				if !grantsExpired(grants.deadline) || err == nil || !g.runtime.record.Unpublished || m.Ready(t.Context(), "wg0") {
+					t.Fatalf("confirmed expired restoration: %v", err)
+				}
+				checkPacketGuards(t)
+			})
+		})
+	}
 	t.Run("acknowledge", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			m, s := simulatedTunnel(t)
@@ -212,12 +323,7 @@ func TestGrantDeadline(t *testing.T) {
 			peer.GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
 			s.Clients = []ClientSettings{peer}
 			_, ack := unconfirmedStart(t, m, s)
-			for _, tool := range []string{"iptables", "ip6tables"} {
-				rules, err := os.ReadFile(filepath.Join(simhost.Dir, tool))
-				if err != nil || strings.Count(string(rules), "wg-easy rebuild wg0") != 4 {
-					t.Fatalf("unpublished peers not contained by %s: %v", tool, err)
-				}
-			}
+			checkPacketGuards(t)
 			time.Sleep(time.Hour)
 			if plan, err := m.StartedPlan("wg0"); err != nil || plan != nil {
 				t.Fatalf("expired proof still accepted: %v", err)

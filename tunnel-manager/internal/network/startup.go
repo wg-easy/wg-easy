@@ -127,9 +127,9 @@ func (x *startup) restoreEndpoints() error {
 	}
 	m.generation(name).link.learned = x.routes.learned
 	record := &state.HookRecord{
-		// A crash or failed verification after configuring peers must not
-		// expose those grants to PreDown, even before a proof exists.
-		Unpublished: x.awaitPublication,
+		// PostUp can add peers even if the initial set was empty. Down
+		// hooks need verified grants independently of the packet guards.
+		Unpublished: x.awaitPublication || x.awaitRefresh,
 		GrantGuard:  x.needsGrantGuard(),
 		Name:        name,
 		Index:       m.generation(name).link.index,
@@ -316,7 +316,8 @@ func (x *startup) publish() error {
 	link.AddressPlan = x.record.AddressPlan
 	g.base, g.restore = base, nil
 	g.runtime.pendingRoutes = x.pendingRoutes != nil
-	x.m.setReady(x.name, !x.awaitRefresh || !x.record.GrantGuard)
+	// Even an empty restoration needs the post-hook grant snapshot.
+	x.m.setReady(x.name, !x.awaitRefresh)
 	x.link = link
 	return nil
 }

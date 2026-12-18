@@ -252,7 +252,7 @@ func (x *startup) confirmActivation() error {
 	if err := verifyGateways(x.ctx, r.Index, x.next.addresses); err != nil {
 		return err
 	}
-	if x.addressPlan == "" && !r.Unpublished {
+	if x.addressPlan == "" && !x.awaitPublication {
 		return nil
 	}
 	confirmed := *r

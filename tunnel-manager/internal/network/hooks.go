@@ -537,14 +537,6 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	if err := m.generation(name).resumeCheckpoint(record, journal.Save, journal.Sync); err != nil {
 		return err
 	}
-	// Shutdown or revocation can bypass publication retry. Restore the
-	// withdrawal obligation before a failed teardown can lose this worker.
-	if sameHookGeneration(record, m.generation(name).runtime.consuming) && record.Phase == state.HookReady && !hasUnpublishedGrants(record) {
-		record.Unpublished = true
-		if err := journal.Save(record, state.HookReady); err != nil {
-			return m.journalFailure(name, err)
-		}
-	}
 	if old := m.generation(name).cleanup; old != nil {
 		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
 			old.Gateway == nil && !old.Filtering && !old.GrantGuard && old.PostDown == "" && old.Failed == "" {

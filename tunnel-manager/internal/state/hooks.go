@@ -37,7 +37,8 @@ const (
 
 type HookRecord struct {
 	Name string `json:"name"`
-	// Set before applying grants and cleared on publication.
+	// Withdraw provisional grants before down hooks until publication or
+	// a post-restoration grant refresh confirms them.
 	Unpublished bool `json:"unpublished,omitempty"`
 	// Written only after the replacement has finished startup. HookReady
 	// alone means PostUp completed and the down hooks are armed.
@@ -75,8 +76,7 @@ type HookJournal struct {
 	owner string
 }
 
-// Release unpins the journal directory after a lifecycle operation. Mutations
-// sync the directory before returning, so a close failure cannot undo them.
+// Release unpins the journal directory after a lifecycle operation.
 func (j *HookJournal) Release() { closeDirectory(j.File) }
 
 func closeDirectory(dir io.Closer) {
@@ -429,6 +429,31 @@ func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
 		return err
 	}
 	if err := writeAtomic(j.File, j.owner, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data))); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
+// ConfirmGrants promotes a durable record with no replayable startup proof.
+// Stage and sync the file before checking the live grants. The rename is the
+// commit point: a failed check or rename leaves withdrawal armed. No further
+// directory sync is required for safety. After power loss either record denies
+// replay, and the older one conservatively withdraws peers before down hooks.
+func (j *HookJournal) ConfirmGrants(r *HookRecord, verify func() error) error {
+	if verify == nil || r.Phase != HookReady || !r.Unpublished || r.AddressPlan != "" || r.AddressProof != "" {
+		return fmt.Errorf("expected provisional grants without a startup proof for %s", r.Name)
+	}
+	if err := r.validate(r.Name, j.owner); err != nil {
+		return err
+	}
+	next := *r
+	next.Unpublished = false
+	data, err := json.Marshal(&next)
+	if err != nil {
+		return err
+	}
+	if err := replaceAtomic(j.File, j.owner, hookPrefix+r.Name, io.NopCloser(bytes.NewReader(data)), verify); err != nil {
 		return err
 	}
 	*r = next

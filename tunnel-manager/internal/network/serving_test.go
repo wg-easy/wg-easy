@@ -3,6 +3,8 @@ package network
 import (
 	"strings"
 	"testing"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 )
 
 // Start a verified, published generation before interrupting the next command.
@@ -27,6 +29,10 @@ func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startu
 
 // Host fixtures exercise individual operations directly. The running manager
 // creates the reconciliation only when accepting an intent.
+func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(func(bool) error) error) error {
+	return m.updatePeers(name, grantSettings{filter: cfg}, apply)
+}
+
 func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {
 	return m.startTunnel(reconciliation{Name: name}, kind, input)
 }
