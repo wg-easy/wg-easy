@@ -177,6 +177,15 @@ func removeAndSync(dir *os.File, name string) error {
 
 // writeAtomic takes ownership of contents and closes it before publishing.
 func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error {
+	if err := replaceAtomic(dir, owner, name, contents, nil); err != nil {
+		return err
+	}
+	return dir.Sync()
+}
+
+// replaceAtomic syncs the file and runs the final check immediately before
+// rename. Callers that require a durable directory entry must also sync dir.
+func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, check func() error) error {
 	path := fdPath(dir)
 	f, err := os.CreateTemp(path, ".go-tmp-"+owner+"-*")
 	if err != nil {
@@ -188,13 +197,16 @@ func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error
 		err = f.Sync()
 	}
 	err = errors.Join(err, f.Close())
+	if err == nil && check != nil {
+		err = check()
+	}
 	if err == nil {
 		err = os.Rename(f.Name(), filepath.Join(path, name))
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(f.Name()))
 	}
-	return dir.Sync()
+	return nil
 }
 
 // Keep passive peer addresses across teardown while routes depend on them.

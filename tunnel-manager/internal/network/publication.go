@@ -23,10 +23,10 @@ func (m *Manager) recoverPublication(p *continuation) error {
 	if err != nil {
 		return err
 	}
-	return m.inspectPublication(p, r, j.Sync)
+	return m.inspectPublication(p, j, r, j.Sync)
 }
 
-func (m *Manager) inspectPublication(p *continuation, r *state.HookRecord, syncDir func() error) error {
+func (m *Manager) inspectPublication(p *continuation, j *state.HookJournal, r *state.HookRecord, syncDir func() error) error {
 	// A new worker can inherit a proof, while a managed generation can
 	// still owe withdrawal after its proof has been invalidated.
 	runtime := &m.generation(p.Name).runtime
@@ -38,7 +38,7 @@ func (m *Manager) inspectPublication(p *continuation, r *state.HookRecord, syncD
 		if err := syncDir(); err != nil {
 			return err
 		}
-		receipt, err := m.confirmPublication(r)
+		receipt, err := m.confirmPublication(j, r, runtime.record)
 		p.current.published = receipt
 		p.unpublished = receipt == nil
 		return err
@@ -172,18 +172,19 @@ func (m *Manager) consumePublication(name string, a *verifiedActivation) (*publi
 	if grantsExpired(r.GrantsExpireAt) {
 		return nil, ErrStaleSnapshot
 	}
+	proof := *r
 	if err := runtime.persistPublication(r, plan.Managed, j.Save); err != nil {
 		return nil, err
 	}
-	if !plan.Managed {
-		return &publishedActivation{}, nil
-	}
-	return m.confirmPublication(r)
+	return m.confirmPublication(j, r, &proof)
 }
 
 func (runtime *tunnelRuntime) persistPublication(r *state.HookRecord, managed bool, save saveHook) error {
-	r.AddressPlan, r.AddressProof, r.Gateways, r.Unpublished = "", "", nil, false
+	// Consuming the proof prevents replay. It cannot certify the grants:
+	// a fresh worker must still withdraw them if we die during the sync.
+	r.AddressPlan, r.AddressProof, r.Gateways = "", "", nil
 	r.GrantsExpireAt = 0
+	r.Unpublished = true
 	if managed {
 		runtime.consuming = r
 	}
@@ -192,13 +193,29 @@ func (runtime *tunnelRuntime) persistPublication(r *state.HookRecord, managed bo
 
 // Both the initial save and a directory-sync retry can outlive the link or
 // its grants. Only post-sync evidence can authorize reuse of this generation.
-func (m *Manager) confirmPublication(r *state.HookRecord) (*publishedActivation, error) {
-	runtime := &m.generation(r.Name).runtime
-	plan, err := m.livePlan(runtime.record)
-	if err != nil || plan == nil || !plan.Managed {
+func (m *Manager) confirmPublication(j *state.HookJournal, r, proof *state.HookRecord) (*publishedActivation, error) {
+	var receipt publishedActivation
+	err := j.ConfirmGrants(r, func() error {
+		plan, err := m.livePlan(proof)
+		if err != nil {
+			return err
+		}
+		if plan == nil {
+			return ErrStaleSnapshot
+		}
+		receipt.managed = plan.Managed
+		return nil
+	})
+	if errors.Is(err, ErrStaleSnapshot) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
-	runtime.unpublished, runtime.consuming, runtime.pendingExport = nil, nil, ""
-	*runtime.record = *r
-	return &publishedActivation{managed: true}, nil
+	if receipt.managed {
+		runtime := &m.generation(r.Name).runtime
+		runtime.unpublished, runtime.consuming, runtime.pendingExport = nil, nil, ""
+		*runtime.record = *r
+	}
+	return &receipt, nil
 }

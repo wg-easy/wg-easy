@@ -360,8 +360,9 @@ withdraw:
 		} else if err := link.verify(); err != nil {
 			return refreshed, append(failures, err)
 		}
-		// IPv6 deletes ignore MTU. Drain notifications after the link
-		// check, including the check inside a notification-triggered dump.
+		// Drain queued changes after each link check, including refreshes.
+		// IPv6 deletes ignore MTU, so a replacement that changes only the
+		// MTU after the last drain can still match the delete.
 		for retry := false; watch != nil; retry = true {
 			if !t.collectRouteChanges(link.ctx, watch, link.index, changed) {
 				watch = nil

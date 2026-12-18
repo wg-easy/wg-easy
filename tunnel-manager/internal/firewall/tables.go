@@ -622,8 +622,16 @@ func (t table) referencesTunnel(listing filterListing, parent string, seen map[s
 }
 
 func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
-	families := tables(name, ipv6)
-	for _, t := range families {
+	if err := RemoveGuarded(ctx, name, ipv6, id); err != nil {
+		return err
+	}
+	return removeGuards(ctx, tables(name, ipv6))
+}
+
+// RemoveGuarded removes the client policy without releasing any existing
+// packet guards. A restoration can disable filtering before confirming grants.
+func RemoveGuarded(ctx context.Context, name string, ipv6 bool, id uint64) error {
+	for _, t := range tables(name, ipv6) {
 		listing, err := t.list(ctx)
 		if err != nil {
 			return err
@@ -645,7 +653,7 @@ func Remove(ctx context.Context, name string, ipv6 bool, id uint64) error {
 			return err
 		}
 	}
-	return removeGuards(ctx, families)
+	return nil
 }
 
 var probeName = regexp.MustCompile("^WG_CT_[A-Z2-7]{16}$")
