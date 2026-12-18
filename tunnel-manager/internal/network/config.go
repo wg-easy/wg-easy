@@ -95,6 +95,12 @@ func (s tunnelConfig) preUpFile() hookConfigFile {
 	return hookConfigFile{digest: sha256.Sum256([]byte(s.config)), command: s.Hooks.PreUp}
 }
 
+// Keep a comparison value for the last device write, not a second copy
+// of the server's private key.
+func (s tunnelConfig) keyDigest() [sha256.Size]byte {
+	return sha256.Sum256([]byte(s.Device.PrivateKey))
+}
+
 func (s Startup) startConfig(name string) (tunnelConfig, error) {
 	saved, err := s.parseConfig()
 	if err != nil {

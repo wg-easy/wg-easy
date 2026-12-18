@@ -800,7 +800,6 @@ for (const phase of ['preDown', 'postDown'] as const) {
 test('removes a grant revoked by PostUp on the restored network', async ({
   app,
   api,
-  page,
   request,
 }) => {
   const scenario = await restartScenario(app, api, request);
@@ -833,18 +832,10 @@ test('removes a grant revoked by PostUp on the restored network', async ({
       return generation(app);
     }
   );
-  // The rejection is the only diagnostic, but the removed peer's routes
-  // still need maintenance. Show that work until a full update succeeds.
-  await admin(page.request, app.url);
-  await goto(page, '/admin/interface');
-  const retrying = page
-    .getByRole('status')
-    .filter({ hasText: 'Retrying saved changes' });
-  await expect(retrying).toBeVisible();
   await app.shell(releasePort);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(serving, 'disabled');
-  await expect(retrying).toBeHidden({ timeout: 15_000 });
+  expect((await api.json(iface)).syncPending).toBe(false);
 });
 
 test('preserves the manual address if another listener wins the bind after preparation', async ({

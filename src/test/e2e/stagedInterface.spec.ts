@@ -95,3 +95,33 @@ test('reloads saved settings and shows Restart required until they match the run
   await save.click();
   await expect(notice).toBeHidden();
 });
+
+test('polls and clears the retry notice when only syncPending signals unfinished work', async ({
+  app,
+  page,
+}) => {
+  const iface = '/api/admin/interface';
+  const { json } = await admin(page.request, app.url);
+  const settings = await json(iface);
+  expect(settings).toMatchObject({
+    restartRequired: false,
+    syncPending: false,
+  });
+  expect(settings.syncReason).toBeUndefined();
+
+  // Navigate client-side so the browser controls the first status response.
+  // Hold the flag until the notice is visible, independent of server maintenance.
+  await page.clock.install();
+  await page.route(iface, (route) =>
+    route.fulfill({ json: { ...settings, syncPending: true } })
+  );
+  await goto(page, '/admin');
+  await page.getByRole('link', { name: 'Interface', exact: true }).click();
+  const retrying = page
+    .getByRole('status')
+    .filter({ hasText: 'Retrying saved changes' });
+  await expect(retrying).toBeVisible();
+  await page.unroute(iface);
+  await page.clock.fastForward(5_000);
+  await expect(retrying).toBeHidden();
+});

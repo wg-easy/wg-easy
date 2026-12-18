@@ -187,7 +187,6 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 		return m.resumeActivation(p, r)
 	case restoreRejected:
 		if r.Grants != nil {
-			p.beforeHooks = &r.Grants.desiredConfig
 			return m.recoverServing(p.reconciliation, *r.Grants)
 		}
 		fallthrough
@@ -203,14 +202,8 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 	case update, withdraw:
 		return m.applyServing(p.reconciliation, *r.Serving, p.step)
 	case restore:
-		p.beforeHooks = &r.Serving.desiredConfig
 		return m.recoverServing(p.reconciliation, r.Serving.grants())
-	case replace:
-		// PreDown can reject the replacement while leaving the old link
-		// in place. Compare its grants against the original client addresses.
-		p.beforeHooks = &r.Replacement.desiredConfig
-		fallthrough
-	case cold:
+	case replace, cold:
 		return m.prepareActivation(p, r)
 	}
 	return ErrInvalidReconcile

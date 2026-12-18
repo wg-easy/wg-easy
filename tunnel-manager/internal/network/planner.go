@@ -144,45 +144,45 @@ func (u savePlan) retryAfterRebuild(base configuredTunnel) bool {
 	return u.live.MTU != base.mtu || !reflect.DeepEqual(u.live.Device.Amnezia, base.amnezia) || u.routes.table != base.table
 }
 
-// An access write leaves the transport and route plan untouched. Compare
-// the full save plan with the serving generation, even when both SQLite
-// reads agree: restoration can retain the old MTU and table.
-func (m *Manager) retryAfterAccess(name string, u savePlan, before *desiredConfig) bool {
+// An access write cannot apply the device key or endpoint policy. Compare
+// with the last full configuration even if the first SQLite read already
+// contains the edit. A removed peer has no endpoint left to update.
+func (u savePlan) needsDeviceUpdate(g *generation) bool {
+	running := g.link.routePlan
+	if running == nil || u.live.keyDigest() != g.base.keyDigest {
+		return true
+	}
+	for key, endpoint := range u.routes.configuredEndpoints {
+		if previous, ok := running.configuredEndpoints[key]; !ok || previous != endpoint {
+			return true
+		}
+	}
+	for key := range u.routes.passive {
+		if !running.passive[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// Restoration can retain the old MTU and table even when both reads agree.
+func (m *Manager) retryAfterAccess(name string, u savePlan) bool {
 	g := m.generation(name)
-	if u.routeErr != nil || u.retryAfterRebuild(g.base) {
+	if u.routeErr != nil || u.retryAfterRebuild(g.base) || u.needsDeviceUpdate(g) {
 		return true
 	}
 	if g.base.table.id != 0 {
 		// Include generated host routes and sites unmasked by a withdrawal.
 		// Kernel ownership alone omits hosts covered by a connected pool.
 		running := g.link.routePlan
-		if running == nil || !reflect.DeepEqual(u.routes.entries, running.entries) ||
+		if !reflect.DeepEqual(u.routes.entries, running.entries) ||
 			!maps.Equal(u.routes.explicitSites, running.explicitSites) {
 			return true
 		}
 	}
 	// A staged default keeps the serving routes even when a hook added
 	// or withdrew it. Sync only if the routing notice needs to change.
-	if (u.pending != nil) != m.controller(name).defaultsPending {
-		return true
-	}
-	if before == nil {
-		return false
-	}
-	if u.live.RoutingTable != before.RoutingTable || u.live.Device.PrivateKey != before.Device.PrivateKey {
-		return true
-	}
-	// A roaming address cannot identify an edit to the configured endpoint.
-	endpoints := make(map[string]*string, len(before.Clients))
-	for _, c := range before.Clients {
-		endpoints[c.PublicKey] = c.ServerEndpoint
-	}
-	for _, c := range u.live.Clients {
-		if old, ok := endpoints[c.PublicKey]; !ok || !reflect.DeepEqual(c.ServerEndpoint, old) {
-			return true
-		}
-	}
-	return false
+	return (u.pending != nil) != m.controller(name).defaultsPending
 }
 
 // Access reconciliation can change peer keys, source ownership and
@@ -258,11 +258,13 @@ func (g *generation) remainingSites(live tunnelConfig, verified vpn.SourceOwners
 	clear(plan.passive)
 	clear(plan.configuredEndpoints)
 	for _, key := range verified {
-		if previous := g.link.routePlan; previous != nil && previous.configuredEndpoints[key] {
-			plan.configuredEndpoints[key] = true
-		} else {
-			plan.passive[key] = true
+		if previous := g.link.routePlan; previous != nil {
+			if endpoint, ok := previous.configuredEndpoints[key]; ok {
+				plan.configuredEndpoints[key] = endpoint
+				continue
+			}
 		}
+		plan.passive[key] = true
 	}
 	return plan, nil
 }

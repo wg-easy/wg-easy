@@ -80,6 +80,7 @@ func (m *Manager) applyPeerAccess(name string, policy grantSettings, beforePeers
 	defer cancel()
 	device, err := vpn.OpenDevice(ctx, m, name)
 	if err == nil {
+		m.generation(name).link.routePlan.retainEndpointPolicy(device.Peers)
 		err = device.ApplyPeerAccess(policy.peers, beforePeers, retainedOnly)
 		device.Release()
 	}
@@ -174,11 +175,9 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	if err != nil {
 		return err
 	}
-	// A failed link observation can defer the refresh to a new intent.
-	// Without the pre-hook settings, key and endpoint changes are unknown.
-	deferred := r.beforeHooks == nil && needsGrantRefresh(g.runtime.record)
-	a.retryLive = deferred || m.retryAfterAccess(name, u, r.beforeHooks)
-	return m.restrictAccess(r, u.live, nil)
+	err = m.restrictAccess(r, u.live, nil)
+	a.retryLive = m.retryAfterAccess(name, u)
+	return err
 }
 
 // Publish the saved configuration and enforce its peer revocations even when
@@ -186,10 +185,11 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 func (m *Manager) rejectSettings(name string, u savePlan, cause error) error {
 	// Even an early rejection can withdraw a peer before any hook runs.
 	// Carry the remaining live work through the preparation error.
-	if m.retryAfterAccess(name, u, nil) {
-		cause = liveUpdateFailure{cause}
+	err := m.restrictAccess(reconciliation{Name: name}, u.live, cause)
+	if m.retryAfterAccess(name, u) {
+		return liveUpdateFailure{err}
 	}
-	return m.restrictAccess(reconciliation{Name: name}, u.live, cause)
+	return err
 }
 
 func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) error {

@@ -281,6 +281,7 @@ func (x *startup) publish() error {
 		addresses: s.addresses,
 		table:     x.routes.table,
 		port:      s.Device.ListenPort,
+		keyDigest: s.keyDigest(),
 		amnezia:   s.Device.Amnezia,
 		mtu:       s.MTU,
 		autoMTU:   x.autoMTU,

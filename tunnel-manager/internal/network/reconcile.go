@@ -20,12 +20,11 @@ type ReconcileRequest struct {
 // scheduler and every host attempt share the same canonical removal targets.
 // A new snapshot can change grants, never which keys must stay absent.
 type reconciliation struct {
-	Name        string
-	Intent      Intent
-	Unchanged   bool
-	revoked     removalTargets
-	beforeHooks *desiredConfig // Saved key and endpoint settings going into replacement or restoration.
-	current     *event         // Receives host observations only while this command runs.
+	Name      string
+	Intent    Intent
+	Unchanged bool
+	revoked   removalTargets
+	current   *event // Receives host observations only while this command runs.
 }
 
 func (r ReconcileRequest) operation() reconciliation {
