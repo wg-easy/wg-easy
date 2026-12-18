@@ -98,12 +98,13 @@ type tunnelRuntime struct {
 // The slot outlives link removal until PostDown and journal cleanup finish.
 // Only the lifecycle goroutine accesses it. Readers use peerDevices.
 type generation struct {
-	link        managedLink
-	runtime     tunnelRuntime
-	base        configuredTunnel
-	cleanup     *state.HookRecord
-	checkpoint  *hookCheckpoint
-	replacement replacement
+	link         managedLink
+	runtime      tunnelRuntime
+	base         configuredTunnel
+	cleanup      *state.HookRecord
+	renameTarget string // Close can resume a rename before or after link deletion.
+	checkpoint   *hookCheckpoint
+	replacement  replacement
 	// A restoration outlives rejected proposals and temporary driver probes.
 	restore *restoration
 }

@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +12,45 @@ import (
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 )
+
+func TestApplySavedPreservesRestartOnCancellation(t *testing.T) {
+	for _, stage := range []string{"device check", "device write", "before peers"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Clearing Jc needs a fresh legacy daemon. A key change can still apply live.
+			d := &Device{
+				Device: &wgtypes.Device{
+					Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20,
+					ListenPort: 51820, Jc: 4,
+				},
+				control: Control{PacketSyntax: PacketSyntaxLegacy20},
+				configure: func(wgtypes.Config) error {
+					cancel()
+					if stage == "device write" {
+						return ctx.Err()
+					}
+					return nil
+				},
+			}
+			settings := DeviceSettings{PrivateKey: wgtypes.Key{1}.String(), ListenPort: 51820}
+			checks := &LiveDeviceChecks{BeforeDevice: func(_ *Device, restart bool) error {
+				if !restart {
+					t.Fatal("expected a pending transport reset")
+				}
+				if stage == "device check" {
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			}}
+			restart, err := d.applySaved(ctx, settings, []Peer{}, nil, checks)
+			if !restart || !errors.Is(err, context.Canceled) {
+				t.Fatalf("restart = %t, error = %v, want restart and cancellation", restart, err)
+			}
+		})
+	}
+}
 
 type removalClient struct {
 	peers map[wgtypes.Key]bool

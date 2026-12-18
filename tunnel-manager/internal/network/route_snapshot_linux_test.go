@@ -181,6 +181,71 @@ func TestRouteRefreshBeforeWithdrawal(t *testing.T) {
 	}
 }
 
+func TestIPv6WithdrawalRechecksNotifications(t *testing.T) {
+	table := routeTable{id: 100, ipv6: true}
+	site := netip.MustParsePrefix("2001:db8:1::/64")
+	for _, change := range []string{"settled", "operator MTU", "continuous", "notification overflow"} {
+		t.Run(change, func(t *testing.T) {
+			tunnel, _, owned := managedSites(t, table, site)
+			live, err := table.read(t.Context(), tunnel.Index, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := testLinkBatch(tunnel)
+			inspect := link.inspect
+			checks := 0
+			link.inspect = func() (*Status, error) {
+				checks++
+				if checks > 4 {
+					t.Fatal("withdrawal kept retrying a changing route")
+				}
+				if checks == 1 || change == "continuous" {
+					// Queue a notification while leaving the managed route in place.
+					repeats := 1
+					if change == "notification overflow" {
+						repeats = 64 // Exceed readRouteChanges' bounded drain.
+					}
+					for range repeats {
+						for _, op := range []int{unix.RTM_DELROUTE, unix.RTM_NEWROUTE} {
+							if err := table.changeRoute(t.Context(), op, tunnel.Index, site); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				} else if checks == 2 && change == "operator MTU" {
+					// The first notification triggered another dump, which just
+					// saw the managed route. Change only the MTU during verification.
+					dst := iputil.IPNetFromPrefix(site)
+					if err := netlink.RouteReplace(&netlink.Route{LinkIndex: tunnel.Index, Dst: &dst, Table: int(table.id), Priority: int(table.metric()), Protocol: policy.RouteProtocol, MTU: 1400}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return inspect()
+			}
+			_, failures := table.removeStaleRoutes(link, live, owned, nil)
+			current, err := table.read(t.Context(), tunnel.Index, false)
+			retry := change == "continuous" || change == "notification overflow"
+			if err != nil || checks < 2 || (len(failures) > 0) != retry || (len(owned) > 0) != retry {
+				t.Fatalf("checks=%d, failures=%v, owned=%v, routes=%v (%v)", checks, failures, owned, current, err)
+			}
+			if change == "settled" {
+				if len(current[site]) != 0 {
+					t.Fatal("stable route was not withdrawn")
+				}
+			} else if len(current[site]) != 1 || current[site][0].managed != retry {
+				t.Fatalf("unexpected route after withdrawal: %v", current[site])
+			}
+			if retry {
+				_, failures = table.removeStaleRoutes(testLinkBatch(tunnel), live, owned, nil)
+				current, err = table.read(t.Context(), tunnel.Index, false)
+				if err != nil || len(failures) != 0 || len(owned) != 0 || len(current[site]) != 0 {
+					t.Fatalf("retry failed: failures=%v, owned=%v, routes=%v (%v)", failures, owned, current, err)
+				}
+			}
+		})
+	}
+}
+
 func TestPoolRetryDropsEarlierNotifications(t *testing.T) {
 	EnterNetworkNamespace(t)
 	dev := &netlink.Dummy{Name: "uplink"}

@@ -3,6 +3,7 @@
 package network
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
@@ -37,47 +39,138 @@ func unconfirmedStart(t *testing.T, m *Manager, s Startup) (savedSettings, dataR
 	return saved, dataResponse{Token: link.Request.Token, Operation: activate, Publication: &publicationResult{AddressPlan: id, Status: "committed"}}
 }
 
+// A committed transaction may be followed by a visible journal rename but
+// no durable acknowledgement. Keep both sides of that checkpoint available.
+func interruptedPublication(t *testing.T, m *Manager, s Startup) (savedSettings, *state.HookRecord) {
+	t.Helper()
+	saved, ack := unconfirmedStart(t, m, s)
+	ack.Publication = nil
+	ack.Failure = "sync failure"
+	if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: boot, Resume: &ack}); err == nil {
+		t.Fatal("expected interrupted acknowledgement")
+	}
+	runtime := &m.generation("wg0").runtime
+	j, err := m.owner.OpenHookJournal(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Release()
+	r, err := j.Read("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.GrantGuard {
+		if err := firewall.ReleaseGuards(t.Context(), r.Name, !r.Env.DisableIPv6); err != nil {
+			t.Fatal(err)
+		}
+		r.GrantGuard = false
+	}
+	lost := errors.New("directory sync failed")
+	err = runtime.persistPublication(r, true, func(record *state.HookRecord, phase state.HookPhase) error {
+		if err := j.Save(record, phase); err != nil {
+			return err
+		}
+		return lost
+	})
+	if !errors.Is(err, lost) {
+		t.Fatal(err)
+	}
+	record, err := j.Read("wg0")
+	if err != nil || record == nil || hasUnpublishedGrants(record) {
+		t.Fatalf("expected a visible consumed proof: %v", err)
+	}
+	return saved, record
+}
+
+func TestPublicationBarrier(t *testing.T) {
+	for _, change := range []string{"link-down", "changed-peers", "expired", "shutdown", "interrupted-shutdown"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, s := simulatedTunnel(t)
+				t.Setenv("WG_TEST_HOST", simhost.Dir)
+				s.Hooks.PreDown = `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/at-hook" && cp "$CONFIG_FILE" "$WG_TEST_HOST/hook.conf"`
+				peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+				peer.GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+				s.Clients = []ClientSettings{peer}
+				_, r := interruptedPublication(t, m, s)
+				if !strings.HasSuffix(change, "shutdown") {
+					p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{step: inspectJournal}}}
+					synced := false
+					err := m.inspectPublication(&p, r, func() error {
+						synced = true
+						if change == "expired" {
+							time.Sleep(time.Hour)
+							return nil
+						}
+						link, err := simhost.Read()
+						if err != nil {
+							return err
+						}
+						if change == "link-down" {
+							link.Up = false
+						} else {
+							link.Device.Peers[0].AllowedIPs = nil
+						}
+						return link.Write()
+					})
+					if err != nil || !synced || p.current.published != nil || !p.unpublished {
+						t.Fatalf("accepted stale publication after sync: %v", err)
+					}
+				}
+				// Closing can bypass journal inspection entirely. The down hook
+				// must see neither live grants nor unconfirmed config entries.
+				if change == "interrupted-shutdown" {
+					fault := filepath.Join(simhost.Dir, "fault")
+					if err := os.WriteFile(fault, []byte("before:peers"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := m.Close(); !errors.Is(err, ErrAccessPending) {
+						t.Fatalf("expected a pending withdrawal: %v", err)
+					}
+					if err := os.Remove(fault); err != nil {
+						t.Fatal(err)
+					}
+					fresh := NewManager(simhost.Dir)
+					defer fresh.Close()
+					if err := fresh.Recover("wg0", false); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+				link, err := os.ReadFile(filepath.Join(simhost.Dir, "at-hook"))
+				var atHook simhost.Link
+				if err != nil || json.Unmarshal(link, &atHook) != nil || len(atHook.Device.Peers) != 0 {
+					t.Fatalf("unconfirmed peers reached PreDown: %v", err)
+				}
+				config, err := os.ReadFile(filepath.Join(simhost.Dir, "hook.conf"))
+				if err != nil || strings.Contains(string(config), "[Peer]") {
+					t.Fatalf("unconfirmed config reached PreDown: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestPublicationCheckpoint(t *testing.T) {
 	for _, mode := range []string{"renamed", "different-journal", "different-link"} {
 		t.Run(mode, func(t *testing.T) {
 			m, s := simulatedTunnel(t)
-			saved, ack := unconfirmedStart(t, m, s)
-			// Leave the worker waiting for recovery after SQLite has committed.
-			ack.Publication = nil
-			ack.Failure = "sync failure"
-			if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: boot, Resume: &ack}); err == nil {
-				t.Fatal("expected interrupted acknowledgement")
-			}
+			saved, record := interruptedPublication(t, m, s)
 			runtime := &m.generation("wg0").runtime
 			before := runtime.record.LinkGroup
-			j, err := m.owner.OpenHookJournal(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			func() {
-				defer j.Release()
-				r, err := j.Read("wg0")
+			if mode == "different-journal" {
+				j, err := m.owner.OpenHookJournal(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
-				lost := errors.New("directory sync failed")
-				err = runtime.persistPublication(r, true, func(record *state.HookRecord, phase state.HookPhase) error {
-					if err := j.Save(record, phase); err != nil {
-						return err
-					}
-					return lost
-				})
-				if !errors.Is(err, lost) {
+				record.PreDown = "true"
+				err = j.Save(record, state.HookReady)
+				j.Release()
+				if err != nil {
 					t.Fatal(err)
 				}
-				if mode == "different-journal" {
-					changed := *r
-					changed.PreDown = "true"
-					if err := j.Save(&changed, state.HookReady); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}()
+			}
 			if m.ServingReady(t.Context(), "wg0") {
 				t.Fatal("ready before durable acknowledgement")
 			}

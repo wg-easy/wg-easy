@@ -119,13 +119,10 @@ test('CLI QR and web downloads refuse a stored client hook containing a NUL', as
   await card.getByRole('link', { name: 'QR fixture', exact: true }).click();
   await expect(page).toHaveURL(/\/clients\/\d+$/);
   const id = page.url().split('/').at(-1)!;
-  await app.execServer([
-    'node',
-    '-e',
-    `const db = new (require('node:sqlite').DatabaseSync)('/etc/wireguard/wg-easy.db');
-     db.prepare("UPDATE clients_table SET post_down = 'true' || char(0) || 'false' WHERE id = ?").run(process.argv[1]);`,
-    id,
-  ]);
+  await app.sqlite(
+    `db.prepare("UPDATE clients_table SET post_down = 'true' || char(0) || 'false' WHERE id = ?").run(process.argv[1]);`,
+    id
+  );
   for (const resource of ['configuration', 'qrcode.svg']) {
     const response = await page.request.get(`/api/client/${id}/${resource}`);
     expect(response.status()).toBe(422);

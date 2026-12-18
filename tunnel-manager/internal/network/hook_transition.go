@@ -102,14 +102,18 @@ func (g *generation) checkpointOutcome(r *state.HookRecord, phase state.HookPhas
 	return nil
 }
 
+func sameHookGeneration(r, other *state.HookRecord) bool {
+	return r != nil && other != nil && r.Name == other.Name && r.Owner == other.Owner && r.Namespace == other.Namespace &&
+		r.Index == other.Index && r.LinkGroup == other.LinkGroup && recordedKind(r) == recordedKind(other)
+}
+
 func (g *generation) resumeCheckpoint(r *state.HookRecord, save saveHook, syncDir func() error) error {
 	c := g.checkpoint
 	if c == nil {
 		return nil
 	}
 	next := c.next
-	if r != nil && r.Name == next.Name && r.Owner == next.Owner && r.Namespace == next.Namespace &&
-		r.Index == next.Index && r.LinkGroup == next.LinkGroup && recordedKind(r) == recordedKind(&next) {
+	if sameHookGeneration(r, &next) {
 		switch r.Phase {
 		case c.from:
 			if err := save(&next, next.Phase); err != nil {
