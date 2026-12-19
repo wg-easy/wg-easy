@@ -85,6 +85,13 @@
       "when": 1795429973029,
       "tag": "0011_yielding_talisman",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796048452488,
+      "tag": "0012_windy_carnage",
+      "breakpoints": true
     }
   ]
 }

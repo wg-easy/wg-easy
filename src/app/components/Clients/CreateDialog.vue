@@ -13,6 +13,17 @@
           v-model="name"
           :label="$t('clients.fields.name.label')"
         />
+        <FormNullTextField
+          id="description"
+          v-model="description"
+          :label="$t('common.fields.description')"
+        />
+        <FormTagsField
+          id="tags"
+          v-model="tagIds"
+          v-model:pending="tagsPending"
+          :label="$t('clients.fields.tags.label')"
+        />
         <FormDateField
           id="expiresAt"
           v-model="expiresAt"
@@ -52,7 +63,10 @@
         </BaseSecondaryButton>
       </DialogClose>
       <DialogClose as-child>
-        <BasePrimaryButton :disabled="!name.trim()" @click="createClient">
+        <BasePrimaryButton
+          :disabled="!name.trim() || tagsPending"
+          @click="createClient"
+        >
           {{ $t('clients.create.action') }}
         </BasePrimaryButton>
       </DialogClose>
@@ -66,6 +80,9 @@ import { ChevronDownIcon, SlidersHorizontalIcon } from '@lucide/vue';
 import { $fetch } from '#imports';
 
 const name = ref<string>('');
+const description = ref<string | null>(null);
+const tagIds = ref<number[]>([]);
+const tagsPending = ref(false);
 const publicKey = ref('');
 const expiresAt = ref<string | null>(null);
 const clientsStore = useClientsStore();
@@ -80,13 +97,23 @@ function resetOnOpen(open: boolean) {
   }
 
   name.value = '';
+  description.value = null;
+  tagIds.value = [];
+  // A tag still being created when the dialog closed can never clear this:
+  // Vue drops updates from the unmounted field.
+  tagsPending.value = false;
   publicKey.value = '';
   expiresAt.value = null;
 }
 
 function createClient() {
+  if (tagsPending.value) {
+    return;
+  }
   return _createClient({
     name: name.value,
+    description: description.value,
+    tagIds: tagIds.value,
     publicKey: publicKey.value || undefined,
     expiresAt: expiresAt.value,
   });
