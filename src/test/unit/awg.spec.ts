@@ -60,11 +60,13 @@ describe('AwgRangeSchema', () => {
     expect(() => AwgRangeSchema.parse('')).toThrow();
   });
 
-  test('limits H1-H4 to 5 through 2147483647', () => {
+  test('limits H1-H4 to 1 through 2147483647', () => {
+    expect(HSchema.parse('1')).toBe('1');
+    expect(HSchema.parse('4')).toBe('4');
     expect(HSchema.parse('5')).toBe('5');
-    expect(() => HSchema.parse('4')).toThrow();
-    expect(HSchema.parse('5-2147483647')).toBe('5-2147483647');
-    expect(() => HSchema.parse('5-2147483648')).toThrow();
+    expect(() => HSchema.parse('0')).toThrow();
+    expect(HSchema.parse('1-2147483647')).toBe('1-2147483647');
+    expect(() => HSchema.parse('1-2147483648')).toThrow();
   });
 });
 
@@ -104,6 +106,31 @@ describe('InterfaceUpdateSchema', () => {
 
   test('accepts an interface without header protection', () => {
     expect(() => InterfaceUpdateSchema.parse(base)).not.toThrow();
+  });
+
+  test('requires H1-H4 to be at least 5 without header protection', () => {
+    const result = InterfaceUpdateSchema.safeParse({
+      ...base,
+      h1: '4',
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => issue.path[0])).toEqual(['h1']);
+  });
+
+  test('accepts the recommended H1-H4 values with header protection', () => {
+    expect(() =>
+      InterfaceUpdateSchema.parse({
+        ...base,
+        headerProtectionKey: KEY,
+        s3: 12,
+        s4: 40,
+        h1: '1',
+        h2: '2',
+        h3: '3',
+        h4: '4',
+      })
+    ).not.toThrow();
   });
 
   test('requires S1-S4 to be at least 12 when a key is set', () => {
