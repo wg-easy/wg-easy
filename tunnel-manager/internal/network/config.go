@@ -257,6 +257,15 @@ func writePeer(b *strings.Builder, c ClientSettings, allowedIPs []string) {
 	b.WriteByte('\n')
 }
 
+// The first field emitted by writePeer identifies this block. A legacy
+// key can contain line breaks flattened by writeConfigLine.
+func downPeerKey(block string) (wgtypes.Key, string, error) {
+	line, rest, _ := strings.Cut(block, "\n")
+	value, _ := strings.CutPrefix(line, "PublicKey = ")
+	key, err := wgtypes.ParseKey(strings.ReplaceAll(value, " ", ""))
+	return key, rest, err
+}
+
 // A shutdown file can describe only a subset of a peer's sites after a
 // partial route update. Keep its original block only if every grant still
 // belongs to that key and its credentials have not changed.
@@ -273,15 +282,13 @@ func retainDownPeers(j *state.HookJournal, r *state.HookRecord, peers []wgtypes.
 		}
 	}
 	return j.RetainDownPeers(r, func(block string) bool {
-		// Read only the fields emitted by writePeer. Legacy keys can have
-		// different padding bits or line breaks flattened by writeConfigLine.
+		key, block, keyErr := downPeerKey(block)
 		field := func(prefix string) string {
 			line, rest, _ := strings.Cut(block, "\n")
 			block = rest
 			value, _ := strings.CutPrefix(line, prefix)
 			return value
 		}
-		key, keyErr := wgtypes.ParseKey(strings.ReplaceAll(field("PublicKey = "), " ", ""))
 		psk, pskErr := wgtypes.ParseKey(strings.ReplaceAll(field("PresharedKey = "), " ", ""))
 		if current, ok := keys[key]; keyErr != nil || pskErr != nil || !ok || psk != current {
 			return false

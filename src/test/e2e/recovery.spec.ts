@@ -1117,6 +1117,53 @@ test('retries both client addresses on the same generation after SQLite aborts t
   await checkAllocation('next');
 });
 
+test('recovers a deletion committed before the manager could receive it', async ({
+  app,
+  api: { headers, json, create, post },
+  request,
+}) => {
+  const link = await app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
+  test.skip(link.includes('tun type tun'), 'Requires a surviving kernel link');
+  const client = await create('Deleted during crash');
+  const removed = await json(client);
+  const kept = await json(await create('Survivor'));
+  await post('/api/admin/hooks', {
+    preUp: '',
+    postUp: '',
+    preDown:
+      'wg show %i peers > /tmp/at-stop && cp "$CONFIG_FILE" /tmp/at-stop.conf',
+    postDown: '',
+  });
+  await post(iface + '/restart');
+  const pending = () =>
+    app.sqlite(
+      'console.log(db.prepare("SELECT public_key FROM peer_withdrawals_table").get()?.public_key ?? "")'
+    );
+  const worker = await app.shell('pidof tunnel-manager');
+  expect(worker).toMatch(/^[1-9]\d*$/);
+  await app.execServer(['kill', '-STOP', worker]);
+  // The HTTP reply is lost. Observe the commit from another connection,
+  // then kill the parent while the old device is still serving both peers.
+  const deletion = request.delete(client, { headers }).catch(() => undefined);
+  try {
+    await expect.poll(pending).toBe(removed.publicKey);
+    expect(await app.peers()).toContain(removed.publicKey);
+  } finally {
+    await app.stopProcess('KILL');
+    await deletion;
+  }
+  await app.startProcess();
+  await expect(async () => {
+    expect((await request.get('/api/health')).status()).toBe(204);
+  }).toPass({ timeout: 15_000 });
+  expect(await app.read('/tmp/at-stop')).toBe(kept.publicKey);
+  const config = await app.read('/tmp/at-stop.conf');
+  expect(config).toContain(kept.publicKey);
+  expect(config).not.toContain(removed.publicKey);
+  expect(await app.peers()).toEqual([kept.publicKey]);
+  expect(await pending()).toBe('');
+});
+
 for (const disable of ['API', 'SQLite']) {
   test(`withdraws a stale allocation before PreDown after a disable via ${disable}`, async ({
     app,

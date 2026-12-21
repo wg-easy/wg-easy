@@ -20,6 +20,9 @@ func (r ReconcileRequest) valid() bool {
 	if !validName(r.Name) {
 		return false
 	}
+	if r.ShutdownKeys != nil && (r.Intent != save || r.Resume != nil || r.Unchanged) {
+		return false
+	}
 	switch r.Intent {
 	case save, boot, restart:
 		return r.RevokedKeys == nil && (!r.Unchanged || r.Intent == save)
@@ -29,6 +32,16 @@ func (r ReconcileRequest) valid() bool {
 		return !r.Unchanged
 	default:
 		return false
+	}
+}
+
+// A committed withdrawal can reach stdin immediately before EOF. Preserve
+// its targets for shutdown without starting an intent or accepting a reply.
+func (m *Manager) RememberWithdrawal(r ReconcileRequest) {
+	if r.Resume == nil && r.valid() {
+		if keys := append(r.RevokedKeys, r.ShutdownKeys...); len(keys) != 0 {
+			m.generation(r.Name).retire(retiredKeys(keys))
+		}
 	}
 }
 
@@ -99,6 +112,9 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		if p != nil {
 			return nil, ErrInvalidReconcile
 		}
+		if len(r.ShutdownKeys) != 0 {
+			m.generation(r.Name).retire(retiredKeys(r.ShutdownKeys))
+		}
 		p = &continuation{reconciliation: r.operation(), step: beginIntent, kind: m.generation(r.Name).base.kind}
 	}
 
@@ -109,7 +125,19 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 		var next work
 		*c, next = c.decide(p.reconciliation, e)
 		if next == done {
-			if device := m.generation(p.Name).link.device; device != nil {
+			g := m.generation(p.Name)
+			// A targeted proof releases just this request. A successful
+			// full observation also covers re-enabled or reassigned keys.
+			if proof := c.last.AccessProof; proof != nil {
+				if proof.Kind == "removed" {
+					for key := range p.revoked {
+						delete(g.runtime.retired, key)
+					}
+				} else if c.failure == nil {
+					g.runtime.retired = nil
+				}
+			}
+			if device := g.link.device; device != nil {
 				device.published.Store(c.serving && !c.last.InspectionHold && !e.unpublished)
 			}
 			if c.failure != nil {
@@ -150,6 +178,11 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 	switch p.step {
 	case beginIntent:
 		g := m.generation(name)
+		// An EOF while waiting for the first settings reply can send
+		// this generation directly to shutdown hooks.
+		if p.revoked != nil {
+			g.retire(p.revoked)
+		}
 		e.interrupted = g.runtime.record == nil && (g.tracked() || g.checkpoint != nil || g.cleanup != nil)
 		return nil
 	case skipIntent:

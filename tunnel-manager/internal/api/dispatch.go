@@ -76,8 +76,10 @@ const (
 
 // Hooks, statistics dumps and readiness probes have independent workers. Only this
 // dispatcher writes stdout, so replies can complete in either order.
-func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request, replies <-chan completedRequest, stream io.Writer, crashes <-chan error) error {
+func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request, replies <-chan completedRequest, stream io.Writer, crashes <-chan error, discarded *[]*request) error {
 	lifecycle := requestQueue{jobs: commands}
+	// A failed reply or worker exit can end dispatch before stdin closes.
+	defer func() { *discarded = append(*discarded, lifecycle.pending...) }()
 	peerStats := requestQueue{jobs: stats, busyError: "peer statistics are busy"}
 	readiness := requestQueue{jobs: probes, busyError: "tunnel readiness is busy"}
 	queueFor := func(method string) *requestQueue {
@@ -164,6 +166,9 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 				}
 			}
 			if inputs == nil {
+				// Return unstarted commands to the lifecycle thread. Only it
+				// can retain withdrawal targets for shutdown hooks.
+				*discarded = append(*discarded, lifecycle.pending...)
 				for _, queue := range []*requestQueue{&lifecycle, &peerStats, &readiness} {
 					canceled, err := queue.close(output, queue != &lifecycle)
 					if err != nil {

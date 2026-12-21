@@ -7,6 +7,7 @@ import { InterfaceRepository } from './repositories/interface/repository';
 import { HooksRepository } from './repositories/hooks/repository';
 import { UserConfigRepository } from './repositories/userConfig/repository';
 import { OneTimeLinkRepository } from './repositories/oneTimeLink/repository';
+import { PeerWithdrawalRepository } from './repositories/peerWithdrawal/repository';
 import { UserRepository } from './repositories/user/repository';
 import { GeneralRepository } from './repositories/general/repository';
 import type { DBExecutor, DBType } from './types';
@@ -18,6 +19,7 @@ function repositories(db: DBExecutor, interfaceName: string) {
     hooks: new HooksRepository(db, interfaceName),
     userConfigs: new UserConfigRepository(db, interfaceName),
     oneTimeLinks: new OneTimeLinkRepository(db),
+    peerWithdrawals: new PeerWithdrawalRepository(db),
     users: new UserRepository(db),
     general: new GeneralRepository(db),
   };

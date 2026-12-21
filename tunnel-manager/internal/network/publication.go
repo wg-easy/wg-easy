@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -74,7 +76,7 @@ func (x *teardown) withdrawUnpublished() error {
 		return nil
 	}
 	if x.link != nil {
-		if err := m.withdrawRecordedPeers(r); err != nil {
+		if err := m.withdrawRecordedPeers(r, nil); err != nil {
 			return err
 		}
 	}
@@ -84,7 +86,10 @@ func (x *teardown) withdrawUnpublished() error {
 	return nil
 }
 
-func (m *Manager) withdrawRecordedPeers(r *state.HookRecord) error {
+func (m *Manager) withdrawRecordedPeers(r *state.HookRecord, retired removalTargets) error {
+	// A discarded start has no confirmed grants. A published generation
+	// keeps all other peers and their original credentials for down hooks.
+	remove := func(key wgtypes.Key) bool { return hasUnpublishedGrants(r) || retired[key] }
 	// A previous worker may have died before publishing its runtime record.
 	// Pin the control to the journaled generation on both sides of the write.
 	// Reserve time to suspend the link if the device does not respond.
@@ -96,12 +101,18 @@ func (m *Manager) withdrawRecordedPeers(r *state.HookRecord) error {
 			return nil, err
 		}
 		defer device.Release()
-		if err := device.ApplyPeerAccess([]vpn.Peer{}, nil, true); err != nil {
+		var keys []wgtypes.Key
+		for _, peer := range device.Peers {
+			if remove(peer.PublicKey) {
+				keys = append(keys, peer.PublicKey)
+			}
+		}
+		if err := device.RemovePeers(keys); err != nil {
 			return nil, err
 		}
 		return control.Stats(ctx, r.Name)
 	})
-	if err == nil && len(stats.Peers) == 0 {
+	if err == nil && !slices.ContainsFunc(stats.Peers, func(peer vpn.PeerStat) bool { return remove(peer.PublicKey) }) {
 		return nil
 	}
 	return errors.Join(ErrAccessPending, err, m.suspendPeerAccess(r.Name, r))

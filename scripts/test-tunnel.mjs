@@ -28,6 +28,13 @@ execFileSync('go', ['test', '-tags=simhost', './...'], {
 // checkout untouched. Require a passing control and a specific failed check.
 const mutations = [
   {
+    file: 'network/controller.go',
+    from: 'g.retire(p.revoked)',
+    to: '// forget the committed removal while awaiting SQLite',
+    test: 'network/TestPendingWithdrawalAtDisconnect/reenable=false',
+    diagnostic: 'shutdown hook received the wrong grant after disconnect',
+  },
+  {
     file: 'network/decision.go',
     from: 'if e.invalid || r.revoked != nil {',
     to: 'if e.invalid {',

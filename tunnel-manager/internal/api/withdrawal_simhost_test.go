@@ -3,15 +3,60 @@
 package api_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 )
+
+func TestWithdrawalAtEOF(t *testing.T) {
+	for _, intent := range []string{"revoke", "maintain", "save", "restart"} {
+		t.Run(intent, func(t *testing.T) {
+			m := simulatedManager(t)
+			call, end := session(t, m)
+			s := servingSettings()
+			s["hooks"] = message{"preDown": `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/down.json"`}
+			startServing(t, call, s)
+			end()
+			// No final newline. The dispatcher receives this command and
+			// EOF together, before the lifecycle worker can accept it.
+			key := s["clients"].([]message)[0]["publicKey"]
+			field := "revokedKeys"
+			if intent == "save" {
+				field = "shutdownKeys"
+			}
+			line, err := json.Marshal(message{"id": 1, "method": "tunnel.reconcile", "params": message{
+				"name": "wg0", "intent": intent, field: []any{key},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			if err := api.Serve(io.NopCloser(bytes.NewReader(line)), &output, m); err != nil {
+				t.Fatal(err)
+			}
+			var result reply
+			if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
+				t.Fatalf("canceled withdrawal reported success: %s", output.String())
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// A restart cannot carry removal targets.
+			if kept := len(observedPreDown(t).Device.Peers) != 0; kept != (intent == "restart") {
+				t.Fatalf("unexpected PreDown grants for canceled %s", intent)
+			}
+		})
+	}
+}
 
 func pendingPeer() message {
 	return message{

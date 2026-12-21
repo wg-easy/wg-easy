@@ -112,7 +112,7 @@ When wg-easy restores an interface with active peers, it blocks traffic until it
 
 A restored interface needs fresh handshakes. If the previous network is ready and an enabled client still has its assigned address and keys but cannot pass traffic, reconnect that client with its existing profile. After a successful retry, update any profiles whose addresses changed.
 
-If you see **Live access removal is pending**, the change was saved but wg-easy could not verify removal of every affected key or confirm that the tunnel is gone. Check the running peers and resolve the reported problem. A disabled row alone cannot confirm live removal. An unrelated routing error can remain after a successful revocation.
+If you see **Live access removal is pending**, wg-easy saved the change but could not verify removal of every affected key or confirm that the tunnel is gone. Check the running peers and resolve the reported problem. Maintenance retries the removal. If the application restarts, it reads the pending keys from SQLite and retries before starting a new tunnel. An unrelated routing error can remain after a successful revocation.
 
 ### Per-Client Firewall
 

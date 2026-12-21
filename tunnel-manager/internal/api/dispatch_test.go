@@ -18,6 +18,20 @@ func completion(req *request, result any) completedRequest {
 	return completedRequest{reply: response{ID: req.ID, Result: result}, method: req.Method}
 }
 
+func TestDispatchPreservesUnstartedCommandsOnReadFailure(t *testing.T) {
+	input := make(chan readResult, 2)
+	req := &request{ID: 1, Method: reconcileMethod}
+	input <- readResult{req: req}
+	input <- readResult{err: io.ErrUnexpectedEOF}
+	var discarded []*request
+	if err := dispatch(input, nil, nil, nil, nil, io.Discard, nil, &discarded); err != io.ErrUnexpectedEOF {
+		t.Fatalf("unexpected dispatch error: %v", err)
+	}
+	if len(discarded) != 1 || discarded[0] != req {
+		t.Fatalf("lost unstarted command: %v", discarded)
+	}
+}
+
 func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		input := make(chan readResult, 5)
@@ -29,7 +43,7 @@ func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 		var output bytes.Buffer
 		finished := make(chan error, 1)
 		go func() {
-			finished <- dispatch(input, commands, stats, probes, replies, &output, nil)
+			finished <- dispatch(input, commands, stats, probes, replies, &output, nil, new([]*request))
 		}()
 
 		start := <-commands
@@ -67,7 +81,7 @@ func testBusyReader(t *testing.T, busyMethod string) {
 	finished := make(chan error, 1)
 	var output bytes.Buffer
 	go func() {
-		finished <- dispatch(input, commands, stats, probes, replies, &output, nil)
+		finished <- dispatch(input, commands, stats, probes, replies, &output, nil, new([]*request))
 	}()
 	busy, other, otherMethod, busyError := stats, probes, readyMethod, "peer statistics are busy"
 	if busyMethod == readyMethod {
@@ -135,8 +149,12 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 	var output bytes.Buffer
 	// No command worker is available before EOF. The dispatcher must
 	// drain accepted requests without executing any of them.
-	if err := dispatch(input, nil, nil, nil, nil, &output, nil); err != nil {
+	var discarded []*request
+	if err := dispatch(input, nil, nil, nil, nil, &output, nil, &discarded); err != nil {
 		t.Fatal(err)
+	}
+	if len(discarded) != len(requests) {
+		t.Fatalf("lost queued requests at EOF: %d", len(discarded))
 	}
 	decoder := json.NewDecoder(&output)
 	for i, entry := range requests {
@@ -198,7 +216,7 @@ func TestDispatchJoinsInterruptedWriter(t *testing.T) {
 		input := make(chan readResult, 1)
 		input <- readResult{req: &request{ID: 1, Method: reconcileMethod}, err: io.EOF}
 		w := interruptedWriter{make(chan struct{}), make(chan struct{})}
-		if err := dispatch(input, nil, nil, nil, nil, w, nil); err != context.DeadlineExceeded {
+		if err := dispatch(input, nil, nil, nil, nil, w, nil, new([]*request)); err != context.DeadlineExceeded {
 			t.Fatalf("stalled reply: %v", err)
 		}
 		select {

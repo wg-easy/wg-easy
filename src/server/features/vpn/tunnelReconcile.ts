@@ -168,7 +168,7 @@ export async function reconcileTunnel(
   name: string,
   command: Exclude<Command, { resume: unknown }>,
   source: Snapshots,
-  access: ReturnType<PeerAccess['begin']>
+  access: Pick<ReturnType<PeerAccess['begin']>, 'sent'>
 ): Promise<Completion> {
   let proposal: Proposal | undefined;
   let localFailure: { cause: unknown; message: string } | undefined;
@@ -177,9 +177,7 @@ export async function reconcileTunnel(
     for (;;) {
       const { result, outcome } = await manager.exchange(name, next);
       if (result === true) {
-        const terminal = terminalOutcome.parse(outcome);
-        access.finish(terminal, true);
-        return { outcome: terminal };
+        return { outcome: terminalOutcome.parse(outcome) };
       }
       let resume: DataResponse;
       try {
@@ -211,7 +209,6 @@ export async function reconcileTunnel(
       cause instanceof Error && 'outcome' in cause
         ? terminalOutcome.safeParse(cause.outcome).data
         : undefined;
-    access.finish(outcome, false);
     // Keep the validation status, but include any subsequent failure applying
     // fallback grants. A successful restriction adds no diagnostic.
     const error = cause instanceof Error ? cause : new Error(String(cause));

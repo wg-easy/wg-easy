@@ -82,6 +82,16 @@ const (
 	shutdownTeardown
 )
 
+// Retirement can resume through Close or an explicit restart. Keep each
+// target until a proof arrives or the generation is gone.
+func (g *generation) retire(keys removalTargets) {
+	if g.runtime.retired == nil {
+		g.runtime.retired = maps.Clone(keys)
+		return
+	}
+	maps.Copy(g.runtime.retired, keys)
+}
+
 // recoverJournal also finds the previous generation when the saved interface name changed.
 // Only an explicit admin restart may acknowledge an already recorded hook failure.
 func (m *Manager) recoverJournal(r reconciliation, manual bool) (err error) {
@@ -140,6 +150,14 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	names, err := j.Names()
 	if err != nil {
 		return err
+	}
+	// A saved name change can leave the old grants on a different link.
+	if retired := m.generation(name).runtime.retired; len(retired) != 0 {
+		for _, old := range names {
+			if old != name {
+				m.generation(old).retire(retired)
+			}
+		}
 	}
 	if legacy && !manual {
 		ownedMarker := false
@@ -511,8 +529,10 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	}
 	defer func() {
 		if err == nil {
-			m.generation(name).cleanup = nil
-			m.generation(name).renameTarget = ""
+			g := m.generation(name)
+			g.cleanup = nil
+			g.renameTarget = ""
+			g.runtime.retired = nil
 		}
 	}()
 	owner, err := m.owner.Claim()
@@ -670,14 +690,26 @@ func (m *Manager) unpublishForTeardown(name string) {
 
 // A worker can lose its journal write after the device accepted a removal.
 // Recheck the surviving generation before a hook can replay the old file.
-func (x *teardown) prepareDownConfig() (string, error) {
+func (x *teardown) prepareDownConfig(retired removalTargets) (string, error) {
 	r := x.record
 	if r.Phase == state.HookReady && !hasUnpublishedGrants(r) {
 		peers, err := x.downPeers()
 		if err != nil {
 			return "", err
 		}
+		if len(retired) != 0 && slices.ContainsFunc(peers, func(peer wgtypes.Peer) bool { return retired[peer.PublicKey] }) {
+			return "", ErrAccessPending
+		}
 		if err := retainDownPeers(x.journal, r, peers); err != nil {
+			return "", err
+		}
+	} else if len(retired) != 0 && r.PostDown != "" && (r.Phase == state.HookDeleting || r.Phase == state.HookPreDown) {
+		// PreDown preceded the edit. The link may already be gone, so
+		// filter just the targeted keys from the pinned PostDown input.
+		if err := x.journal.RetainDownPeers(r, func(block string) bool {
+			key, _, err := downPeerKey(block)
+			return err == nil && !retired[key]
+		}); err != nil {
 			return "", err
 		}
 	}
@@ -714,15 +746,26 @@ func (x *teardown) guard() error {
 	link, sameNamespace, proposal := x.link, x.sameNamespace, x.proposal
 	// A worker may have released the guards on a retained link just
 	// before dying. Its peers survive until deletion, even without a filter.
-	if link != nil && record.Phase == state.HookReady && (record.Filtering || record.GrantGuard && !record.Unpublished) {
-		if err := m.guardBeforeTeardown(record); err != nil {
-			return err
+	retired := m.generation(name).runtime.retired
+	if link != nil && record.Phase == state.HookReady {
+		if record.Filtering || record.GrantGuard && !record.Unpublished {
+			if err := m.guardBeforeTeardown(record); err != nil {
+				return err
+			}
+		}
+		// SQLite can commit before the previous manager receives the revoke.
+		// Withdraw after capturing endpoint hints and guarding overlapping
+		// prefixes, before PreDown can read the device or replay CONFIG_FILE.
+		if len(retired) != 0 && !hasUnpublishedGrants(record) {
+			if err := m.withdrawRecordedPeers(record, retired); err != nil {
+				return err
+			}
 		}
 	}
 	x.alreadyHeld = record.Phase == state.HookHeld
 	x.configDir = m.owner.Dir
 	if sameNamespace && record.HasDownHooks() {
-		configDir, err := x.prepareDownConfig()
+		configDir, err := x.prepareDownConfig(retired)
 		if err != nil {
 			return errors.Join(err, m.suspendGeneration(name, record))
 		}

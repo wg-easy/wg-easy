@@ -5,6 +5,7 @@ package network
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -120,6 +121,204 @@ func TestStaleServingGrants(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// SQLite committed a withdrawal, then both processes died before the first
+// revoke request. The inherited link still has the old published grants.
+func TestRecoverPublishedWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault, iface              string
+		filtering, restart, interrupted bool
+	}{
+		{name: "published", iface: "wg0"},
+		{name: "renamed", iface: "wg1", filtering: true},
+		{name: "restart-after-failure", fault: "before:peers", iface: "wg0", filtering: true, restart: true},
+		{name: "retry-lost-write", fault: "after:peers", iface: "wg0"},
+		{name: "after-PreDown", iface: "wg0", interrupted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			s.Firewall.Enabled = &tc.filtering
+			s.Hooks.PreDown = `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/at-hook" && cp "$CONFIG_FILE" "$WG_TEST_HOST/pre.conf"`
+			if tc.interrupted {
+				s.Hooks.PreDown += ` && echo lookup > "$WG_TEST_HOST/fault"`
+			}
+			s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/post.conf"`
+			retired := simulatedPeer(1, "10.8.0.2", "fd08::2")
+			retired.ServerEndpoint = new("203.0.113.1:51820")
+			kept := simulatedPeer(2, "10.8.0.3", "fd08::3", "10.8.0.0/24")
+			s.Clients = []ClientSettings{retired, kept}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			fault := filepath.Join(simhost.Dir, "fault")
+			if tc.interrupted {
+				// PreDown completed before the edit. Only PostDown is pending.
+				if err := m.Stop("wg0"); err == nil || !strings.Contains(err.Error(), "lookup") {
+					t.Fatalf("expected interruption after PreDown: %v", err)
+				}
+				if err := os.Remove(fault); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fresh := NewManager(simhost.Dir)
+			defer fresh.Close()
+			req := ReconcileRequest{Name: tc.iface, Intent: maintain, RevokedKeys: []string{retired.PublicKey}}
+			if tc.fault != "" {
+				if err := os.WriteFile(fault, []byte(tc.fault), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fresh.Reconcile(req); !errors.Is(err, ErrAccessPending) || !strings.Contains(err.Error(), tc.fault) || fresh.Outcome(req.Name).AccessProof != nil {
+					t.Fatalf("expected unconfirmed removal after %s: %v", tc.fault, err)
+				}
+				if err := os.Remove(fault); err != nil {
+					t.Fatal(err)
+				}
+				if link, err := simhost.Read(); err != nil || link == nil || link.Up {
+					t.Fatalf("failed removal did not suspend the link: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(simhost.Dir, "at-hook")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("PreDown ran before withdrawal: %v", err)
+				}
+				if tc.filtering {
+					checkPacketGuards(t)
+				}
+				if tc.restart {
+					req = ReconcileRequest{Name: tc.iface, Intent: restart}
+				}
+			}
+			result, err := fresh.Reconcile(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if req.Intent == restart {
+				if data, ok := result.(dataRequest); !ok || data.Kind != requestCold {
+					t.Fatalf("expected cold startup after retry: %v", result)
+				}
+			} else if o := fresh.Outcome(req.Name); o.Generation != Absent || o.AccessProof == nil || o.AccessProof.Kind != "removed" {
+				t.Fatalf("missing proof after recovery: %+v", o)
+			}
+			read := func(name string) []byte {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Join(simhost.Dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			configs := []string{"post.conf"}
+			if !tc.interrupted {
+				var link simhost.Link
+				if err := json.Unmarshal(read("at-hook"), &link); err != nil {
+					t.Fatal(err)
+				}
+				if len(link.Device.Peers) != 1 || link.Device.Peers[0].PublicKey.String() != kept.PublicKey {
+					t.Error("PreDown did not observe just the surviving peer")
+				}
+				configs = append(configs, "pre.conf")
+			}
+			for _, name := range configs {
+				data := read(name)
+				if bytes.Contains(data, []byte(retired.PublicKey)) || !bytes.Contains(data, []byte(kept.PublicKey)) {
+					t.Errorf("%s did not retain only the surviving peer", name)
+				}
+			}
+			if !bytes.Contains(read(".wg-easy/go-learned-"+req.Name), []byte(*retired.ServerEndpoint)) {
+				t.Error("lost the final endpoint before withdrawal")
+			}
+		})
+	}
+}
+
+// EOF can arrive after the manager accepts the revoke but before SQLite
+// supplies the remaining grants. Close can then run the hooks itself.
+func TestPendingWithdrawalAtDisconnect(t *testing.T) {
+	for _, reenable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reenable=%t", reenable), func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			s.Hooks.PreDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/pre.conf"`
+			peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+			s.Clients = []ClientSettings{peer}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			_, disconnect, end := m.OpenSession()
+			result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: revoke, RevokedKeys: []string{peer.PublicKey}})
+			disconnect()
+			end()
+			if data, ok := result.(dataRequest); err != nil || !ok || data.Kind != requestServing {
+				t.Fatalf("expected serving settings request: %v", err)
+			}
+			if reenable {
+				// A later session may verify a new grant for the same key.
+				result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save})
+				if err != nil {
+					t.Fatal(err)
+				}
+				resume := dataResponse{Token: result.(dataRequest).Token, Serving: &savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}}
+				if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save, Resume: &resume}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(simhost.Dir, "pre.conf"))
+			if err != nil || bytes.Contains(data, []byte(peer.PublicKey)) != reenable {
+				t.Fatalf("shutdown hook received the wrong grant after disconnect: %v", err)
+			}
+		})
+	}
+}
+
+func TestWithdrawalAfterLinkDeletion(t *testing.T) {
+	m, s := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	s.Firewall.Enabled = new(true)
+	s.Hooks.PreDown = `echo before:ip6tables > "$WG_TEST_HOST/fault"`
+	s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/post.conf"`
+	peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+	s.Clients = []ClientSettings{peer}
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+	send := func(intent Intent, keys []string, response *dataResponse) (any, error) {
+		return m.Reconcile(ReconcileRequest{Name: "wg0", Intent: intent, RevokedKeys: keys, Resume: response})
+	}
+	first, err := send(restart, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Device.ListenPort++
+	saved := savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}
+	proposed := restartProposal{coldProposal: coldProposal{savedSettings: saved, Fingerprint: strings.Repeat("a", 64)}}
+	_, err = send(restart, nil, &dataResponse{Token: first.(dataRequest).Token, Replacement: &proposed})
+	if err == nil || !strings.Contains(err.Error(), "before:ip6tables") || m.generation("wg0").cleanup == nil {
+		t.Fatalf("expected interruption before PostDown: %v, %+v", err, m.Outcome("wg0"))
+	}
+	if err := os.Remove(filepath.Join(simhost.Dir, "fault")); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{peer.PublicKey}
+	result, err := send(revoke, keys, nil)
+	if req, ok := result.(dataRequest); err != nil || !ok || req.Kind != requestGrants {
+		t.Fatalf("expected grants after interrupted cleanup: %v", err)
+	}
+	s.Clients = []ClientSettings{}
+	_, err = send(revoke, nil, &dataResponse{Token: result.(dataRequest).Token, Grants: &grantSnapshot{desiredConfig: s.desired(), Kind: vpn.WireGuard}})
+	if !errors.Is(err, ErrAccessPending) || m.Outcome("wg0").AccessProof != nil {
+		t.Fatalf("confirmed removal with unfiltered PostDown pending: %v", err)
+	}
+	_, err = send(maintain, keys, nil)
+	if err != nil || m.Outcome("wg0").AccessProof == nil {
+		t.Fatalf("missing proof after removal: %v, %+v", err, m.Outcome("wg0"))
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(simhost.Dir, "post.conf"))
+	if err != nil || bytes.Contains(data, []byte(peer.PublicKey)) {
+		t.Fatalf("PostDown retained a key after removal was confirmed: %v", err)
 	}
 }
 

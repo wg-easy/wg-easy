@@ -28,7 +28,7 @@ func TestClassifiedTunnelSettings(t *testing.T) {
 	}
 
 	const settings = "Clients Network Device Firewall MTU RoutingTable Hooks DisableIPv6"
-	check(ReconcileRequest{}, "Name Intent RevokedKeys Unchanged Resume")
+	check(ReconcileRequest{}, "Name Intent RevokedKeys ShutdownKeys Unchanged Resume")
 	check(Startup{}, settings+" AddressPlan ReplacementClients ResolveEndpoints")
 	check(desiredConfig{}, settings)
 	check(savedSettings{}, "desiredConfig Kind")

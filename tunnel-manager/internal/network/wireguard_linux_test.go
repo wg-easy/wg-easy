@@ -922,11 +922,14 @@ func TestInterruptedPreDownChecksInheritedSocket(t *testing.T) {
 	name := "wgc" + rand.Text()[:10]
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
+	// A pending withdrawal can switch PostDown to a private snapshot.
+	log, post := filepath.Join(dir, "effects"), filepath.Join(dir, "post.conf")
+	output := hookPath(t, "HOOK_LOG", log)
 	s.Hooks.PreDown = `ip link set "$INTERFACE" up
-echo pre >> "$CONFIG_FILE.log"
+echo pre >> ` + output + `
 mv "$WG_TEST_PRIVATE" "$WG_TEST_PRIVATE.original"
 kill -KILL "$PPID"`
-	s.Hooks.PostDown = `echo post >> "$CONFIG_FILE.log"`
+	s.Hooks.PostDown = `echo post >> ` + output + ` && cp "$CONFIG_FILE" ` + hookPath(t, "POST_CONFIG", post)
 	private := leaveUserspaceForRecovery(t, dir, name, s)
 	restoreTestSocket(t, private, ".original")
 	t.Setenv("WG_TEST_PRIVATE", private)
@@ -982,8 +985,11 @@ kill -KILL "$PPID"`
 	if err := fresh.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "pre\npost" {
+	if got := runCommand(t, "cat", log); got != "pre\npost" {
 		t.Fatalf("hook effects after socket repair: %q", got)
+	}
+	if data, err := os.ReadFile(post); err != nil || !bytes.Contains(data, []byte("[Interface]")) || bytes.Contains(data, []byte(s.Clients[0].PublicKey)) {
+		t.Fatalf("PostDown did not receive the interface without the retired peer: %v", err)
 	}
 }
 

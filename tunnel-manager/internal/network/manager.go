@@ -90,6 +90,7 @@ type tunnelRuntime struct {
 	preDownCompleted bool              // A rejected replacement kept the link after running PreDown.
 	daemon           *supervisor.Process
 	record           *state.HookRecord
+	retired          removalTargets // Pending withdrawals to enforce before down hooks.
 	// Keep the serving filter's identity until stopLink removes this generation.
 	stoppingFilter *state.HookRecord
 }

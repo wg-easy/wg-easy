@@ -81,15 +81,20 @@ func TestPoolEndpointWithNumericRoutingTable(t *testing.T) {
 func TestNumericPoolSocketRouteSelectors(t *testing.T) {
 	const name = "wg-pool-select"
 	for _, tc := range []struct {
-		name, endpoint, hostSelector, mainPrefix, suppress string
-		conflict                                           bool
+		name, endpoint, hostSelector, mainPrefix, earlierRule string
+		conflict                                              bool
 	}{
 		{"nonmatching TOS", "10.8.0.77", "tos 0x10", "", "", true},
 		{"nonmatching IPv6 source", "fd08::77", "from fd11::99/128", "", "", true},
 		{"matching IPv6 source", "fd08::77", "from ::/1", "", "", false},
-		{"suppressed main host", "10.8.0.77", "", "", "32", true},
-		{"unsuppressed main host", "10.8.0.77", "", "", "31", false},
-		{"suppressed main subnet", "10.8.0.77", "", "10.8.0.0/25", "25", true},
+		{"suppressed main host", "10.8.0.77", "", "", "table main suppress_prefixlength 32", true},
+		{"unsuppressed main host", "10.8.0.77", "", "", "table main suppress_prefixlength 31", false},
+		{"suppressed main subnet", "10.8.0.77", "", "10.8.0.0/25", "table main suppress_prefixlength 25", true},
+		{"jump to empty table", "10.8.0.77", "", "", "goto 100", true},
+		{"jump to IPv6 table", "fd08::77", "", "", "goto 100", true},
+		{"missing jump target falls through", "10.8.0.77", "", "", "goto 95", true},
+		{"conditional jump to next rule", "fd08::77", "", "", "from fd11::99 goto 100", true},
+		{"jump to main skips table", "10.8.0.77", "", "", "goto 32766", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enterNetworkNamespace(t)
@@ -115,10 +120,11 @@ func TestNumericPoolSocketRouteSelectors(t *testing.T) {
 				args := append([]string{family, "route", "add", host}, strings.Fields(tc.hostSelector)...)
 				runCommand(t, "ip", append(args, "dev", "wan", "table", "100")...)
 			}
-			if tc.suppress != "" {
-				runCommand(t, "ip", family, "rule", "add", "pref", "90", "table", "main", "suppress_prefixlength", tc.suppress)
-			}
 			runCommand(t, "ip", family, "rule", "add", "pref", "100", "table", "100")
+			if tc.earlierRule != "" {
+				args := append([]string{family, "rule", "add", "pref", "90"}, strings.Fields(tc.earlierRule)...)
+				runCommand(t, "ip", args...)
+			}
 			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.MTU, s.RoutingTable = 1400, "100"

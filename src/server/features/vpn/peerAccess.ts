@@ -3,10 +3,12 @@ import { createHash } from 'node:crypto';
 import type {
   DataResponse,
   Intent,
-  LifecycleOutcome,
+  TerminalOutcome,
   PeerGrant,
 } from './tunnelManager';
 import type { Saved } from './tunnelSettings';
+
+import type { Repositories } from '#db/store';
 
 export type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
 export type Revocation = {
@@ -42,40 +44,93 @@ function fingerprint(kind: 'removed' | 'peers', keys: string[]) {
 export class PeerAccess {
   private requested = new Map<number, string>();
   private previous = new Map<number, Set<string>>();
-  private pending = new Map<number, PeerIdentity>();
+  private pending = new Map<number, Set<string>>();
 
   get removalPending() {
     return this.pending.size > 0;
   }
 
+  // Freeze the exact identities. A later settings read can change which
+  // keys are plausible for a client, even during the same intent.
+  private targets(peers: PeerIdentity[]) {
+    return peers.flatMap((peer) =>
+      [...new Set(this.keys(peer))].map((publicKey) => ({
+        id: peer.id,
+        publicKey,
+      }))
+    );
+  }
+
+  // Persist before the edit commits. Defer in memory only after a failed
+  // attempt, so the first grant read can still verify a key transfer.
+  async record(tx: Repositories, peers: PeerIdentity[]) {
+    const targets = this.targets(peers);
+    await tx.peerWithdrawals.record(targets);
+    return targets;
+  }
+
   defer(peers: PeerIdentity[]) {
     for (const { id, publicKey } of peers) {
-      this.pending.set(id, { id, publicKey });
+      const keys = this.pending.get(id) ?? new Set<string>();
+      keys.add(publicKey);
+      this.pending.set(id, keys);
+    }
+  }
+
+  // An explicit grant supersedes only this client's current key. An
+  // earlier rotation may still be disputed by a different owner.
+  regranted(clients: Saved['clients']) {
+    return clients.flatMap(({ id, publicKey, enabled }) => {
+      const key = canonicalPeerKey(publicKey);
+      return enabled && this.pending.get(id)?.has(key)
+        ? [{ id, publicKey: key }]
+        : [];
+    });
+  }
+
+  release(peers: PeerIdentity[]) {
+    for (const { id, publicKey } of peers) {
+      const keys = this.pending.get(id);
+      keys?.delete(publicKey);
+      if (!keys?.size) {
+        this.pending.delete(id);
+      }
     }
   }
 
   // Maintenance retries every deferred identity, including deleted rows,
   // even when new expirations turn the pass into a revoke request.
   maintenanceTargets(expired: PeerIdentity[] = []) {
-    return [...this.pending.values(), ...expired];
+    return [
+      ...this.pending
+        .entries()
+        .flatMap(([id, keys]) =>
+          [...keys].map((publicKey) => ({ id, publicKey }))
+        ),
+      ...this.targets(expired),
+    ];
   }
 
   // An old key can now serve a different, active client. A fresh peer-set
   // proof can resolve that transfer before expiry targets the old owner.
-  needsTransferSync(expired: PeerIdentity[]) {
+  transferCandidates(expired: PeerIdentity[]) {
     if (!this.previous.size || this.removalPending) {
-      return false;
+      return;
     }
-    const ids = new Set(expired.map(({ id }) => id));
-    const earlier = new Set<string>();
-    for (const id of ids) {
-      for (const key of this.previous.get(id) ?? []) {
-        earlier.add(key);
-      }
+    const current = new Map(
+      expired.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
+    );
+    const earlier = this.targets(expired).filter(
+      ({ id, publicKey }) => current.get(id) !== publicKey
+    );
+    const keys = new Set(earlier.map(({ publicKey }) => publicKey));
+    if (
+      this.requested
+        .entries()
+        .some(([id, key]) => !current.has(id) && keys.has(key))
+    ) {
+      return earlier;
     }
-    return this.requested
-      .entries()
-      .some(([id, key]) => !ids.has(id) && earlier.has(key));
   }
 
   private keys({ id, publicKey }: PeerIdentity) {
@@ -84,6 +139,7 @@ export class PeerAccess {
       canonicalPeerKey(publicKey),
       ...(requested ? [requested] : []),
       ...(this.previous.get(id) ?? []),
+      ...(this.pending.get(id) ?? []),
     ];
   }
 
@@ -92,10 +148,10 @@ export class PeerAccess {
       return;
     }
     const keys = new Map<string, Set<number>>();
-    for (const peer of this.pending.values()) {
-      for (const key of this.keys(peer)) {
+    for (const [id, pending] of this.pending) {
+      for (const key of pending) {
         const owners = keys.get(key) ?? new Set<number>();
-        owners.add(peer.id);
+        owners.add(id);
         keys.set(key, owners);
       }
     }
@@ -109,13 +165,6 @@ export class PeerAccess {
     const next = new Map(
       clients.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
     );
-    // Explicit re-enable supersedes a pending removal even on a failed
-    // write. Keep rotation history until a verified response arrives.
-    for (const id of this.pending.keys()) {
-      if (next.has(id)) {
-        this.pending.delete(id);
-      }
-    }
     for (const [id, key] of this.requested) {
       if (next.get(id) !== key) {
         const keys = this.previous.get(id) ?? new Set<string>();
@@ -137,7 +186,11 @@ export class PeerAccess {
 
   // Capture the exact targets before sending an intent. Subsequent data
   // requests can change the set of possible live keys during that intent.
-  begin(intent: Revocation | { kind: Exclude<Intent, 'revoke'> }) {
+  begin(
+    intent:
+      | Revocation
+      | { kind: Exclude<Intent, 'revoke'>; transfers?: PeerIdentity[] }
+  ) {
     const targets =
       intent.kind === 'revoke'
         ? intent.peers
@@ -145,10 +198,9 @@ export class PeerAccess {
           ? this.maintenanceTargets()
           : [];
     const revokedKeys = targets.length
-      ? [...new Set(targets.flatMap((peer) => this.keys(peer)))]
+      ? [...new Set(targets.map(({ publicKey }) => publicKey))]
       : undefined;
     const removed = revokedKeys && fingerprint('removed', revokedKeys);
-    const targetIds = targets.map((target) => target.id);
     let peers: string[] | undefined;
     return {
       revokedKeys,
@@ -166,10 +218,14 @@ export class PeerAccess {
           peers = this.remember(data.replacement.clients);
         }
       },
-      finish: (outcome: LifecycleOutcome | undefined, success: boolean) => {
-        const proof = outcome?.accessProof;
+      finish: async (
+        withdrawals: Repositories['peerWithdrawals'],
+        outcome: TerminalOutcome,
+        success: boolean
+      ) => {
+        const proof = outcome.accessProof;
         if (
-          !outcome?.accessConfirmed ||
+          !outcome.accessConfirmed ||
           outcome.generation === 'unknown' ||
           !proof
         ) {
@@ -180,9 +236,13 @@ export class PeerAccess {
           if (!removed || proof.fingerprint !== removed) {
             return;
           }
-          for (const id of targetIds) {
-            this.pending.delete(id);
-            this.previous.delete(id);
+          await withdrawals.clear(targets);
+          this.release(targets);
+          for (const { id, publicKey } of targets) {
+            this.previous.get(id)?.delete(publicKey);
+            if (this.requested.get(id) === publicKey) {
+              this.requested.delete(id);
+            }
           }
           if (intent.kind === 'revoke') {
             intent.confirmed = true;
@@ -191,11 +251,15 @@ export class PeerAccess {
         }
         if (
           success &&
+          !revokedKeys &&
           intent.kind !== 'revoke' &&
           peers &&
           outcome.generation !== 'absent' &&
           proof.fingerprint === fingerprint('peers', peers)
         ) {
+          await withdrawals.clear(
+            intent.transfers ?? this.maintenanceTargets()
+          );
           this.previous.clear();
           this.pending.clear();
         }

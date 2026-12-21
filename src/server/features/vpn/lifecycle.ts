@@ -48,6 +48,7 @@ import { hasPermissions } from '#shared/utils/permissions';
 
 type Host = {
   manager?: Manager;
+  committing?: Promise<PeerIdentity[]>;
   state: TunnelState;
   access: PeerAccess;
   failure?: { kind: 'restart' | 'routing'; message: string };
@@ -140,11 +141,9 @@ export function interfaceStatus(saved: InterfaceType) {
       failure?.kind === 'routing' ? failure.message : undefined,
     // A restart rejection can leave live work without a separate error.
     syncPending: host?.state.phase === 'serving' && host.state.syncPending,
-    syncReason:
-      host?.syncFailure ??
-      (host?.access.removalPending
-        ? pendingRemoval
-        : host?.routeMaintenanceError),
+    syncReason: host?.access.removalPending
+      ? [pendingRemoval, host.syncFailure].filter(Boolean).join(' ')
+      : (host?.syncFailure ?? host?.routeMaintenanceError),
   };
 }
 
@@ -176,19 +175,24 @@ function assertOpen(database: DatabaseStore) {
   }
 }
 
-function connection(database: DatabaseStore) {
+function hostFor(database: DatabaseStore): Host {
   assertOpen(database);
-  const host: Host = hosts.get(database) ?? {
-    state: { phase: 'starting' },
-    access: new PeerAccess(),
-  };
+  let host = hosts.get(database);
+  if (!host) {
+    host = { state: { phase: 'starting' }, access: new PeerAccess() };
+    hosts.set(database, host);
+  }
+  return host;
+}
+
+function connection(database: DatabaseStore) {
+  const host = hostFor(database);
   if (host.manager) {
     return { host, manager: host.manager };
   }
   clearTimeout(host.timer);
   const manager = startTunnelManager('tunnel-manager');
   host.manager = manager;
-  hosts.set(database, host);
   void manager.exited.then((failure) => {
     if (hosts.get(database)?.manager !== manager) {
       return;
@@ -451,7 +455,12 @@ async function publishStartedPlan(
 
 type Intent =
   | { kind: 'boot' | 'restart' | 'maintain' }
-  | { kind: 'save'; committed: Saved | undefined }
+  | {
+      kind: 'save';
+      committed: Saved | undefined;
+      transfers?: PeerIdentity[];
+      shutdownKeys?: string[];
+    }
   | Revocation;
 
 function settingsFor(
@@ -577,21 +586,50 @@ async function reconcile(
   database: DatabaseStore,
   intent: Intent = { kind: 'maintain' }
 ) {
+  const host = hostFor(database);
+  // A queued edit may reach a replacement worker before the reconnect
+  // timer. Retire inherited grants before any unrelated cold recovery.
+  if (host.state.phase === 'starting' && host.access.removalPending) {
+    if (intent.kind === 'revoke') {
+      intent.peers = [...host.access.maintenanceTargets(), ...intent.peers];
+    } else if (intent.kind !== 'maintain') {
+      try {
+        await reconcileOnce(database, { kind: 'maintain' });
+      } catch (error) {
+        // Only a manual restart can acknowledge an inspection hold or
+        // recover a journal inherited from a different network namespace.
+        if (intent.kind !== 'restart' || !host.manager) {
+          throw error;
+        }
+      }
+      if (host.access.removalPending && intent.kind !== 'restart') {
+        throw new Error(pendingRemoval);
+      }
+    }
+  }
+  return reconcileOnce(database, intent);
+}
+
+async function reconcileOnce(database: DatabaseStore, intent: Intent) {
   const { host, manager } = connection(database);
   const name = WG_ENV.WG_INTERFACE;
   const access = host.access.begin(intent);
   const data = snapshots(database, host, manager, name, intent);
-  const { outcome, error } = await reconcileTunnel(
+  const completion = await reconcileTunnel(
     manager,
     name,
     {
       intent: intent.kind,
       revokedKeys: access.revokedKeys,
-      unchanged: intent.kind === 'save' && !intent.committed,
+      shutdownKeys: intent.kind === 'save' ? intent.shutdownKeys : undefined,
+      unchanged:
+        intent.kind === 'save' && !intent.committed && !intent.transfers,
     },
     data.source,
     access
   );
+  const { outcome } = completion;
+  let { error } = completion;
 
   if (!outcome || host.manager !== manager) {
     // A disconnected worker cannot confirm a commit or a serving identity.
@@ -606,6 +644,15 @@ async function reconcile(
 
   const wasHeld = host.state.phase === 'held';
   host.state = afterOutcome(host.state, outcome, data.candidate());
+  // Only a terminal report from this session can release a withdrawal.
+  // Keep the observed tunnel state even if SQLite cannot save the proof.
+  try {
+    await access.finish(database.peerWithdrawals, outcome, !error);
+  } catch (cause) {
+    error ??= new Error('Could not record peer access verification.', {
+      cause,
+    });
+  }
   const { scope, state, pendingRoutes, restartReason } = outcome.terminal;
   if (scope === 'idle') {
     return;
@@ -856,6 +903,7 @@ export function commit<T>(
     let committed: Saved | undefined;
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
+    let reenabled: PeerIdentity[] = [];
     const edit = async (tx: Repositories, checked?: ReplyCheck) => {
       const now = Date.now();
       const source = await readSettings(tx);
@@ -895,6 +943,10 @@ export function commit<T>(
       } else if (added.size) {
         throw new ReplyCheck(source, next.saved, added);
       }
+      if (host?.access.removalPending) {
+        reenabled = host.access.regranted(next.saved.clients);
+        await tx.peerWithdrawals.clear(reenabled);
+      }
       committed = next.saved;
       remainingProblems = next.remainingProblems;
       assertOpen(database);
@@ -915,6 +967,7 @@ export function commit<T>(
         return database.transaction((tx) => edit(tx, error));
       });
     changed = result !== unchanged;
+    host?.access.release(reenabled);
     if (host && remainingProblems) {
       host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
       return result;
@@ -978,15 +1031,46 @@ export function commitClientAccess<T>(
   // Removing access must succeed even if a different saved row needs repair.
   return enqueue(async () => {
     const database = getDatabase();
-    const { result, peers } = await database.transaction(async (tx) => {
-      assertOpen(database);
-      const changed = await change(tx);
-      assertOpen(database);
-      return changed;
-    });
+    const { result, peers } = await withdrawalTransaction(database, change);
     await applyRevocation(database, result, peers, actor);
     return result;
   });
+}
+
+// Shutdown can begin while COMMIT is in progress. Only this short write
+// may delay closing stdin, never a hook, a validation or a queued edit.
+async function withdrawalTransaction<T>(
+  database: DatabaseStore,
+  change: (tx: Repositories) => Promise<{ result: T; peers: PeerIdentity[] }>
+) {
+  const host = hosts.get(database);
+  const committing = Promise.withResolvers<PeerIdentity[]>();
+  let committed: PeerIdentity[] = [];
+  try {
+    const saved = await database.transaction(async (tx) => {
+      assertOpen(database);
+      const { result, peers } = await change(tx);
+      if (!peers.length) {
+        return { result, peers };
+      }
+      const targets = await (host?.access ?? new PeerAccess()).record(
+        tx,
+        peers
+      );
+      assertOpen(database);
+      if (host) {
+        host.committing = committing.promise;
+      }
+      return { result, peers: targets };
+    });
+    committed = saved.peers;
+    return saved;
+  } finally {
+    committing.resolve(committed);
+    if (host) {
+      delete host.committing;
+    }
+  }
 }
 
 async function applyRevocation<T>(
@@ -1138,45 +1222,56 @@ function amneziaCheck(settings: ReturnType<typeof tunnelSettings>) {
 export function maintain(run: 'startup' | 'scheduled' = 'scheduled') {
   return enqueue(async () => {
     const database = getDatabase();
-    const expired = await database.transaction(async (tx) => {
-      const clients = await tx.clients.getAll();
-      assertOpen(database);
-      const timestamp = Date.now();
-      const expired = clients.filter(
-        (client) => client.enabled && isExpired(client.expiresAt, timestamp)
-      );
-      if (expired.length) {
-        await tx.clients.setEnabled(
-          expired.map((client) => client.id),
-          false
-        );
+    const { result: expired, peers } = await withdrawalTransaction(
+      database,
+      async (tx) => {
+        const clients = await tx.clients.getAll();
         assertOpen(database);
-      }
-      for (const client of clients) {
-        if (
-          client.oneTimeLink &&
-          isExpired(client.oneTimeLink.expiresAt, timestamp)
-        ) {
-          await tx.oneTimeLinks.delete(client.id);
+        const timestamp = Date.now();
+        const expired = clients.filter(
+          (client) => client.enabled && isExpired(client.expiresAt, timestamp)
+        );
+        if (expired.length) {
+          await tx.clients.setEnabled(
+            expired.map((client) => client.id),
+            false
+          );
           assertOpen(database);
         }
+        for (const client of clients) {
+          if (
+            client.oneTimeLink &&
+            isExpired(client.oneTimeLink.expiresAt, timestamp)
+          ) {
+            await tx.oneTimeLinks.delete(client.id);
+            assertOpen(database);
+          }
+        }
+        return { result: expired, peers: expired };
       }
-      return expired;
-    });
+    );
     const host = hosts.get(database);
     if (expired.length) {
-      if (host?.access.needsTransferSync(expired)) {
+      const transfers =
+        host?.manager &&
+        host.state.current &&
+        host.access.transferCandidates(expired);
+      if (transfers) {
         try {
-          // A healthy tunnel normally checks routes only. Request a full
-          // peer observation using the rows just committed by maintenance.
-          const committed = await database.transaction(readSettings);
-          await reconcile(database, { kind: 'save', committed });
+          // Tell the serving worker what teardown must exclude before the
+          // grant read. Only a verified transfer can narrow the withdrawal.
+          await reconcile(database, {
+            kind: 'save',
+            committed: undefined,
+            transfers,
+            shutdownKeys: peers.map(({ publicKey }) => publicKey),
+          });
         } catch {
           // An unconfirmed transfer still requires every historical key
           // in the withdrawal below, even when the sync itself failed.
         }
       }
-      const targets = host?.access.maintenanceTargets(expired) ?? expired;
+      const targets = host?.access.maintenanceTargets(expired) ?? peers;
       await applyRevocation(database, expired.length, targets);
     } else if (host && run === 'scheduled') {
       // Boot already reconciled the tunnel. Sweep expiries immediately,
@@ -1219,6 +1314,12 @@ export function start() {
         h4: h4!,
       });
     }
+    // Load before requesting any grants. A recovered worker can retire the
+    // previous generation and prove removal without reading a cold snapshot.
+    const pending = await database.peerWithdrawals.list();
+    if (pending.length) {
+      hostFor(database).access.defer(pending);
+    }
     try {
       await reconcile(database, { kind: 'boot' });
     } catch (error) {
@@ -1226,6 +1327,27 @@ export function start() {
       console.error('Could not start the VPN from saved settings', error);
     }
   });
+}
+
+async function closeManager(host?: Host) {
+  const manager = host?.manager;
+  if (!manager) {
+    return;
+  }
+  if (host.committing) {
+    const peers = await host.committing;
+    if (peers.length) {
+      // The queue is closed. Give Go the committed keys for PreDown,
+      // leaving SQLite pending until a future session supplies proof.
+      void manager
+        .exchange(WG_ENV.WG_INTERFACE, {
+          intent: 'revoke',
+          revokedKeys: peers.map(({ publicKey }) => publicKey),
+        })
+        .catch(() => {});
+    }
+  }
+  await manager.close();
 }
 
 export function stop(httpDrained?: Promise<void>) {
@@ -1239,7 +1361,7 @@ export function stop(httpDrained?: Promise<void>) {
   clearTimeout(host?.timer);
   // EOF cancels active hooks in Go. Waiting for the queue first deadlocks
   // shutdown when the operation at its head is waiting for one of them.
-  const stopped = (host?.manager?.close() ?? Promise.resolve())
+  const stopped = closeManager(host)
     .finally(() => pending)
     // A request already accepted by Nitro may still try to open a manager.
     .finally(() => httpDrained)

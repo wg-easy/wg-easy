@@ -77,10 +77,17 @@ const readyMethod = "tunnel.ready"
 const reconcileMethod = "tunnel.reconcile"
 const verifyMethod = "tunnel.verifyPublication"
 
+func (req *request) rememberWithdrawal(manager *network.Manager) {
+	if req.Method == reconcileMethod && req.ID != 0 && !req.rejected {
+		manager.RememberWithdrawal(req.reconcile)
+	}
+}
+
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
 	// The command session ends at EOF. Accepted polls use their separate
 	// context until the read grace expires.
 	if ctx.Err() != nil {
+		req.rememberWithdrawal(manager)
 		return closingReply(req)
 	}
 	op, run := req.lifecycle()
@@ -312,12 +319,17 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		}
 	}()
 	finished := make(chan error, 1)
+	var discarded []*request
 	go func() {
-		finished <- dispatch(inputs, commands, stats, probes, replies, output, manager.Crashes())
+		finished <- dispatch(inputs, commands, stats, probes, replies, output, manager.Crashes(), &discarded)
 		cancelSession() // A failed reply or daemon exit ends the session even with stdin open.
 		cancelReads()
 		close(done)
 	}()
 	worker(ctx, commands)
-	return <-finished
+	err = <-finished
+	for _, req := range discarded {
+		req.rememberWithdrawal(manager)
+	}
+	return err
 }

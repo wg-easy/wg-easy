@@ -269,6 +269,12 @@ func (a attempt) confirmAccess(generation Generation, err error) bool {
 				// interface left behind under a different name.
 				return err == nil
 			}
+			// A failed firewall cleanup can leave PostDown armed after
+			// deletion. Recovery must filter its input before the app can
+			// forget these keys, even if this worker now loses its lease.
+			if pending := a.m.generation(a.Name).cleanup; pending != nil && pending.PostDown != "" && len(a.revoked) != 0 {
+				return false
+			}
 			return a.before != nil
 		}
 		return a.before != nil && !errors.Is(err, ErrAccessPending)

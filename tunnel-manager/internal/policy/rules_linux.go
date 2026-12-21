@@ -400,7 +400,8 @@ func checkSocketMark(ctx context.Context, mark uint32, rules []rule, ipv6 bool, 
 			if r.gotoPriority <= r.priority || r.canMatchUDP(&mark, 0, netip.AddrPort{}, nil) {
 				return nil
 			}
-			i = forwardJump(rules, i) - 1
+			next, _ := forwardJump(rules, i)
+			i = next - 1
 			continue
 		}
 		if !r.usesUDPMark() {
@@ -561,15 +562,20 @@ func (rules SocketRules) IncludingReplies(ctx context.Context, departing int) (S
 	return rules, ctx.Err()
 }
 
-// Return the active target, or the next rule for an unresolved jump.
-func forwardJump(rules []rule, i int) int {
+// An unresolved jump falls through. Report whether removing the live
+// target changes the jump, even if another rule has the same priority.
+func forwardJump(rules []rule, i int) (next int, changed bool) {
 	target := rules[i].gotoPriority
 	for j := i + 1; j < len(rules) && rules[j].priority <= target; j++ {
-		if !rules[j].departing && rules[j].priority == target {
-			return j
+		if rules[j].priority != target {
+			continue
 		}
+		if !rules[j].departing {
+			return j, changed
+		}
+		changed = true
 	}
-	return i + 1
+	return i + 1, changed
 }
 
 // VisitLookups follows the replacement socket's policy after the owned rules
@@ -596,7 +602,7 @@ func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sour
 		if !r.lookup && !r.terminal {
 			if r.gotoPriority <= r.priority {
 				knownActions = false // An unrecognized action leaves later paths uncertain.
-			} else if target := forwardJump(rules.ordered, i); target > i+1 {
+			} else if target, _ := forwardJump(rules.ordered, i); target > i+1 {
 				jumps[target] = true
 				active = !known || r.l3mdev
 			}
@@ -624,8 +630,9 @@ func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sour
 // paths possible. A missing current FIB entry leaves its position unknown.
 func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, prefix netip.Prefix, endpoint netip.AddrPort, mark uint32, sourcePort uint16, vrf uint32) (certain, possible bool) {
 	certainPath := current != 0
-	var sawGoto, passedWinner bool
-	for _, r := range rules.ordered {
+	var uncertainJump, passedWinner bool
+	for i := 0; i < len(rules.ordered); i++ {
+		r := rules.ordered[i]
 		if !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
 			continue
 		}
@@ -638,7 +645,16 @@ func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, 
 			continue
 		}
 		if !r.lookup {
-			certainPath, sawGoto = false, true
+			// A prior uncertain jump can land inside the skipped range.
+			if !uncertainJump && r.gotoPriority > r.priority {
+				next, changed := forwardJump(rules.ordered, i)
+				// A conditional jump to the next rule has the same outcome either way.
+				if !changed && (next == i+1 || !r.l3mdev && rules.knownFlow(r, endpoint, mark, sourcePort)) {
+					i = next - 1
+					continue
+				}
+			}
+			certainPath, uncertainJump = false, true
 			continue
 		}
 		if r.l3mdev {
@@ -672,7 +688,7 @@ func (rules SocketRules) SelectsBefore(target, current uint32, currentBits int, 
 			continue
 		}
 		if r.table == current && acceptsCurrent {
-			if known && !sawGoto {
+			if known && !uncertainJump {
 				return false, possible
 			}
 			certainPath = false
