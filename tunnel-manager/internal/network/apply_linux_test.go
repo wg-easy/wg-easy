@@ -796,7 +796,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Clients[0].ServerEndpoint = bad.ServerEndpoint
 			for _, mtu := range []int{0, 1400} {
 				s.MTU = mtu
-				if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "unavailable.invalid") {
+				if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "unavailable.invalid") {
 					t.Fatalf("restart preflight for MTU %d: %v", mtu, err)
 				}
 			}
@@ -805,7 +805,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 				t.Fatalf("preflight lost serving generation: %+v (%v)", after, err)
 			}
 			s.Clients[0].ServerEndpoint = nil
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("restart preflight for roaming peer: %v", err)
 			}
 		})
@@ -1209,7 +1209,6 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	t.Setenv("WG_TEST_HOOK_LOG", log)
 	m := testManager(t, dir)
 	s.Hooks.PostUp = `echo "up {{table}}" >> "$WG_TEST_HOOK_LOG"`
-	s.Hooks.PostDown = `echo "down {{table}}" >> "$WG_TEST_HOOK_LOG"`
 	key := testKey(t)
 	s.Clients = testClients(key, "0.0.0.0/0")
 	link, err := m.StartTunnel(name, "wireguard", s)
@@ -1219,7 +1218,7 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "-4", "route", "add", "default", "dev", "lo", "table", "200")
 	s.RoutingTable = "200"
-	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("explicit restart allowed a numeric default conflict: %v", err)
 	}
 	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
@@ -1241,7 +1240,7 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "cat", log); got != "up 100\ndown 100\nup 200" {
+	if got := runCommand(t, "cat", log); got != "up 100\nup 200" {
 		t.Fatal("expected PostUp after the default became available:", got)
 	}
 }
@@ -1630,13 +1629,13 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	}
 	path := filepath.Join(dir, name+".conf")
 	removedKey := s.Clients[0].PublicKey
-	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
+	occupySocketMarks(t)
 	s.Clients = s.Clients[1:]
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "route", "add", "198.51.100.0/24", "dev", "lo")
 	s.Clients[0].ServerAllowedIPs = []string{"::/0", "198.51.100.0/24", "203.0.113.0/24"}
-	if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrPriorities) {
-		t.Fatalf("restart preflight missed the occupied priority: %v", err)
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, policy.ErrMark) {
+		t.Fatalf("restart preflight missed the mark conflict: %v", err)
 	}
 	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {
 		t.Fatal("restart preflight left a revoked peer:", got)

@@ -122,11 +122,20 @@ export async function simulatedManager(backend = 'kernel') {
       expect(lifecycle.restart()).rejects.toThrow('Tunnel manager')
   ) {
     await control('crash-before-reply', pattern);
-    const exited = vi.spyOn(console, 'error').mockImplementation(() => {});
-    // The test drives recovery explicitly. Discard the reconnect timeout
-    // scheduled on exit, then restore real time for SQLite contention.
-    // Arm an independent watchdog before freezing the reconnect timer.
-    // The trigger itself can stall before the process ever exits.
+    // The failed request and the child exit can arrive in either order.
+    // Wait for both without polling or advancing the reconnect timer.
+    const exited = Promise.withResolvers<Error>();
+    const log = vi
+      .spyOn(console, 'error')
+      .mockImplementation((message, error) => {
+        if (
+          error instanceof Error &&
+          String(message).includes('Tunnel manager exited')
+        ) {
+          exited.resolve(error);
+        }
+      });
+    // Keep a real watchdog for a stuck trigger while reconnect is frozen.
     const deadline = Promise.withResolvers<never>();
     const timer = setTimeout(
       () => deadline.reject(new Error('Crash probe timed out')),
@@ -134,13 +143,10 @@ export async function simulatedManager(backend = 'kernel') {
     );
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      await Promise.race([trigger(), deadline.promise]);
-      await vi.waitFor(() =>
-        expect(exited).toHaveBeenCalledWith(
-          expect.stringContaining('Tunnel manager exited'),
-          expect.any(Error)
-        )
-      );
+      await Promise.race([
+        Promise.all([trigger(), exited.promise]),
+        deadline.promise,
+      ]);
       await expect(
         readFile(join(dir, 'crash-before-reply'))
       ).rejects.toMatchObject({
@@ -149,7 +155,7 @@ export async function simulatedManager(backend = 'kernel') {
     } finally {
       vi.useRealTimers();
       clearTimeout(timer);
-      exited.mockRestore();
+      log.mockRestore();
     }
   }
   async function interruptStats() {

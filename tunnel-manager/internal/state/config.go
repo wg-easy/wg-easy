@@ -49,7 +49,7 @@ func durableSnapshot(dir *os.File, file string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return true, errors.Join(f.Close(), dir.Sync())
+	return true, errors.Join(f.Close(), syncFile(dir))
 }
 
 func (j *HookJournal) openDownConfigs() (*os.File, error) {
@@ -240,7 +240,7 @@ func removeAndSync(dir *os.File, name string) error {
 	if err := os.Remove(filepath.Join(fdPath(dir), name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return dir.Sync()
+	return syncFile(dir)
 }
 
 // writeAtomic takes ownership of contents and closes it before publishing.
@@ -248,7 +248,7 @@ func writeAtomic(dir *os.File, owner, name string, contents io.ReadCloser) error
 	if err := replaceAtomic(dir, owner, name, contents, nil); err != nil {
 		return err
 	}
-	return dir.Sync()
+	return syncFile(dir)
 }
 
 // replaceAtomic syncs the file before handing the rename to the caller.
@@ -262,7 +262,7 @@ func replaceAtomic(dir *os.File, owner, name string, contents io.ReadCloser, com
 	_, err = io.Copy(f, contents)
 	err = errors.Join(err, contents.Close())
 	if err == nil {
-		err = f.Sync()
+		err = syncFile(f)
 	}
 	err = errors.Join(err, f.Close())
 	if err == nil {

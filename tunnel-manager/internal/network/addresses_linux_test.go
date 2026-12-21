@@ -214,14 +214,14 @@ func TestRestartChecksScopedEndpointInterface(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCommand(t, "ip", "link", "del", "uplink")
-	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "uplink") {
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "uplink") {
 		t.Fatalf("restart preflight for a removed zone interface: %v", err)
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
 		t.Fatalf("serving tunnel after rejected preflight: %+v (%v)", got, err)
 	}
 	runCommand(t, "ip", "link", "add", "uplink", "type", "dummy")
-	if err := m.Check(name, false, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("restart preflight after restoring zone interface: %v", err)
 	}
 	for _, zero := range []string{"0", "000"} {
@@ -524,14 +524,16 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 					t.Fatalf("expected pool/endpoint conflict: %v", err)
 				}
 			}
-			checkConflict(m.Check(name, false, nil, s))
+			_, err = m.PrepareRestart(name, nil, s)
+			checkConflict(err)
 			s.Clients[0].ServerEndpoint = nil // The serving peer retains its learned endpoint.
-			checkConflict(m.Check(name, false, nil, s))
+			_, err = m.PrepareRestart(name, nil, s)
+			checkConflict(err)
 			s.Clients[0].ServerEndpoint = &endpoint
 			if tc.family == "-6" {
 				for _, metric := range []string{"100", "256", "300"} {
 					runCommand(t, "ip", "-6", "route", "add", tc.pool, "dev", "wan", "metric", metric)
-					err := m.Check(name, false, nil, s)
+					_, err := m.PrepareRestart(name, nil, s)
 					if metric == "100" {
 						if err != nil {
 							t.Fatalf("lower metric uplink for %s: %v", tc.pool, err)
@@ -546,14 +548,14 @@ func TestPoolProtectsPeerEndpoint(t *testing.T) {
 				t.Fatalf("restart preflight disturbed the running tunnel: %+v, %v", got, err)
 			}
 			runCommand(t, "ip", tc.family, "route", "add", tc.ip+tc.hostBits, "dev", "wan")
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("more-specific uplink route: %v", err)
 			}
 			runCommand(t, "ip", tc.family, "route", "del", tc.ip+tc.hostBits, "dev", "wan")
 			runCommand(t, "ip", tc.family, "route", "add", "default", "dev", "wan", "table", "100")
 			rule := []string{tc.family, "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", "100"}
 			runCommand(t, "ip", rule...)
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("early policy-routed uplink: %v", err)
 			}
 			if err := m.Stop(name); err != nil {
@@ -1070,19 +1072,20 @@ func TestPoolLocalRoutes(t *testing.T) {
 					t.Fatalf("expected local capture %t for %s: %v", tc.captured, tc.ip, err)
 				}
 			}
-			check(m.Check(name, false, nil, s))
+			_, err := m.PrepareRestart(name, nil, s)
+			check(err)
 			if tc.forwarding == "0" && tc.ip == "2001:db8:5::" {
 				s.Hooks.PreUp = "sysctl -w net.ipv6.conf.%i.forwarding=1"
-				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 					t.Fatalf("preflight ignored PreUp forwarding: %v", err)
 				}
 				s.Hooks.PreUp = ""
 				s.Hooks.PostUp = "sysctl -w net.ipv6.conf.%i.forwarding=1"
-				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 					t.Fatalf("preflight ignored PostUp forwarding for a configured endpoint: %v", err)
 				}
 				s.Clients[0].ServerEndpoint = nil
-				if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 					t.Fatalf("preflight ignored PostUp forwarding for a learned endpoint: %v", err)
 				}
 				s.Clients[0].ServerEndpoint = &endpoint
@@ -1092,7 +1095,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			check(m.CheckStart(name, "wireguard", nil, s))
-			_, err := m.StartTunnel(name, "wireguard", s)
+			_, err = m.StartTunnel(name, "wireguard", s)
 			check(err)
 			if !tc.captured {
 				return
@@ -1105,7 +1108,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatalf("startup with policy before local: %v", err)
 			}
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("restart with policy before local: %v", err)
 			}
 		})

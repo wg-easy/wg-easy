@@ -34,7 +34,7 @@ func (c Control) kernelStats(ctx context.Context, name string) (*DeviceStats, er
 	if err != nil {
 		return nil, err
 	}
-	if err := c.verifyKernelLink(ctx, ""); err != nil {
+	if err := c.verifyKernelLink(ctx); err != nil {
 		return nil, err
 	}
 	return publicStats(device), nil

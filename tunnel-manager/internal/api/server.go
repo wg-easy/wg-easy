@@ -27,41 +27,9 @@ type request struct {
 	reconcile   network.ReconcileRequest
 	verifyToken string
 	rejected    bool
-	ID          uint64    `json:"id"`
-	Method      string    `json:"method"`
-	Params      saveProbe `json:"params"`
-}
-
-// Only the inputs to save-time checks cross this boundary. In particular,
-// a full restart plan can reconcile grants and belongs to tunnel.reconcile.
-type saveProbe struct {
-	Name          string   `json:"name"`
-	FilterTables  bool     `json:"filterTables"`
-	ReplyFamilies []string `json:"replyFamilies"`
-	DisableIPv6   bool     `json:"disableIpv6"`
-	MTU           int      `json:"mtu"`
-	Device        *struct {
-		Amnezia *vpn.AmneziaSettings `json:"amnezia"`
-	} `json:"device"`
-	Clients []struct {
-		PublicKey      string  `json:"publicKey"`
-		ServerEndpoint *string `json:"serverEndpoint"`
-	} `json:"clients"`
-}
-
-func (p saveProbe) check(m *network.Manager) error {
-	s := network.Startup{DisableIPv6: p.DisableIPv6, MTU: p.MTU}
-	if p.Device != nil {
-		s.Device = &vpn.DeviceSettings{Amnezia: p.Device.Amnezia}
-	}
-	if p.Clients != nil {
-		s.Clients = make([]network.ClientSettings, len(p.Clients))
-		for i, client := range p.Clients {
-			s.Clients[i].PublicKey = client.PublicKey
-			s.Clients[i].ServerEndpoint = client.ServerEndpoint
-		}
-	}
-	return m.Check(p.Name, p.FilterTables, p.ReplyFamilies, s)
+	ID          uint64            `json:"id"`
+	Method      string            `json:"method"`
+	Params      network.SaveProbe `json:"params"`
 }
 
 type response struct {
@@ -157,7 +125,7 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		if req.rejected {
 			return nil, errors.New("invalid tunnel check")
 		}
-		return true, p.check(manager)
+		return true, manager.Check(*p)
 
 	default:
 		return nil, errors.New("unknown method")

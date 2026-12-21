@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, readFile, rename, rmdir, unlink } from 'node:fs/promises';
+import { lstat, readFile, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -30,6 +30,9 @@ export async function admissionFault({
   seed,
   resource,
 }: Scenario): Promise<ModelDriver> {
+  if (resource === 'gateway' || resource === 'listener') {
+    return occupyResource({ phase, resource, seed });
+  }
   const post = phase === 'postDown';
   const restoreTool = post ? 'ip6tables-restore' : 'ip6tables-delete-chain';
   const blocks = {
@@ -46,9 +49,6 @@ export async function admissionFault({
     mtu: [`echo '${uplink(100)}' > uplink`, 'automatic MTU'],
     dns: [': > dns', 'no such host'],
   } as const;
-  if (resource === 'gateway' || resource === 'listener') {
-    throw new Error('Use the packaged resource adapter');
-  }
   const [block, rejectMessage] = blocks[resource];
   const revokeInHook = revokesInHook({ phase, seed, resource });
   const command = ['cd "$WG_TEST_HOST"', block, revokeInHook ? disable : '']
@@ -139,6 +139,66 @@ export async function admissionFault({
       return {
         ...state,
         ...device,
+      };
+    },
+  };
+}
+
+async function occupyResource({
+  phase,
+  resource,
+  seed,
+}: Scenario): Promise<ModelDriver> {
+  const gateway = resource === 'gateway';
+  // Sample the four protocol/driver combinations without multiplying the
+  // number of cases. Short packaged histories keep the packaged defaults.
+  const alternate = gateway && seed % 2 !== 0;
+  const protocol = alternate && phase !== 'early' ? 'amneziawg' : 'wireguard';
+  const userspace = alternate && phase !== 'postDown';
+  const occupy = gateway
+    ? 'echo 600 > "$WG_TEST_HOST/default-table"'
+    : 'echo 51901 > "$WG_TEST_HOST/occupied"';
+  const { driver, control, dir, observeDevice } = await simulatedHost(
+    phase === 'preDown' ? occupy : '',
+    {
+      postDown: phase === 'postDown' ? occupy : '',
+      rejectMessage: gateway ? 'conflicting route' : 'listen port',
+      noDownHook: gateway && phase === 'early',
+      gateway,
+      protocol,
+      backend: userspace ? 'userspace' : 'kernel',
+    }
+  );
+  expect(driver.original.protocol).toBe(protocol);
+  if (gateway) {
+    await control('default-table', phase === 'early' ? '600' : '');
+  } else if (phase === 'early') {
+    await control('occupied', '51901');
+  }
+  const read = (file: string) => readFile(join(dir, file), 'utf8');
+  return {
+    ...driver,
+    conflict: phase,
+    resource,
+    async step(action) {
+      const observed = {
+        ...(await driver.act(action)),
+        ...(await observeDevice(action !== 'checkpoint')),
+      };
+      if (!gateway || !observed.generation) {
+        return observed;
+      }
+      if (userspace) {
+        expect((await stat(join(dir, protocol, 'wg0.sock'))).isSocket()).toBe(
+          true
+        );
+      }
+      const operator = (await read('default-table')).trim();
+      return {
+        ...observed,
+        defaultTable:
+          JSON.parse(await read('link.json')).Defaults?.['0.0.0.0/0'] ?? null,
+        operatorTable: operator ? Number(operator) : null,
       };
     },
   };

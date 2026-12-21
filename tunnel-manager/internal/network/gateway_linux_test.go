@@ -544,7 +544,9 @@ func TestAutomaticGatewayRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
-		if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "priorities") {
+		// With no proposed PreUp hook, priorities must be free now.
+		s.Hooks.PreUp = ""
+		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "priorities") {
 			t.Fatalf("expected a priority conflict: %v", err)
 		}
 		if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index {
@@ -657,6 +659,13 @@ func TestPresetMarkRequiresSocketEgress(t *testing.T) {
 	}
 }
 
+// Mark allocation must work even when a pending hook could free rule priorities.
+func occupySocketMarks(t *testing.T) {
+	t.Helper()
+	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "0/1", "table", "600")
+	runCommand(t, "ip", "rule", "add", "pref", "101", "fwmark", "1/1", "table", "601")
+}
+
 func TestRestartPreflightsAutomaticMark(t *testing.T) {
 	for _, tc := range []struct{ name, table, preUp string }{
 		{"manager mark", "auto", "true"},
@@ -679,16 +688,12 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 				t.Fatal(err)
 			}
 			// An IPv6 gateway needs a socket mark compatible with IPv4 rules too.
-			runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "0/1", "table", "600")
-			runCommand(t, "ip", "rule", "add", "pref", "101", "fwmark", "1/1", "table", "601")
+			occupySocketMarks(t)
 			s.RoutingTable = "auto"
 			s.Clients[0].ServerAllowedIPs = []string{"::/0"}
 			if tc.name != "hook mark" {
-				if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrMark) {
-					t.Fatalf("restart check = %v, want mark conflict", err)
-				}
 				if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrMark) {
-					t.Fatalf("apply = %v, want mark conflict", err)
+					t.Fatalf("restart = %v, want mark conflict", err)
 				}
 				if live, err := m.Status(name); err != nil || live == nil || !live.Up || live.Index != link.Index {
 					t.Fatalf("blocked restart disrupted the serving interface: %+v (%v)", live, err)
@@ -697,24 +702,21 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 			} else {
 				changed := s
 				changed.Hooks.PreUp = strings.ReplaceAll(s.Hooks.PreUp, "\n", " ")
-				if err := m.Check(name, false, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark after a command became a comment: %v", err)
 				}
 				changed = s
 				changed.MTU = 1400
-				if err := m.Check(name, false, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark with different MTU: %v", err)
 				}
 				// The same hook text and environment can choose a different mark
 				// after reading a changed peer list in $CONFIG_FILE.
 				changed = s
 				changed.Clients = testClients(key, "::/0", "2001:db8:9::/64")
-				if err := m.Check(name, false, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark with different config file: %v", err)
 				}
-			}
-			if err := m.Check(name, false, nil, s); err != nil {
-				t.Fatal(err)
 			}
 			if err := replace(m, name, "wireguard", s); err != nil {
 				t.Fatal(err)
@@ -727,7 +729,7 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 			// An old, manager-installed 'not fwmark' rule must not pin the
 			// next generation to a mark a new host rule now occupies.
 			runCommand(t, "ip", "rule", "add", "pref", "99", "fwmark", mark, "table", "602")
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("check against the old generation's rules: %v", err)
 			}
 		})

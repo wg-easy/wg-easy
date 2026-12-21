@@ -36,9 +36,27 @@ func simulatedPeer(id int, v4, v6 string, sites ...string) ClientSettings {
 	}
 }
 
-// The volume lease cannot establish ownership in a shared network namespace.
+func TestRecoverUnmarkedKernelTunnel(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			m, _ := simulatedTunnel(t)
+			legacy := simhost.Link{Index: 9, Protocol: kind, Device: wgtypes.Device{Name: "wg0", Type: wgtypes.LinuxKernel}}
+			if err := legacy.Create(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover("wg0", false); err != nil {
+				t.Fatal(err)
+			}
+			if live, err := simhost.Read(); err != nil || live != nil {
+				t.Fatalf("unmarked tunnel after recovery: %v (%v)", live, err)
+			}
+		})
+	}
+}
+
+// A marked generation must match the journal even on the configured name.
 // A second installation can use the same name, driver and even the same keys.
-func TestRecoveryRequiresOwnership(t *testing.T) {
+func TestRecoveryPreservesOtherGeneration(t *testing.T) {
 	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
 		t.Run(kind, func(t *testing.T) {
 			owner, config := simulatedTunnel(t)

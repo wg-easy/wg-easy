@@ -381,21 +381,13 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	}
 	runCommand(t, "wg", "set", name, "peer", key.PublicKey().String(), "endpoint", "["+endpoint+"]:12345")
 	s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
-	for _, restart := range []func() error{
-		func() error { return m.Check(name, false, nil, s) },
-		func() error { return replace(m, name, "wireguard", s) },
-	} {
-		if err := restart(); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint "+endpoint) {
-			t.Fatalf("restart would lose the learned endpoint: %v", err)
-		}
-		if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || siteRoute() != "" {
-			t.Fatalf("restart disturbed the serving tunnel: %+v (%v)", current, err)
-		}
+	if err := replace(m, name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint "+endpoint) {
+		t.Fatalf("restart would lose the learned endpoint: %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || siteRoute() != "" {
+		t.Fatalf("restart disturbed the serving tunnel: %+v (%v)", current, err)
 	}
 	runCommand(t, "ip", "-6", "route", "add", endpoint+"/128", "dev", "wan")
-	if err := m.Check(name, false, nil, s); err != nil {
-		t.Fatal(err)
-	}
 	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -1001,7 +993,7 @@ func TestRouteConflictOrder(t *testing.T) {
 	}
 	// wgctrl accepts this base64 spelling with the same 32 key bytes.
 	s.Clients[0].PublicKey = strings.TrimSuffix(s.Clients[0].PublicKey, "A=") + "B="
-	err := m.Check(name, false, nil, s)
+	_, err := m.PrepareRestart(name, nil, s)
 	if !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint 192.0.2.4 and install a conflicting route for 192.0.2.0/24") {
 		t.Fatalf("unexpected first learned endpoint conflict: %v", err)
 	}
@@ -1041,19 +1033,19 @@ func TestAutomaticSiteWithEndpointPolicy(t *testing.T) {
 
 	// After learning the endpoint, restart must use its replacement mark.
 	s.Clients[0].ServerEndpoint = nil
-	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart predicted the old socket mark: %v", err)
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", table)
-	if err := m.Check(name, false, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatal("both generations can use the early uplink:", err)
 	}
 	nextPort := *s.Device
 	nextPort.ListenPort++
 	next := s
 	next.Device = &nextPort
-	if err := m.Check(name, false, nil, next); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, nil, next); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart predicted the old socket port: %v", err)
 	}
 

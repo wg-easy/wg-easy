@@ -253,8 +253,8 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if teardownErr != nil {
 		return teardownErr
 	}
-	// Check the configured name for collisions and leftover private staging
-	// resources even when all recorded generations used other names.
+	// Only recover an unmarked predecessor on the configured name after
+	// every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
 		if err := m.teardown(name, currentMode, name, nil); err != nil {
 			return err
@@ -558,6 +558,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	if err := m.generation(name).resumeCheckpoint(record, journal.Save, journal.Sync); err != nil {
 		return err
 	}
+	x.owner, x.journal, x.record = owner, journal, record
 	if old := m.generation(name).cleanup; old != nil {
 		if record == nil && mode == resumeRecordedTeardown && old.Phase == state.HookDeleting &&
 			old.Gateway == nil && !old.Filtering && !old.GrantGuard && old.PostDown == "" && old.Failed == "" {
@@ -575,10 +576,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		if mode == resumeRecordedTeardown && !m.generation(name).tracked() {
 			return nil
 		}
-		if err := m.stopLink(name, owner, nil); err != nil {
-			return err
-		}
-		if err := recoverLegacyStagedLink(m.cleanupContext, owner, name); err != nil {
+		if err := x.stopLink(); err != nil {
 			return err
 		}
 		return journal.ClearDownConfig(name)
@@ -634,7 +632,6 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 			return err
 		}
 	}
-	x.owner, x.journal, x.record = owner, journal, record
 	x.link, x.sameNamespace = link, sameNamespace
 	if link != nil && link.inheritedTUN {
 		// A public listener can belong to a different namespace. Bind
@@ -670,7 +667,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		return err
 	}
 	if sameNamespace && record.Phase == state.HookCreating {
-		if err := m.stopLink(name, owner, record); err != nil {
+		if err := x.stopLink(); err != nil {
 			return err
 		}
 		return journal.Remove(name)
@@ -856,11 +853,55 @@ func (x *teardown) snapshot() error {
 	return nil
 }
 
+// Inspect the link after the last hook. The configured name is reserved
+// for wg-easy, including an unmarked kernel tunnel left by wg-quick.
+// A recorded generation must always match, even on an explicit restart.
+func (x *teardown) stopLink() error {
+	m, name := x.m, x.name
+	g := m.generation(name)
+	var link *Status
+	var err error
+	if x.record != nil {
+		var same bool
+		link, same, err = m.linkForTeardown(m.cleanupContext, x.record)
+		if err == nil && !same {
+			return ErrForeignLink
+		}
+	} else {
+		link, err = m.status(m.cleanupContext, name, nil)
+		if err == nil && link != nil && !link.Owned {
+			if x.replacement != name || g.tracked() || link.Name != name || link.group != 0 || !vpn.ValidKind(link.Kind) {
+				return fmt.Errorf("%s: %w", name, ErrForeignLink)
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	m.peerDevices.Delete(name)
+	if g.runtime.daemon != nil {
+		// Closing our daemon's last descriptor removes its nonpersistent TUN.
+		if err := g.runtime.daemon.Stop(m.cleanupContext); err != nil {
+			return err
+		}
+		g.runtime.daemon = nil
+	} else if link != nil {
+		if err := deleteLink(m.cleanupContext, link.Index); err != nil {
+			return err
+		}
+	}
+	if err := recoverSockets(name, socketID(x.owner, name)); err != nil {
+		return err
+	}
+	g.link, g.runtime = managedLink{}, tunnelRuntime{}
+	return nil
+}
+
 func (x *teardown) delete() error {
 	if !x.sameNamespace {
 		return nil
 	}
-	if err := x.m.stopLink(x.name, x.owner, x.record); err != nil {
+	if err := x.stopLink(); err != nil {
 		return err
 	}
 	x.m.generation(x.name).cleanup = x.record

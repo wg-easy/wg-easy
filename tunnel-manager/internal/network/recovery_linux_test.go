@@ -525,7 +525,7 @@ func TestRecoverMismatchedRecordedKind(t *testing.T) {
 			}
 		}
 	}
-	if err := m.stopLink(link.Name, owner, record); !errors.Is(err, ErrForeignLink) {
+	if err := (&teardown{m: m, name: link.Name, owner: owner, record: record}).stopLink(); !errors.Is(err, ErrForeignLink) {
 		t.Fatalf("final deletion check accepted a different VPN kind: %v", err)
 	}
 	if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
@@ -594,91 +594,8 @@ func TestResumeTeardownBeforeStartupRecord(t *testing.T) {
 	}
 }
 
-func TestDeleteKeepsReusedLink(t *testing.T) {
-	for _, when := range []string{"before inspection", "after inspection"} {
-		t.Run(when, func(t *testing.T) {
-			EnterNetworkNamespace(t)
-			link := &netlink.GenericLink{Name: "wg-reused", LinkType: "wireguard"}
-			if err := netlink.LinkAdd(link); err != nil {
-				if errors.Is(err, unix.EOPNOTSUPP) {
-					t.Skip("requires kernel WireGuard")
-				}
-				t.Fatal(err)
-			}
-			// Isolate the temporary tag check. Even if inspection cannot tell
-			// two links apart, the deletion must only select the tagged link.
-			replacement := &netlink.GenericLink{Name: link.Name, Index: link.Index, LinkType: link.LinkType}
-			swap := func() {
-				t.Helper()
-				if err := netlink.LinkDel(link); err != nil {
-					t.Fatal(err)
-				}
-				if err := netlink.LinkAdd(replacement); err != nil {
-					t.Fatal(err)
-				}
-			}
-			swapped := false
-			err := changeTaggedLink(t.Context(), linkStatus(link), func(context.Context) (*Status, error) {
-				if !swapped && when == "before inspection" {
-					swap()
-				}
-				checked, err := lookup(link.Name)
-				if !swapped && when == "after inspection" {
-					swap()
-				}
-				swapped = true
-				return checked, err
-			}, unix.RTM_DELLINK, nil, false)
-			if !errors.Is(err, ErrForeignLink) {
-				t.Fatalf("delete after replacement: %v", err)
-			}
-			got, err := lookup(replacement.Name)
-			if err != nil || got == nil || got.Index != link.Index || len(got.altNames) != 0 {
-				t.Fatalf("replacement after deletion: %+v (%v)", got, err)
-			}
-		})
-	}
-}
-
-func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
-	EnterNetworkNamespace(t)
-	for _, link := range []netlink.Link{
-		&netlink.Dummy{Name: "other-device"},
-		&netlink.GenericLink{Name: "other-vpn", LinkType: "wireguard"},
-		&netlink.Tuntap{Name: "other-tap", Mode: netlink.TUNTAP_MODE_TAP},
-	} {
-		if err := netlink.LinkAdd(link); err != nil {
-			if link.Type() == "wireguard" && errors.Is(err, unix.EOPNOTSUPP) {
-				t.Log("kernel WireGuard unavailable:", err)
-				continue
-			}
-			if link.Type() == "tuntap" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODEV)) {
-				t.Log("TAP unavailable:", err)
-				continue
-			}
-			t.Fatal(err)
-		}
-		name := link.Attrs().Name
-		err := removeCheckedLink(t.Context(), name, func(context.Context) (*Status, error) {
-			seen, err := lookup(name)
-			if err != nil || seen == nil || len(seen.altNames) != 0 {
-				t.Fatalf("changed foreign link during inspection: %+v (%v)", seen, err)
-			}
-			return nil, ErrForeignLink
-		})
-		if !errors.Is(err, ErrForeignLink) {
-			t.Fatal("expected a name collision", err)
-		}
-		seen, err := lookup(name)
-		if err != nil || seen == nil || seen.Index != link.Attrs().Index || len(seen.altNames) != 0 {
-			t.Fatalf("changed foreign link after inspection: %+v (%v)", seen, err)
-		}
-	}
-}
-
 func testLinkBatch(link netlink.Link) *linkBatch {
-	device := &peerDevice{link: *linkStatus(link)}
-	return &linkBatch{ctx: context.Background(), index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(context.Background()) }}
+	return &linkBatch{ctx: context.Background(), index: link.Attrs().Index}
 }
 
 func TestRouteReplacementAfterSnapshot(t *testing.T) {

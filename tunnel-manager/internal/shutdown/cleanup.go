@@ -68,20 +68,3 @@ func Share(session, parent context.Context, remaining int) (context.Context, con
 	}
 	return ctx, release
 }
-
-// ReserveCleanup leaves part of an existing shutdown budget for undoing
-// a temporary mutation. An ordinary session can be canceled at any time,
-// so its cleanup alone gets a bounded grace period.
-func ReserveCleanup(ctx context.Context) (work, cleanup context.Context, release func()) {
-	if b, ok := ctx.Value(graceDeadline{}).(*budget); ok {
-		step, cancel := Share(b.session, ctx, 2)
-		return step, ctx, cancel
-	}
-	cleanup, finish := WithGrace(ctx, context.WithoutCancel(ctx), CleanupGrace)
-	if end, ok := ctx.Deadline(); ok {
-		reserve := min(CleanupGrace, time.Until(end)/2)
-		step, cancel := context.WithDeadline(ctx, end.Add(-reserve))
-		return step, cleanup, func() { cancel(); finish() }
-	}
-	return ctx, cleanup, finish
-}

@@ -6,12 +6,24 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
 
 // macOS has no procfs. The simulator uses a private temporary directory.
 func fdPath(f *os.File) string { return f.Name() }
+
+// The simulator crashes processes, never the host. Use ordinary fsync
+// instead of macOS File.Sync's drive-wide F_FULLFSYNC for every checkpoint.
+func syncFile(f *os.File) error {
+	defer runtime.KeepAlive(f)
+	for {
+		if err := unix.Fsync(int(f.Fd())); err != unix.EINTR {
+			return err
+		}
+	}
+}
 
 func (o *Owner) CheckConfigTarget(name string) error {
 	// WriteConfig opens the directory and creates a temporary file before

@@ -30,18 +30,15 @@ func (*Manager) checkReplacementDriver(context.Context, *state.HookRecord, *vpn.
 func create(context.Context, string, string, string, uint32, *restartDriver, chan<- error) (*supervisor.Process, error) {
 	return nil, errLinuxRequired
 }
-func recoverLegacyStagedLink(context.Context, string, string) error { return errLinuxRequired }
-func recoverSockets(string, string) error                           { return errLinuxRequired }
-func checkSocketSlots(string, string, vpn.Control) error            { return errLinuxRequired }
+func recoverSockets(string, string) error                { return errLinuxRequired }
+func checkSocketSlots(string, string, vpn.Control) error { return errLinuxRequired }
 func (*Manager) checkSocketPublication(*state.HookRecord, *restartDriver, bool) error {
 	return errLinuxRequired
 }
 func (*Manager) suspendGeneration(string, *state.HookRecord) error { return errLinuxRequired }
 func (*Manager) bringUp(*Status) error                             { return errLinuxRequired }
 func (*Manager) setMTU(*Status, int) error                         { return errLinuxRequired }
-func removeCheckedLink(context.Context, string, func(context.Context) (*Status, error)) error {
-	return errLinuxRequired
-}
+func deleteLink(context.Context, int) error                        { return errLinuxRequired }
 
 func verifyGateways(context.Context, int, []netip.Prefix) error            { return errLinuxRequired }
 func ensureAddress(context.Context, int, netip.Prefix) error               { return errLinuxRequired }

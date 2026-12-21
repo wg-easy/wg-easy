@@ -115,7 +115,7 @@ After the boot attempt, [maintenance](../src/server/jobs/maintenance.ts) immedia
 
 The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a failed checkpoint while it knows the result, including when a rename was visible before directory sync failed. A command known never to have launched can be retried. An uncertain command requires inspection. Shutdown closes stdin to cancel active work before draining the application queue. Unfinished cleanup remains in the journal for the next manager.
 
-[Recovery](internal/network/hooks.go) verifies namespace, link group, index, protocol and any required private userspace socket identity. Older Go records may identify the link by its ownership alternate name. A missing AmneziaWG flag denotes WireGuard. Preserve legacy hook failure markers and the explicit acknowledgement path. A volume lease excludes other writers on that volume. It cannot prove who owns an interface in a shared namespace. [Status](internal/network/manager.go) requires a tracked generation or matching journal evidence for both kernel and userspace links. Linux checks ownership before attaching a temporary deletion tag and again before deleting the tagged interface.
+[Recovery](internal/network/hooks.go) matches saved generations by namespace, group, index, protocol and any required private userspace socket. A legacy record can use an alternate name as its marker. A missing AmneziaWG flag denotes WireGuard. With no record, only recovery of the configured primary name can remove an unmarked kernel VPN (group 0), after all recorded generations have been handled. An untracked TUN may belong to a different daemon and is left alone.
 
 ### Adding a prerequisite
 
@@ -134,7 +134,7 @@ The [hook journal](internal/network/hook_transition.go) records a command in fli
 | --- | --- |
 | Required behavior | A staged save leaves a healthy network in place. A rejected proposal preserves the saved addresses. A completed hook runs once per generation. Only a verified start or reverified journal can publish. Only matching evidence confirms a removal. |
 | Best effort | A probe cannot reserve a port or route. Check the actual effect and the reported generation when a later operation fails. Restoration needs fresh grants and a usable previous network. A shared blocker can leave the tunnel down. |
-| Outside the ownership contract | Independent writers can replace an interface between a check and a write. [Link batch tests](internal/network/link_batch_linux_test.go) check that a detected change stops further writes. The remaining index-reuse race is documented below. |
+| Outside the ownership contract | A second writer modifies or replaces the VPN interface during a batch. Test a change made by a synchronous lifecycle hook instead. |
 
 Start with the invariant the change could break. Record the saved input, the running driver and the first operation that can consume the resource. Use the same evidence for the initial review and for each fix.
 
@@ -181,11 +181,11 @@ If a probe succeeds and the resource changes afterwards, check the actual operat
 
 Mount the whole `/etc/wireguard` folder with write access. It holds the server configuration and the records wg-easy uses to recover after a crash. [How to recover after a failed or interrupted hook](../docs/content/guides/admin.md#if-a-hook-fails)
 
-wg-easy assumes exclusive control of the VPN interface selected by `WG_INTERFACE` (default `wg0`). Its lifecycle hooks can configure the interface while they run. Independent programs that reconfigure, delete or replace the interface while wg-easy runs are unsupported, including programs left running by a hook. Startup and manual restart refuse to take over an untracked tunnel. Stop the previous tunnel through its owner or choose a distinct name for each tunnel sharing a network namespace or userspace socket directory.
+wg-easy assumes exclusive control of `WG_INTERFACE` (default `wg0`). Give each tunnel in a shared namespace a distinct name. Lifecycle hooks can configure the interface while they run. Independent writers, including background jobs started by hooks, are unsupported.
 
 wg-easy installs routes with protocol 242 and metric 1 for IPv4 or 1024 for IPv6. Use a different protocol for routes managed by another service. Linux removes routes through the VPN interface when it is deleted. Have the service recreate those routes after each tunnel restart. On IPv6, Linux can still delete a route whose MTU changed after wg-easy's final ownership check if the prefix, table, interface, priority and protocol still match.
 
-In a shared network namespace, wg-easy checks the tunnel generation before each route or address write and stops the batch if it detects a change. Linux takes a numeric interface index for the write. If another network manager deletes the tunnel and explicitly reuses its index between the check and the write, that individual write can reach the replacement.
+The manager checks the generation across hooks and uses the Linux interface index for link changes, addresses, routes and kernel peer batches. A concurrent program that replaces the tunnel and reuses its index can receive writes intended for the tunnel.
 
 The manager resolves each peer hostname once per settings snapshot. A lookup has up to 15 seconds, and all lookups together have up to one minute.
 

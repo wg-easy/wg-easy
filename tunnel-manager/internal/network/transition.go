@@ -143,7 +143,6 @@ type admission struct {
 	old              *state.HookRecord
 	inherited        vpn.Control
 	pending          hookSet // remaining commands before the current consumer
-	checkOnly        bool    // A standalone Check cannot run hooks to free host resources.
 	resolve          bool
 	previousPort     int
 	deferredSnapshot bool
@@ -157,11 +156,13 @@ type admission struct {
 	noLowerBroadcast bool
 }
 
-func (m *Manager) checkRestart(old *state.HookRecord, plan *startPlan, prepare bool) error {
+// Manual restarts, live rebuilds and interrupted teardowns all recheck the
+// serving generation here before starting (or resuming) its down hooks.
+func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error {
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
-	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan, checkOnly: !prepare}
-	if err := a.validate(); err != nil || !prepare || a.deferredSnapshot {
+	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan}
+	if err := a.validate(); err != nil || a.deferredSnapshot {
 		return err
 	}
 	return m.rememberLearned(old, plan.routes.learned)

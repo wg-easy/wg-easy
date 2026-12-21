@@ -18,7 +18,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-docker build -t "${E2E_IMAGE:-wg-easy-e2e:local}" "$repo_root"
+if [[ "${E2E_SKIP_BUILD:-}" != 1 ]]; then
+  docker build -t "${E2E_IMAGE:-wg-easy-e2e:local}" "$repo_root"
+fi
 
 cd "$repo_root/src"
 pnpm exec playwright test "$@"

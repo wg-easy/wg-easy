@@ -69,7 +69,7 @@ func loadOrClaimOwnerID(f *os.File) (string, error) {
 		return "", fmt.Errorf("invalid tunnel owner in %s", ownerFile)
 	}
 	// A previous claim may have written this ID but failed to sync it.
-	if err := f.Sync(); err != nil {
+	if err := syncFile(f); err != nil {
 		return "", err
 	}
 	return string(data), nil

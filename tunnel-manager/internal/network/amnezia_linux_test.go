@@ -42,6 +42,10 @@ func requireAmneziaS4(t *testing.T, m *network.Manager, name string) {
 	}
 }
 
+func deviceProbe(name string, s network.Startup) network.SaveProbe {
+	return network.SaveProbe{Name: name, Device: &network.ProbeDevice{Amnezia: s.Device.Amnezia}}
+}
+
 func TestAmneziaCapabilityPreflight(t *testing.T) {
 	enterNetworkNamespace(t)
 	manager := testManager(t, t.TempDir())
@@ -72,8 +76,9 @@ func TestAmneziaCapabilityPreflight(t *testing.T) {
 		{vpn.AmneziaSettings{RandomTrailers: new(true)}, wgtypes.AWG31},
 	} {
 		s.Device.Amnezia = &tc.settings
-		for _, input := range []network.Startup{{Device: s.Device}, s} {
-			err := manager.Check(name, false, nil, input)
+		saveErr := manager.Check(deviceProbe(name, s))
+		_, restartErr := manager.PrepareRestart(name, nil, s)
+		for _, err := range []error{saveErr, restartErr} {
 			if version >= tc.minimum && err != nil || version < tc.minimum && !errors.Is(err, vpn.ErrAmneziaSettings) {
 				t.Fatalf("backend %v, minimum %v: preflight returned %v", version, tc.minimum, err)
 			}
@@ -117,8 +122,9 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	}
 	fresh := read()
 	s.Device.Amnezia = &vpn.AmneziaSettings{I3: new("<b 0x1>")}
-	for _, input := range []network.Startup{s, {Device: s.Device}} {
-		if err := manager.Check(name, false, nil, input); err == nil || !strings.Contains(err.Error(), "I3") {
+	_, restartErr := manager.PrepareRestart(name, nil, s)
+	for _, err := range []error{restartErr, manager.Check(deviceProbe(name, s))} {
+		if err == nil || !strings.Contains(err.Error(), "I3") {
 			t.Fatalf("preflight accepted invalid I3: %v", err)
 		}
 	}
@@ -244,7 +250,7 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	// Check a passive peer on restart (its learned IPv4 address will be lost),
 	// a peer without an underlay route, and a known IPv6 path on the same WAN.
 	s.Clients[1].ServerEndpoint = nil
-	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
 		t.Fatalf("restart with an unknown path: %v", err)
 	}
 	for _, endpoint := range []string{"[2001:db8:2::2]:51820", "[2001:db8:1::2]:51820"} {
@@ -417,7 +423,7 @@ func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The global destination can use the narrow default after the down hook.
-	if err := m.Check(name, false, nil, s); (control.Userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!control.Userspace && err != nil) {
+	if _, err := m.PrepareRestart(name, nil, s); (control.Userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!control.Userspace && err != nil) {
 		t.Fatalf("global endpoint MTU fallback: %v", err)
 	}
 	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
@@ -433,18 +439,18 @@ func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 		}
 		return
 	}
-	if err := m.Check(name, false, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("an unrelated default blocked the scoped endpoint: %v", err)
 	}
 	second := testClients(testKey(t))[0]
 	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
 	s.Clients = append(s.Clients, second)
-	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("unknown endpoint did not consider the narrow default: %v", err)
 	}
 	s.Clients = s.Clients[:1]
 	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wide", "metric", "200", "mtu", "1300")
-	if err := m.Check(name, false, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("scoped endpoint did not consider the default on its own interface: %v", err)
 	}
 }
@@ -513,7 +519,12 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 
 	// The admin save runs before SQLite publishes this setting to clients.
 	saveCheck := func() error {
-		return m.Check(name, false, nil, network.Startup{Device: s.Device, MTU: s.MTU, Clients: s.Clients})
+		probe := deviceProbe(name, s)
+		probe.MTU = s.MTU
+		for _, c := range s.Clients {
+			probe.Clients = append(probe.Clients, network.ProbeClient{PublicKey: c.PublicKey, ServerEndpoint: c.ServerEndpoint})
+		}
+		return m.Check(probe)
 	}
 	runCommand(t, "ip", "route", "add", "default", "dev", "narrow")
 	s.Device.Amnezia.S4 = new(100)
@@ -535,19 +546,20 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	// path and must reserve IPv6 outer headers for the unknown next endpoint.
 	s.Clients[0].ServerEndpoint = nil
 	s.Device.Amnezia.S4 = new(145)
-	deviceOnly := network.Startup{Device: s.Device}
-	if err := m.Check(name, false, nil, deviceOnly); err != nil {
+	deviceOnly := deviceProbe(name, s)
+	if err := m.Check(deviceOnly); err != nil {
 		t.Fatalf("device-only save dropped the live IPv4 path: %v", err)
 	}
-	deviceOnly.Clients = []network.ClientSettings{}
-	assertRejected(m.Check(name, false, nil, deviceOnly), 64, 1376)
+	deviceOnly.Clients = []network.ProbeClient{}
+	assertRejected(m.Check(deviceOnly), 64, 1376)
 	if err := saveCheck(); err != nil {
 		t.Fatalf("padding save dropped the learned IPv4 path: %v", err)
 	}
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	assertRejected(m.Check(name, false, nil, s), 145, 1295)
+	_, err = m.PrepareRestart(name, nil, s)
+	assertRejected(err, 145, 1295)
 
 	// The old path can carry S4=120. The proposed replacement endpoint cannot.
 	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
@@ -566,13 +578,14 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	assertRejected(m.Check(name, false, nil, s), 120, 1320)
+	_, err = m.PrepareRestart(name, nil, s)
+	assertRejected(err, 120, 1320)
 
 	// A blocked restart can still apply feasible padding to the serving tunnel.
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "602")
 	s.Device.Amnezia.S4 = new(100)
-	if err := m.Check(name, false, nil, s); !errors.Is(err, policy.ErrPriorities) {
+	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, policy.ErrPriorities) {
 		t.Fatalf("expected occupied routing priority, got %v", err)
 	}
 	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || current.MTU != 1340 {
@@ -640,7 +653,7 @@ func TestFailedAutomaticMTUKeepsCompatibleTransport(t *testing.T) {
 	s.Device.Amnezia.HeaderProtectionKey = new(testKey(t).String())
 	s.Device.PrivateKey = testKey(t).String()
 	s.Device.ListenPort = 51830
-	if err := m.Check(name, false, nil, s); errors.Is(err, vpn.ErrAmneziaSettings) {
+	if _, err := m.PrepareRestart(name, nil, s); errors.Is(err, vpn.ErrAmneziaSettings) {
 		t.Skipf("backend lacks header protection: %v", err)
 	} else if err != nil {
 		t.Fatal(err)
@@ -704,18 +717,18 @@ func TestBlockedRestartExportsServingAmneziaSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Legacy daemons require a fresh device to clear S1. A conflicting
-	// routing priority keeps the original generation serving either way.
+	// socket mark keeps the original generation serving either way.
 	s.Device.Amnezia = nil
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
-	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
+	occupySocketMarks(t)
 	for _, operation := range []string{"apply", "check restart"} {
 		var err error
 		if operation == "apply" {
 			err = m.ApplySettings(name, s)
 		} else {
-			err = m.Check(name, false, nil, s)
+			_, err = m.PrepareRestart(name, nil, s)
 		}
-		var want error = policy.ErrPriorities
+		var want error = policy.ErrMark
 		if operation == "apply" {
 			want = network.ErrPendingDefaultRoutes
 		}
@@ -977,8 +990,8 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 			"<r 8>": {"modern", "legacy15", "legacy20", "kernel"},
 			"<c>":   {"kernel", "legacy15", "legacy20"}, "<rc 8>": {"modern", "kernel", "legacy20"}, "<dz 2>": {"modern"},
 		}[spec]}
-		saveErr := m.Check(name, false, nil, network.Startup{Device: s.Device})
-		restartErr := m.Check(name, false, nil, s)
+		saveErr := m.Check(deviceProbe(name, s))
+		_, restartErr := m.PrepareRestart(name, nil, s)
 		// Ask the actual daemon after both checks have finished.
 		writeErr := client.ConfigureDevice(name, wgtypes.Config{I1: &spec})
 		cold := s
@@ -997,7 +1010,7 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 			t.Fatalf("%q: expected signature rejection, got save %v, restart %v, daemon %v", spec, saveErr, restartErr, writeErr)
 		}
 		if writeErr == nil {
-			if err := m.Check(name, false, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatalf("keeping the existing signature %q: %v", spec, err)
 			}
 		}

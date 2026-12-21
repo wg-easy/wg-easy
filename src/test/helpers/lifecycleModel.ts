@@ -328,7 +328,7 @@ function assertionSite(error: unknown) {
   }
   return (
     error.stack?.match(
-      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:(?:lifecycleModel|driverAdmission|pathAdmission|portAdmission)\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
+      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:(?:lifecycleModel(?:Replay)?|driverAdmission|pathAdmission|portAdmission)\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
     )?.[1] ?? null
   );
 }
@@ -694,14 +694,14 @@ export async function checkSequence(
     budget = 0;
   }
   let failure = first;
-  // Drop the unexecuted suffix, then try removing chunks. Every candidate
-  // starts with a fresh fixture and must reproduce the same first violation.
+  // Keep the triggering action. Removing a suffix only reruns a prefix
+  // that already passed. Each other candidate gets a fresh fixture.
   for (
     let size = Math.floor(failure.actions.length / 2);
     size;
     size = Math.floor(size / 2)
   ) {
-    for (let i = 1; i + size <= failure.actions.length && budget > 0; i++) {
+    for (let i = 1; i + size < failure.actions.length && budget > 0; i++) {
       const candidate: Action[] = failure.actions.toSpliced(i, size);
       if (!valid(candidate, driver.resource, driver.revokeInHook)) {
         continue;

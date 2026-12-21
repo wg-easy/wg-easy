@@ -76,7 +76,7 @@ func cleanTempFiles(dir *os.File, owner string) error {
 		}
 	}
 	if removed {
-		return dir.Sync()
+		return syncFile(dir)
 	}
 	return nil
 }

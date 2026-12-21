@@ -78,6 +78,8 @@ type HookJournal struct {
 	owner string
 }
 
+func (j *HookJournal) Sync() error { return syncFile(j.File) }
+
 // Release unpins the journal directory after a lifecycle operation.
 func (j *HookJournal) Release() { closeDirectory(j.File) }
 

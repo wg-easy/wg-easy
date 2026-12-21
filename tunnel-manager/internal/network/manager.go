@@ -302,33 +302,20 @@ func (m *Manager) activeLinkContext(ctx context.Context, name string) (*Status, 
 	return link, nil
 }
 
-// Address and route requests select a numeric interface index. Keep checking
-// the same generation across a batch, including any rollback after a failure.
+// A serialized batch has exclusive use of the interface. Check its
+// generation once after any hook, then address it by index throughout.
 type linkBatch struct {
-	ctx     context.Context
-	index   int
-	inspect func() (*Status, error)
-	err     error
+	ctx       context.Context
+	index     int
+	afterDump func() // tests can change operator routes between the dump and its use
 }
 
 func (m *Manager) linkBatch(name string) (*linkBatch, error) {
-	if !validName(name) {
-		return nil, errInvalidName
+	link, err := m.activeLink(name)
+	if err != nil {
+		return nil, err
 	}
-	generation, ok := m.peerDevices.Load(name)
-	if !ok || !m.owner.Held() {
-		return nil, fmt.Errorf("interface %s is not running under this manager", name)
-	}
-	device := generation.(*peerDevice)
-	batch := &linkBatch{ctx: m.sessionContext, index: device.link.Index, inspect: func() (*Status, error) { return device.currentLink(m.sessionContext) }}
-	return batch, batch.verify()
-}
-
-func (b *linkBatch) verify() error {
-	if b.err == nil {
-		_, b.err = b.inspect()
-	}
-	return b.err
+	return &linkBatch{ctx: m.sessionContext, index: link.Index}, nil
 }
 
 // WireGuardControl returns the kernel interface name or the supervised UAPI socket.
@@ -477,47 +464,6 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 	}
 	// Older managers put the volume's ownership tag in an alternate name.
 	return slices.Contains(link.altNames, "wg-easy-go-"+record.Owner+"-"+record.Name)
-}
-
-func (m *Manager) stopLink(name, owner string, record *state.HookRecord) error {
-	inspect := func(ctx context.Context) (*Status, error) {
-		if record != nil {
-			link, same, err := m.linkForTeardown(ctx, record)
-			if err == nil && !same {
-				return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
-			}
-			return link, err
-		}
-		link, err := m.status(ctx, name, nil)
-		if err == nil && link != nil && !link.Owned {
-			return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
-		}
-		return link, err
-	}
-	tunnel := &m.generation(name).runtime
-	if tunnel.daemon != nil {
-		// PreDown can change the generation. Closing the daemon's TUN
-		// descriptor removes the link before the netlink deletion check.
-		if _, err := inspect(m.cleanupContext); err != nil {
-			return err
-		}
-	}
-	m.peerDevices.Delete(name)
-	if tunnel.daemon != nil {
-		if err := tunnel.daemon.Stop(m.cleanupContext); err != nil {
-			return err
-		}
-		tunnel.daemon = nil
-	}
-	if err := removeCheckedLink(m.cleanupContext, name, inspect); err != nil {
-		return err
-	}
-	if err := recoverSockets(name, socketID(owner, name)); err != nil {
-		return err
-	}
-	g := m.generation(name)
-	g.link, g.runtime = managedLink{}, tunnelRuntime{}
-	return nil
 }
 
 // Close finishes pending teardown, stops active links and releases the volume lease.

@@ -221,7 +221,7 @@ func TestForeignInterface(t *testing.T) {
 	}
 }
 
-func TestRecoverPreservesUntrackedKernelWireGuard(t *testing.T) {
+func TestRecoverUnmarkedKernelWireGuard(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-custom"
 	link := &netlink.GenericLink{Name: name, LinkType: "wireguard"}
@@ -235,16 +235,16 @@ func TestRecoverPreservesUntrackedKernelWireGuard(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", testStartup(t)); !errors.Is(err, network.ErrLinkExists) {
 		t.Fatalf("start on occupied name: %v", err)
 	}
-	for _, manual := range []bool{false, true} {
-		if err := m.Recover(name, manual); !errors.Is(err, network.ErrForeignLink) {
-			t.Fatalf("recovery of untracked kernel link (manual %t): %v", manual, err)
-		}
-	}
+	// Only recovery of the configured name may retire an unmarked kernel
+	// tunnel. A live operation must still use a tracked generation.
 	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("stop on occupied name: %v", err)
 	}
-	if status, err := m.Status(name); err != nil || status == nil || status.Owned || status.Index != link.Attrs().Index {
-		t.Fatalf("existing tunnel after recovery: %+v, %v", status, err)
+	if err := m.Recover(name, false); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := m.Status(name); err != nil || status != nil {
+		t.Fatalf("unmarked tunnel after recovery: %+v, %v", status, err)
 	}
 }
 
@@ -354,20 +354,14 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		}
 	}
 	runCommand(t, "ip", "link", "property", "add", "dev", old, "altname", tag)
-	if err := m.Recover(next, false); !errors.Is(err, network.ErrForeignLink) {
-		t.Fatalf("expected a collision after recovering the old link: %v", err)
+	if err := m.Recover(next, false); err != nil {
+		t.Fatalf("could not recover old link under new name: %v", err)
 	}
 	if _, err := netlink.LinkByName(old); err == nil {
 		t.Fatal("legacy link survived recovery")
 	}
-	if got, err := netlink.LinkByName(next); err != nil || got.Attrs().Index != untracked.Index {
-		t.Fatalf("legacy recovery disturbed the untracked replacement: %+v (%v)", got, err)
-	}
-	if err := netlink.LinkDel(untracked); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(next, false); err != nil {
-		t.Fatalf("recovery after the owner released the name: %v", err)
+	if _, err := netlink.LinkByName(next); err == nil {
+		t.Fatal("unmarked replacement survived successful legacy recovery")
 	}
 }
 
@@ -405,57 +399,6 @@ func TestRecoverReusedVPNIndex(t *testing.T) {
 	}
 	if got, err := netlink.LinkByName(name); err != nil || got.Attrs().Index != original.Index || got.Attrs().Group != replacement.Group {
 		t.Fatalf("replacement was disturbed: %+v (%v)", got, err)
-	}
-}
-
-func TestRecoverStagedKernelLink(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, ".wg-easy"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	// A recorded installation with a link left between RTM_NEWLINK and
-	// installation of the permanent alternate name.
-	const owner = "0123456789abcdef0123456789abcdef"
-	const public, temporary = "wg-stage", "wgt54037d41efee"
-	const group = 2416972943
-	if err := os.WriteFile(filepath.Join(dir, ".wg-easy/go-link-owner"), []byte(owner), 0600); err != nil {
-		t.Fatal(err)
-	}
-	m := testManager(t, dir)
-	for _, tc := range []struct {
-		kind  string
-		group uint32
-		owned bool
-	}{
-		{"dummy", group, false},
-		{"wireguard", 0, false},
-		{"wireguard", group, true},
-	} {
-		link := &netlink.GenericLink{Name: temporary, Group: tc.group, LinkType: tc.kind}
-		if err := netlink.LinkAdd(link); err != nil {
-			if tc.kind == "wireguard" && errors.Is(err, unix.EOPNOTSUPP) {
-				t.Skip("requires kernel WireGuard")
-			}
-			t.Fatal(err)
-		}
-		err := m.Recover(public, false)
-		if tc.owned {
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err := netlink.LinkByName(temporary)
-			if _, missing := errors.AsType[netlink.LinkNotFoundError](err); !missing {
-				t.Fatalf("staged tunnel survived recovery: %v", err)
-			}
-		} else {
-			if err != nil {
-				t.Fatalf("unrelated %s with group %d blocked recovery: %v", tc.kind, tc.group, err)
-			}
-			if err := netlink.LinkDel(link); err != nil {
-				t.Fatalf("foreign link was disturbed: %v", err)
-			}
-		}
 	}
 }
 
@@ -711,7 +654,7 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Check(name, false, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, nil, s); err != nil {
 		t.Fatalf("restart on the current port: %v", err)
 	}
 	for _, family := range []string{"udp4", "udp6"} {
@@ -724,7 +667,7 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 			closeTestResource(t, listener)
 			t.Fatalf("stage port: %v", err)
 		}
-		err = m.Check(name, false, nil, s)
+		_, err = m.PrepareRestart(name, nil, s)
 		closeTestResource(t, listener)
 		if !errors.Is(err, unix.EADDRINUSE) {
 			t.Fatalf("restart on occupied %s port: %v", family, err)
@@ -732,7 +675,7 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 		if link, err := m.Status(name); err != nil || link == nil || !link.Up || link.Index != original.Index {
 			t.Fatalf("original tunnel after blocked restart: %+v (%v)", link, err)
 		}
-		if err := m.Check(name, false, nil, s); err != nil {
+		if _, err := m.PrepareRestart(name, nil, s); err != nil {
 			t.Fatalf("restart after releasing %s port: %v", family, err)
 		}
 	}

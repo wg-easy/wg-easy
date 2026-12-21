@@ -20,7 +20,7 @@ pnpm test:unit
 Run `pnpm test:upgrade` from `src` with both historical Git commits (`53d7a04d` and `0acec790`) available locally. The runner uses Git and tar to extract each server into a private temporary directory. It uses the installed dependencies to generate SQLite databases, temporary keys and profile digests, then runs the current application and Go simulator against fresh copies. On Linux the tests exercise the production volume lease. The network namespace remnants are simulated.
 
 Browser tests cover setup, login, client management, VPN connectivity, and restarts.
-They require Docker Compose v2 and WireGuard support in Docker's Linux kernel.
+They require Docker Compose v2.20.2 or newer and WireGuard support in Docker's Linux kernel.
 Still in `src`, run:
 
 ```sh
@@ -28,7 +28,7 @@ pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-The tests build the app and clean up their containers and data afterward.
+The tests build the app and clean up their containers and data afterward. To rerun tests against the same image after a test-only edit, use `E2E_SKIP_BUILD=1 pnpm test:e2e`. Rebuild after changing application or tunnel manager code. CI runs four Playwright shards with one worker each so Docker network changes in another test cannot interrupt a browser session.
 To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
 Before pushing a tunnel change, run the portable checks from the repository root. The command vets both Linux builds, runs Go and application tests, and simulates failures during startup and live access removal. It also compiles temporary versions of the Go code with known regressions and verifies that the tests catch each one. Your working tree stays unchanged.

@@ -126,7 +126,7 @@ func managedSites(t *testing.T, table routeTable, sites ...netip.Prefix) (*netli
 	return tunnel, wan, owned
 }
 
-// Change a route after a dump, while the link identity is verified.
+// Change an operator route after a dump.
 // Reconciliation must use every observed change, including a sibling site
 // that remains wanted while another is withdrawn.
 func TestRouteRefreshBeforeWithdrawal(t *testing.T) {
@@ -147,9 +147,8 @@ func TestRouteRefreshBeforeWithdrawal(t *testing.T) {
 			table := routeTable{id: 100, ipv6: tc.ipv6}
 			tunnel, wan, owned := managedSites(t, table, stale, keep)
 			link := testLinkBatch(tunnel)
-			inspect := link.inspect
 			dumps := 0
-			link.inspect = func() (*Status, error) {
+			link.afterDump = func() {
 				dumps++
 				if dumps == tc.replaceAfter {
 					dst := iputil.IPNetFromPrefix(keep)
@@ -165,7 +164,6 @@ func TestRouteRefreshBeforeWithdrawal(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				return inspect()
 			}
 			wanted := map[netip.Prefix]bool{keep: true}
 			pending, err := table.sync(link, owned, wanted, &routePlan{}, routeEndpoints{})
@@ -192,9 +190,8 @@ func TestIPv6WithdrawalRechecksNotifications(t *testing.T) {
 				t.Fatal(err)
 			}
 			link := testLinkBatch(tunnel)
-			inspect := link.inspect
 			checks := 0
-			link.inspect = func() (*Status, error) {
+			link.afterDump = func() {
 				checks++
 				if checks > 4 {
 					t.Fatal("withdrawal kept retrying a changing route")
@@ -220,7 +217,6 @@ func TestIPv6WithdrawalRechecksNotifications(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				return inspect()
 			}
 			_, failures := table.removeStaleRoutes(link, live, owned, nil)
 			current, err := table.read(t.Context(), tunnel.Index, false)
@@ -299,18 +295,16 @@ func TestWithdrawalRefreshRechecksPeerUplink(t *testing.T) {
 				t.Fatal(err)
 			}
 			link := testLinkBatch(tunnel)
-			inspect := link.inspect
 			dumps := 0
-			link.inspect = func() (*Status, error) {
+			link.afterDump = func() {
 				dumps++
 				if reason == "uplink notification" && dumps == 1 {
-					return inspect()
+					return
 				}
-				link.inspect = inspect
+				link.afterDump = nil
 				if err := table.changeRoute(t.Context(), unix.RTM_DELROUTE, wan.Index, uplink); err != nil {
 					t.Fatal(err)
 				}
-				return inspect()
 			}
 			paths := routeEndpoints{endpoints: []netip.AddrPort{netip.AddrPortFrom(uplink.Addr(), 51820)}}
 			pending, err := table.sync(link, owned, map[netip.Prefix]bool{site: true}, &routePlan{}, paths)

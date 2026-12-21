@@ -34,8 +34,8 @@ func decodedAttrs(t *testing.T, data []byte) map[uint16][]byte {
 	return out
 }
 
-func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
-	const tag = "test-kernel-tag"
+func TestKernelPeerBatchesSelectInterfaceIndex(t *testing.T) {
+	const index = 171
 	mapped := iputil.IPNetFromPrefix(netip.MustParsePrefix("::ffff:192.0.2.1/128"))
 	loopback, err := net.InterfaceByName("lo")
 	if err != nil {
@@ -54,12 +54,12 @@ func TestKernelPeerBatchesSelectVerifiedTag(t *testing.T) {
 		t.Fatalf("got %d batches", len(batches))
 	}
 	for i, batch := range batches {
-		data, err := kernelConfigAttrs(t.Context(), tag, 1, batch)
+		data, err := kernelConfigAttrs(t.Context(), index, 1, batch)
 		if err != nil {
 			t.Fatal(err)
 		}
 		device := decodedAttrs(t, data)
-		if !bytes.Equal(device[unix.WGDEVICE_A_IFNAME], nlenc.Bytes(tag)) || device[unix.WGDEVICE_A_IFINDEX] != nil {
+		if !bytes.Equal(device[unix.WGDEVICE_A_IFINDEX], nlenc.Uint32Bytes(index)) || device[unix.WGDEVICE_A_IFNAME] != nil {
 			t.Fatalf("batch %d has the wrong device selector", i)
 		}
 		for _, field := range []uint16{unix.WGDEVICE_A_FLAGS, unix.WGDEVICE_A_FWMARK} {
@@ -115,7 +115,7 @@ func TestKernelAmneziaWireVersions(t *testing.T) {
 		Peers: []wgtypes.PeerConfig{{PublicKey: wgtypes.Key{2}, PersistentKeepaliveInterval: new(5 * time.Second)}},
 	}
 	for version := uint8(1); version <= 3; version++ {
-		data, err := kernelConfigAttrs(t.Context(), "test-kernel-tag", version, cfg)
+		data, err := kernelConfigAttrs(t.Context(), 171, version, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -167,14 +167,11 @@ func TestVerifyKernelLinkGroup(t *testing.T) {
 	}
 	attrs := link.Attrs()
 	c := Control{Name: attrs.Name, Index: attrs.Index, Group: attrs.Group, Kind: link.Type()}
-	if err := c.verifyKernelLink(t.Context(), ""); err != nil {
+	if err := c.verifyKernelLink(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.verifyKernelLink(t.Context(), "missing-tag"); !errors.Is(err, errDeviceChanged) {
-		t.Fatalf("missing link tag: got %v", err)
-	}
 	c.Group ^= 1
-	if err := c.verifyKernelLink(t.Context(), ""); !errors.Is(err, errDeviceChanged) {
+	if err := c.verifyKernelLink(t.Context()); !errors.Is(err, errDeviceChanged) {
 		t.Fatalf("mismatched link group: got %v", err)
 	}
 }

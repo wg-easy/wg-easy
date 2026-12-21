@@ -45,19 +45,12 @@ func (m *Manager) EnsureAddresses(name string, addresses []netip.Prefix) error {
 			return err
 		}
 	}
-	return link.ensureAddresses(m.sessionContext, name, addresses)
-}
-
-func (link *linkBatch) ensureAddresses(ctx context.Context, name string, addresses []netip.Prefix) error {
 	for _, prefix := range addresses {
-		if err := link.verify(); err != nil {
-			return err
-		}
-		if err := ensureAddress(ctx, link.index, prefix); err != nil {
+		if err := ensureAddress(link.ctx, link.index, prefix); err != nil {
 			return fmt.Errorf("add address %s to %s: %w", prefix, name, err)
 		}
 	}
-	return link.verify()
+	return nil
 }
 
 // A down hook may change the namespace default and PreUp may override

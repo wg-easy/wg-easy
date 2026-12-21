@@ -407,10 +407,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 		g.base.table = desired.table
 	}
 	if r != nil && !current.hintsSaved(durable) {
-		if err := m.rememberLearned(r, durable); err != nil {
-			return pending, err
-		}
-		return pending, link.verify()
+		return pending, m.rememberLearned(r, durable)
 	}
 	return pending, nil
 }

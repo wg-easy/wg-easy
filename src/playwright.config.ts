@@ -2,6 +2,8 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './test/e2e',
+  // Every test has a private Compose project, including recovery cases.
+  fullyParallel: true,
   workers: 2,
   forbidOnly: !!process.env.CI,
   timeout: 60_000,

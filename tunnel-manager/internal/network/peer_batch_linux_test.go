@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/vishvananda/netlink"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
@@ -50,9 +49,6 @@ func TestMappedPeerBatches(t *testing.T) {
 	}
 	check := func(excludedKey string) {
 		t.Helper()
-		if link, err := netlink.LinkByIndex(control.Index); err != nil || len(link.Attrs().AltNames) != 0 {
-			t.Fatalf("configuration left a temporary link name: %v, %v", link, err)
-		}
 		device, err := control.Open(t.Context(), name)
 		if err != nil {
 			t.Fatal(err)

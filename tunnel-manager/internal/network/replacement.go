@@ -191,12 +191,6 @@ func (m *Manager) activate(r reconciliation, kind, ticket string) (link *Status,
 	return m.executeStart(name, kind, plan)
 }
 
-// Manual restarts, live rebuilds and interrupted teardowns all recheck the
-// serving generation here before starting (or resuming) its down hooks.
-func (m *Manager) admitReplacement(r *state.HookRecord, plan *startPlan) error {
-	return m.checkRestart(r, plan, true)
-}
-
 type StartedPlan struct {
 	AddressPlan    string
 	Managed        bool

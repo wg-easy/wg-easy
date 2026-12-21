@@ -45,7 +45,7 @@ func TestReplyProbeRetriesAcrossManagerExit(t *testing.T) {
 	}
 	const foreign = "WG_CT_ABCDEFGHIJKLMNOP"
 	runCommand(t, iptables, "-N", foreign)
-	probe := func() error { return m.Check("wg0", false, []string{"IPv4"}, network.Startup{}) }
+	probe := func() error { return m.Check(network.SaveProbe{Name: "wg0", ReplyFamilies: []string{"IPv4"}}) }
 	for range 2 {
 		if err := probe(); !errors.Is(err, network.ErrRoutedReply) {
 			t.Fatalf("locked probe: %v", err)

@@ -83,9 +83,11 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 	return nil, l.Create()
 }
 
-func removeCheckedLink(ctx context.Context, _ string, inspect func(context.Context) (*Status, error)) error {
-	l, err := inspect(ctx)
-	if err != nil || l == nil {
+func deleteLink(ctx context.Context, index int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := linkAt(index); err != nil {
 		return err
 	}
 	return simhost.Remove()
@@ -199,7 +201,6 @@ func newLinkDriver(ctx context.Context, kind string, _ *vpn.AmneziaSettings) (*r
 
 func (*Manager) observePoolBroadcast(string, []netip.Prefix) func() { return func() {} }
 func (*Manager) watchHookRoutes(string) func()                      { return func() {} }
-func recoverLegacyStagedLink(context.Context, string, string) error { return nil }
 func readDisableIPv6(name string) (string, error)                   { return simhost.DisableIPv6(name) }
 func (p *routePlan) syncRoutes(link *linkBatch, _ routeState, desired routeState, _ routeEndpoints) (error, error) {
 	if err := link.ctx.Err(); err != nil {

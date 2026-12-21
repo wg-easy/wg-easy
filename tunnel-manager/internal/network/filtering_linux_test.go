@@ -743,7 +743,7 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	s.Clients[0].PreSharedKey = new(psk.String())
 	s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/25"}
 	s.Firewall.DefaultAllowedIPs = []string{"192.0.2.42"}
-	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "listen port") {
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "listen port") {
 		t.Fatalf("expected occupied port: %v", err)
 	}
 	if peers := runCommand(t, "wg", "show", name, "peers"); peers != key.PublicKey().String() {
@@ -766,13 +766,14 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	}}
 	defer func() { net.DefaultResolver = resolver }()
 	s.Clients[0].PreSharedKey = nil
-	if err := m.Check(name, false, nil, s); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
+	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 		t.Fatalf("expected DNS failure: %v", err)
 	}
 	if got := runCommand(t, "wg", "show", name, "preshared-keys"); strings.Contains(got, psk.String()) {
 		t.Fatal("endpoint lookup failure left the previous preshared key active")
 	}
 	// Fail only the conntrack capability probe; the current filter still works.
+	s.Clients[0].ServerEndpoint = nil
 	iptables, err := exec.LookPath("iptables")
 	if err != nil {
 		t.Fatal(err)
@@ -785,7 +786,7 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	runCommand(t, "wg", "set", name, "peer", removed.PublicKey().String(), "allowed-ips", "10.8.0.3/32")
 	for range 2 {
-		if err := m.Check(name, false, []string{"IPv4"}, s); err == nil || !strings.Contains(err.Error(), "probe unavailable") {
+		if _, err := m.PrepareRestart(name, []string{"IPv4"}, s); err == nil || !strings.Contains(err.Error(), "probe unavailable") {
 			t.Fatalf("expected reply probe failure: %v", err)
 		}
 		if peers := runCommand(t, "wg", "show", name, "peers"); peers != key.PublicKey().String() {

@@ -2022,8 +2022,28 @@ test('keeps a failed boot hook stopped across container replacement until an adm
   expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('wg0');
 });
 
+test('recreates an unmarked kernel tunnel on the configured name', async ({
+  app,
+  request,
+}) => {
+  const link = await app.execServer(['ip', '-details', 'link', 'show', 'wg0']);
+  test.skip(link.includes('tun type tun'), 'Requires kernel WireGuard');
+  const publicKey = await app.serverPublicKey();
+  await app.stopProcess('TERM');
+  await app.execServer(['test', '!', '-e', record]);
+  await app.execServer(['ip', 'link', 'add', 'wg0', 'type', 'wireguard']);
+  const previous = await app.read('/sys/class/net/wg0/ifindex');
+  await app.startProcess();
+  await expect(async () => {
+    expect((await request.get('/api/health')).status()).toBe(204);
+    expect(await app.serverPublicKey()).toBe(publicKey);
+    expect(await app.read('/sys/class/net/wg0/ifindex')).not.toBe(previous);
+    expect(JSON.parse(await app.read(record)).phase).toBe('ready');
+  }).toPass({ timeout: 15_000 });
+});
+
 for (const driver of ['kernel', 'userspace'] as const) {
-  test(`preserves an untracked ${driver} WireGuard interface until its owner stops it`, async ({
+  test(`preserves a separately managed ${driver} WireGuard interface until its owner stops it`, async ({
     app,
     request,
     api: { headers, json, post },
@@ -2042,7 +2062,16 @@ for (const driver of ['kernel', 'userspace'] as const) {
     await app.stopProcess('TERM');
     await app.execServer(['test', '!', '-e', record]);
     if (driver === 'kernel') {
-      await app.execServer(['ip', 'link', 'add', 'wg0', 'type', 'wireguard']);
+      await app.execServer([
+        'ip',
+        'link',
+        'add',
+        'wg0',
+        'group',
+        '42',
+        'type',
+        'wireguard',
+      ]);
     } else {
       await app.execServer(['wireguard-go', 'wg0']);
     }
@@ -2062,7 +2091,7 @@ for (const driver of ['kernel', 'userspace'] as const) {
       });
     }).toPass({ timeout: 15_000 });
     expect((await request.get('/api/health')).status()).toBe(503);
-    // Restart acknowledges failed hooks. It never authorizes a takeover.
+    // A manual restart must respect a different generation or daemon.
     const result = await request.post(iface + '/restart', { headers });
     expect(result.status()).toBe(409);
     expect((await result.json()).message).toContain(

@@ -19,13 +19,7 @@ for (const tags of [[], ['-tags=simhost']]) {
   });
 }
 execFileSync('go', ['test', './...'], { cwd, stdio: 'inherit' });
-execFileSync('go', ['test', '-tags=simhost', './...'], {
-  cwd,
-  stdio: 'inherit',
-});
-
-// Replay known regressions against the real tests. Go overlays leave the
-// checkout untouched. Require a passing control and a specific failed check.
+// Use the simulator run as the passing control for every mutation.
 const mutations = [
   {
     file: 'api/server.go',
@@ -35,10 +29,10 @@ const mutations = [
     diagnostic: 'lost decoded withdrawal at shutdown',
   },
   {
-    file: 'network/manager.go',
-    from: 'if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {',
-    to: 'if current.Kind == "tuntap" && active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {',
-    test: 'network/TestRecoveryRequiresOwnership/wireguard',
+    file: 'network/hooks.go',
+    from: 'link.Name != name || link.group != 0 || !vpn.ValidKind(link.Kind)',
+    to: 'link.Name != name || !vpn.ValidKind(link.Kind)',
+    test: 'network/TestRecoveryPreservesOtherGeneration/wireguard',
     diagnostic: "recovery claimed another installation's tunnel",
   },
   {
@@ -267,43 +261,58 @@ const mutations = [
   },
 ];
 
-function checkTest({ test, diagnostic }, overlay) {
-  const [pkg, name, subtest] = test.split('/');
-  const run = spawnSync(
-    'go',
-    [
-      'test',
-      '-tags=simhost',
-      '-count=1',
-      '-json',
-      ...(overlay ? ['-overlay', overlay] : []),
-      '-run',
-      `^${name}$/^${subtest}$`,
-      `./internal/${pkg}`,
-    ],
-    { cwd, encoding: 'utf8' }
-  );
+function simulator(args, status) {
+  const run = spawnSync('go', ['test', '-tags=simhost', '-json', ...args], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
   if (run.error) throw run.error;
   const events = run.stdout
     .trim()
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-  const target = events.filter((event) => event.Test === `${name}/${subtest}`);
-  const expected = overlay ? 'fail' : 'pass';
-  if (
-    run.status !== (overlay ? 1 : 0) ||
-    target.at(-1)?.Action !== expected ||
-    (overlay && !target.some((event) => event.Output?.includes(diagnostic)))
-  ) {
+  if (run.status !== status) {
     process.stderr.write(run.stderr);
     for (const event of events) {
       if (event.Output) process.stderr.write(event.Output);
     }
-    const reason = overlay
-      ? `on the mutation with "${diagnostic}"`
-      : 'on the original code';
-    throw new Error(`${test} must ${expected} ${reason}`);
+    throw new Error('Unexpected simulator test result');
+  }
+  return events;
+}
+
+const passed = new Set();
+for (const event of simulator(['./...'], 0)) {
+  if (!event.Test && event.Output) process.stdout.write(event.Output);
+  if (event.Test && event.Action === 'pass') {
+    passed.add(event.Package.split('/').at(-1) + '/' + event.Test);
+  }
+}
+
+function checkMutation({ test, diagnostic }, overlay) {
+  const [pkg, name, subtest] = test.split('/');
+  const events = simulator(
+    [
+      '-count=1',
+      '-overlay',
+      overlay,
+      '-run',
+      `^${name}$/^${subtest}$`,
+      `./internal/${pkg}`,
+    ],
+    1
+  );
+  const target = events.filter((event) => event.Test === `${name}/${subtest}`);
+  if (
+    target.at(-1)?.Action !== 'fail' ||
+    !target.some((event) => event.Output?.includes(diagnostic))
+  ) {
+    for (const event of events) {
+      if (event.Output) process.stderr.write(event.Output);
+    }
+    throw new Error(`${test} must fail with "${diagnostic}"`);
   }
 }
 
@@ -324,8 +333,10 @@ try {
       overlay,
       JSON.stringify({ Replace: { [file]: replacement } })
     );
-    checkTest(change);
-    checkTest(change, overlay);
+    if (!passed.has(change.test)) {
+      throw new Error(`${change.test} must pass on the original code`);
+    }
+    checkMutation(change, overlay);
     console.log(`Detected mutation in ${change.file} with ${change.test}`);
   }
 } finally {

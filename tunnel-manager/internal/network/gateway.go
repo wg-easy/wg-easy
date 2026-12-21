@@ -38,17 +38,16 @@ func (a *admission) probeGateway(due bool) error {
 	}
 	next := routes.defaults.automatic()
 	if next == (policy.Families{}) {
-		if (a.checkOnly || due) && !routes.table.automatic {
+		if due && !routes.table.automatic {
 			return routes.checkNumericDefaults(a.ctx, a.departingIndex())
 		}
 		return nil
 	}
-	if !a.checkOnly && !due {
+	if !due {
 		if a.phase != beforeDown {
 			return nil
 		}
-		// With no families, Prepare predicts only the mark. A standalone
-		// save check still needs the actual priorities and source mark.
+		// Predict the mark now. A remaining hook can free the priorities.
 		next = policy.Families{}
 	}
 	gateway, _, err := next.Prepare(a.ctx, a.mark, s.DisableIPv6, old, a.departingIndex())

@@ -1,7 +1,6 @@
 package network
 
 import (
-	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -18,10 +17,75 @@ import (
 
 var ErrRoutedReply = errors.New("routed reply firewall check failed")
 
-// Check verifies host requirements before SQLite commits a new routed reply
-// family or an explicit restart tears down a working generation.
-func (m *Manager) Check(name string, filter bool, families []string, s Startup) error {
-	_, err := m.check(name, filter, families, s, false)
+// SaveProbe can check host capabilities before a SQLite commit. Only a
+// restart proposal carries the network and grants needed to replace a link.
+type SaveProbe struct {
+	Name          string        `json:"name"`
+	FilterTables  bool          `json:"filterTables"`
+	ReplyFamilies []string      `json:"replyFamilies"`
+	DisableIPv6   bool          `json:"disableIpv6"`
+	MTU           int           `json:"mtu"`
+	Device        *ProbeDevice  `json:"device"`
+	Clients       []ProbeClient `json:"clients"`
+}
+
+type ProbeDevice struct {
+	Amnezia *vpn.AmneziaSettings `json:"amnezia"`
+}
+
+type ProbeClient struct {
+	PublicKey      string  `json:"publicKey"`
+	ServerEndpoint *string `json:"serverEndpoint"`
+}
+
+func (m *Manager) recordForCheck(name string) (*state.HookRecord, error) {
+	link, err := m.Status(name)
+	if err != nil {
+		return nil, err
+	}
+	if link != nil && !link.Owned {
+		return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+	}
+	return m.generation(name).runtime.record, nil
+}
+
+func (m *Manager) Check(p SaveProbe) error {
+	r, err := m.recordForCheck(p.Name)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := m.operationContext(m.lifetime(p.Name))
+	defer cancel()
+	if p.FilterTables {
+		var filterID uint64
+		if r != nil {
+			filterID = r.FilterID
+		}
+		if err := firewall.Check(ctx, p.Name, !p.DisableIPv6, filterID); err != nil {
+			return err
+		}
+	}
+	if err := m.checkReplyFamilies(ctx, p.ReplyFamilies); err != nil {
+		return err
+	}
+	if r == nil || p.Device == nil {
+		return nil
+	}
+	if err := m.checkAmnezia(m.sessionContext, r.Name, p.Device.Amnezia); err != nil {
+		return err
+	}
+	// A save keeps the serving listener, address families and pools.
+	base := m.generation(r.Name).base
+	s := tunnelConfig{addresses: base.addresses}
+	s.MTU, s.DisableIPv6 = p.MTU, r.Env.DisableIPv6
+	s.Device = &vpn.DeviceSettings{ListenPort: base.port, Amnezia: p.Device.Amnezia}
+	if p.Clients != nil {
+		s.peers = make([]vpn.Peer, len(p.Clients))
+		for i, client := range p.Clients {
+			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
+		}
+	}
+	_, err = m.checkLiveEndpoints(ctx, r.Name, s, false)
 	return err
 }
 
@@ -57,82 +121,25 @@ func (m *Manager) admitColdStart(name, kind string, plan *startPlan, resolve boo
 
 // PrepareRestart pins a proposal on the current generation. Its ticket
 // becomes valid only after Recover finishes teardown and all hook checks.
-func (m *Manager) PrepareRestart(name string, families []string, s Startup) (*preparedRestart, error) {
+func (m *Manager) PrepareRestart(name string, families []string, input Startup) (*preparedRestart, error) {
 	m.generation(name).replacement.clear()
-	return m.check(name, false, families, s, true)
-}
-
-func (m *Manager) check(name string, filter bool, families []string, s Startup, prepare bool) (*preparedRestart, error) {
-	link, err := m.Status(name)
+	r, err := m.recordForCheck(name)
 	if err != nil {
 		return nil, err
 	}
-	if link != nil && !link.Owned {
-		return nil, fmt.Errorf("%s: %w", name, ErrForeignLink)
+	if r == nil {
+		ctx, cancel := m.operationContext(m.lifetime(name))
+		defer cancel()
+		return nil, m.checkReplyFamilies(ctx, families)
 	}
-	ctx, cancel := m.operationContext(m.lifetime(name))
-	defer cancel()
-	r := m.generation(name).runtime.record
-	if filter {
-		var filterID uint64
-		if r != nil {
-			filterID = r.FilterID
-		}
-		if err := firewall.Check(ctx, name, !s.DisableIPv6, filterID); err != nil {
-			return nil, err
-		}
-	}
-	if r != nil && s.RoutingTable != "" {
-		return m.checkSavedRestart(ctx, r, families, s, prepare)
-	}
-	if err := m.checkReplyFamilies(ctx, families); err != nil {
-		return nil, err
-	}
-	if r == nil || s.Device == nil {
-		return nil, nil
-	}
-	return nil, m.checkDeviceSave(r, s)
-}
-
-func (m *Manager) checkDeviceSave(r *state.HookRecord, input Startup) error {
-	s := tunnelConfig{desiredConfig: input.desired()}
-	if err := m.checkAmnezia(m.sessionContext, r.Name, s.Device.Amnezia); err != nil {
-		return err
-	}
-	// A save keeps the running port and address families until restart.
-	base := m.generation(r.Name).base
-	_, s.Device = s.deviceFor(base)
-	s.DisableIPv6 = r.Env.DisableIPv6
-	s.addresses = base.addresses
-	if s.Clients != nil {
-		s.peers = make([]vpn.Peer, len(s.Clients))
-		for i, client := range s.Clients {
-			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
-		}
-	}
-	ctx, cancel := m.operationContext(m.lifetime(r.Name))
-	defer cancel()
-	_, err := m.checkLiveEndpoints(ctx, r.Name, s, false)
-	return err
-}
-
-func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, families []string, input Startup, prepare bool) (*preparedRestart, error) {
-	name := r.Name
 	saved, err := input.parseConfig()
 	if err != nil {
 		return nil, err
 	}
 	request := reconciliation{Name: name}
-	u, err := m.planUpdate(request, saved, prepare)
+	u, err := m.planUpdate(request, saved, true)
 	if err != nil {
 		return nil, err
-	}
-	// A standalone check asks whether the host supports a save now.
-	// Only a prepared replacement can run hooks before installing policy.
-	if !prepare {
-		if err := m.checkReplyFamilies(ctx, families); err != nil {
-			return nil, m.rejectSettings(name, u, err)
-		}
 	}
 	if u.routeErr != nil {
 		return nil, m.rejectSettings(name, u, u.routeErr)
@@ -158,18 +165,13 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	}
 	// Masked sites can become active after expiry. Use the families the
 	// caller computed against the proposed addresses throughout admission.
-	if prepare {
-		next.replyFamilies = slices.Clone(families)
-	}
+	next.replyFamilies = slices.Clone(families)
 	candidate := proposalPlan(next, nextPlan, input)
-	if err := m.checkRestart(r, &candidate, prepare); err != nil {
+	if err := m.admitReplacement(r, &candidate); err != nil {
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 			return nil, m.rejectSettings(name, u, err)
 		}
 		return nil, m.reconcileServing(request, u, update, err)
-	}
-	if !prepare {
-		return nil, nil
 	}
 	proposal := &preparedRestart{Ticket: rand.Text(), running: u, startPlan: candidate}
 	m.generation(name).replacement.prepare(proposal)

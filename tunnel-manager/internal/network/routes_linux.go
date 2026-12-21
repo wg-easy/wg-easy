@@ -99,11 +99,8 @@ func (p *routePlan) syncRoutes(link *linkBatch, owned, desired routeState, paths
 		}
 		conflicts = append(conflicts, pending)
 		failures = append(failures, err)
-		if link.err != nil {
-			return errors.Join(conflicts...), errors.Join(failures...)
-		}
 	}
-	return errors.Join(conflicts...), errors.Join(append(failures, link.verify())...)
+	return errors.Join(conflicts...), errors.Join(failures...)
 }
 
 // The admin panel shows each saved route that maintenance will retry.
@@ -145,7 +142,7 @@ func (m *Manager) filterServingRoutes(p *routePlan, r *state.HookRecord, verifie
 		}
 	}
 	maps.DeleteFunc(verified, func(prefix netip.Prefix, _ wgtypes.Key) bool { return !serving[prefix] })
-	return link.verify()
+	return nil
 }
 
 func (t routeTable) readFor(link *linkBatch) (routeSnapshot, error) {
@@ -155,10 +152,10 @@ func (t routeTable) readFor(link *linkBatch) (routeSnapshot, error) {
 		hops = onceNexthops(link.ctx)
 	}
 	live, err := t.readRoutes(link.ctx, link.index, routeRead{nexthops: hops})
-	if err != nil {
-		return nil, err
+	if err == nil && link.afterDump != nil {
+		link.afterDump()
 	}
-	return live, link.verify()
+	return live, err
 }
 
 func (t routeTable) sync(link *linkBatch, owned, wanted map[netip.Prefix]bool, plan *routePlan, paths routeEndpoints) (pending, err error) {
@@ -167,9 +164,6 @@ func (t routeTable) sync(link *linkBatch, owned, wanted map[netip.Prefix]bool, p
 		return nil, fmt.Errorf("read routing table %d: %w", t.id, err)
 	}
 	wanted, conflicts, failures := t.withdrawSites(link, live, owned, wanted, paths)
-	if link.err != nil {
-		return errors.Join(conflicts...), errors.Join(failures...)
-	}
 	pending, err = t.addRoutes(link, live, owned, wanted, plan, paths)
 	return errors.Join(append(conflicts, pending)...), errors.Join(append(failures, err)...)
 }
@@ -195,7 +189,7 @@ func (t routeTable) withdrawSites(link *linkBatch, live routeSnapshot, owned, wa
 		}
 		refreshed, errs := t.removeStaleRoutes(link, live, owned, wanted)
 		failures = append(failures, errs...)
-		if link.err != nil || !refreshed {
+		if !refreshed {
 			break
 		}
 	}
@@ -218,9 +212,6 @@ func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted
 		if match == prefix && metric <= t.metric() {
 			err = unix.EEXIST
 		} else {
-			if err := link.verify(); err != nil {
-				return nil, errors.Join(append(failures, err)...)
-			}
 			err = t.changeRoute(link.ctx, unix.RTM_NEWROUTE, link.index, prefix)
 			err = t.recordAdd(link, prefix, owned, err)
 		}
@@ -240,7 +231,7 @@ func (t routeTable) addRoutes(link *linkBatch, live routeSnapshot, owned, wanted
 		current, err := t.readFor(link)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("verify added routes in table %d: %w", t.id, err))
-			if link.err == nil && t.id == mainTable && len(paths.endpoints) > 0 {
+			if t.id == mainTable && len(paths.endpoints) > 0 {
 				remaining := maps.Clone(wanted)
 				for _, prefix := range added {
 					if slices.ContainsFunc(paths.endpoints, func(ep netip.AddrPort) bool { return prefix.Contains(ep.Addr().WithZone("")) }) {
@@ -357,10 +348,8 @@ withdraw:
 			if err := refresh(); err != nil {
 				return refreshed, append(failures, err)
 			}
-		} else if err := link.verify(); err != nil {
-			return refreshed, append(failures, err)
 		}
-		// Drain queued changes after each link check, including refreshes.
+		// Drain queued route changes before deleting each prefix.
 		// IPv6 deletes ignore MTU, so a replacement that changes only the
 		// MTU after the last drain can still match the delete.
 		for retry := false; watch != nil; retry = true {
@@ -393,9 +382,6 @@ withdraw:
 		if err != nil {
 			if readErr := refresh(); readErr != nil {
 				failures = append(failures, errors.Join(err, readErr))
-				if link.err != nil {
-					return refreshed, failures
-				}
 			} else if owned[prefix] {
 				failures = append(failures, fmt.Errorf("remove %s in table %d: %w", prefix, t.id, err))
 			}
