@@ -13,6 +13,12 @@ export const general = sqliteTable('general_table', {
   metricsJson: int('metrics_json', { mode: 'boolean' }).notNull(),
   metricsPassword: text('metrics_password'),
 
+  /** What to do when an administrator deletes a user who owns clients. */
+  userDeletePolicy: text('user_delete_policy')
+    .$type<'block' | 'reassign'>()
+    .notNull()
+    .default('block'),
+
   createdAt: text('created_at')
     .notNull()
     .default(sql`(CURRENT_TIMESTAMP)`),

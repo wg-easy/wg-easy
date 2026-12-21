@@ -10,6 +10,21 @@
         />
       </FormGroup>
       <FormGroup>
+        <FormHeading>{{ $t('admin.users.title') }}</FormHeading>
+        <FormFieldLabel
+          id="userDeletePolicy"
+          :label="$t('admin.general.userDeletePolicy.label')"
+          :description="$t('admin.general.userDeletePolicy.description')"
+        />
+        <BaseSelect
+          id="userDeletePolicy"
+          v-model="data.userDeletePolicy"
+          :label="$t('admin.general.userDeletePolicy.label')"
+          :options="deletePolicyOptions"
+          :show-value="false"
+        />
+      </FormGroup>
+      <FormGroup>
         <FormHeading>{{ $t('admin.general.metrics') }}</FormHeading>
         <FormNullTextField
           id="password"
@@ -37,6 +52,19 @@
 
 <script setup lang="ts">
 import { $fetch } from '#imports';
+
+const { t } = useI18n();
+
+const deletePolicyOptions = computed(() => [
+  {
+    value: 'block' as const,
+    label: t('admin.general.userDeletePolicy.block'),
+  },
+  {
+    value: 'reassign' as const,
+    label: t('admin.general.userDeletePolicy.reassign'),
+  },
+]);
 
 const { data: _data, refresh } = await useFetch(`/api/admin/general`, {
   method: 'get',

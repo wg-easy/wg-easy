@@ -76,7 +76,9 @@ const _submit = useSubmit(
             type: 'error',
           });
           return;
-        } else if (data?.status === 'PENDING_LOGIN_EXPIRED') {
+        } else if (data?.status === 'PENDING_LOGIN_EXPIRED' ||
+          data?.status === 'PENDING_LOGIN_REVOKED'
+        ) {
           toast.showToast({
             title: t('auth.twoFactor.title'),
             message: t('auth.login.expired'),

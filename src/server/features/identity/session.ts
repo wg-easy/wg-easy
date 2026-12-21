@@ -17,6 +17,8 @@ import type {
 
 type WGSession = Partial<{
   userId: number;
+  /** Compared with `users_table.session_version` to support revocation. */
+  sessionVersion: number;
   pendingLogin: PendingLogin;
   oauth_verifier: string;
   oauth_nonce: string;
@@ -56,11 +58,16 @@ async function authenticate(
     await session.update({
       ...clearTransientState,
       userId: undefined,
+      sessionVersion: undefined,
       pendingLogin: result.pendingLogin,
     });
     return { status: 'TOTP_REQUIRED' as const };
   }
-  await session.update({ ...clearTransientState, userId: result.user.id });
+  await session.update({
+    ...clearTransientState,
+    userId: result.user.id,
+    sessionVersion: result.sessionVersion,
+  });
   SERVER_DEBUG(
     `New Session: ${session.id} for ${result.user.id} (${result.user.username})`
   );
@@ -94,6 +101,8 @@ export async function completeSecondFactor(event: RequestEvent, code: string) {
   await session.update({
     ...clearTransientState,
     userId: result.status === 'success' ? result.userId : undefined,
+    sessionVersion:
+      result.status === 'success' ? result.sessionVersion : undefined,
   });
   return { status: result.status };
 }
@@ -189,7 +198,10 @@ export async function currentSessionUser(event: RequestEvent) {
   if (!session.data.userId || session.data.pendingLogin) {
     throw createError({ status: 401, statusText: 'Not authenticated' });
   }
-  const user = await identity.sessionUser(session.data.userId);
+  const user = await identity.sessionUser(
+    session.data.userId,
+    session.data.sessionVersion ?? 0
+  );
   if (!user) {
     throw createError({
       status: 404,
@@ -244,7 +256,10 @@ export async function getCurrentUser(event: RequestEvent) {
   }
   if (session.data.userId) {
     // Handle if authenticating using Session
-    user = await identity.sessionUser(session.data.userId);
+    user = await identity.sessionUser(
+      session.data.userId,
+      session.data.sessionVersion ?? 0
+    );
   } else if (authorization) {
     identity.assertPasswordEnabled();
 

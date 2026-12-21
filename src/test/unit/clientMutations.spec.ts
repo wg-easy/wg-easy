@@ -581,3 +581,90 @@ describe('bulk client API', () => {
     ).toBe(false);
   });
 });
+
+describe('client ownership', () => {
+  const ipv6 = (suffix: number) => `fdcc:ad94:bacf:61a4::cafe:${suffix}`;
+
+  test('a new client belongs to its creator by default', async () => {
+    await db.insert(schema.user).values({
+      id: 3,
+      username: 'user-3',
+      name: 'User 3',
+      role: 1,
+      totpVerified: false,
+      enabled: true,
+    });
+    getCurrentUser.mockResolvedValue({ id: 3, role: 1 });
+    const { clientId } = await createClientRoute(
+      clientEvent(1, { name: 'Mine', expiresAt: null })
+    );
+    expect((await clients.get(clientId))?.userId).toBe(3);
+  });
+
+  test('an administrator can create a client for another enabled user', async () => {
+    const { clientId } = await createClientRoute(
+      clientEvent(1, { name: 'Theirs', expiresAt: null, userId: 2 })
+    );
+    expect((await clients.get(clientId))?.userId).toBe(2);
+  });
+
+  test('rejects missing and disabled owners without creating a client', async () => {
+    const before = await clients.getAll();
+    await expect(
+      createClientRoute(
+        clientEvent(1, { name: 'x', expiresAt: null, userId: 99 })
+      )
+    ).rejects.toMatchObject({ status: 422 });
+    await db
+      .update(schema.user)
+      .set({ enabled: false })
+      .where(eq(schema.user.id, 2));
+    await expect(
+      createClientRoute(
+        clientEvent(1, { name: 'x', expiresAt: null, userId: 2 })
+      )
+    ).rejects.toMatchObject({ status: 422 });
+    expect(await clients.getAll()).toEqual(before);
+  });
+
+  test('rejects an invalid owner id', async () => {
+    await expect(
+      createClientRoute(
+        clientEvent(1, { name: 'x', expiresAt: null, userId: 0 })
+      )
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  test('an administrator can change the owner of a client', async () => {
+    await updateClient(
+      clientEvent(1, {
+        ...(await clients.get(1)),
+        ipv6Address: ipv6(2),
+        userId: 1,
+      })
+    );
+    expect((await clients.get(1))?.userId).toBe(1);
+  });
+
+  test('an unchanged or omitted owner keeps the client owner', async () => {
+    const current = { ...(await clients.get(1)), ipv6Address: ipv6(2) };
+    await updateClient(clientEvent(1, current));
+    expect((await clients.get(1))?.userId).toBe(2);
+    await updateClient(clientEvent(1, { ...current, userId: undefined }));
+    expect((await clients.get(1))?.userId).toBe(2);
+  });
+
+  test('an owner cannot hand a client to someone else', async () => {
+    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    await expect(
+      updateClient(
+        clientEvent(1, {
+          ...(await clients.get(1)),
+          ipv6Address: ipv6(2),
+          userId: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 403 });
+    expect((await clients.get(1))?.userId).toBe(2);
+  });
+});

@@ -85,6 +85,13 @@
       "when": 1795429973029,
       "tag": "0011_yielding_talisman",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797411960627,
+      "tag": "0012_user_management",
+      "breakpoints": true
     }
   ]
 }

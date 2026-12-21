@@ -24,6 +24,7 @@
               v-model="data.name"
               :label="$t('common.fields.name')"
             />
+            <ClientsOwnerSelect v-model="data.userId" />
             <FormSwitchField
               id="enabled"
               v-model="data.enabled"
@@ -311,6 +312,9 @@ const { data: _data, refresh } = await useFetch(`/api/client/${id}`, {
   method: 'get',
 });
 const data = toRef(_data.value);
+// Owner as loaded. It is only sent when the editor changed it, so saving an
+// unrelated field cannot undo a transfer made by another administrator.
+let loadedOwner = _data.value?.userId;
 
 async function refreshKeys() {
   await refresh();
@@ -340,12 +344,19 @@ const _submit = useSubmit(
 );
 
 function submit() {
-  return _submit(data.value);
+  if (!data.value) {
+    return;
+  }
+  return _submit({
+    ...data.value,
+    userId: data.value.userId === loadedOwner ? undefined : data.value.userId,
+  });
 }
 
 async function revert() {
   await refresh();
   data.value = toRef(_data.value).value;
+  loadedOwner = _data.value?.userId;
 }
 
 const _deleteClient = useSubmit(

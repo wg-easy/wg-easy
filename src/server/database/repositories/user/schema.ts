@@ -21,6 +21,8 @@ export const user = sqliteTable(
     enabled: int({ mode: 'boolean' }).notNull(),
     oauthProvider: text('oauth_provider').$type<OAuthProvider>(),
     oauthId: text('oauth_id'),
+    /** Incremented to invalidate every existing session of the user. */
+    sessionVersion: int('session_version').notNull().default(0),
     createdAt: text('created_at')
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),

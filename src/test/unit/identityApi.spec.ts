@@ -295,6 +295,7 @@ describe('identity HTTP contract', () => {
       metricsPrometheus: true,
       metricsJson: false,
       metricsPassword: 'hash:metrics',
+      userDeletePolicy: 'reassign' as const,
     };
     await fixture.store.general.update(settings);
     const login = request('/api/auth/password', credentials);

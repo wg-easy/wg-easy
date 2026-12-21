@@ -86,8 +86,15 @@ export const ClientKeyModeSchema = z.discriminatedUnion('mode', [
 
 export type ClientKeyModeChange = z.infer<typeof ClientKeyModeSchema>;
 
+const ownerId = z
+  .number({ message: t('validation.client.userId') })
+  .int(t('validation.client.userId'))
+  .positive(t('validation.client.userId'));
+
 export const ClientCreateSchema = z.object({
   name: name,
+  /** Owner of the client. Defaults to the creating user. */
+  userId: ownerId.optional(),
   expiresAt: expiresAt,
   publicKey: publicKeyField.optional(),
 });
@@ -119,6 +126,8 @@ export type ClientBulkType = z.infer<typeof ClientBulkSchema>;
 
 export const ClientUpdateSchema = z.object({
   name: name,
+  /** Changing the owner requires an administrator. */
+  userId: ownerId.optional(),
   enabled: EnabledSchema,
   expiresAt: expiresAt,
   ipv4Address: address4,

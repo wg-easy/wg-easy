@@ -18,7 +18,8 @@
       "revert": "Revert",
       "add": "Add",
       "reorder": "Drag to reorder, or use the up and down arrow keys",
-      "retry": "Retry"
+      "retry": "Retry",
+      "close": "Close"
     },
     "yes": "Yes",
     "no": "No",
@@ -187,6 +188,10 @@
       "firewallIps": {
         "label": "Firewall Allowed IPs",
         "description": "Destination IPs/CIDRs this client can access (server-side enforcement). Leave empty to use Allowed IPs. Supports optional port and protocol filtering. See docs for syntax."
+      },
+      "owner": {
+        "label": "Owner",
+        "description": "The user who can see and manage this client"
       }
     },
     "delete": {
@@ -365,6 +370,12 @@
       "prometheus": {
         "label": "Prometheus",
         "description": "Route for Prometheus metrics"
+      },
+      "userDeletePolicy": {
+        "label": "Deleting users with clients",
+        "description": "What happens when an administrator deletes a user who still owns clients",
+        "block": "Block deletion until the clients are moved or deleted",
+        "reassign": "Reassign the clients to the administrator who deletes the user"
       }
     },
     "config": {
@@ -433,7 +444,54 @@
     },
     "introduction": "Welcome to the admin panel.\n\nHere you can manage the general settings, the configuration, the interface settings and the hooks.\n\nStart by choosing one of the sections in the sidebar.",
     "description": "Configure your network and manage your server.",
-    "overview": "Overview"
+    "overview": "Overview",
+    "users": {
+      "title": "Users",
+      "search": "Search users",
+      "empty": "No users found",
+      "total": "{total} users",
+      "clients": "Clients",
+      "enabled": "Enabled",
+      "security": "Sign-in",
+      "role": {
+        "label": "Role",
+        "admin": "Administrator",
+        "user": "User"
+      },
+      "auth": {
+        "password": "Password",
+        "oauthOnly": "OAuth only"
+      },
+      "twoFactor": {
+        "on": "2FA enabled",
+        "off": "2FA off"
+      },
+      "create": {
+        "title": "Create user",
+        "passwordHint": "Leave the password empty to let the user sign in with OAuth only. An email is then required to match the OAuth account."
+      },
+      "edit": {
+        "title": "Edit user"
+      },
+      "password": {
+        "title": "Reset password",
+        "description": "Set a new password for {name}. Their active sessions are signed out."
+      },
+      "resetTotp": {
+        "title": "Reset two factor authentication",
+        "description": "Remove two factor authentication from {name}? Their active sessions are signed out.",
+        "action": "Reset 2FA"
+      },
+      "delete": {
+        "title": "Delete user",
+        "description": "Delete {name}? This cannot be undone.",
+        "reassign": "Delete {name}? Their {count} client(s) are reassigned to you. This cannot be undone.",
+        "self": "You cannot delete your own account.",
+        "blocked": "{name} owns {count} client(s), so the user cannot be deleted. Move the clients to another user first, or set \"Deleting users with clients\" to reassign under Admin → General.",
+        "cannot": "Cannot delete user"
+      },
+      "passwordMinLength": "Password must be at least {min} characters"
+    }
   },
   "wireguard": {
     "fields": {
@@ -579,7 +637,8 @@
       "address6": "IPv6 Address",
       "serverAllowedIps": "Server Allowed IPs",
       "firewallIps": "Firewall Allowed IPs",
-      "firewallIpsInvalid": "Invalid firewall IP entry. See docs for supported syntax."
+      "firewallIpsInvalid": "Invalid firewall IP entry. See docs for supported syntax.",
+      "userId": "Owner must be a valid user"
     },
     "user": {
       "username": "Username",
@@ -591,7 +650,10 @@
       "passwordMatch": "Passwords must match",
       "totpEnable": "TOTP Enable",
       "totpEnableTrue": "TOTP Enable must be true",
-      "totpCode": "TOTP Code"
+      "totpCode": "TOTP Code",
+      "role": "Role must be Administrator or User",
+      "id": "User ID",
+      "passwordOrEmail": "Set a password, or an email for OAuth sign-in"
     },
     "userConfig": {
       "host": "Host"
@@ -599,7 +661,8 @@
     "general": {
       "sessionTimeout": "Session Timeout",
       "metricsEnabled": "Metrics",
-      "metricsPassword": "Metrics Password"
+      "metricsPassword": "Metrics Password",
+      "userDeletePolicy": "Delete policy must be block or reassign"
     },
     "interface": {
       "cidr": "CIDR",
