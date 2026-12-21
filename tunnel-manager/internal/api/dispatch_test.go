@@ -24,12 +24,12 @@ func TestDispatchPreservesUnstartedCommandsOnReadFailure(t *testing.T) {
 	last := &request{ID: 2, Method: reconcileMethod}
 	input <- readResult{req: req}
 	input <- readResult{req: last, err: io.ErrUnexpectedEOF}
-	var discarded []*request
-	if err := dispatch(input, nil, nil, nil, nil, io.Discard, nil, &discarded); err != io.ErrUnexpectedEOF {
+	var lifecycle requestQueue
+	if err := dispatch(input, &lifecycle, nil, nil, nil, io.Discard, nil); err != io.ErrUnexpectedEOF {
 		t.Fatalf("unexpected dispatch error: %v", err)
 	}
-	if len(discarded) != 2 || discarded[0] != req || discarded[1] != last {
-		t.Fatalf("lost unstarted command: %v", discarded)
+	if len(lifecycle.pending) != 2 || lifecycle.pending[0] != req || lifecycle.pending[1] != last {
+		t.Fatalf("lost unstarted command: %v", lifecycle.pending)
 	}
 }
 
@@ -44,7 +44,7 @@ func TestDispatchKeepsLifecycleAndPeerReadsIndependent(t *testing.T) {
 		var output bytes.Buffer
 		finished := make(chan error, 1)
 		go func() {
-			finished <- dispatch(input, commands, stats, probes, replies, &output, nil, new([]*request))
+			finished <- dispatch(input, &requestQueue{jobs: commands}, stats, probes, replies, &output, nil)
 		}()
 
 		start := <-commands
@@ -82,7 +82,7 @@ func testBusyReader(t *testing.T, busyMethod string) {
 	finished := make(chan error, 1)
 	var output bytes.Buffer
 	go func() {
-		finished <- dispatch(input, commands, stats, probes, replies, &output, nil, new([]*request))
+		finished <- dispatch(input, &requestQueue{jobs: commands}, stats, probes, replies, &output, nil)
 	}()
 	busy, other, otherMethod, busyError := stats, probes, readyMethod, "peer statistics are busy"
 	if busyMethod == readyMethod {
@@ -150,12 +150,12 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 	var output bytes.Buffer
 	// No command worker is available before EOF. The dispatcher must
 	// drain accepted requests without executing any of them.
-	var discarded []*request
-	if err := dispatch(input, nil, nil, nil, nil, &output, nil, &discarded); err != nil {
+	var lifecycle requestQueue
+	if err := dispatch(input, &lifecycle, nil, nil, nil, &output, nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(discarded) != len(requests) {
-		t.Fatalf("lost queued requests at EOF: %d", len(discarded))
+	if len(lifecycle.pending) != len(requests) {
+		t.Fatalf("lost queued requests at EOF: %d", len(lifecycle.pending))
 	}
 	decoder := json.NewDecoder(&output)
 	for i, entry := range requests {
@@ -177,15 +177,11 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 }
 
 func TestWithdrawalDuringHandoff(t *testing.T) {
-	for _, intent := range []string{"revoke", "maintain", "save"} {
+	for _, intent := range []string{"revoke", "maintain"} {
 		t.Run(intent, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const key = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-				field := "revokedKeys"
-				if intent == "save" {
-					field = "shutdownKeys"
-				}
-				line := fmt.Sprintf(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":%q,%q:[%q]}}`, intent, field, key)
+				line := fmt.Sprintf(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":%q,"revokedKeys":[%q]}}`, intent, key)
 				done := make(chan struct{})
 				var handoff requestHandoff
 				go handoff.readRequests(strings.NewReader(line+"\n"), make(chan readResult), done, func() {})
@@ -198,9 +194,6 @@ func TestWithdrawalDuringHandoff(t *testing.T) {
 					t.Fatalf("lost decoded withdrawal at shutdown: %+v", got)
 				}
 				keys := got.reconcile.RevokedKeys
-				if intent == "save" {
-					keys = got.reconcile.ShutdownKeys
-				}
 				if len(keys) != 1 || keys[0] != key {
 					t.Fatalf("lost withdrawal keys: %v", keys)
 				}
@@ -274,7 +267,7 @@ func TestDispatchJoinsInterruptedWriter(t *testing.T) {
 		input := make(chan readResult, 1)
 		input <- readResult{req: &request{ID: 1, Method: reconcileMethod}, err: io.EOF}
 		w := interruptedWriter{make(chan struct{}), make(chan struct{})}
-		if err := dispatch(input, nil, nil, nil, nil, w, nil, new([]*request)); err != context.DeadlineExceeded {
+		if err := dispatch(input, new(requestQueue), nil, nil, nil, w, nil); err != context.DeadlineExceeded {
 			t.Fatalf("stalled reply: %v", err)
 		}
 		select {

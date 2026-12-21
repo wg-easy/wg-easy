@@ -414,7 +414,7 @@ describe('client mutation sequencing', () => {
     expect((await clients.get(1))?.enabled).toBe(false);
   });
 
-  test('retries deleted identities independently of another confirmed disable and pending rotation', async () => {
+  test('combines pending withdrawals without forgetting an unrelated rotation', async () => {
     manager.servingReply.mockRejectedValueOnce(
       new Error('Lost peer update reply')
     );
@@ -433,16 +433,10 @@ describe('client mutation sequencing', () => {
     });
     expect(await clients.get(1)).toBeUndefined();
     await disableClient(clientEvent(3));
-    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([testKey(33)]);
-    const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
-    expect((await status()).syncReason).toContain(
-      'Live access removal is pending.'
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys?.toSorted()).toEqual(
+      [keyPair.publicKey, testKey(31), testKey(33)].sort()
     );
-    await maintain();
-    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
-      keyPair.publicKey,
-      testKey(31),
-    ]);
+    const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
     expect((await status()).syncReason).toBeUndefined();
     await disableClient(clientEvent(2));
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
@@ -537,7 +531,7 @@ describe('client mutation sequencing', () => {
   });
 
   test.each([false, true])(
-    'preserves a verified key transfer after lost replies (expiry during delete %s)',
+    'defers a disputed key after lost replies (expiry during delete %s)',
     async (duringDelete) => {
       const lost = new Error('Lost peer update reply');
       manager.servingReply
@@ -556,9 +550,7 @@ describe('client mutation sequencing', () => {
       ).rejects.toThrow(lost.message);
       const original = await manager.live();
       const peers = original.peers.filter(
-        (peer) =>
-          peer.startsWith(transferred) ||
-          (!duringDelete && peer.startsWith(testKey(33)))
+        (peer) => !duringDelete && peer.startsWith(testKey(33))
       );
       if (duringDelete) {
         await duringExpiry(() => deleteClient(clientEvent(3)));
@@ -569,11 +561,22 @@ describe('client mutation sequencing', () => {
       } else {
         await clients.update(2, { expiresAt: '2000-01-01' });
       }
+      manager.begin.mockClear();
       await maintain();
+      expect(manager.begin).toHaveBeenCalledTimes(1);
       expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
         keyPair.publicKey,
+        transferred,
       ]);
       expect(await manager.live()).toEqual({ ...original, peers });
+      await maintain();
+      expect((await manager.live()).peers.sort()).toEqual(
+        original.peers
+          .filter(
+            (peer) => peer.startsWith(transferred) || peers.includes(peer)
+          )
+          .sort()
+      );
       expect(await tunnelReady()).toBe(true);
     }
   );
@@ -766,7 +769,7 @@ describe('client mutation sequencing', () => {
   );
 
   test.each([false, true])(
-    'confirms a reused key after two failed rotations only when its new assignment synced (%s)',
+    'keeps a reused key online only after a confirmed reassignment (%s)',
     async (reassigned) => {
       const failure = new Error('Peer update failed');
       manager.servingReply
@@ -798,15 +801,14 @@ describe('client mutation sequencing', () => {
       if (reassigned) {
         await manager.control('fault', 'read-routes');
       }
-      const result = deleteClient(clientEvent());
-      if (reassigned) {
-        await expect(result).resolves.toMatchObject({ success: true });
-      } else {
-        await expect(result).rejects.toMatchObject({
-          status: 503,
-          data: { committed: true },
-        });
-      }
+      await expect(deleteClient(clientEvent())).resolves.toMatchObject({
+        success: true,
+      });
+      expect(
+        (await manager.live()).peers.some((peer) =>
+          peer.startsWith(intermediate)
+        )
+      ).toBe(reassigned);
       await manager.control('fault');
       expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual(
         reassigned
@@ -842,33 +844,25 @@ describe('client mutation sequencing', () => {
     );
     const reassigned = original.peers.find((p) => p.startsWith(key));
     await getDatabase().interfaces.update({ port: 51901 });
-    // A legacy row collides with client 3. Its live key cannot confirm removal.
+    // A legacy row collides with client 3. Withdraw the disputed key
+    // without suspending the unrelated peer or applying the staged port.
     await clients.update(1, { publicKey: key.replace(/E=$/, 'F=') });
-    await expect(request('delete', [1, 2])).rejects.toMatchObject({
-      status: 503,
-      cause: { outcome: { accessConfirmed: false, next: 'rebuild' } },
-      data: { committed: true, result: 2 },
+    await expect(request('delete', [1, 2])).resolves.toMatchObject({
+      success: true,
+      count: 2,
     });
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
       key,
       testKey(31),
       testKey(32),
     ]);
-    // Rebuild on the serving port without the disputed grant. The next
-    // maintenance pass can use client 3's assignment after proof of removal.
-    await maintain();
-    expect(manager.reply.mock.lastCall?.[0].outcome).toMatchObject({
-      generation: 'restored',
-      accessConfirmed: true,
-      accessProof: { kind: 'removed' },
-      next: 'sync',
-    });
-    const restored = await manager.live();
-    expect(restored).toMatchObject({ port: original.port, peers: [retained] });
+    expect(await manager.live()).toEqual({ ...original, peers: [retained] });
+    expect(await tunnelReady()).toBe(true);
     await maintain();
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
     const synced = await manager.live();
-    expect(synced.generation).toEqual(restored.generation);
+    expect(synced.generation).toEqual(original.generation);
+    expect(synced.port).toBe(original.port);
     expect(synced.peers.sort()).toEqual([retained, reassigned].sort());
   });
 

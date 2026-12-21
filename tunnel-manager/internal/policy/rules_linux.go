@@ -496,6 +496,7 @@ func TablesBefore(ctx context.Context, ipv6 bool, target, vrf uint32) map[uint32
 type SocketRules struct {
 	ordered []rule
 	uid     *uint32
+	replies bool
 }
 
 // Once a rule can match, check whether it must. A single known mismatch
@@ -526,40 +527,11 @@ func (g *Gateway) SocketRules(ctx context.Context, ipv6 bool) (SocketRules, erro
 	return result, err
 }
 
-// Replies can have a selected source and output interface. Keep the initial
-// unbound lookup intact for proving the first packet can reach the peer.
-func (rules SocketRules) IncludingReplies(ctx context.Context, departing int) (SocketRules, error) {
-	hasSource := slices.ContainsFunc(rules.ordered, func(r rule) bool { return r.ipv4Source.IsValid() })
-	if !hasSource && !slices.ContainsFunc(rules.ordered, func(r rule) bool { return r.ipv4Output }) {
-		return rules, nil
-	}
-	var addresses []netlinkctx.Address
-	if hasSource {
-		var err error
-		addresses, err = netlinkctx.AddrList(ctx, 0, unix.AF_INET)
-		if err != nil {
-			return SocketRules{}, err
-		}
-	}
-	rules.ordered = slices.Clone(rules.ordered)
-	for i := range rules.ordered {
-		r := &rules.ordered[i]
-		if r.ipv4Output {
-			r.ipv4Output, r.unknownSelector = false, true
-		}
-		if !r.ipv4Source.IsValid() {
-			continue
-		}
-		initial := r.ipv4Source.Contains(netip.IPv4Unspecified())
-		for _, addr := range addresses {
-			if addr.LinkIndex != departing && addr.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0 && r.ipv4Source.Contains(addr.Addr()) != initial {
-				r.ipv4Source = netip.Prefix{}
-				r.unknownSelector = true
-				break
-			}
-		}
-	}
-	return rules, ctx.Err()
+// A reply can have a selected source and output interface. Account for
+// either path without predicting which addresses survive the restart.
+func (rules SocketRules) IncludingReplies() SocketRules {
+	rules.replies = true
+	return rules
 }
 
 // An unresolved jump falls through. Report whether removing the live
@@ -594,6 +566,9 @@ func (rules SocketRules) VisitLookups(endpoint netip.AddrPort, mark uint32, sour
 		if jumps[i] {
 			active = true
 			delete(jumps, i)
+		}
+		if rules.replies && (r.ipv4Output || r.ipv4Source.IsValid()) {
+			r.ipv4Source, r.ipv4Output, r.unknownSelector = netip.Prefix{}, false, true
 		}
 		if !active || r.departing || !r.canMatchUDP(&mark, sourcePort, endpoint, rules.uid) {
 			continue

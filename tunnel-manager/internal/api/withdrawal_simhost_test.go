@@ -35,12 +35,8 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			if test == "read-error" {
 				intent = "revoke"
 			}
-			field := "revokedKeys"
-			if intent == "save" {
-				field = "shutdownKeys"
-			}
 			line, err := json.Marshal(message{"id": 1, "method": "tunnel.reconcile", "params": message{
-				"name": "wg0", "intent": intent, field: []any{key},
+				"name": "wg0", "intent": intent, "revokedKeys": []any{key},
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -63,8 +59,8 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
-			// A restart cannot carry removal targets.
-			if kept := len(observedPreDown(t).Device.Peers) != 0; kept != (intent == "restart") {
+			// Only revoke and maintain can carry removal targets.
+			if kept := len(observedPreDown(t).Device.Peers) != 0; kept != (intent == "restart" || intent == "save") {
 				t.Fatalf("unexpected PreDown grants for canceled %s", intent)
 			}
 		})
@@ -82,16 +78,21 @@ func pendingPeer() message {
 // A replacement can reject the port immediately, or lose the link
 // observation and need an independent removal request on the next intent.
 func TestWithdrawalRouteRetry(t *testing.T) {
-	for _, path := range []string{"occupied", "unknown"} {
+	for _, path := range []string{"occupied", "unknown", "disputed"} {
 		t.Run(path, func(t *testing.T) {
 			call, _ := session(t, simulatedManager(t))
 			s := servingSettings()
 			s["routingTable"] = "100"
+			if path == "disputed" {
+				// With no managed route changes, only the grant read can
+				// signal that a reassigned key may need a full sync.
+				s["routingTable"] = "off"
+			}
 			startServing(t, call, s)
 			delete(s, "name")
 			key := s["clients"].([]message)[0]["publicKey"].(string)
 			control, value := "occupied", "51901"
-			if path == "unknown" {
+			if path != "occupied" {
 				control, value = "fault", "lookup-after-probe"
 			} else {
 				s["clients"] = []message{}
@@ -109,7 +110,7 @@ func TestWithdrawalRouteRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			delete(s, "fingerprint")
-			if path == "unknown" {
+			if path != "occupied" {
 				if r.Outcome.Generation != network.Unknown || r.Outcome.SyncPending || r.Outcome.Next != network.Recover {
 					t.Fatalf("expected an uncertain link without a previous sync failure: %+v", r)
 				}
@@ -131,11 +132,20 @@ func TestWithdrawalRouteRetry(t *testing.T) {
 			if link, err := simhost.Read(); err != nil || link == nil || len(link.Device.Peers) != 0 {
 				t.Fatalf("withdrawal did not remove the peer immediately: %v", err)
 			}
+			if path == "disputed" {
+				peer := pendingPeer()
+				delete(peer, "serverEndpoint")
+				peer["publicKey"] = key
+				s["clients"] = []message{peer}
+			}
 			token = begin(t, call, "maintain", "serving")
 			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
 				"resume": message{"token": token, "serving": s}})
 			if r.Error != "" || !r.Outcome.Ready || r.Outcome.SyncPending {
 				t.Fatalf("route retry failed: %+v", r)
+			}
+			if path == "disputed" {
+				expectProof(t, r, "peers", key)
 			}
 		})
 	}

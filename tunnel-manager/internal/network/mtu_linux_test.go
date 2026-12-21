@@ -58,7 +58,7 @@ func TestMTUReadCancellation(t *testing.T) {
 	check("replacement routes", err)
 	_, err = readMTUSources(ctx, nil, nil, unix.AF_INET6)
 	check("source addresses", err)
-	_, _, err = (mtuPaths{{}}).afterRemoval(ctx, policy.PrefixLookups{}, policy.SocketRules{}, policy.SocketRules{}, mtuEndpoint{}, &mtuInputs{})
+	_, _, err = (mtuPaths{{}}).afterRemoval(ctx, policy.PrefixLookups{}, policy.SocketRules{}, mtuEndpoint{}, &mtuInputs{})
 	check("post-removal matching", err)
 	_, err = (mtuPaths{{}}).smallest(ctx, policy.PrefixLookups{}, nil, true)
 	check("fallback matching", err)
@@ -170,6 +170,13 @@ func TestPaddedMTUAfterTerminalRoute(t *testing.T) {
 	ip("route", "add", "default", "table", "500", "dev", "wan", "mtu", "1410")
 	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1286 {
 		t.Errorf("reply path via selected source: %d (%v)", mtu, err)
+	}
+	// The set of local addresses can change during replacement. Keep
+	// the candidate reply MTU even for a source not currently assigned.
+	ip("rule", "del", "pref", "100")
+	ip("rule", "add", "pref", "100", "from", "192.0.2.99", "lookup", "500")
+	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1286 {
+		t.Errorf("possible reply source: %d (%v)", mtu, err)
 	}
 	ip("route", "del", "default", "dev", "wan")
 	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {

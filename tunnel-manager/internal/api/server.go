@@ -346,9 +346,9 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		}
 	}()
 	finished := make(chan error, 1)
-	var discarded []*request
+	lifecycle := requestQueue{jobs: commands}
 	go func() {
-		finished <- dispatch(inputs, commands, stats, probes, replies, output, manager.Crashes(), &discarded)
+		finished <- dispatch(inputs, &lifecycle, stats, probes, replies, output, manager.Crashes())
 		cancelSession() // A failed reply or daemon exit ends the session even with stdin open.
 		cancelReads()
 		close(done)
@@ -356,9 +356,9 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	worker(ctx, commands)
 	err = <-finished
 	if req := handoff.stop(); req != nil {
-		discarded = append(discarded, req)
+		req.rememberWithdrawal(manager)
 	}
-	for _, req := range discarded {
+	for _, req := range lifecycle.pending {
 		req.rememberWithdrawal(manager)
 	}
 	return err

@@ -20,6 +20,18 @@ export class PeerWithdrawalRepository {
         .values(peers.slice(offset, offset + 400))
         .onConflictDoNothing();
     }
+    // Verify the whole batch before committing the client edit. A trigger
+    // can skip an insert without rejecting the statement.
+    const pending = await this.list();
+    const recorded = new Set(
+      pending.map(({ id, publicKey }) => `${id}:${publicKey}`)
+    );
+    if (
+      peers.some(({ id, publicKey }) => !recorded.has(`${id}:${publicKey}`))
+    ) {
+      throw new Error('Could not record all peer withdrawals.');
+    }
+    return pending;
   }
 
   async clear(peers: (typeof peerWithdrawal.$inferSelect)[]) {

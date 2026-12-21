@@ -122,8 +122,7 @@ export type DataResponse = { token: string } & (
     }
 );
 export type Command = { intent: Intent } & (
-  | { resume: DataResponse }
-  | { revokedKeys?: string[]; shutdownKeys?: string[]; unchanged?: boolean }
+  { resume: DataResponse } | { revokedKeys?: string[]; unchanged?: boolean }
 );
 const publicationRequest = z.strictObject({
   kind: z.literal('publish'),

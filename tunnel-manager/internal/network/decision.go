@@ -167,6 +167,11 @@ func (c controller) decide(r reconciliation, e event) (controller, work) {
 // Mutates only the local copy held by decide.
 func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	o := &c.last
+	// A grant-only read can omit a reassigned key until the application
+	// receives the removal proof, even with no routes left to update.
+	if r.revoked != nil && e.step.input() == requestGrants && o.Generation.survived() {
+		o.requestSync()
+	}
 	// A prepared ticket can still leave restoration pending. Keep the
 	// previous baseline until a replacement has actually started.
 	if e.prepared != nil || e.step == activatePrepared {
@@ -227,11 +232,6 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 		o.Operation, o.RestartCause = before.Operation, before.RestartCause
 		if before.Generation == Restored && o.Generation == Retained {
 			o.Generation = Restored
-		}
-		if e.step == refresh && r.revoked != nil {
-			// A full sync can restore a reassigned key after the application
-			// receives its removal proof.
-			o.requestSync()
 		}
 	case inspectJournal:
 		if e.published == nil {

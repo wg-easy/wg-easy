@@ -38,25 +38,16 @@ func (m *Manager) checkServingGrants(name string, s tunnelConfig, revoked remova
 	return ErrStaleSnapshot
 }
 
-func (s tunnelConfig) expiredTargets(device *vpn.Device, revoked removalTargets) removalTargets {
+func (s tunnelConfig) expiredTargets(revoked removalTargets) removalTargets {
 	targets := make(removalTargets)
 	maps.Copy(targets, revoked)
-	previous := make(removalTargets)
 	for _, client := range s.Clients {
 		if grantsExpired(client.GrantExpiresAt) {
 			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil {
 				targets[key] = true
 			}
-			maps.Copy(previous, retiredKeys(client.PreviousPublicKeys))
+			maps.Copy(targets, retiredKeys(client.PreviousPublicKeys))
 		}
-	}
-	// Only an observed match of the new owner's grants can exempt an old
-	// key. A transfer in SQLite alone says nothing about the live device.
-	if len(previous) != 0 {
-		for key := range device.MatchingPeerAccess(s.peers) {
-			delete(previous, key)
-		}
-		maps.Copy(targets, previous)
 	}
 	return targets
 }
@@ -70,7 +61,7 @@ func (m *Manager) withdrawStale(r *state.HookRecord, s tunnelConfig, revoked rem
 		return err
 	}
 	defer device.Release()
-	targets := s.expiredTargets(device, revoked)
+	targets := s.expiredTargets(revoked)
 	var keys []wgtypes.Key
 	for _, p := range device.Peers {
 		if targets[p.PublicKey] {

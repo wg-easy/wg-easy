@@ -243,12 +243,8 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 				return 0, fmt.Errorf("read replacement routing policy for MTU detection: %w", err)
 			}
 		}
-		replies, err := rules.IncludingReplies(ctx, inputs.departingIndex)
-		if err != nil {
-			return 0, fmt.Errorf("read reply sources for MTU detection: %w", err)
-		}
 		for _, ep := range masked[family] {
-			limit, fallback, err := routes.afterRemoval(ctx, tables, rules, replies, ep, &inputs)
+			limit, fallback, err := routes.afterRemoval(ctx, tables, rules, ep, &inputs)
 			if err != nil {
 				return 0, err
 			}
@@ -393,7 +389,7 @@ func (r mtuRoute) compare(other mtuRoute) int {
 	)
 }
 
-func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLookups, rules, replies policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool, err error) {
+func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLookups, rules policy.SocketRules, ep mtuEndpoint, inputs *mtuInputs) (limit int, fallback bool, err error) {
 	socket := netip.AddrPortFrom(ep.addr, ep.port)
 	matching := make(map[uint32]mtuPaths)
 	preferred := make(map[uint32]mtuRoute)
@@ -459,7 +455,7 @@ func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLook
 	}
 	// Bound usable paths for both the initial packet and replies. A
 	// rejected reply cannot carry traffic or change the initial fallback.
-	replies.VisitLookups(socket, mark, port, ep.vrf, func(lookup policy.Lookup) bool {
+	rules.IncludingReplies().VisitLookups(socket, mark, port, ep.vrf, func(lookup policy.Lookup) bool {
 		if lookup.Table == 0 {
 			return true
 		}

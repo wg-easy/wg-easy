@@ -184,6 +184,8 @@ After changing the preshared key, update the configuration on the device to reco
 - **Rotate Key Pair** generates a new key pair in wg-easy. Import the new configuration on the device to reconnect.
 - **Replace Public Key** is available when the device holds the private key. Generate a new key pair on the device and enter its public key in wg-easy. Once confirmed, only the new key pair can connect as this client.
 
+If a key change is still pending when you disable or delete a client, or when it expires, wg-easy withdraws both current and earlier keys. If you have reused one of those keys for another client, that client may lose access until maintenance confirms removal and applies the new assignment.
+
 #### Switch where the private key is stored
 
 - **Use Device Key** removes the client's private key from wg-easy. To keep the current tunnel connected, make sure the device already has the private key and leave the prefilled public key as it is. To switch to a new key pair generated on the device, enter its public key instead.

@@ -51,8 +51,13 @@ func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 			return 0, err
 		}
 	}
-	clear(canceled)
-	q.pending = q.pending[:keep]
+	if reader {
+		clear(canceled)
+		q.pending = q.pending[:keep]
+	} else {
+		// Leave unstarted commands for shutdown on the lifecycle thread.
+		q.jobs = nil
+	}
 	return len(canceled), nil
 }
 
@@ -76,10 +81,7 @@ const (
 
 // Hooks, statistics dumps and readiness probes have independent workers. Only this
 // dispatcher writes stdout, so replies can complete in either order.
-func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request, replies <-chan completedRequest, stream io.Writer, crashes <-chan error, discarded *[]*request) error {
-	lifecycle := requestQueue{jobs: commands}
-	// A failed reply or worker exit can end dispatch before stdin closes.
-	defer func() { *discarded = append(*discarded, lifecycle.pending...) }()
+func dispatch(inputs <-chan readResult, lifecycle *requestQueue, stats, probes chan<- *request, replies <-chan completedRequest, stream io.Writer, crashes <-chan error) error {
 	peerStats := requestQueue{jobs: stats, busyError: "peer statistics are busy"}
 	readiness := requestQueue{jobs: probes, busyError: "tunnel readiness is busy"}
 	queueFor := func(method string) *requestQueue {
@@ -89,7 +91,7 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 		case readyMethod:
 			return &readiness
 		default:
-			return &lifecycle
+			return lifecycle
 		}
 	}
 	// Serialize before handing bytes to the writer. Neither a blocked write
@@ -164,11 +166,8 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 			}
 			if r.err == io.EOF {
 				inputs = nil
-				// Return unstarted commands to the lifecycle thread. Only it
-				// can retain withdrawal targets for shutdown hooks.
-				*discarded = append(*discarded, lifecycle.pending...)
-				for _, queue := range []*requestQueue{&lifecycle, &peerStats, &readiness} {
-					canceled, err := queue.close(output, queue != &lifecycle)
+				for _, queue := range []*requestQueue{lifecycle, &peerStats, &readiness} {
+					canceled, err := queue.close(output, queue != lifecycle)
 					if err != nil {
 						return err
 					}

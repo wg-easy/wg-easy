@@ -171,10 +171,14 @@ test('a rebuild cannot silently regrant an earlier key from an unconfirmed rotat
     ipv4Address: '10.8.0.3',
     ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
   });
+  // Force a real observation failure. A disputed assignment alone can be
+  // withdrawn and verified without suspending the serving tunnel.
+  await control('fault', 'read-device');
   await expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
     status: 503,
     data: { committed: true },
   });
+  await control('fault');
   expect((await store.clients.get(1))?.enabled).toBe(false);
   expect(await lifecycle.tunnelReady()).toBe(false);
   expect(await live(false)).toEqual({

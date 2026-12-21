@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createError } from 'nuxt/server';
 import { createDebug } from 'obug';
 
-import { PeerAccess, type PeerIdentity, type Revocation } from './peerAccess';
+import { PeerAccess, type PeerIdentity } from './peerAccess';
 import { isExpired, type Actor } from './policies';
 import { renumberClients, replacementAddresses } from './subnets';
 import { startTunnelManager, type Manager } from './tunnelManager';
@@ -319,7 +319,7 @@ function currentSettings(
   if (peer) {
     throw createError({
       status: 409,
-      message: `Client ${peer.id} uses a key pending removal. Correct the key before retrying.`,
+      message: `Client ${peer.id} uses a key pending removal. Maintenance will retry after removal is confirmed.`,
     });
   }
   return settings;
@@ -454,14 +454,8 @@ async function publishStartedPlan(
 }
 
 type Intent =
-  | { kind: 'boot' | 'restart' | 'maintain' }
-  | {
-      kind: 'save';
-      committed: Saved | undefined;
-      transfers?: PeerIdentity[];
-      shutdownKeys?: string[];
-    }
-  | Revocation;
+  | { kind: 'boot' | 'restart' | 'maintain' | 'revoke' }
+  | { kind: 'save'; committed: Saved | undefined };
 
 function settingsFor(
   name: string,
@@ -589,22 +583,23 @@ async function reconcile(
   const host = hostFor(database);
   // A queued edit may reach a replacement worker before the reconnect
   // timer. Retire inherited grants before any unrelated cold recovery.
-  if (host.state.phase === 'starting' && host.access.removalPending) {
-    if (intent.kind === 'revoke') {
-      intent.peers = [...host.access.maintenanceTargets(), ...intent.peers];
-    } else if (intent.kind !== 'maintain') {
-      try {
-        await reconcileOnce(database, { kind: 'maintain' });
-      } catch (error) {
-        // Only a manual restart can acknowledge an inspection hold or
-        // recover a journal inherited from a different network namespace.
-        if (intent.kind !== 'restart' || !host.manager) {
-          throw error;
-        }
+  if (
+    host.state.phase === 'starting' &&
+    host.access.removalPending &&
+    intent.kind !== 'revoke' &&
+    intent.kind !== 'maintain'
+  ) {
+    try {
+      await reconcileOnce(database, { kind: 'maintain' });
+    } catch (error) {
+      // Only a manual restart can acknowledge an inspection hold or
+      // recover a journal inherited from a different network namespace.
+      if (intent.kind !== 'restart' || !host.manager) {
+        throw error;
       }
-      if (host.access.removalPending && intent.kind !== 'restart') {
-        throw new Error(pendingRemoval);
-      }
+    }
+    if (host.access.removalPending && intent.kind !== 'restart') {
+      throw new Error(pendingRemoval);
     }
   }
   return reconcileOnce(database, intent);
@@ -613,7 +608,7 @@ async function reconcile(
 async function reconcileOnce(database: DatabaseStore, intent: Intent) {
   const { host, manager } = connection(database);
   const name = WG_ENV.WG_INTERFACE;
-  const access = host.access.begin(intent);
+  const access = host.access.begin(intent.kind);
   const data = snapshots(database, host, manager, name, intent);
   const completion = await reconcileTunnel(
     manager,
@@ -621,9 +616,7 @@ async function reconcileOnce(database: DatabaseStore, intent: Intent) {
     {
       intent: intent.kind,
       revokedKeys: access.revokedKeys,
-      shutdownKeys: intent.kind === 'save' ? intent.shutdownKeys : undefined,
-      unchanged:
-        intent.kind === 'save' && !intent.committed && !intent.transfers,
+      unchanged: intent.kind === 'save' && !intent.committed,
     },
     data.source,
     access
@@ -903,7 +896,7 @@ export function commit<T>(
     let committed: Saved | undefined;
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
-    let reenabled: PeerIdentity[] = [];
+    let remainingWithdrawals: PeerIdentity[] | undefined;
     const edit = async (tx: Repositories, checked?: ReplyCheck) => {
       const now = Date.now();
       const source = await readSettings(tx);
@@ -944,8 +937,10 @@ export function commit<T>(
         throw new ReplyCheck(source, next.saved, added);
       }
       if (host?.access.removalPending) {
-        reenabled = host.access.regranted(next.saved.clients);
-        await tx.peerWithdrawals.clear(reenabled);
+        remainingWithdrawals = await host.access.regrant(
+          tx,
+          next.saved.clients
+        );
       }
       committed = next.saved;
       remainingProblems = next.remainingProblems;
@@ -967,7 +962,9 @@ export function commit<T>(
         return database.transaction((tx) => edit(tx, error));
       });
     changed = result !== unchanged;
-    host?.access.release(reenabled);
+    if (remainingWithdrawals) {
+      host?.access.load(remainingWithdrawals);
+    }
     if (host && remainingProblems) {
       host.failure = { kind: 'restart', message: remainingProblems.join('. ') };
       return result;
@@ -1079,17 +1076,20 @@ async function applyRevocation<T>(
   peers: PeerIdentity[],
   actor?: Actor
 ) {
-  const revocation: Revocation = { kind: 'revoke', peers, confirmed: false };
+  let access: PeerAccess | undefined;
   try {
-    await reconcile(database, revocation);
-    if (!revocation.confirmed) {
+    access = hostFor(database).access;
+    // Withhold disputed keys from the first grant read, including when
+    // SQLite already assigns a previous key to another client.
+    access.load(peers);
+    await reconcile(database, { kind: 'revoke' });
+    if (access.removalPending) {
       throw new Error('Could not verify the live peer set.');
     }
   } catch (cause) {
-    if (revocation.confirmed) {
+    if (access && !access.removalPending) {
       return;
     }
-    hosts.get(database)?.access.defer(peers);
     const detailed = mayReadTunnelErrors(actor);
     throw createError({
       status: 503,
@@ -1250,30 +1250,9 @@ export function maintain(run: 'startup' | 'scheduled' = 'scheduled') {
         return { result: expired, peers: expired };
       }
     );
-    const host = hosts.get(database);
     if (expired.length) {
-      const transfers =
-        host?.manager &&
-        host.state.current &&
-        host.access.transferCandidates(expired);
-      if (transfers) {
-        try {
-          // Tell the serving worker what teardown must exclude before the
-          // grant read. Only a verified transfer can narrow the withdrawal.
-          await reconcile(database, {
-            kind: 'save',
-            committed: undefined,
-            transfers,
-            shutdownKeys: peers.map(({ publicKey }) => publicKey),
-          });
-        } catch {
-          // An unconfirmed transfer still requires every historical key
-          // in the withdrawal below, even when the sync itself failed.
-        }
-      }
-      const targets = host?.access.maintenanceTargets(expired) ?? peers;
-      await applyRevocation(database, expired.length, targets);
-    } else if (host && run === 'scheduled') {
+      await applyRevocation(database, expired.length, peers);
+    } else if (hosts.has(database) && run === 'scheduled') {
       // Boot already reconciled the tunnel. Sweep expiries immediately,
       // but leave a second attempt to the timer or an explicit restart.
       await reconcile(database);
@@ -1318,7 +1297,7 @@ export function start() {
     // previous generation and prove removal without reading a cold snapshot.
     const pending = await database.peerWithdrawals.list();
     if (pending.length) {
-      hostFor(database).access.defer(pending);
+      hostFor(database).access.load(pending);
     }
     try {
       await reconcile(database, { kind: 'boot' });

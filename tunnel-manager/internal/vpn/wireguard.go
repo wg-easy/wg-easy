@@ -177,23 +177,6 @@ func (desired *desiredPeerSet) ownershipMatches(liveCount int) bool {
 	return true
 }
 
-// MatchingPeerAccess identifies transfers already applied on this device.
-// An invalid proposal cannot establish that an old grant has been replaced.
-func (d *Device) MatchingPeerAccess(peers []Peer) map[wgtypes.Key]bool {
-	desired, err := desiredPeers(peers, peerAccessOnly)
-	if err != nil {
-		return nil
-	}
-	d.matchLivePeers(peers, desired)
-	matches := make(map[wgtypes.Key]bool)
-	for key, want := range desired.byKey {
-		if want.matchesAccess() {
-			matches[key] = true
-		}
-	}
-	return matches
-}
-
 // VerifyPeerAccess checks the exact grants selected for this refresh.
 func (d *Device) VerifyPeerAccess(peers []Peer) error {
 	desired, err := desiredPeers(peers, peerAccessOnly)

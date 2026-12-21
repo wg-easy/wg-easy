@@ -109,18 +109,21 @@ test('a mismatched recovery proof cannot release a deleted key to another owner'
   expect((await manager.live()).peers[0]).toContain(testKey(31));
 });
 
-test('a failed withdrawal record rolls back the edit without contacting Go', async () => {
-  const { observer, store, manager, reopen } = await fixture();
-  await observer.execute(`CREATE TRIGGER reject_record BEFORE INSERT ON peer_withdrawals_table
-    BEGIN SELECT RAISE(ABORT, 'record failed'); END`);
-  manager.begin.mockClear();
-  await expect(clients.apply(admin, 1, 'delete')).rejects.toThrow();
-  expect(manager.begin).not.toHaveBeenCalled();
-  expect((await store.clients.get(1))?.enabled).toBe(true);
-  expect((await settings.get(admin)).syncReason).toBeUndefined();
-  expect(await reopen()).toMatchObject([{ intent: 'boot' }]);
-  expect((await manager.live()).peers[0]).toContain(testKey(31));
-});
+test.each(["ABORT, 'record failed'", 'IGNORE'])(
+  'a failed withdrawal record rolls back the edit without contacting Go (%s)',
+  async (failure) => {
+    const { observer, store, manager, reopen } = await fixture();
+    await observer.execute(`CREATE TRIGGER reject_record BEFORE INSERT ON peer_withdrawals_table
+    BEGIN SELECT RAISE(${failure}); END`);
+    manager.begin.mockClear();
+    await expect(clients.apply(admin, 1, 'delete')).rejects.toThrow();
+    expect(manager.begin).not.toHaveBeenCalled();
+    expect((await store.clients.get(1))?.enabled).toBe(true);
+    expect((await settings.get(admin)).syncReason).toBeUndefined();
+    expect(await reopen()).toMatchObject([{ intent: 'boot' }]);
+    expect((await manager.live()).peers[0]).toContain(testKey(31));
+  }
+);
 
 test('a failed acknowledgement keeps the withdrawal pending until a verified retry', async () => {
   const { observer, store, reopen, manager } = await fixture();
@@ -214,22 +217,21 @@ async function expireAfterTransfer() {
   ).rejects.toThrow(lost.message);
   await store.clients.update(1, { expiresAt: '2000-01-01' });
   manager.begin.mockClear();
-  return { ...host, lost };
+  return host;
 }
 
-test('expiry does not replay a verified transfer after losing the final removal reply', async () => {
-  const { manager, reopen, lost } = await expireAfterTransfer();
-  manager.servingReply
-    .mockResolvedValueOnce(undefined)
-    .mockRejectedValueOnce(lost);
-  await expect(vpn.maintain()).rejects.toMatchObject({ status: 503 });
-  expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
-    keyPair.publicKey,
-  ]);
-  expect(await reopen()).toMatchObject([
-    { revokedKeys: [keyPair.publicKey] },
-    { intent: 'boot' },
-  ]);
+test('expiry withdraws disputed keys in one request and replays them after a lost proof', async () => {
+  const { manager, reopen } = await expireAfterTransfer();
+  await manager.crashBeforeReply('"accessProof"', () =>
+    expect(vpn.maintain()).rejects.toMatchObject({ status: 503 })
+  );
+  expect(manager.begin).toHaveBeenCalledTimes(1);
+  const revokedKeys = [keyPair.publicKey, testKey(31)];
+  expect(manager.begin.mock.lastCall?.[0]).toMatchObject({
+    intent: 'revoke',
+    revokedKeys,
+  });
+  expect(await reopen()).toMatchObject([{ revokedKeys }, { intent: 'boot' }]);
   expect((await manager.live()).peers[0]).toContain(testKey(31));
 });
 
@@ -249,7 +251,7 @@ test('a replacement worker receives every possible expired key before recovery',
   ]);
 });
 
-test('shutdown during transfer verification excludes expired keys from PreDown', async () => {
+test('shutdown during expiry withdrawal excludes expired keys from PreDown', async () => {
   const { manager, snapshot } = await expireAfterTransfer();
   let stopped: Promise<void> | undefined;
   manager.reply.mockImplementationOnce(async ({ result }) => {

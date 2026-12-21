@@ -9,14 +9,11 @@ import (
 // ReconcileRequest starts a lifecycle intent or answers a single data request.
 // The worker returns to the dispatcher while the application reads SQLite.
 type ReconcileRequest struct {
-	Name        string   `json:"name"`
-	Intent      Intent   `json:"intent"`
-	RevokedKeys []string `json:"revokedKeys"`
-	// A transfer check needs a full peer-set proof. If interrupted before
-	// verification, teardown must exclude every possible expired key.
-	ShutdownKeys []string      `json:"shutdownKeys"`
-	Unchanged    bool          `json:"unchanged"`
-	Resume       *dataResponse `json:"resume"`
+	Name        string        `json:"name"`
+	Intent      Intent        `json:"intent"`
+	RevokedKeys []string      `json:"revokedKeys"`
+	Unchanged   bool          `json:"unchanged"`
+	Resume      *dataResponse `json:"resume"`
 }
 
 // A reconciliation owns the original intent through all SQLite reads. The

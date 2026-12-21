@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,7 +36,8 @@ func TestCommandStopsHelpers(t *testing.T) {
 		{"drain timeout", "exit 0", 5 * time.Second, exec.ErrWaitDelay},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+			// A parallel fork can inherit another test's open script
+			// for writing and make its exec fail with ETXTBSY.
 			_, err := commandWithHelper(t, tc.wrapper, tc.timeout)
 			if !errors.Is(err, tc.want) {
 				t.Errorf("expected %v, got %v", tc.want, err)
@@ -56,13 +58,13 @@ func commandWithHelper(t *testing.T, wrapper string, timeout time.Duration) (str
 	output, cmdErr := command(ctx, binary, "", "-N", "existing")
 	pid, err := os.ReadFile(binary + ".pid")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("helper did not start: %v (command: %v)", err, cmdErr)
 	}
 	// A container's init may not have reaped the orphan yet.
 	stat := filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat")
 	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
 		data, err := os.ReadFile(stat)
-		if errors.Is(err, os.ErrNotExist) || strings.Contains(string(data), ") Z ") {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || strings.Contains(string(data), ") Z ") {
 			return output, cmdErr
 		}
 		if err != nil {

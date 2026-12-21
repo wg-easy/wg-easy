@@ -1095,7 +1095,10 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	// deadline, leaving the hook unconfirmed instead of safe to retry.
 	const blocker = "WG_TEST_BLOCK_HOOK_EXEC"
 	t.Setenv(blocker, strings.Repeat("x", 32*os.Getpagesize()))
-	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	// Reading peers from the stopped daemon can use 250ms. Leave time
+	// for SIGKILL and reaping, still well below the normal 2s interrupt.
+	const budget = 750 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
 	defer cancel()
 	end := m.BeginSession(ctx)
 	start := time.Now()
@@ -1112,7 +1115,7 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 		t.Fatalf("Close with pending PostDown: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("stopping the daemon with 250ms remaining took %v", elapsed)
+		t.Errorf("stopping the daemon with %v remaining took %v", budget, elapsed)
 	}
 	t.Setenv(blocker, "")
 	if link, err := m.Status(name); err != nil || link != nil {

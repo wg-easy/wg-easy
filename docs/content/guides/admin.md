@@ -48,6 +48,8 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 If you set the interface MTU explicitly, wg-easy reapplies it after PostUp. With automatic MTU, wg-easy preserves a value changed by PostUp during live saves. When AmneziaWG transport padding is enabled, the override must fit the measured path at startup. A hook that writes the value already on the interface is indistinguishable from one that only changes routes.
 
+If the current tunnel hides the route to a peer, automatic MTU checks on restart account for possible reply paths through source-based IPv4 rules. This can lower the estimate even for a source address that is currently unused. Set an explicit MTU if you know the path can carry larger packets.
+
 With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
 ### Change the listen port

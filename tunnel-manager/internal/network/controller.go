@@ -20,9 +20,6 @@ func (r ReconcileRequest) valid() bool {
 	if !validName(r.Name) {
 		return false
 	}
-	if r.ShutdownKeys != nil && (r.Intent != save || r.Resume != nil || r.Unchanged) {
-		return false
-	}
 	switch r.Intent {
 	case save, boot, restart:
 		return r.RevokedKeys == nil && (!r.Unchanged || r.Intent == save)
@@ -38,10 +35,8 @@ func (r ReconcileRequest) valid() bool {
 // A committed withdrawal can reach stdin immediately before EOF. Preserve
 // its targets for shutdown without starting an intent or accepting a reply.
 func (m *Manager) RememberWithdrawal(r ReconcileRequest) {
-	if r.Resume == nil && r.valid() {
-		if keys := append(r.RevokedKeys, r.ShutdownKeys...); len(keys) != 0 {
-			m.generation(r.Name).retire(retiredKeys(keys))
-		}
+	if r.Resume == nil && len(r.RevokedKeys) != 0 && r.valid() {
+		m.generation(r.Name).retire(retiredKeys(r.RevokedKeys))
 	}
 }
 
@@ -111,9 +106,6 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 	} else {
 		if p != nil {
 			return nil, ErrInvalidReconcile
-		}
-		if len(r.ShutdownKeys) != 0 {
-			m.generation(r.Name).retire(retiredKeys(r.ShutdownKeys))
 		}
 		p = &continuation{reconciliation: r.operation(), step: beginIntent, kind: m.generation(r.Name).base.kind}
 	}
