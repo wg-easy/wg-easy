@@ -331,6 +331,8 @@ func TestGrantDeadline(t *testing.T) {
 	})
 	t.Run("rejected", func(t *testing.T) {
 		m, s := simulatedTunnel(t)
+		serving := simulatedPeer(2, "10.8.0.3", "fd08::3")
+		s.Clients = []ClientSettings{serving}
 		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
 		if err := os.WriteFile(filepath.Join(simhost.Dir, "occupied"), []byte("51901"), 0600); err != nil {
 			t.Fatal(err)
@@ -338,7 +340,8 @@ func TestGrantDeadline(t *testing.T) {
 		s.Device.ListenPort = 51901
 		peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
 		peer.GrantExpiresAt = time.Now().UnixMilli()
-		s.Clients = []ClientSettings{peer}
+		serving.GrantExpiresAt = peer.GrantExpiresAt
+		s.Clients = []ClientSettings{peer, serving}
 		request, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart})
 		if err != nil {
 			t.Fatal(err)
@@ -348,7 +351,7 @@ func TestGrantDeadline(t *testing.T) {
 		result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart, Resume: &response})
 		link, readErr := simhost.Read()
 		if readErr != nil || link == nil || !link.Up || len(link.Device.Peers) != 0 {
-			t.Fatalf("rejected restart applied expired peers: %v", readErr)
+			t.Fatalf("rejected restart left expired peers on the serving link: %v", readErr)
 		}
 		refresh, ok := result.(dataRequest)
 		if err != nil || !ok || refresh.Kind != requestGrants {

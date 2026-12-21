@@ -43,6 +43,11 @@ var ErrAutomaticMTU = errors.New("automatic MTU")
 // The saved export can advance while down hooks still need their generation's
 // table, port and MTU. Publish their file before replacing the public export.
 func (m *Manager) exportUpdate(name string, s tunnelConfig, verified bool) error {
+	// Device, route and hook snapshot checks can outlive a peer. Explicit
+	// removals were already attempted and still require their own proof.
+	if err := m.checkServingGrants(name, s, nil); err != nil {
+		return err
+	}
 	r := m.generation(name).runtime.record
 	if r != nil && !r.HasDownHooks() {
 		return m.owner.WriteConfig(name, s.config)
@@ -171,15 +176,33 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 	if err != nil {
 		return err
 	}
-	if u.routeErr != nil {
-		return m.restrictAccess(r, u.live, u.routeErr)
-	}
-	if step == withdraw {
-		err = m.reconcileWithdrawal(g.runtime.record, u)
+	err = m.reconcileServing(r, u, step, nil)
+	if step == withdraw && u.routeErr == nil {
 		a.retryLive = u.needsDeviceUpdate(g)
-		return err
 	}
-	return m.reconcileLive(g.runtime.record, u, nil)
+	return err
+}
+
+// All writes to the serving generation use the same deadline, including
+// fallback grants and a live save during a rejected replacement.
+func (m *Manager) reconcileServing(r reconciliation, u savePlan, step work, cause error) error {
+	if u.routeErr != nil && step != restrict {
+		step, cause = restrict, u.routeErr
+	}
+	if err := m.checkServingGrants(r.Name, u.live, r.revoked); err != nil {
+		return errors.Join(cause, err)
+	}
+	record := m.generation(r.Name).runtime.record
+	switch step {
+	case restrict:
+		return m.restrictAccess(r, u.live, cause)
+	case withdraw:
+		return m.reconcileWithdrawal(record, u)
+	case update:
+		return m.reconcileLive(record, u, cause)
+	default:
+		return ErrInvalidReconcile
+	}
 }
 
 // A disable, deletion or expiry withdraws access on the serving network.
@@ -236,7 +259,7 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 		return err
 	}
 	if u.routeErr != nil {
-		return m.restrictAccess(r, u.live, u.routeErr)
+		return m.reconcileServing(r, u, restrict, u.routeErr)
 	}
 	// Planning can refresh default owners on a suspended device.
 	base := g.base
@@ -274,9 +297,6 @@ func (e liveUpdateFailure) Unwrap() error { return e.error }
 // A routing conflict can reject a replacement while still allowing a live
 // save. Both paths publish the same verified down-hook snapshot.
 func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error) error {
-	if grantsExpired(u.live.grantDeadline()) {
-		return errors.Join(conflict, ErrStaleSnapshot)
-	}
 	serving, routeErr, applyErr := m.applyLive(r, &u)
 	if conflict != nil && applyErr != nil {
 		applyErr = m.reconcileRejectedUpdate(r.Name, m.generation(r.Name).accessPolicy(u.live), applyErr)

@@ -73,13 +73,20 @@ func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
 	// A retry after an inconclusive observation requests fresh grants
 	// before it can prepare the replacement.
 	replacing := a.operation == access && (a.Intent == restart || a.Intent == boot)
-	return a.m.planUpdate(a.Name, saved, replacing)
+	return a.m.planUpdate(a.reconciliation, saved, replacing)
 }
 
 // A failed observation is not evidence that an operator default is
 // absent. Retry on the live generation before planning a table change.
-func (m *Manager) planUpdate(name string, saved tunnelConfig, replacing bool) (savePlan, error) {
-	g := m.generation(name)
+func (m *Manager) planUpdate(request reconciliation, saved tunnelConfig, replacing bool) (plan savePlan, err error) {
+	// A failed observation can bypass the serving write entirely. Enforce
+	// expirations even when the planner cannot safely project the grants.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, m.checkServingGrants(request.Name, saved, request.revoked))
+		}
+	}()
+	g := m.generation(request.Name)
 	if r := g.runtime.record; r != nil && g.base.table.id == 0 && saved.RoutingTable != "off" &&
 		(saved.explicitSites[defaultIPv4] || saved.explicitSites[defaultIPv6]) {
 		// An owned down link still holds the operator's grants. Read
@@ -88,7 +95,7 @@ func (m *Manager) planUpdate(name string, saved tunnelConfig, replacing bool) (s
 			return savePlan{}, err
 		}
 	}
-	return g.planUpdate(name, saved)
+	return g.planUpdate(request.Name, saved)
 }
 
 func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, error) {

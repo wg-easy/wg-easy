@@ -56,10 +56,15 @@ func (c *controller) complete(e event) {
 	if e.step == recoverJournal && err == nil {
 		r.Scope = "access"
 	}
-	// A joined failure also needs an error response and another live attempt.
-	if (r.Scope == "live" || e.step == withdraw) && (err == nil || OnlyPendingRestart(err)) {
-		c.defaultsPending = errors.Is(err, ErrPendingDefaultRoutes)
-		if err != nil {
+	if r.Scope == "live" || e.step == withdraw {
+		// A joined failure still reports the pending gateway. Only a
+		// completed update can clear an earlier routing notice.
+		if errors.Is(err, ErrPendingDefaultRoutes) {
+			c.defaultsPending = true
+		} else if err == nil || OnlyPendingRestart(err) {
+			c.defaultsPending = false
+		}
+		if OnlyPendingRestart(err) {
 			r.RestartReason, err = err.Error(), nil
 		}
 	}

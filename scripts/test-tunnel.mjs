@@ -98,6 +98,20 @@ const mutations = [
     diagnostic: 'withdrawal left a stale route plan',
   },
   {
+    file: 'network/filtering.go',
+    from: 'targets[key] = true',
+    to: 'targets[key] = false',
+    test: 'network/TestStaleServingGrants/access-filter=false',
+    diagnostic: 'stale snapshot did not remove only expired and revoked keys',
+  },
+  {
+    file: 'network/filtering.go',
+    from: 'maps.Copy(targets, revoked)',
+    to: 'maps.Copy(targets, removalTargets{})',
+    test: 'network/TestStaleServingGrants/fallback-filter=true',
+    diagnostic: 'stale snapshot did not remove only expired and revoked keys',
+  },
+  {
     file: 'network/startup_filter.go',
     from: 'return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0',
     to: 'return p.addressPlan != "" && *p.next.Firewall.Enabled',

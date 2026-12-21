@@ -89,7 +89,7 @@ type Outcome struct {
 // interface across stopLink, creation and restoration of a different generation.
 type controller struct {
 	transportPending bool  // Only a live transport check or publication can clear a driver reset.
-	defaultsPending  bool  // The last successful update reported a staged gateway change.
+	defaultsPending  bool  // A reported gateway change remains staged until a fresh update clears it.
 	serving          bool  // A published generation, even while its teardown is interrupted.
 	repair           bool  // Saved validation failed before cold preparation.
 	hold             error // Preserve the original diagnostic until acknowledged.
@@ -112,7 +112,13 @@ func (m *Manager) controller(name string) *controller {
 }
 
 func (m *Manager) Outcome(name string) Outcome {
-	o := m.controller(name).last
+	c := m.controller(name)
+	o := c.last
+	// A stale snapshot cannot settle an earlier gateway or transport
+	// change. Report that restart separately from the live retry error.
+	if o.Terminal != nil && (c.defaultsPending || c.transportPending) && errors.Is(c.failure, ErrStaleSnapshot) {
+		o.RestartRequired, o.StagedOnly = true, false
+	}
 	if m.pending != nil && m.pending.Name == name {
 		// A continuation may still reject or withdraw the observed grants.
 		// Keep the proof private until the controller settles the intent.

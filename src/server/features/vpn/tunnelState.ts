@@ -58,7 +58,10 @@ export function afterOutcome(
     phase: 'serving',
     ready,
     syncPending: next === 'sync',
-    restartRequired: !ready || (restartRequired && !stagedOnly),
+    // A guarded link can resume on the next live sync. Keep independent
+    // restart requirements, including a completed PreDown hook.
+    restartRequired:
+      (!ready && next !== 'sync') || (restartRequired && !stagedOnly),
     current: {
       network: active,
       settings: { network: settings.network, hooks: settings.hooks },

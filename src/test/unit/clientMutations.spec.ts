@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { inspect } from 'node:util';
 
 import { eq, sql } from 'drizzle-orm';
@@ -16,6 +18,7 @@ import {
 
 import { getDatabase } from '#db';
 import {
+  commitClient,
   maintain,
   restart,
   start,
@@ -474,6 +477,101 @@ describe('client mutation sequencing', () => {
     await maintain();
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
   });
+
+  // The app still sees peer 2 as active when deleting peer 1, but the
+  // Go worker's clock has crossed peer 2's deadline by the time it reads.
+  async function deleteDuringExpiry() {
+    const expiresAt = '2000-01-01';
+    const deadline = Date.parse(expiresAt);
+    await clients.update(2, { expiresAt });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline - 1);
+    try {
+      await deleteClient(clientEvent(1));
+      return deadline;
+    } finally {
+      clock.mockRestore();
+    }
+  }
+
+  test('withdraws deleted and expired peers without applying stale fallback grants', async () => {
+    await getDatabase().interfaces.update({ firewallEnabled: true });
+    await restart();
+    const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
+    const original = await manager.live();
+    const retained = original.peers.find((p) => p.startsWith(testKey(33)));
+    const exported = () => readFile(join(manager.dir, 'wg0.conf'), 'utf8');
+    const before = await exported();
+    const site = '192.0.2.0/24';
+    // The broken endpoint forces a fallback read.
+    await clients.update(2, { serverEndpoint: 'broken' });
+    await clients.update(3, { serverAllowedIps: [site] });
+
+    const deadline = await deleteDuringExpiry();
+    expect(manager.grants.mock.lastCall?.[0].clients).toMatchObject([
+      { id: 2, grantExpiresAt: deadline },
+      { id: 3 },
+    ]);
+    expect(await manager.live()).toEqual({ ...original, peers: [retained] });
+    expect(await exported()).toBe(before);
+    expect(await tunnelReady()).toBe(false);
+    expect(await status()).toMatchObject({
+      syncPending: true,
+      syncReason: expect.stringContaining('a peer expired'),
+      restartRequired: false,
+    });
+
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([testKey(32)]);
+    expect((await clients.get(2))?.enabled).toBe(false);
+    expect((await manager.live()).peers[0]).toContain(site);
+    expect(await exported()).toContain(site);
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
+    expect(await tunnelReady()).toBe(true);
+    expect(await status()).toMatchObject({
+      syncPending: false,
+      syncReason: undefined,
+      restartRequired: false,
+    });
+  });
+
+  test.each([false, true])(
+    'an expiry during withdrawal preserves an independent gateway restart (failed sync %s)',
+    async (fail) => {
+      const admin = { id: 1, role: roles.ADMIN };
+      const stage = () =>
+        commitClient(admin, (tx) =>
+          tx.clients.update(3, { serverAllowedIps: ['0.0.0.0/0'] })
+        );
+      if (fail) {
+        await manager.control('fault', 'read-routes');
+        try {
+          await expect(stage()).rejects.toThrow('read-routes');
+        } finally {
+          await manager.control('fault');
+        }
+      } else {
+        await stage();
+      }
+      const { restartReason } = await vpnInterface.get(admin);
+      expect(restartReason).toContain('default routes');
+      await deleteDuringExpiry();
+      expect(await vpnInterface.get(admin)).toMatchObject({
+        syncPending: true,
+        restartRequired: true,
+        restartReason,
+      });
+      await maintain();
+      await maintain();
+      expect(await vpnInterface.get(admin)).toMatchObject({
+        syncPending: false,
+        restartRequired: true,
+        restartReason: expect.stringContaining('default routes'),
+      });
+      await disableClient(clientEvent(3));
+      expect((await vpnInterface.get(admin)).restartRequired).toBe(false);
+    }
+  );
 
   test('a saved re-enable replaces the pending removal even if live synchronization still fails', async () => {
     manager.servingReply.mockRejectedValueOnce(

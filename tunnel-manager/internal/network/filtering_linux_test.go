@@ -16,12 +16,54 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
+
+// Removing a narrower site lets the other key authenticate its sources.
+// Neither family can use the departed peer's policy during that handoff.
+func TestExpiredPeerSiteHandoff(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			name := "wg" + rand.Text()[:10]
+			s := testStartup(t)
+			s.Firewall.Enabled = new(true)
+			s.Clients = testClients(testKey(t), "192.0.2.0/24", "2001:db8::/64")
+			second := testClients(testKey(t), "192.0.2.1/32", "2001:db8::1/128")[0]
+			second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
+			second.FirewallIPs = []string{"0.0.0.0/0", "::/0"}
+			s.Clients = append(s.Clients, second)
+			network.StartPublishedForTest(t, m, name, kind, s)
+			s.Clients[1].GrantExpiresAt = time.Now().UnixMilli()
+			if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, network.ErrStaleSnapshot) {
+				t.Fatalf("expected expired access snapshot: %v", err)
+			}
+			peers, err := m.PeerStats(t.Context(), name)
+			if err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey || m.Ready(t.Context(), name) {
+				t.Fatalf("expected only the guarded broader peer: %v", err)
+			}
+			guard := "wg-easy rebuild " + name
+			for _, tool := range []string{"iptables", "ip6tables"} {
+				runCommand(t, tool, "-C", "FORWARD", "-i", name, "-m", "comment", "--comment", guard, "-j", "DROP")
+			}
+			s.Clients = s.Clients[:1]
+			if err := m.ApplySettings(name, s); err != nil || !m.Ready(t.Context(), name) {
+				t.Fatalf("fresh policy did not reopen traffic: %v", err)
+			}
+			for _, tool := range []string{"iptables", "ip6tables"} {
+				if strings.Contains(runCommand(t, tool, "-S"), guard) {
+					t.Fatalf("%s still guarded after fresh policy", tool)
+				}
+			}
+		})
+	}
+}
 
 func TestRevocationChecksEarlierKeyBytes(t *testing.T) {
 	enterNetworkNamespace(t)

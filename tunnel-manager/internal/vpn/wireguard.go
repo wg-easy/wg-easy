@@ -221,6 +221,16 @@ func (d *Device) preparePeers(peers []Peer, scope peerScope, beforePeers func(bo
 	return desired, validationErr
 }
 
+// RemovePeers accepts only identities. Unlike ApplyPeerAccess, this cannot
+// change the credentials or source prefixes of a retained peer.
+func (d *Device) RemovePeers(keys []wgtypes.Key) error {
+	batch := make([]wgtypes.PeerConfig, len(keys))
+	for i, key := range keys {
+		batch[i] = wgtypes.PeerConfig{PublicKey: key, Remove: true}
+	}
+	return d.configurePeerBatch(batch)
+}
+
 func (d *Device) configurePeerBatch(batch []wgtypes.PeerConfig) error {
 	if len(batch) == 0 {
 		return nil

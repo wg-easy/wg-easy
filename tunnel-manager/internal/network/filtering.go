@@ -3,10 +3,12 @@ package network
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -14,6 +16,77 @@ import (
 )
 
 var ErrAccessPending = errors.New("tunnel peer access is pending reconciliation")
+
+// A stale snapshot can authorize removals only. Keep the original targets
+// intact: the application's removal proof covers exactly those keys.
+func (m *Manager) checkServingGrants(name string, s tunnelConfig, revoked removalTargets) error {
+	if !grantsExpired(s.grantDeadline()) {
+		return nil
+	}
+	g := m.generation(name)
+	r := g.runtime.record
+	if r == nil {
+		return ErrStaleSnapshot
+	}
+	targets := make(removalTargets)
+	maps.Copy(targets, revoked)
+	for _, client := range s.Clients {
+		if grantsExpired(client.GrantExpiresAt) {
+			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil {
+				targets[key] = true
+			}
+		}
+	}
+	if err := m.withdrawStale(r, targets); err != nil {
+		// Incidental expirations have no explicit removal proof. Contain
+		// them even when the caller's own targets were already absent.
+		m.setReady(name, false)
+		g.base.rebuild = true
+		return errors.Join(ErrStaleSnapshot, ErrAccessPending, err, m.suspendPeerAccess(name, r))
+	}
+	return ErrStaleSnapshot
+}
+
+func (m *Manager) withdrawStale(r *state.HookRecord, targets removalTargets) error {
+	// The expired grant context must not cancel the removal or its readback.
+	ctx, cancel := m.operationContext(m.lifetime(r.Name))
+	defer cancel()
+	device, err := vpn.OpenDevice(ctx, m, r.Name)
+	if err != nil {
+		return err
+	}
+	defer device.Release()
+	var keys []wgtypes.Key
+	for _, p := range device.Peers {
+		if targets[p.PublicKey] {
+			keys = append(keys, p.PublicKey)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	if r.Filtering || r.GrantGuard {
+		// Removing a host can expose a broader peer to the old host's
+		// firewall rules. Only a fresh policy can reopen traffic.
+		m.setReady(r.Name, false)
+		if err := m.guardRecordedLink(ctx, r); err != nil {
+			return err
+		}
+	}
+	if err := device.RemovePeers(keys); err != nil {
+		return err
+	}
+	peers, err := m.PeerStats(ctx, r.Name)
+	if err != nil {
+		return err
+	}
+	for _, p := range peers {
+		if targets[p.PublicKey] {
+			return errors.New("retired peer is still present on the serving tunnel")
+		}
+	}
+	return nil
+}
 
 // A withdrawal or partial update may leave new peers waiting for DNS.
 // Pin the exact subset used for the firewall and routes through confirmation.
@@ -175,7 +248,7 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	if err != nil {
 		return err
 	}
-	err = m.restrictAccess(r, u.live, nil)
+	err = m.reconcileServing(r, u, restrict, nil)
 	a.retryLive = m.retryAfterAccess(name, u)
 	return err
 }
@@ -185,7 +258,7 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 func (m *Manager) rejectSettings(name string, u savePlan, cause error) error {
 	// Even an early rejection can withdraw a peer before any hook runs.
 	// Carry the remaining live work through the preparation error.
-	err := m.restrictAccess(reconciliation{Name: name}, u.live, cause)
+	err := m.reconcileServing(reconciliation{Name: name}, u, restrict, cause)
 	if m.retryAfterAccess(name, u) {
 		return liveUpdateFailure{err}
 	}
@@ -193,11 +266,6 @@ func (m *Manager) rejectSettings(name string, u savePlan, cause error) error {
 }
 
 func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) error {
-	// Admission may have waited for DNS or hooks. A stale snapshot
-	// cannot add grants or replace the last known serving export.
-	if grantsExpired(s.grantDeadline()) {
-		return errors.Join(cause, ErrStaleSnapshot)
-	}
 	g := m.generation(r.Name)
 	policy := g.accessPolicy(s)
 	if r.revoked != nil && g.runtime.record != nil {

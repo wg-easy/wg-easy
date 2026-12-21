@@ -122,7 +122,8 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 	if err != nil {
 		return nil, err
 	}
-	u, err := m.planUpdate(name, saved, prepare)
+	request := reconciliation{Name: name}
+	u, err := m.planUpdate(request, saved, prepare)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +166,7 @@ func (m *Manager) checkSavedRestart(ctx context.Context, r *state.HookRecord, fa
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
 			return nil, m.rejectSettings(name, u, err)
 		}
-		return nil, m.reconcileLive(r, u, err)
+		return nil, m.reconcileServing(request, u, update, err)
 	}
 	if !prepare {
 		return nil, nil

@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-var ErrStaleSnapshot = errors.New("tunnel settings changed during startup. Retry the restart")
+var ErrStaleSnapshot = errors.New("tunnel settings changed or a peer expired. Retry with current settings")
 
 // A proposal identifies the source rows and the deterministic allocation.
 // A fingerprint is required even if no addresses will change.

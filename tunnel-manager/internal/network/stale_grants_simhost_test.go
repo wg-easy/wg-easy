@@ -1,0 +1,187 @@
+//go:build simhost
+
+package network
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+// SQLite selected an active peer. Its deadline passes before the worker
+// receives the answer. Only targeted removals may reach the serving link.
+func TestStaleServingGrants(t *testing.T) {
+	for _, path := range []string{"save", "access", "withdraw", "fallback"} {
+		for _, filtering := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s-filter=%t", path, filtering), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					m, s := simulatedTunnel(t)
+					s.Firewall.Enabled = &filtering
+					expiring := simulatedPeer(1, "10.8.0.2", "fd08::2")
+					expiring.GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+					kept := simulatedPeer(2, "10.8.0.3", "fd08::3", "192.0.2.0/24")
+					kept.GrantExpiresAt = time.Now().Add(2 * time.Hour).UnixMilli()
+					kept.ServerEndpoint = new("203.0.113.1:51820")
+					s.Clients = []ClientSettings{expiring, kept}
+					request := ReconcileRequest{Name: "wg0", Intent: save}
+					retired := simulatedPeer(3, "10.8.0.4", "fd08::4")
+					if path == "withdraw" || path == "fallback" {
+						s.Clients = append(s.Clients, retired)
+						request.Intent, request.RevokedKeys = revoke, []string{retired.PublicKey}
+					}
+					StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+					before, err := simhost.Read()
+					if err != nil {
+						t.Fatal(err)
+					}
+					export := filepath.Join(simhost.Dir, "wg0.conf")
+					original, err := os.ReadFile(export)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					next, err := m.Reconcile(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					request.RevokedKeys = nil
+					response := dataResponse{Token: next.(dataRequest).Token}
+					request.Resume = &response
+					changed := kept
+					changed.ServerEndpoint = new("203.0.113.2:51900")
+					changed.PreSharedKey = &expiring.PublicKey
+					changed.ServerAllowedIPs = []string{"198.51.100.0/24"}
+					s.Clients = []ClientSettings{expiring, changed, simulatedPeer(4, "10.8.0.5", "fd08::5")}
+					saved := savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}
+					if path == "access" || path == "fallback" {
+						response.Failure, response.Invalid = "invalid settings", true
+						next, err = m.Reconcile(request)
+						if err != nil || next.(dataRequest).Kind != requestGrants {
+							t.Fatalf("expected fallback grants: %v", err)
+						}
+						grants := saved.grants()
+						response = dataResponse{Token: next.(dataRequest).Token, Grants: &grants}
+					} else {
+						response.Serving = &saved
+					}
+					time.Sleep(time.Hour)
+					_, err = m.Reconcile(request)
+					if !errors.Is(err, ErrStaleSnapshot) {
+						t.Fatalf("expected stale snapshot: %v", err)
+					}
+					live, err := simhost.Read()
+					if err != nil || live == nil || !live.Up || len(live.Device.Peers) != 1 || !reflect.DeepEqual(live.Device.Peers[0], before.Device.Peers[1]) {
+						t.Fatalf("stale snapshot did not remove only expired and revoked keys: %v", err)
+					}
+					if current, err := os.ReadFile(export); err != nil || !bytes.Equal(current, original) {
+						t.Fatalf("stale snapshot replaced export: %v", err)
+					}
+					o := m.Outcome("wg0")
+					if o.Next != Sync || !o.SyncPending || o.Ready == filtering {
+						t.Fatalf("expected a fresh sync with filtered traffic guarded: %+v", o)
+					}
+					if request.Intent == revoke {
+						want := fmt.Sprintf("%x", sha256.Sum256([]byte("removed\n"+retired.PublicKey)))
+						if !o.AccessConfirmed || o.AccessProof == nil || o.AccessProof.Kind != "removed" || o.AccessProof.Fingerprint != want {
+							t.Fatalf("incidental expiry changed the requested proof: %+v", o)
+						}
+					} else if o.AccessConfirmed {
+						t.Fatal("confirmed stale peer set")
+					}
+					if filtering {
+						checkPacketGuards(t)
+					}
+
+					s.Clients = []ClientSettings{changed}
+					next, err = m.Reconcile(ReconcileRequest{Name: "wg0", Intent: maintain})
+					if err != nil || next.(dataRequest).Kind != requestServing {
+						t.Fatalf("expected fresh settings: %v", err)
+					}
+					saved.desiredConfig = s.desired()
+					response = dataResponse{Token: next.(dataRequest).Token, Serving: &saved}
+					_, err = m.Reconcile(ReconcileRequest{Name: "wg0", Intent: maintain, Resume: &response})
+					if o := m.Outcome("wg0"); err != nil || !o.Ready || !o.AccessConfirmed || o.SyncPending {
+						t.Fatalf("fresh sync failed: %+v (%v)", o, err)
+					}
+					if filtering {
+						checkReleasedGuards(t)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestStaleGrantWithdrawalFailure(t *testing.T) {
+	for _, fault := range []string{"before:peers", "before:ip6tables", "read-device"} {
+		t.Run(fault, func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			s.Firewall.Enabled = new(fault == "before:ip6tables")
+			s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			if fault == "read-device" {
+				// Observing existing default owners can fail during planning,
+				// before the worker reaches the serving write.
+				s.RoutingTable = "auto"
+				s.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
+			}
+			path := filepath.Join(simhost.Dir, "fault")
+			if err := os.WriteFile(path, []byte(fault), 0600); err != nil {
+				t.Fatal(err)
+			}
+			s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
+			err := m.ReconcileAccess("wg0", s, nil)
+			if clear := os.Remove(path); clear != nil {
+				t.Fatal(clear)
+			}
+			if !errors.Is(err, ErrAccessPending) || !errors.Is(err, ErrStaleSnapshot) || !strings.Contains(err.Error(), fault) {
+				t.Fatalf("unverified expiry did not report failure: %v", err)
+			}
+			if o := m.Outcome("wg0"); o.Next != Rebuild || o.Ready || o.AccessConfirmed {
+				t.Fatalf("unverified expiry did not require a rebuild: %+v", o)
+			}
+			if link, err := simhost.Read(); err != nil || link == nil || link.Up {
+				t.Fatalf("unverified expiry left the link up: %v", err)
+			}
+			s.Clients = []ClientSettings{}
+			if err := m.RecoverServing("wg0", s); err != nil || !m.Ready(t.Context(), "wg0") {
+				t.Fatalf("failed to restore after expiry: %v", err)
+			}
+		})
+	}
+}
+
+func TestGrantExpiresBeforeLiveExport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s := simulatedTunnel(t)
+		s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+		s.Clients[0].GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+		s.MTU = 1300
+		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+		m.writeMTU = func(link *Status, mtu int) error {
+			time.Sleep(time.Hour)
+			return m.setMTU(link, mtu)
+		}
+		s.MTU = 1400
+		if err := m.ApplySettings("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
+			t.Fatalf("accepted expiry during a live update: %v", err)
+		}
+		if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.MTU != 1400 || len(link.Device.Peers) != 0 {
+			t.Fatalf("late expiry did not withdraw the peer after the MTU write: %v", err)
+		}
+		if file, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf")); err != nil || !strings.Contains(string(file), "MTU = 1300\n") {
+			t.Fatalf("expired update replaced the original export: %v", err)
+		}
+	})
+}
