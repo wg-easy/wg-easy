@@ -5,12 +5,14 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
@@ -18,8 +20,8 @@ import (
 )
 
 func TestWithdrawalAtEOF(t *testing.T) {
-	for _, intent := range []string{"revoke", "maintain", "save", "restart"} {
-		t.Run(intent, func(t *testing.T) {
+	for _, test := range []string{"revoke", "maintain", "save", "restart", "read-error"} {
+		t.Run(test, func(t *testing.T) {
 			m := simulatedManager(t)
 			call, end := session(t, m)
 			s := servingSettings()
@@ -27,8 +29,12 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			startServing(t, call, s)
 			end()
 			// No final newline. The dispatcher receives this command and
-			// EOF together, before the lifecycle worker can accept it.
+			// the read error together, before the lifecycle worker can accept it.
 			key := s["clients"].([]message)[0]["publicKey"]
+			intent := test
+			if test == "read-error" {
+				intent = "revoke"
+			}
 			field := "revokedKeys"
 			if intent == "save" {
 				field = "shutdownKeys"
@@ -40,12 +46,19 @@ func TestWithdrawalAtEOF(t *testing.T) {
 				t.Fatal(err)
 			}
 			var output bytes.Buffer
-			if err := api.Serve(io.NopCloser(bytes.NewReader(line)), &output, m); err != nil {
-				t.Fatal(err)
-			}
-			var result reply
-			if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
-				t.Fatalf("canceled withdrawal reported success: %s", output.String())
+			if test == "read-error" {
+				input := io.MultiReader(bytes.NewReader(line), iotest.ErrReader(io.ErrUnexpectedEOF))
+				if err := api.Serve(io.NopCloser(input), &output, m); !errors.Is(err, io.ErrUnexpectedEOF) || output.Len() != 0 {
+					t.Fatalf("read failure returned %v with output %q", err, output.String())
+				}
+			} else {
+				if err := api.Serve(io.NopCloser(bytes.NewReader(line)), &output, m); err != nil {
+					t.Fatal(err)
+				}
+				var result reply
+				if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
+					t.Fatalf("canceled withdrawal reported success: %s", output.String())
+				}
 			}
 			if err := m.Close(); err != nil {
 				t.Fatal(err)

@@ -1,18 +1,42 @@
 import { text } from 'node:stream/consumers';
 
 import { waitForHydration } from '@nuxt/test-utils/e2e';
-import type { Locator, Page } from '@playwright/test';
+import type { Locator, Page, Request } from '@playwright/test';
 
 import { credentials, expect } from './fixtures';
 
-export async function goto(page: Page, url: string) {
-  await page.goto(url);
-  await waitForHydration(page, url, 'hydration');
+// Parallel Compose projects can change the runner's network while Chromium
+// fetches a Nuxt script. Navigation still succeeds, but hydration cannot run.
+async function loadPage(page: Page, navigate: () => Promise<unknown>) {
+  let interrupted = false;
+  const failed = (request: Request) => {
+    if (
+      request.resourceType() === 'script' &&
+      request.method() === 'GET' &&
+      request.failure()?.errorText === 'net::ERR_NETWORK_CHANGED' &&
+      request.url().startsWith(`${new URL(page.url()).origin}/_nuxt/`)
+    ) {
+      interrupted = true;
+    }
+  };
+  page.on('requestfailed', failed);
+  try {
+    await navigate();
+  } finally {
+    page.off('requestfailed', failed);
+  }
+  if (interrupted) {
+    await page.reload();
+  }
+  await waitForHydration(page, page.url(), 'hydration');
 }
 
-export async function reload(page: Page) {
-  await page.reload();
-  await waitForHydration(page, page.url(), 'hydration');
+export function goto(page: Page, url: string) {
+  return loadPage(page, () => page.goto(url));
+}
+
+export function reload(page: Page) {
+  return loadPage(page, () => page.reload());
 }
 
 export async function login(page: Page, url = '/login') {

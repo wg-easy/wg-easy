@@ -232,8 +232,7 @@ func socketID(owner, name string) string {
 	return fmt.Sprintf("wgt%x", hash[:6])
 }
 
-// Status checks the generation of a tracked link. Netlink can also identify
-// an untracked kernel VPN backend on the configured primary name.
+// Status reports collisions too. Only a tracked generation is owned.
 func (m *Manager) Status(name string) (*Status, error) {
 	if !validName(name) {
 		return nil, errInvalidName
@@ -255,13 +254,13 @@ func (m *Manager) status(ctx context.Context, name string, record *state.HookRec
 	if active.device != nil && current.Kind != active.device.linkType() {
 		return current, nil
 	}
+	// A matching name and VPN kind do not identify the installation that
+	// created the link. Require our live group or a same-namespace record
+	// before recognizing either backend or probing a public UAPI socket.
+	if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {
+		return current, nil
+	}
 	if current.Kind == "tuntap" {
-		// Network namespaces can share the public UAPI socket directory. The
-		// daemon's reply identifies a backend only after we recognize the
-		// local TUN through its tracked generation or same-namespace journal.
-		if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {
-			return current, nil
-		}
 		daemon := g.runtime.daemon
 		if daemon != nil {
 			if record != nil {

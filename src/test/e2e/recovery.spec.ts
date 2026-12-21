@@ -2022,42 +2022,70 @@ test('keeps a failed boot hook stopped across container replacement until an adm
   expect(await app.execServer(['wg', 'show', 'interfaces'])).toBe('wg0');
 });
 
-test('preserves an untracked userspace WireGuard interface until its owner stops it', async ({
-  app,
-  request,
-  api: { json, post },
-}) => {
-  const publicKey = await app.serverPublicKey();
-  await app.stopProcess('TERM');
-  await app.execServer(['test', '!', '-e', record]);
-  await app.execServer(['wireguard-go', 'wg0']);
-  const previous = await app.read('/sys/class/net/wg0/ifindex');
+for (const driver of ['kernel', 'userspace'] as const) {
+  test(`preserves an untracked ${driver} WireGuard interface until its owner stops it`, async ({
+    app,
+    request,
+    api: { headers, json, post },
+  }) => {
+    if (driver === 'kernel') {
+      const link = await app.execServer([
+        'ip',
+        '-details',
+        'link',
+        'show',
+        'wg0',
+      ]);
+      test.skip(link.includes('tun type tun'), 'Requires kernel WireGuard');
+    }
+    const publicKey = await app.serverPublicKey();
+    await app.stopProcess('TERM');
+    await app.execServer(['test', '!', '-e', record]);
+    if (driver === 'kernel') {
+      await app.execServer(['ip', 'link', 'add', 'wg0', 'type', 'wireguard']);
+    } else {
+      await app.execServer(['wireguard-go', 'wg0']);
+    }
+    await app.shell('wg genkey | wg set wg0 private-key /dev/stdin');
+    await app.execServer(['ip', 'link', 'set', 'wg0', 'up']);
+    const foreignKey = await app.serverPublicKey();
+    expect(foreignKey).not.toBe(publicKey);
+    const previous = await app.read('/sys/class/net/wg0/ifindex');
 
-  await app.startProcess();
-  await expect(async () => {
-    expect(await json(iface)).toMatchObject({
-      restartRequired: true,
-      restartReason: expect.stringContaining(
-        'interface is not the expected VPN tunnel'
-      ),
-    });
-  }).toPass({ timeout: 15_000 });
-  expect((await request.get('/api/health')).status()).toBe(503);
-  expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(previous);
-  await app.execServer(['test', '!', '-e', record]);
+    await app.startProcess();
+    await expect(async () => {
+      expect(await json(iface)).toMatchObject({
+        restartRequired: true,
+        restartReason: expect.stringContaining(
+          'interface is not the expected VPN tunnel'
+        ),
+      });
+    }).toPass({ timeout: 15_000 });
+    expect((await request.get('/api/health')).status()).toBe(503);
+    // Restart acknowledges failed hooks. It never authorizes a takeover.
+    const result = await request.post(iface + '/restart', { headers });
+    expect(result.status()).toBe(409);
+    expect((await result.json()).message).toContain(
+      'not the expected VPN tunnel'
+    );
+    expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(previous);
+    expect(await app.serverPublicKey()).toBe(foreignKey);
+    await app.execServer(['test', '!', '-e', record]);
 
-  await app.execServer(['ip', 'link', 'del', 'dev', 'wg0']);
-  // wireguard-go owns the public socket until its shutdown completes.
-  await expect(async () => {
-    await app.execServer(['test', '!', '-e', '/var/run/wireguard/wg0.sock']);
-  }).toPass({ timeout: 15_000 });
-  await post(iface + '/restart');
-  await expect(async () => {
-    expect(await app.serverPublicKey()).toBe(publicKey);
-    expect(await app.read('/sys/class/net/wg0/ifindex')).not.toBe(previous);
-    expect(JSON.parse(await app.read(record)).phase).toBe('ready');
-  }).toPass({ timeout: 15_000 });
-});
+    await app.execServer(['ip', 'link', 'del', 'dev', 'wg0']);
+    // wireguard-go owns the public socket until its shutdown completes.
+    await expect(async () => {
+      await app.execServer(['test', '!', '-e', '/var/run/wireguard/wg0.sock']);
+    }).toPass({ timeout: 15_000 });
+    await post(iface + '/restart');
+    await expect(async () => {
+      expect((await request.get('/api/health')).status()).toBe(204);
+      expect(await app.serverPublicKey()).toBe(publicKey);
+      expect(await app.read('/sys/class/net/wg0/ifindex')).not.toBe(previous);
+      expect(JSON.parse(await app.read(record)).phase).toBe('ready');
+    }).toPass({ timeout: 15_000 });
+  });
+}
 
 for (const [evidence, reason] of [
   ['stale record', 'wg0: interface is not the expected VPN tunnel'],

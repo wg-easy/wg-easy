@@ -36,6 +36,30 @@ func simulatedPeer(id int, v4, v6 string, sites ...string) ClientSettings {
 	}
 }
 
+// The volume lease cannot establish ownership in a shared network namespace.
+// A second installation can use the same name, driver and even the same keys.
+func TestRecoveryRequiresOwnership(t *testing.T) {
+	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
+		t.Run(kind, func(t *testing.T) {
+			owner, config := simulatedTunnel(t)
+			config.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+			StartPublishedForTest(t, owner, "wg0", kind, config)
+			other := NewManager(t.TempDir())
+			for _, manual := range []bool{false, true} {
+				if err := other.Recover("wg0", manual); !errors.Is(err, ErrForeignLink) {
+					t.Fatalf("recovery claimed another installation's tunnel (manual %t): %v", manual, err)
+				}
+			}
+			if err := other.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if live, err := simhost.Read(); err != nil || live == nil || !live.Up || len(live.Device.Peers) != 1 || !owner.ServingReady(t.Context(), "wg0") {
+				t.Fatalf("collision disturbed the serving tunnel: %v", err)
+			}
+		})
+	}
+}
+
 func TestStagedAutoRoutingPreservesOnlyServingDefaultOwners(t *testing.T) {
 	const v4, v6 = "0.0.0.0/0", "::/0"
 	for _, mode := range []string{"save", "access"} {

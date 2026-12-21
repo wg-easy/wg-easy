@@ -28,6 +28,20 @@ execFileSync('go', ['test', '-tags=simhost', './...'], {
 // checkout untouched. Require a passing control and a specific failed check.
 const mutations = [
   {
+    file: 'api/server.go',
+    from: 'handoff.pending = req',
+    to: '// drop the undelivered request',
+    test: 'api/TestWithdrawalDuringHandoff/revoke',
+    diagnostic: 'lost decoded withdrawal at shutdown',
+  },
+  {
+    file: 'network/manager.go',
+    from: 'if active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {',
+    to: 'if current.Kind == "tuntap" && active.group == 0 && (record == nil || !current.hasRecordMarker(record)) {',
+    test: 'network/TestRecoveryRequiresOwnership/wireguard',
+    diagnostic: "recovery claimed another installation's tunnel",
+  },
+  {
     file: 'network/controller.go',
     from: 'g.retire(p.revoked)',
     to: '// forget the committed removal while awaiting SQLite',

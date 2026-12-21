@@ -605,7 +605,8 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				}
 				t.Fatal(err)
 			}
-			// Model an unjournaled link with no generation-specific group.
+			// Isolate the temporary tag check. Even if inspection cannot tell
+			// two links apart, the deletion must only select the tagged link.
 			replacement := &netlink.GenericLink{Name: link.Name, Index: link.Index, LinkType: link.LinkType}
 			swap := func() {
 				t.Helper()
@@ -617,7 +618,7 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				}
 			}
 			swapped := false
-			err := removeCheckedLink(t.Context(), link.Name, func(context.Context) (*Status, error) {
+			err := changeTaggedLink(t.Context(), linkStatus(link), func(context.Context) (*Status, error) {
 				if !swapped && when == "before inspection" {
 					swap()
 				}
@@ -627,7 +628,7 @@ func TestDeleteKeepsReusedLink(t *testing.T) {
 				}
 				swapped = true
 				return checked, err
-			})
+			}, unix.RTM_DELLINK, nil, false)
 			if !errors.Is(err, ErrForeignLink) {
 				t.Fatalf("delete after replacement: %v", err)
 			}
@@ -643,9 +644,14 @@ func TestDeleteLeavesForeignLinkUntagged(t *testing.T) {
 	EnterNetworkNamespace(t)
 	for _, link := range []netlink.Link{
 		&netlink.Dummy{Name: "other-device"},
+		&netlink.GenericLink{Name: "other-vpn", LinkType: "wireguard"},
 		&netlink.Tuntap{Name: "other-tap", Mode: netlink.TUNTAP_MODE_TAP},
 	} {
 		if err := netlink.LinkAdd(link); err != nil {
+			if link.Type() == "wireguard" && errors.Is(err, unix.EOPNOTSUPP) {
+				t.Log("kernel WireGuard unavailable:", err)
+				continue
+			}
 			if link.Type() == "tuntap" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENODEV)) {
 				t.Log("TAP unavailable:", err)
 				continue

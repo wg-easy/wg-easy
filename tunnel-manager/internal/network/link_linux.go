@@ -399,24 +399,15 @@ func (m *Manager) updateLink(link *Status, update func(*nl.NetlinkRequest, *nl.I
 	return err
 }
 
-// Select the candidate by name and attach a one-use tag in one kernel
-// operation, before inspecting its ownership. This also covers old links
-// whose reserved name and VPN kind are the only evidence we have.
+// Refuse a collision before attaching even a temporary alternate name.
+// Recheck ownership after tagging in case the original link disappeared.
 func removeCheckedLink(ctx context.Context, name string, inspect func(context.Context) (*Status, error)) (err error) {
-	candidate, err := lookupContext(ctx, 0, name)
-	if err != nil {
+	candidate, err := inspect(ctx)
+	if err != nil || candidate == nil {
 		return err
 	}
-	if candidate == nil || candidate.Name != name || !vpn.ValidKind(candidate.Kind) {
-		// Only a TUN from a recognized local VPN generation is eligible. Let the
-		// journal distinguish an absent link from a rename or a collision.
-		current, err := inspect(ctx)
-		if err != nil || current == nil {
-			return err
-		}
-		if candidate == nil || candidate.Name != name || candidate.Kind != "tuntap" {
-			return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
-		}
+	if candidate.Name != name || !vpn.ValidKind(candidate.Kind) {
+		return fmt.Errorf("%s changed before teardown: %w", name, ErrForeignLink)
 	}
 	return changeTaggedLink(ctx, candidate, inspect, unix.RTM_DELLINK, nil, false)
 }

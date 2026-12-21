@@ -149,11 +149,8 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 				stalled = nil
 			}
 		case r := <-inputs:
-			if r.err == io.EOF {
-				inputs = nil
-			} else if r.err != nil {
-				return r.err
-			}
+			// ReadBytes may return a complete command with a terminal error.
+			// Queue it before returning so teardown keeps its withdrawal.
 			if req := r.req; req != nil {
 				queue := queueFor(req.Method)
 				if queue.busyError != "" && len(queue.pending) >= maxQueuedReads {
@@ -165,7 +162,8 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 					outstanding++
 				}
 			}
-			if inputs == nil {
+			if r.err == io.EOF {
+				inputs = nil
 				// Return unstarted commands to the lifecycle thread. Only it
 				// can retain withdrawal targets for shutdown hooks.
 				*discarded = append(*discarded, lifecycle.pending...)
@@ -176,6 +174,8 @@ func dispatch(inputs <-chan readResult, commands, stats, probes chan<- *request,
 					}
 					outstanding -= canceled
 				}
+			} else if r.err != nil {
+				return r.err
 			}
 		case sendCommand <- command:
 			lifecycle.sent()

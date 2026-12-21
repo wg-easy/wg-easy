@@ -239,10 +239,30 @@ func decodeRequest(line []byte) *request {
 	return req
 }
 
-func readRequests(input io.Reader, requests chan<- readResult, done <-chan struct{}, disconnect context.CancelFunc) {
-	reader := bufio.NewReader(input)
-	for {
-		line, err := reader.ReadBytes('\n')
+// A failed reply or daemon exit can stop dispatch during delivery. Shutdown
+// waits for this one handoff, never for a potentially blocked stdin read.
+type requestHandoff struct {
+	mu      sync.Mutex
+	stopped bool
+	pending *request
+}
+
+// Call after closing done so any blocked send can finish first.
+func (handoff *requestHandoff) stop() *request {
+	handoff.mu.Lock()
+	defer handoff.mu.Unlock()
+	handoff.stopped = true
+	return handoff.pending
+}
+
+func (handoff *requestHandoff) readRequests(input io.Reader, requests chan<- readResult, done <-chan struct{}, disconnect context.CancelFunc) {
+	deliver := func(line []byte, err error) bool {
+		handoff.mu.Lock()
+		defer handoff.mu.Unlock()
+		if handoff.stopped {
+			// A stalled read may return after Serve has finished.
+			return false
+		}
 		// Dispatch may hand off a queued command while we are delivering EOF.
 		// Close admission as soon as the disconnect is observable.
 		if err != nil {
@@ -254,10 +274,16 @@ func readRequests(input io.Reader, requests chan<- readResult, done <-chan struc
 		}
 		select {
 		case requests <- readResult{req, err}:
+			return err == nil
 		case <-done:
-			return
+			handoff.pending = req
+			return false
 		}
-		if err != nil {
+	}
+	reader := bufio.NewReader(input)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if !deliver(line, err) {
 			return
 		}
 	}
@@ -308,8 +334,9 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 		}
 	}
 	inputs := make(chan readResult)
+	var handoff requestHandoff
 	go func() {
-		readRequests(input, inputs, done, cancelSession)
+		handoff.readRequests(input, inputs, done, cancelSession)
 		// EOF drains one accepted poll per reader. Give responsive devices time
 		// to reply while keeping stalled reads within the shutdown budget.
 		select {
@@ -328,6 +355,9 @@ func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err
 	}()
 	worker(ctx, commands)
 	err = <-finished
+	if req := handoff.stop(); req != nil {
+		discarded = append(discarded, req)
+	}
 	for _, req := range discarded {
 		req.rememberWithdrawal(manager)
 	}

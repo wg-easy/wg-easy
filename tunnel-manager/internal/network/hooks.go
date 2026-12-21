@@ -253,8 +253,8 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if teardownErr != nil {
 		return teardownErr
 	}
-	// Legacy recovery can adopt an unmarked kernel link by name. Only do
-	// that once every recorded generation has been recovered successfully.
+	// Check the configured name for collisions and leftover private staging
+	// resources even when all recorded generations used other names.
 	if !slices.Contains(names, name) {
 		if err := m.teardown(name, currentMode, name, nil); err != nil {
 			return err

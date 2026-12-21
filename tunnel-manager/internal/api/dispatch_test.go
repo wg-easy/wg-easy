@@ -21,13 +21,14 @@ func completion(req *request, result any) completedRequest {
 func TestDispatchPreservesUnstartedCommandsOnReadFailure(t *testing.T) {
 	input := make(chan readResult, 2)
 	req := &request{ID: 1, Method: reconcileMethod}
+	last := &request{ID: 2, Method: reconcileMethod}
 	input <- readResult{req: req}
-	input <- readResult{err: io.ErrUnexpectedEOF}
+	input <- readResult{req: last, err: io.ErrUnexpectedEOF}
 	var discarded []*request
 	if err := dispatch(input, nil, nil, nil, nil, io.Discard, nil, &discarded); err != io.ErrUnexpectedEOF {
 		t.Fatalf("unexpected dispatch error: %v", err)
 	}
-	if len(discarded) != 1 || discarded[0] != req {
+	if len(discarded) != 2 || discarded[0] != req || discarded[1] != last {
 		t.Fatalf("lost unstarted command: %v", discarded)
 	}
 }
@@ -175,12 +176,65 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 	}
 }
 
+func TestWithdrawalDuringHandoff(t *testing.T) {
+	for _, intent := range []string{"revoke", "maintain", "save"} {
+		t.Run(intent, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const key = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+				field := "revokedKeys"
+				if intent == "save" {
+					field = "shutdownKeys"
+				}
+				line := fmt.Sprintf(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":%q,%q:[%q]}}`, intent, field, key)
+				done := make(chan struct{})
+				var handoff requestHandoff
+				go handoff.readRequests(strings.NewReader(line+"\n"), make(chan readResult), done, func() {})
+				// Leave the decoded request blocked on delivery, then end
+				// dispatch as a broken pipe or daemon exit would.
+				synctest.Wait()
+				close(done)
+				got := handoff.stop()
+				if got == nil || got.rejected || got.ID != 7 || got.Method != reconcileMethod || string(got.reconcile.Intent) != intent {
+					t.Fatalf("lost decoded withdrawal at shutdown: %+v", got)
+				}
+				keys := got.reconcile.RevokedKeys
+				if intent == "save" {
+					keys = got.reconcile.ShutdownKeys
+				}
+				if len(keys) != 1 || keys[0] != key {
+					t.Fatalf("lost withdrawal keys: %v", keys)
+				}
+			})
+		})
+	}
+}
+
+func TestShutdownDoesNotWaitForStalledInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, sender := io.Pipe()
+		done := make(chan struct{})
+		var handoff requestHandoff
+		go handoff.readRequests(reader, make(chan readResult), done, func() {
+			t.Error("late read touched the closed session")
+		})
+		synctest.Wait()
+		close(done)
+		if got := handoff.stop(); got != nil {
+			t.Fatalf("unexpected request during stalled read: %+v", got)
+		}
+		// Only release the read after the lifecycle thread has finished.
+		sender.Close()
+	})
+}
+
 func TestEOFClosesAdmissionBeforeDispatchReceivesIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, disconnect := context.WithCancel(t.Context())
 		defer disconnect()
 		input := make(chan readResult)
-		go readRequests(strings.NewReader(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"restart"}}`+"\n"), input, t.Context().Done(), disconnect)
+		var handoff requestHandoff
+		done := make(chan struct{})
+		go handoff.readRequests(strings.NewReader(`{"id":7,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"restart"}}`+"\n"), input, done, disconnect)
 		queued := <-input
 		// The dispatcher can still select the queued command before EOF.
 		synctest.Wait()
@@ -193,6 +247,10 @@ func TestEOFClosesAdmissionBeforeDispatchReceivesIt(t *testing.T) {
 		}
 		if end := <-input; end.req != nil || end.err != io.EOF {
 			t.Fatalf("expected EOF, got %+v", end)
+		}
+		close(done)
+		if got := handoff.stop(); got != nil {
+			t.Fatalf("returned an already delivered request: %+v", got)
 		}
 	})
 }

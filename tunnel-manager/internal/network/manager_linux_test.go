@@ -221,7 +221,7 @@ func TestForeignInterface(t *testing.T) {
 	}
 }
 
-func TestRecoverUnmarkedWireGuardByName(t *testing.T) {
+func TestRecoverPreservesUntrackedKernelWireGuard(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-custom"
 	link := &netlink.GenericLink{Name: name, LinkType: "wireguard"}
@@ -235,14 +235,16 @@ func TestRecoverUnmarkedWireGuardByName(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", testStartup(t)); !errors.Is(err, network.ErrLinkExists) {
 		t.Fatalf("start on occupied name: %v", err)
 	}
-	if status, err := m.Status(name); err != nil || status == nil || !status.Owned || status.Index != link.Attrs().Index {
-		t.Fatalf("existing tunnel after start: %+v, %v", status, err)
+	for _, manual := range []bool{false, true} {
+		if err := m.Recover(name, manual); !errors.Is(err, network.ErrForeignLink) {
+			t.Fatalf("recovery of untracked kernel link (manual %t): %v", manual, err)
+		}
 	}
-	if err := m.Recover(name, false); err != nil {
-		t.Fatal(err)
+	if err := m.Stop(name); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("stop on occupied name: %v", err)
 	}
-	if status, err := m.Status(name); err != nil || status != nil {
-		t.Fatalf("tunnel after recovery: %+v, %v", status, err)
+	if status, err := m.Status(name); err != nil || status == nil || status.Owned || status.Index != link.Attrs().Index {
+		t.Fatalf("existing tunnel after recovery: %+v, %v", status, err)
 	}
 }
 
@@ -352,14 +354,20 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		}
 	}
 	runCommand(t, "ip", "link", "property", "add", "dev", old, "altname", tag)
-	if err := m.Recover(next, false); err != nil {
-		t.Fatalf("could not recover old link under new name: %v", err)
+	if err := m.Recover(next, false); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("expected a collision after recovering the old link: %v", err)
 	}
 	if _, err := netlink.LinkByName(old); err == nil {
 		t.Fatal("legacy link survived recovery")
 	}
-	if _, err := netlink.LinkByName(next); err == nil {
-		t.Fatal("unmarked replacement survived successful legacy recovery")
+	if got, err := netlink.LinkByName(next); err != nil || got.Attrs().Index != untracked.Index {
+		t.Fatalf("legacy recovery disturbed the untracked replacement: %+v (%v)", got, err)
+	}
+	if err := netlink.LinkDel(untracked); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(next, false); err != nil {
+		t.Fatalf("recovery after the owner released the name: %v", err)
 	}
 }
 
@@ -612,7 +620,7 @@ func TestKernelWireGuardLifecycle(t *testing.T) {
 	if live, err := netlink.LinkByName(name); err != nil || len(live.Attrs().AltNames) != 0 {
 		t.Fatalf("expected only the configured interface name: %v (%v)", live, err)
 	}
-	foreign := network.NewManager(t.TempDir())
+	foreign := testManager(t, t.TempDir())
 	competing := network.NewManager(dir)
 	s.MTU = 1400
 	for range 2 {
@@ -622,6 +630,9 @@ func TestKernelWireGuardLifecycle(t *testing.T) {
 	}
 	if err := foreign.SetMTU(name, 1500); err == nil {
 		t.Error("a separate installation was allowed to set the MTU")
+	}
+	if err := foreign.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("recovery by a separate installation: %v", err)
 	}
 	if err := competing.SetMTU(name, 1500); err == nil {
 		t.Error("a second manager was allowed to set the MTU")
