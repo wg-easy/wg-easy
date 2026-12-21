@@ -112,6 +112,20 @@ const mutations = [
     diagnostic: 'stale snapshot did not remove only expired and revoked keys',
   },
   {
+    file: 'network/filtering.go',
+    from: 'return retainDownPeers(j, r, device.Peers)',
+    to: 'return nil',
+    test: 'network/TestWithdrawalDownConfig/private',
+    diagnostic: 'withdrawal left an incorrect shutdown snapshot',
+  },
+  {
+    file: 'network/hooks.go',
+    from: 'if r.Phase == state.HookReady && !hasUnpublishedGrants(r) {',
+    to: 'if false {',
+    test: 'network/TestWithdrawalDownConfig/interrupted-revoke',
+    diagnostic: 'received stale peers or changed settings',
+  },
+  {
     file: 'network/startup_filter.go',
     from: 'return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0',
     to: 'return p.addressPlan != "" && *p.next.Firewall.Enabled',
@@ -193,7 +207,7 @@ const mutations = [
     from: 'if r.Unpublished && r.HasDownHooks() {',
     to: 'if false {',
     test: 'api/TestRestorationWithdrawal/filter=false-blocked-snapshot',
-    diagnostic: 'PreDown observed 0 device peers and 1 config peers, want 0',
+    diagnostic: 'released access before securing the shutdown snapshot',
   },
   {
     file: 'network/replacement.go',

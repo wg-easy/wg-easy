@@ -13,6 +13,9 @@ import (
 // ClientSettings carries the saved fields of one enabled wg-easy client.
 type ClientSettings struct {
 	GrantExpiresAt int64 `json:"grantExpiresAt,omitempty"`
+	// A rotation can expire before its new key reaches the device. Earlier
+	// identities are removal candidates only, never grants or export fields.
+	PreviousPublicKeys []string `json:"previousPublicKeys,omitempty"`
 	firewall.Client
 	ServerAllowedIPs []string `json:"serverAllowedIps"`
 	PreSharedKey     *string  `json:"preSharedKey"`

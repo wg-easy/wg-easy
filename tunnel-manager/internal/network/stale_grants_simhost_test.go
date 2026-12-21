@@ -123,6 +123,149 @@ func TestStaleServingGrants(t *testing.T) {
 	}
 }
 
+// A hook can feed CONFIG_FILE back to the device before the next maintenance
+// pass. Only the original blocks for surviving peers may reach either hook.
+func TestWithdrawalDownConfig(t *testing.T) {
+	for _, path := range []string{"public", "private", "already-absent", "interrupted", "interrupted-revoke", "interrupted-gone"} {
+		t.Run(path, func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			s.Hooks.PreDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/at-hook"`
+			s.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/post.conf"`
+			expired := simulatedPeer(1, "10.8.0.2", "fd08::2")
+			kept := simulatedPeer(2, "10.8.0.3", "fd08::3", "192.0.2.0/24", "203.0.113.7")
+			kept.PreSharedKey = &expired.PublicKey
+			kept.Name = "retained"
+			retired := simulatedPeer(3, "10.8.0.4", "fd08::4")
+			s.Clients = []ClientSettings{expired, kept, retired}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			public := filepath.Join(simhost.Dir, "wg0.conf")
+			down := filepath.Join(simhost.Dir, ".wg-easy", "down-configs")
+			read := func(file string) string {
+				t.Helper()
+				data, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(data)
+			}
+			original := read(public)
+			if path == "public" {
+				if err := os.Chmod(public, 0640); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if path == "private" {
+				s.Device.ListenPort++
+				if err := m.ApplySettings("wg0", s); err != nil {
+					t.Fatalf("stage port: %v", err)
+				}
+				original = read(filepath.Join(down, "wg0.conf"))
+			}
+			header, _, _ := strings.Cut(original, "# Client: ")
+			_, survivor, _ := strings.Cut(original, "# Client: retained")
+			survivor, _, _ = strings.Cut(survivor, "# Client: ")
+			want := header + "# Client: retained" + survivor
+			before := read(public)
+			if path == "already-absent" {
+				link, err := simhost.Read()
+				if err != nil {
+					t.Fatal(err)
+				}
+				link.Device.Peers = link.Device.Peers[1:2]
+				if err := link.Write(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			interrupted := strings.HasPrefix(path, "interrupted")
+			if interrupted {
+				if err := os.WriteFile(down, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if path == "interrupted-revoke" {
+				s.Clients = []ClientSettings{kept}
+			} else {
+				expired.GrantExpiresAt = time.Now().UnixMilli()
+				kept.ServerAllowedIPs = []string{"198.51.100.0/24"}
+				s.Clients = []ClientSettings{expired, kept, simulatedPeer(4, "10.8.0.5", "fd08::5")}
+			}
+			err := m.ReconcileAccess("wg0", s, nil, retired.PublicKey)
+			if err == nil || path != "interrupted-revoke" && !errors.Is(err, ErrStaleSnapshot) {
+				t.Fatalf("expected a pending update: %v", err)
+			}
+			if read(public) != before {
+				t.Fatal("withdrawal replaced public settings")
+			}
+			if interrupted {
+				if err := m.Close(); err == nil {
+					t.Fatal("expected blocked teardown")
+				}
+				if err := os.Remove(down); err != nil {
+					t.Fatal(err)
+				}
+				if path == "interrupted-gone" {
+					if err := simhost.Remove(); err != nil {
+						t.Fatal(err)
+					}
+					want = header
+				}
+				recoverAfterPublisherLoss(t)
+			} else {
+				if snapshot, err := os.ReadFile(filepath.Join(down, "wg0.conf")); err != nil || string(snapshot) != want {
+					t.Errorf("withdrawal left an incorrect shutdown snapshot: %v", err)
+				}
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, hook := range []string{"at-hook", "post.conf"} {
+				if read(filepath.Join(simhost.Dir, hook)) != want {
+					t.Errorf("%s received stale peers or changed settings", hook)
+				}
+			}
+		})
+	}
+}
+
+func TestPostDownKeepsRemovedPrivatePath(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			s.Hooks.PreDown = `rm "$CONFIG_FILE" && echo lookup > "$WG_TEST_HOST/fault"`
+			s.Hooks.PostDown = `test ! -e "$CONFIG_FILE" && echo "$CONFIG_FILE" > "$WG_TEST_HOST/post.path"`
+			s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+			if published {
+				StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+				s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
+				if err := m.ReconcileAccess("wg0", s, nil); !errors.Is(err, ErrStaleSnapshot) {
+					t.Fatal(err)
+				}
+			} else {
+				unconfirmedStart(t, m, s)
+			}
+			if err := m.Stop("wg0"); err == nil || !strings.Contains(err.Error(), "lookup") {
+				t.Fatalf("expected interruption after PreDown: %v", err)
+			}
+			if err := os.Remove(filepath.Join(simhost.Dir, "fault")); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.SaveHeldConfig("wg0", s); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			recoverAfterPublisherLoss(t)
+			file, err := os.ReadFile(filepath.Join(simhost.Dir, "post.path"))
+			if err != nil || strings.TrimSpace(string(file)) != filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf") {
+				t.Fatalf("PostDown switched to the stale public export: %q, %v", file, err)
+			}
+		})
+	}
+}
+
 func TestStaleGrantWithdrawalFailure(t *testing.T) {
 	for _, fault := range []string{"before:peers", "before:ip6tables", "read-device"} {
 		t.Run(fault, func(t *testing.T) {
@@ -165,7 +308,10 @@ func TestStaleGrantWithdrawalFailure(t *testing.T) {
 func TestGrantExpiresBeforeLiveExport(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, s := simulatedTunnel(t)
-		s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+		s.Hooks.PostDown = "true"
+		retired := simulatedPeer(2, "10.8.0.3", "fd08::3")
+		changed := simulatedPeer(3, "10.8.0.4", "fd08::4", "192.0.2.0/24")
+		s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2"), changed, retired}
 		s.Clients[0].GrantExpiresAt = time.Now().Add(time.Hour).UnixMilli()
 		s.MTU = 1300
 		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
@@ -174,14 +320,19 @@ func TestGrantExpiresBeforeLiveExport(t *testing.T) {
 			return m.setMTU(link, mtu)
 		}
 		s.MTU = 1400
-		if err := m.ApplySettings("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
+		s.Clients = s.Clients[:2]
+		s.Clients[1].ServerAllowedIPs = nil
+		if err := m.ApplySettings("wg0", s, retired.PublicKey); !errors.Is(err, ErrStaleSnapshot) {
 			t.Fatalf("accepted expiry during a live update: %v", err)
 		}
-		if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.MTU != 1400 || len(link.Device.Peers) != 0 {
+		if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.MTU != 1400 || len(link.Device.Peers) != 1 || len(link.Device.Peers[0].AllowedIPs) != 2 {
 			t.Fatalf("late expiry did not withdraw the peer after the MTU write: %v", err)
 		}
 		if file, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf")); err != nil || !strings.Contains(string(file), "MTU = 1300\n") {
 			t.Fatalf("expired update replaced the original export: %v", err)
+		}
+		if file, err := os.ReadFile(filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")); err != nil || strings.Contains(string(file), "[Peer]") || !strings.Contains(string(file), "MTU = 1300\n") {
+			t.Fatalf("shutdown snapshot missed a withdrawal before late expiry: %v", err)
 		}
 	})
 }

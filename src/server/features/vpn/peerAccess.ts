@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 
-import type { DataResponse, Intent, LifecycleOutcome } from './tunnelManager';
+import type {
+  DataResponse,
+  Intent,
+  LifecycleOutcome,
+  PeerGrant,
+} from './tunnelManager';
 import type { Saved } from './tunnelSettings';
 
 export type PeerIdentity = Pick<Saved['clients'][number], 'id' | 'publicKey'>;
@@ -55,6 +60,24 @@ export class PeerAccess {
     return [...this.pending.values(), ...expired];
   }
 
+  // An old key can now serve a different, active client. A fresh peer-set
+  // proof can resolve that transfer before expiry targets the old owner.
+  needsTransferSync(expired: PeerIdentity[]) {
+    if (!this.previous.size || this.removalPending) {
+      return false;
+    }
+    const ids = new Set(expired.map(({ id }) => id));
+    const earlier = new Set<string>();
+    for (const id of ids) {
+      for (const key of this.previous.get(id) ?? []) {
+        earlier.add(key);
+      }
+    }
+    return this.requested
+      .entries()
+      .some(([id, key]) => !ids.has(id) && earlier.has(key));
+  }
+
   private keys({ id, publicKey }: PeerIdentity) {
     const requested = this.requested.get(id);
     return [
@@ -82,7 +105,7 @@ export class PeerAccess {
     };
   }
 
-  private remember(clients: PeerIdentity[]) {
+  private remember(clients: PeerGrant[]) {
     const next = new Map(
       clients.map(({ id, publicKey }) => [id, canonicalPeerKey(publicKey)])
     );
@@ -101,6 +124,14 @@ export class PeerAccess {
       }
     }
     this.requested = next;
+    // A rotation or transfer can expire before it reaches the device.
+    // Only the manager can check which assignment actually took effect.
+    for (const client of clients) {
+      const previous = this.previous.get(client.id);
+      if (client.grantExpiresAt && previous?.size) {
+        client.previousPublicKeys = [...previous];
+      }
+    }
     return [...next.values()];
   }
 

@@ -6,7 +6,11 @@ import { z } from 'zod';
 
 import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
 
-type Settings = ReturnType<typeof tunnelSettings>;
+type SavedSettings = ReturnType<typeof tunnelSettings>;
+export type PeerGrant = SavedSettings['clients'][number] & {
+  previousPublicKeys?: string[];
+};
+type Settings = Omit<SavedSettings, 'clients'> & { clients: PeerGrant[] };
 const intent = z.enum(['boot', 'save', 'revoke', 'restart', 'maintain']);
 export type Intent = z.infer<typeof intent>;
 export type Manager = ReturnType<typeof startTunnelManager>;

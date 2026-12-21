@@ -46,6 +46,8 @@ type HookRecord struct {
 	AddressProof   string         `json:"addressProof,omitempty"`
 	GrantsExpireAt int64          `json:"grantsExpireAt,omitempty"`
 	Gateways       []netip.Prefix `json:"gateways,omitempty"`
+	// PreDown may unlink its input before PostDown is retried.
+	PrivateDownConfig bool `json:"privateDownConfig,omitempty"`
 
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
@@ -482,7 +484,7 @@ func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	// Creation can precede the config file, and a held record has finished
 	// its down hooks. Otherwise publish any remaining input before the journal.
 	if r.Phase != HookCreating && r.Phase != HookHeld {
-		saved, err := j.archiveConfig(r.Name, archive+".conf")
+		saved, err := j.archiveConfig(r, archive+".conf")
 		if err != nil {
 			return err
 		}
@@ -506,22 +508,13 @@ func (j *HookJournal) ArchiveTeardown(r *HookRecord) error {
 	return writeAtomic(j.File, j.owner, archive, f)
 }
 
-func (j *HookJournal) archiveConfig(name, archive string) (bool, error) {
+func (j *HookJournal) archiveConfig(r *HookRecord, archive string) (bool, error) {
 	if saved, err := durableSnapshot(j.File, archive); saved || err != nil {
 		return saved, err
 	}
-	dir, err := j.DownConfigDir(name)
-	if err != nil {
-		return false, err
-	}
-	var f *os.File
-	if dir == filepath.Dir(j.Name()) {
-		f, err = j.openExport(name + ".conf")
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-	} else {
-		f, err = openPrivate(filepath.Join(dir, name+".conf"), false)
+	f, err := j.openDownConfig(r)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
 	}
 	if err != nil {
 		return false, err

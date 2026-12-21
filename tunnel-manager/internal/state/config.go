@@ -75,9 +75,19 @@ func (j *HookJournal) WriteDownConfig(name, contents string) error {
 	return writeAtomic(dir, j.owner, name+".conf", io.NopCloser(strings.NewReader(contents)))
 }
 
+// Once PreDown has started, even the absence of its private input must
+// survive retries. The public file can belong to a different generation.
+func (r *HookRecord) pinnedDownConfig() bool {
+	return r.PrivateDownConfig && r.Phase != HookReady
+}
+
 // PreserveDownConfig saves the export that was in place before the first
 // deferred restart. Later saves can replace the public file any number of times.
-func (j *HookJournal) PreserveDownConfig(name string) error {
+func (j *HookJournal) PreserveDownConfig(record *HookRecord) error {
+	if record.pinnedDownConfig() {
+		return nil
+	}
+	name := record.Name
 	dir, err := j.openDownConfigs()
 	if err != nil {
 		return err
@@ -105,6 +115,9 @@ func (j *HookJournal) openExport(file string) (*os.File, error) {
 	if err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
+	if info.IsDir() {
+		return nil, errors.Join(syscall.EISDIR, f.Close())
+	}
 	if !info.Mode().IsRegular() {
 		return nil, errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
 	}
@@ -114,14 +127,27 @@ func (j *HookJournal) openExport(file string) (*os.File, error) {
 // WithdrawDownPeers retains the original interface and cleanup commands
 // when recovery removes all unconfirmed grants. A new worker has no SQLite
 // snapshot for this generation, only the manager's rendered configuration.
-func (j *HookJournal) WithdrawDownPeers(name string) error {
-	dir, err := j.DownConfigDir(name)
+func (j *HookJournal) WithdrawDownPeers(r *HookRecord) error {
+	return j.RetainDownPeers(r, nil)
+}
+
+func (j *HookJournal) openDownConfig(r *HookRecord) (*os.File, error) {
+	dir, err := j.downConfigDir(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	f, err := openPrivate(filepath.Join(dir, name+".conf"), false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil // A hook already removed the file.
+	if dir == filepath.Dir(j.Name()) {
+		return j.openExport(r.Name + ".conf")
+	}
+	return openPrivate(filepath.Join(dir, r.Name+".conf"), false)
+}
+
+// RetainDownPeers filters the generation's existing hook input. Even if it
+// still uses the public export, publish changes only to the private file.
+func (j *HookJournal) RetainDownPeers(r *HookRecord, keep func(string) bool) error {
+	f, err := j.openDownConfig(r)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EISDIR) {
+		return nil // No peer data. PreDown can repair a blocked export.
 	}
 	if err != nil {
 		return err
@@ -130,12 +156,54 @@ func (j *HookJournal) WithdrawDownPeers(name string) error {
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	server, _, found := bytes.Cut(data, []byte("\n[Peer]"))
-	if !found {
+	filtered := filterDownPeers(data, keep)
+	if len(filtered) == len(data) {
 		return nil
 	}
-	server, _, _ = bytes.Cut(server, []byte("\n# Client: "))
-	return j.WriteDownConfig(name, string(server)+"\n")
+	return j.WriteDownConfig(r.Name, string(filtered))
+}
+
+// Keep the original interface and each retained block verbatim, including
+// the optional client label immediately before its [Peer] header.
+func filterDownPeers(data []byte, keep func(string) bool) []byte {
+	out := data[:0]
+	start, fields, offset, label := 0, 0, 0, 0
+	flush := func(end int) {
+		if fields == 0 || keep != nil && keep(string(data[fields:end])) {
+			out = append(out, data[start:end]...)
+		}
+	}
+	for line := range bytes.Lines(data) {
+		if bytes.Equal(bytes.TrimSpace(line), []byte("[Peer]")) {
+			flush(offset - label)
+			start, fields = offset-label, offset+len(line)
+		}
+		label = 0
+		if bytes.HasPrefix(line, []byte("# Client: ")) {
+			label = len(line)
+		}
+		offset += len(line)
+	}
+	flush(len(data))
+	return out
+}
+
+func (j *HookJournal) downConfigDir(r *HookRecord) (string, error) {
+	dir, err := j.DownConfigDir(r.Name)
+	if err == nil && r.pinnedDownConfig() {
+		return filepath.Join(j.Name(), downConfigs), nil
+	}
+	return dir, err
+}
+
+// SelectDownConfig records the choice at the checkpoint for the first
+// down command. A retained generation can refresh its file anew.
+func (j *HookJournal) SelectDownConfig(r *HookRecord) (string, error) {
+	dir, err := j.downConfigDir(r)
+	if err == nil && r.Phase == HookReady {
+		r.PrivateDownConfig = dir != filepath.Dir(j.Name())
+	}
+	return dir, err
 }
 
 // DownConfigDir keeps the original basename for commands such as wg-quick strip.

@@ -114,6 +114,12 @@ func TestRestorationWithdrawal(t *testing.T) {
 					if err != nil || after == nil || len(after.Device.Peers) != 0 || !r.Outcome.SyncPending {
 						t.Fatalf("expected a revoked peer and pending export: %+v (%v)", r, err)
 					}
+					// Recovery rechecks the file independently. Inspect the
+					// guards here before that second check can hide a failure.
+					if r.Outcome.Ready {
+						t.Fatal("released access before securing the shutdown snapshot")
+					}
+					checkGrantGuards(t, true)
 				} else if action != "lost-refresh" {
 					answer := message{"token": token, "failure": "refresh failed"}
 					if action == "confirmed" {

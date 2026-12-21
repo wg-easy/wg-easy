@@ -69,7 +69,7 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, verified bool) error
 		verified = false
 	}
 	if !verified {
-		if err := j.PreserveDownConfig(name); err != nil {
+		if err := j.PreserveDownConfig(r); err != nil {
 			return err
 		}
 	} else if private := cmp.Or(s.downConfig, s.hookConfig); private != "" {

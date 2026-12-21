@@ -28,16 +28,7 @@ func (m *Manager) checkServingGrants(name string, s tunnelConfig, revoked remova
 	if r == nil {
 		return ErrStaleSnapshot
 	}
-	targets := make(removalTargets)
-	maps.Copy(targets, revoked)
-	for _, client := range s.Clients {
-		if grantsExpired(client.GrantExpiresAt) {
-			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil {
-				targets[key] = true
-			}
-		}
-	}
-	if err := m.withdrawStale(r, targets); err != nil {
+	if err := m.withdrawStale(r, s, revoked); err != nil {
 		// Incidental expirations have no explicit removal proof. Contain
 		// them even when the caller's own targets were already absent.
 		m.setReady(name, false)
@@ -47,7 +38,30 @@ func (m *Manager) checkServingGrants(name string, s tunnelConfig, revoked remova
 	return ErrStaleSnapshot
 }
 
-func (m *Manager) withdrawStale(r *state.HookRecord, targets removalTargets) error {
+func (s tunnelConfig) expiredTargets(device *vpn.Device, revoked removalTargets) removalTargets {
+	targets := make(removalTargets)
+	maps.Copy(targets, revoked)
+	previous := make(removalTargets)
+	for _, client := range s.Clients {
+		if grantsExpired(client.GrantExpiresAt) {
+			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil {
+				targets[key] = true
+			}
+			maps.Copy(previous, retiredKeys(client.PreviousPublicKeys))
+		}
+	}
+	// Only an observed match of the new owner's grants can exempt an old
+	// key. A transfer in SQLite alone says nothing about the live device.
+	if len(previous) != 0 {
+		for key := range device.MatchingPeerAccess(s.peers) {
+			delete(previous, key)
+		}
+		maps.Copy(targets, previous)
+	}
+	return targets
+}
+
+func (m *Manager) withdrawStale(r *state.HookRecord, s tunnelConfig, revoked removalTargets) error {
 	// The expired grant context must not cancel the removal or its readback.
 	ctx, cancel := m.operationContext(m.lifetime(r.Name))
 	defer cancel()
@@ -56,16 +70,17 @@ func (m *Manager) withdrawStale(r *state.HookRecord, targets removalTargets) err
 		return err
 	}
 	defer device.Release()
+	targets := s.expiredTargets(device, revoked)
 	var keys []wgtypes.Key
 	for _, p := range device.Peers {
 		if targets[p.PublicKey] {
 			keys = append(keys, p.PublicKey)
 		}
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && !r.HasDownHooks() {
 		return nil
 	}
-	if r.Filtering || r.GrantGuard {
+	if len(keys) != 0 && (r.Filtering || r.GrantGuard) {
 		// Removing a host can expose a broader peer to the old host's
 		// firewall rules. Only a fresh policy can reopen traffic.
 		m.setReady(r.Name, false)
@@ -76,16 +91,28 @@ func (m *Manager) withdrawStale(r *state.HookRecord, targets removalTargets) err
 	if err := device.RemovePeers(keys); err != nil {
 		return err
 	}
-	peers, err := m.PeerStats(ctx, r.Name)
+	// Check the full grants, including changes made earlier in this save.
+	// An expired request must never write new settings to the hook file.
+	if len(keys) != 0 {
+		device, _, err = m.recordedDevice(ctx, r)
+		if err != nil {
+			return err
+		}
+		for _, p := range device.Peers {
+			if targets[p.PublicKey] {
+				return errors.New("retired peer is still present on the serving tunnel")
+			}
+		}
+	}
+	if !r.HasDownHooks() {
+		return nil
+	}
+	j, err := m.owner.OpenHookJournal(ctx)
 	if err != nil {
 		return err
 	}
-	for _, p := range peers {
-		if targets[p.PublicKey] {
-			return errors.New("retired peer is still present on the serving tunnel")
-		}
-	}
-	return nil
+	defer j.Release()
+	return retainDownPeers(j, r, device.Peers)
 }
 
 // A withdrawal or partial update may leave new peers waiting for DNS.
@@ -427,7 +454,7 @@ func (m *Manager) confirmGrantRefresh(r *state.HookRecord, grants grantSettings)
 	// Restoration hooks can revoke a peer. Leave a peer-free fallback
 	// until exportLiveUpdate installs the verified shutdown snapshot.
 	if r.Unpublished && r.HasDownHooks() {
-		if err := j.WithdrawDownPeers(r.Name); err != nil {
+		if err := j.WithdrawDownPeers(r); err != nil {
 			return err
 		}
 	}

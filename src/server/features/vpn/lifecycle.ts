@@ -1165,6 +1165,17 @@ export function maintain() {
     });
     const host = hosts.get(database);
     if (expired.length) {
+      if (host?.access.needsTransferSync(expired)) {
+        try {
+          // A healthy tunnel normally checks routes only. Request a full
+          // peer observation using the rows just committed by maintenance.
+          const committed = await database.transaction(readSettings);
+          await reconcile(database, { kind: 'save', committed });
+        } catch {
+          // An unconfirmed transfer still requires every historical key
+          // in the withdrawal below, even when the sync itself failed.
+        }
+      }
       const targets = host?.access.maintenanceTargets(expired) ?? expired;
       await applyRevocation(database, expired.length, targets);
     } else if (host) {

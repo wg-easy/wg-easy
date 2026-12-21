@@ -478,20 +478,105 @@ describe('client mutation sequencing', () => {
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toBeUndefined();
   });
 
-  // The app still sees peer 2 as active when deleting peer 1, but the
-  // Go worker's clock has crossed peer 2's deadline by the time it reads.
-  async function deleteDuringExpiry() {
+  // The app still sees peer 2 as active, but the Go worker's clock has
+  // crossed its deadline by the time it reads the settings.
+  async function duringExpiry(change: () => Promise<unknown>) {
     const expiresAt = '2000-01-01';
     const deadline = Date.parse(expiresAt);
     await clients.update(2, { expiresAt });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline - 1);
     try {
-      await deleteClient(clientEvent(1));
+      await change();
       return deadline;
     } finally {
       clock.mockRestore();
     }
   }
+
+  test('withdraws the serving key when a client expires during rotation', async () => {
+    const original = await manager.live();
+    const previous = testKey(32);
+    await expect(
+      duringExpiry(() => rotateKeyPair(clientEvent(2)))
+    ).rejects.toThrow('a peer expired');
+    expect((await clients.get(2))?.publicKey).toBe(keyPair.publicKey);
+    expect(await manager.live()).toEqual({
+      ...original,
+      peers: original.peers.filter((peer) => !peer.startsWith(previous)),
+    });
+
+    await maintain();
+    expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+      keyPair.publicKey,
+      previous,
+    ]);
+    expect((await clients.get(2))?.enabled).toBe(false);
+  });
+
+  test('withdraws a key whose transfer did not reach the device before expiry', async () => {
+    const original = await manager.live();
+    await expect(
+      duringExpiry(() => rotateKeyPair(clientEvent(1)))
+    ).rejects.toThrow('a peer expired');
+    await clients.update(1, { expiresAt: '2000-01-01' });
+    await expect(
+      duringExpiry(() =>
+        setKeyMode(
+          clientEvent(3, {
+            mode: 'device',
+            currentPublicKey: testKey(33),
+            publicKey: testKey(31),
+          })
+        )
+      )
+    ).rejects.toThrow('a peer expired');
+    expect(await manager.live()).toEqual({
+      ...original,
+      peers: original.peers.filter((peer) => peer.startsWith(testKey(33))),
+    });
+  });
+
+  test.each([false, true])(
+    'preserves a verified key transfer after lost replies (expiry during delete %s)',
+    async (duringDelete) => {
+      const lost = new Error('Lost peer update reply');
+      manager.servingReply
+        .mockRejectedValueOnce(lost)
+        .mockRejectedValueOnce(lost);
+      await expect(rotateKeyPair(clientEvent(2))).rejects.toThrow(lost.message);
+      const transferred = testKey(32);
+      await expect(
+        setKeyMode(
+          clientEvent(1, {
+            mode: 'device',
+            currentPublicKey: testKey(31),
+            publicKey: transferred,
+          })
+        )
+      ).rejects.toThrow(lost.message);
+      const original = await manager.live();
+      const peers = original.peers.filter(
+        (peer) =>
+          peer.startsWith(transferred) ||
+          (!duringDelete && peer.startsWith(testKey(33)))
+      );
+      if (duringDelete) {
+        await duringExpiry(() => deleteClient(clientEvent(3)));
+        expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+          testKey(33),
+        ]);
+        expect(await manager.live()).toEqual({ ...original, peers });
+      } else {
+        await clients.update(2, { expiresAt: '2000-01-01' });
+      }
+      await maintain();
+      expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
+        keyPair.publicKey,
+      ]);
+      expect(await manager.live()).toEqual({ ...original, peers });
+      expect(await tunnelReady()).toBe(true);
+    }
+  );
 
   test('withdraws deleted and expired peers without applying stale fallback grants', async () => {
     await getDatabase().interfaces.update({ firewallEnabled: true });
@@ -506,7 +591,7 @@ describe('client mutation sequencing', () => {
     await clients.update(2, { serverEndpoint: 'broken' });
     await clients.update(3, { serverAllowedIps: [site] });
 
-    const deadline = await deleteDuringExpiry();
+    const deadline = await duringExpiry(() => deleteClient(clientEvent(1)));
     expect(manager.grants.mock.lastCall?.[0].clients).toMatchObject([
       { id: 2, grantExpiresAt: deadline },
       { id: 3 },
@@ -555,7 +640,7 @@ describe('client mutation sequencing', () => {
       }
       const { restartReason } = await vpnInterface.get(admin);
       expect(restartReason).toContain('default routes');
-      await deleteDuringExpiry();
+      await duringExpiry(() => deleteClient(clientEvent(1)));
       expect(await vpnInterface.get(admin)).toMatchObject({
         syncPending: true,
         restartRequired: true,

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/shutdown"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
@@ -667,6 +668,47 @@ func (m *Manager) unpublishForTeardown(name string) {
 	runtime.record = nil
 }
 
+// A worker can lose its journal write after the device accepted a removal.
+// Recheck the surviving generation before a hook can replay the old file.
+func (x *teardown) prepareDownConfig() (string, error) {
+	r := x.record
+	if r.Phase == state.HookReady && !hasUnpublishedGrants(r) {
+		peers, err := x.downPeers()
+		if err != nil {
+			return "", err
+		}
+		if err := retainDownPeers(x.journal, r, peers); err != nil {
+			return "", err
+		}
+	}
+	return x.journal.SelectDownConfig(r)
+}
+
+func (x *teardown) downPeers() ([]wgtypes.Peer, error) {
+	if x.link == nil {
+		return nil, nil
+	}
+	ctx, cancel := shutdown.Share(x.m.sessionContext, x.m.cleanupContext, 2)
+	defer cancel()
+	if x.mode == shutdownTeardown {
+		limited, release := context.WithTimeout(ctx, shutdownHintTimeout)
+		defer release()
+		ctx = limited
+	}
+	device, _, err := x.m.recordedDevice(ctx, x.record)
+	if err == nil {
+		return device.Peers, nil
+	}
+	// Explicit recovery and shutdown can remove an unresponsive device
+	// with the interface settings alone. Never skip an ownership failure.
+	manual := x.mode == manualTeardown || x.mode == manualOtherNameTeardown
+	if !errors.Is(err, ErrForeignLink) && ((manual && x.proposal == nil) || (x.mode == shutdownTeardown && errors.Is(err, context.DeadlineExceeded))) {
+		slog.Warn("cannot verify peers for shutdown hooks", "interface", x.name, "error", err)
+		return nil, nil
+	}
+	return nil, err
+}
+
 func (x *teardown) guard() error {
 	m, name, record, journal := x.m, x.name, x.record, x.journal
 	link, sameNamespace, proposal := x.link, x.sameNamespace, x.proposal
@@ -680,7 +722,7 @@ func (x *teardown) guard() error {
 	x.alreadyHeld = record.Phase == state.HookHeld
 	x.configDir = m.owner.Dir
 	if sameNamespace && record.HasDownHooks() {
-		configDir, err := journal.DownConfigDir(name)
+		configDir, err := x.prepareDownConfig()
 		if err != nil {
 			return errors.Join(err, m.suspendGeneration(name, record))
 		}
@@ -1130,7 +1172,7 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 	// A failed PreDown can leave PostDown waiting for firewall cleanup.
 	// Keep its generation's configuration before advancing the public file.
 	if r.HasDownHooks() {
-		if err := j.PreserveDownConfig(name); err != nil {
+		if err := j.PreserveDownConfig(r); err != nil {
 			return err
 		}
 	}

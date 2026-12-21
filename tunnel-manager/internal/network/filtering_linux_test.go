@@ -492,9 +492,13 @@ func TestAccessFailureRequiresServingRecovery(t *testing.T) {
 	s := testStartup(t)
 	key := testKey(t)
 	s.Clients = testClients(key)
-	s.Hooks.PostDown = `if test -e "$CONFIG_FILE.interrupt-cleanup"; then
+	// Peer drift can move CONFIG_FILE into the private directory. Inject
+	// the same cleanup fault regardless of the path selected for the hook.
+	t.Setenv("WG_TEST_ROOT", dir)
+	s.Hooks.PostDown = `if test -e "$WG_TEST_ROOT/$INTERFACE.conf.interrupt-cleanup"; then
 umask 077
-mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstacle"
+target="$WG_TEST_ROOT/.wg-easy/down-configs/$INTERFACE.conf"
+rm -f "$target" && mkdir -p "$target/obstacle"
 fi`
 	if err := os.WriteFile(filepath.Join(dir, name+".conf.interrupt-cleanup"), nil, 0600); err != nil {
 		t.Fatal(err)

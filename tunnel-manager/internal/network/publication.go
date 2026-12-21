@@ -79,7 +79,7 @@ func (x *teardown) withdrawUnpublished() error {
 		}
 	}
 	if r.HasDownHooks() {
-		return x.journal.WithdrawDownPeers(r.Name)
+		return x.journal.WithdrawDownPeers(r)
 	}
 	return nil
 }

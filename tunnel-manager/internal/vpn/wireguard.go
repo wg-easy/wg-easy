@@ -161,17 +161,37 @@ func (desired *desiredPeerSet) peerUpdates(ctx context.Context) ([]wgtypes.PeerC
 	return batch, errors.Join(failures...)
 }
 
+func (p *desiredPeer) matchesAccess() bool {
+	return p.live != nil && p.psk == p.live.PresharedKey && p.matchesAllowedIPs(p.live.AllowedIPs)
+}
+
 func (desired *desiredPeerSet) ownershipMatches(liveCount int) bool {
 	if len(desired.ordered) != liveCount {
 		return false
 	}
 	for i := range desired.ordered {
-		want := &desired.ordered[i]
-		if want.live == nil || want.psk != want.live.PresharedKey || !want.matchesAllowedIPs(want.live.AllowedIPs) {
+		if !desired.ordered[i].matchesAccess() {
 			return false
 		}
 	}
 	return true
+}
+
+// MatchingPeerAccess identifies transfers already applied on this device.
+// An invalid proposal cannot establish that an old grant has been replaced.
+func (d *Device) MatchingPeerAccess(peers []Peer) map[wgtypes.Key]bool {
+	desired, err := desiredPeers(peers, peerAccessOnly)
+	if err != nil {
+		return nil
+	}
+	d.matchLivePeers(peers, desired)
+	matches := make(map[wgtypes.Key]bool)
+	for key, want := range desired.byKey {
+		if want.matchesAccess() {
+			matches[key] = true
+		}
+	}
+	return matches
 }
 
 // VerifyPeerAccess checks the exact grants selected for this refresh.

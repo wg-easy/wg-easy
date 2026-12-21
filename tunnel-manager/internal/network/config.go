@@ -11,6 +11,7 @@ import (
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -254,4 +255,43 @@ func writePeer(b *strings.Builder, c ClientSettings, allowedIPs []string) {
 		writeConfigLine(b, "Endpoint", *c.ServerEndpoint)
 	}
 	b.WriteByte('\n')
+}
+
+// A shutdown file can describe only a subset of a peer's sites after a
+// partial route update. Keep its original block only if every grant still
+// belongs to that key and its credentials have not changed.
+func retainDownPeers(j *state.HookJournal, r *state.HookRecord, peers []wgtypes.Peer) error {
+	if len(peers) == 0 {
+		return j.WithdrawDownPeers(r)
+	}
+	keys := make(map[wgtypes.Key]wgtypes.Key, len(peers))
+	owners := make(vpn.SourceOwners)
+	for _, peer := range peers {
+		keys[peer.PublicKey] = peer.PresharedKey
+		for _, ip := range peer.AllowedIPs {
+			owners[iputil.PrefixFromIPNet(ip).Masked()] = peer.PublicKey
+		}
+	}
+	return j.RetainDownPeers(r, func(block string) bool {
+		// Read only the fields emitted by writePeer. Legacy keys can have
+		// different padding bits or line breaks flattened by writeConfigLine.
+		field := func(prefix string) string {
+			line, rest, _ := strings.Cut(block, "\n")
+			block = rest
+			value, _ := strings.CutPrefix(line, prefix)
+			return value
+		}
+		key, keyErr := wgtypes.ParseKey(strings.ReplaceAll(field("PublicKey = "), " ", ""))
+		psk, pskErr := wgtypes.ParseKey(strings.ReplaceAll(field("PresharedKey = "), " ", ""))
+		if current, ok := keys[key]; keyErr != nil || pskErr != nil || !ok || psk != current {
+			return false
+		}
+		for source := range strings.SplitSeq(field("AllowedIPs = "), ", ") {
+			prefix, err := iputil.ParsePrefix(source)
+			if err != nil || owners[prefix] != key {
+				return false
+			}
+		}
+		return true
+	})
 }
