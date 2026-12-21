@@ -178,26 +178,87 @@ func TestPaddedMTUAfterTerminalRoute(t *testing.T) {
 	ip("rule", "del", "pref", "100")
 	ip("route", "add", "default", "dev", "wan")
 	ip("route", "add", "throw", "198.51.100.0/24")
-	ip("rule", "add", "pref", "40000", "lookup", "600")
 	ip("route", "add", "198.51.100.0/24", "table", "600", "dev", "wan", "mtu", "1450")
+	checkRule := func(rule string, want int) {
+		t.Helper()
+		ip(append([]string{"rule", "add", "pref", "39999"}, strings.Fields(rule)...)...)
+		mtu, err := inputs.detect(t.Context(), "departing", false)
+		ip("rule", "del", "pref", "39999")
+		if want == 0 {
+			if !errors.Is(err, ErrAutomaticMTU) {
+				t.Errorf("%s: got MTU %d (%v), want a reachability error", rule, mtu, err)
+			}
+		} else if err != nil || mtu != want {
+			t.Errorf("%s: got MTU %d (%v), want %d", rule, mtu, err, want)
+		}
+	}
+	// Linux inverts the whole selector. Suppression is applied separately
+	// to the result, and a route realm only labels that result.
+	checkRule("not ipproto tcp oif wan lookup 600", 1326)
+	checkRule("not ipproto tcp oif wan lookup 600 suppress_ifgroup 0", 0)
+	checkRule("not ipproto tcp oif wan lookup 600 suppress_ifgroup 1", 1326)
+	checkRule("not ipproto udp oif wan lookup 600", 1326)
+	checkRule("lookup 600 realms 1", 1326)
+	ip("route", "replace", "198.51.100.0/24", "table", "600", "mtu", "1450",
+		"nexthop", "via", "192.0.2.2", "dev", "wan", "nexthop", "via", "192.0.2.3", "dev", "wan")
+	checkRule("lookup 600 suppress_ifgroup 1", 1326)
+	checkRule("lookup 600 suppress_ifgroup 0", 0)
+	ip("route", "replace", "198.51.100.0/24", "table", "600", "dev", "wan", "mtu", "1450")
+	ip("rule", "add", "pref", "40000", "lookup", "600")
 	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1326 {
 		t.Fatalf("throw did not reach later table: %d (%v)", mtu, err)
 	}
 	ip("rule", "add", "pref", "41000", "unreachable")
-	ip("rule", "add", "pref", "39999", "goto", "41000")
-	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
-		t.Errorf("goto skipped the only surviving lookup: %v", err)
-	}
-	ip("rule", "del", "pref", "39999")
-	ip("rule", "add", "pref", "39999", "ipproto", "tcp", "goto", "41000")
-	if mtu, err := inputs.detect(t.Context(), "departing", false); err != nil || mtu != 1326 {
-		t.Errorf("TCP goto affected UDP: %d (%v)", mtu, err)
-	}
-	ip("rule", "del", "pref", "39999")
-	ip("rule", "add", "pref", "39999", "unreachable")
-	if _, err := inputs.detect(t.Context(), "departing", false); !errors.Is(err, ErrAutomaticMTU) {
-		t.Fatalf("masked terminal rule accepted: %v", err)
-	}
+	checkRule("goto 41000", 0)
+	checkRule("ipproto tcp goto 41000", 1326)
+	checkRule("unreachable", 0)
+	checkRule("nop", 1326)
+	// A no-op remains a valid jump target after table 600.
+	ip("rule", "add", "pref", "40001", "nop")
+	checkRule("goto 40001", 0)
+	ip("rule", "del", "pref", "40001")
+	// A possible jump to a terminal rule cannot be rescued by a later
+	// lookup, whether that lookup is skipped or succeeds on another branch.
+	ip("rule", "add", "pref", "39998", "not", "oif", "wan", "goto", "41000")
+	checkRule("goto 41000", 0)
+	checkRule("lookup 500", 0)
+	ip("rule", "del", "pref", "39998")
+	// Jumping to the very next rule and jumping to a missing target
+	// both leave the lookup in table 600 unavoidable.
+	checkRule("oif wan goto 40000", 1326)
+	checkRule("goto 40005", 1326)
+	// The initial IPv4 socket has no bound output device.
+	checkRule("not oif wan goto 41000", 0)
+	checkRule("not oif wan unreachable", 0)
+	checkRule("not oif wan lookup 500", 1286)
+	ip("route", "add", "unreachable", "198.51.100.0/24", "table", "700")
+	checkRule("not oif wan lookup 700", 0)
+	checkRule("lookup 700 suppress_prefixlength 24", 0)
+	// Linux suppresses only a successful winner. A less specific
+	// unreachable route stays hidden behind a suppressed unicast.
+	ip("route", "add", "unreachable", "198.51.0.0/16", "table", "700")
+	ip("route", "replace", "198.51.100.0/24", "table", "700", "dev", "wan", "mtu", "1410")
+	checkRule("lookup 700 suppress_prefixlength 24", 1326)
+	// Retaining this table for winner selection must not expose its
+	// suppressed default to a roaming peer sharing the route dump.
+	ip("route", "add", "default", "table", "700", "dev", "wan", "mtu", "100")
+	inputs.unknownEndpoint = true
+	checkRule("lookup 700 suppress_prefixlength 24", 1326)
+	inputs.unknownEndpoint = false
+	ip("route", "del", "default", "table", "700")
+	ip("route", "replace", "throw", "198.51.100.0/24", "table", "700")
+	checkRule("not oif wan lookup 700", 1326)
+	// Either the jump reaches 600 or the intermediate rule runs. A
+	// successful intermediate lookup still contributes its narrower MTU.
+	ip("rule", "add", "pref", "39998", "oif", "wan", "goto", "40000")
+	checkRule("ipproto tcp unreachable", 1326)
+	checkRule("lookup 700", 1326)
+	checkRule("lookup 500", 1286)
+	checkRule("goto 41000", 0)
+	// One branch ends without any route after the final throw.
+	ip("rule", "del", "pref", "41000")
+	ip("rule", "add", "pref", "41000", "lookup", "700")
+	checkRule("goto 41000", 0)
 }
 
 func TestPassiveMTUUsesUsableDefaultsPerFamily(t *testing.T) {

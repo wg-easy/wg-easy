@@ -66,7 +66,7 @@ for (const backend of ['wg', 'awg'] as const) {
         const condition =
           action === 'add'
             ? `grep -Eq '^AllowedIPs = .*0[.]0[.]0[.]0/0(,|$)' "$CONFIG_FILE"`
-            : 'ip -4 rule show pref 12000 | grep -q .';
+            : 'ip -4 rule show pref 12000 | grep . >/dev/null';
         return `if ${condition}; then ip -4 rule ${action} pref 12000 to ${target} table "${fileTable}"; fi`;
       };
       await api.post('/api/admin/hooks', {

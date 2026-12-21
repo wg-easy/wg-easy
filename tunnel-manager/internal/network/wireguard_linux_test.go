@@ -1067,11 +1067,12 @@ func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
 func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
+	hookLog := filepath.Join(dir, "post-down")
+	output := hookPath(t, "HOOK_LOG", hookLog)
 	m := testManager(t, dir)
 	name := "wgs" + rand.Text()[:10]
 	s := testStartup(t)
-	hookLog := filepath.Join(dir, "post-down")
-	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
+	s.Hooks.PostDown = "echo PostDown >> " + output
 	if _, err := network.StartUserspaceForTest(m, name, vpn.WireGuard, s); err != nil {
 		t.Fatal(err)
 	}
@@ -1146,13 +1147,14 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	t.Helper()
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
+	hookLog := filepath.Join(dir, "down-hooks")
+	output := hookPath(t, "HOOK_LOG", hookLog)
 	m := testManager(t, dir)
 	name := "wgs" + rand.Text()[:10]
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t)) // A passive peer makes Close refresh its endpoint hint.
-	hookLog := filepath.Join(dir, "down-hooks")
-	s.Hooks.PreDown = fmt.Sprintf("echo PreDown >> %q", hookLog)
-	s.Hooks.PostDown = fmt.Sprintf("echo PostDown >> %q", hookLog)
+	s.Hooks.PreDown = "echo PreDown >> " + output
+	s.Hooks.PostDown = "echo PostDown >> " + output
 	// Public reads and live changes target an acknowledged generation.
 	// Recovery deliberately starts with an unacknowledged one.
 	if settingsMethod != "recover" {
@@ -1371,13 +1373,14 @@ func tunnelPing(t *testing.T, deadline time.Time) error {
 func TestStopChecksUserspaceOwnershipAfterPreDown(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
+	log := filepath.Join(dir, "hooks")
+	output := hookPath(t, "HOOK_LOG", log)
 	m := testManager(t, dir)
 	name := "wgd" + rand.Text()[:10]
-	log := filepath.Join(dir, "hooks")
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
-	s.Hooks.PreDown = fmt.Sprintf("echo pre >> %q && ip link set dev \"$INTERFACE\" group 0", log)
-	s.Hooks.PostDown = fmt.Sprintf("echo post >> %q", log)
+	s.Hooks.PreDown = "echo pre >> " + output + ` && ip link set dev "$INTERFACE" group 0`
+	s.Hooks.PostDown = "echo post >> " + output
 	original, err := network.StartUserspaceForTest(m, name, vpn.WireGuard, s)
 	if err != nil {
 		t.Fatal(err)

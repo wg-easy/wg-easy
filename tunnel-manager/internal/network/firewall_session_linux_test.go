@@ -163,11 +163,12 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-fw-session"
 			dir := t.TempDir()
+			hookLog := filepath.Join(dir, "effects")
+			hookOutput := hookPath(t, "HOOK_LOG", hookLog)
 			m := testManager(t, dir)
 			s := testStartup(t)
-			hookLog := filepath.Join(dir, "effects")
-			s.Hooks.PreDown = fmt.Sprintf("echo pre >> %q", hookLog)
-			s.Hooks.PostDown = fmt.Sprintf("echo post >> %q", hookLog)
+			s.Hooks.PreDown = "echo pre >> " + hookOutput
+			s.Hooks.PostDown = "echo post >> " + hookOutput
 			binary, match := "iptables", "-S"
 			method := "tunnel.check"
 			var families []string

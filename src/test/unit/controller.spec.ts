@@ -7,7 +7,35 @@ import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as clients from '#server/features/vpn/clients';
+import { startMaintenance } from '#server/jobs/maintenance';
 import { roles } from '#shared/utils/permissions';
+
+test('the initial expiry sweep does not retry a failed boot before the first scheduled tick', async () => {
+  const { store, control, dir } = await simulatedHost();
+  await lifecycle.stop();
+  await store.hooks.update({ postUp: 'echo up >> "$WG_TEST_HOST/starts"' });
+  await store.oneTimeLinks.save(1, 'expired', '2020-01-01T00:00:00Z');
+  await control('starts');
+  await control('occupied', '51820');
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await lifecycle.start();
+  } finally {
+    errors.mockRestore();
+  }
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  expect((await status()).restartReason).toContain('listen port');
+  await control('occupied');
+  const stop = startMaintenance(lifecycle.maintain);
+  await stop();
+  expect(await store.oneTimeLinks.getByToken('expired')).toBeUndefined();
+  expect(await readFile(join(dir, 'starts'), 'utf8')).toBe('');
+  expect((await status()).restartReason).toContain('listen port');
+  await lifecycle.maintain();
+  expect(await readFile(join(dir, 'starts'), 'utf8')).toBe('up\n');
+  expect(await lifecycle.tunnelReady()).toBe(true);
+});
 
 test('repairs two saved settings independently, then waits for inspection before starting the corrected network', async () => {
   const { store, driver, observe, dir, control } = await simulatedHost();

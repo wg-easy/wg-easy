@@ -106,17 +106,18 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 	for _, phase := range []string{"prepare", "recover", "PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
 			enterNetworkNamespace(t)
-			proc := writableIPv6Conf(t)
+			proc := hookPath(t, "IPV6_CONF", writableIPv6Conf(t))
 			dir := t.TempDir()
+			log := filepath.Join(dir, "down-hooks")
+			disable := "echo 1 > " + proc + "/default/disable_ipv6 && echo ran >> " + hookPath(t, "HOOK_LOG", log)
 			m := testManager(t, dir)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			log := filepath.Join(dir, "down-hooks")
 			switch phase {
 			case "PreDown":
-				s.Hooks.PreDown = fmt.Sprintf("echo 1 > %q && echo ran >> %q", filepath.Join(proc, "default/disable_ipv6"), log)
+				s.Hooks.PreDown = disable
 			case "PostDown":
-				s.Hooks.PostDown = fmt.Sprintf("echo 1 > %q && echo ran >> %q", filepath.Join(proc, "default/disable_ipv6"), log)
+				s.Hooks.PostDown = disable
 			}
 			original, err := m.StartTunnel(name, "wireguard", s)
 			if err != nil {
@@ -213,17 +214,17 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 	for _, mode := range []string{"IPv4 only", "cold PreUp enables IPv6", "PreUp enables IPv6", "PreDown restores default", "PostDown restores default"} {
 		t.Run(mode, func(t *testing.T) {
 			enterNetworkNamespace(t)
-			proc := writableIPv6Conf(t)
+			proc := hookPath(t, "IPV6_CONF", writableIPv6Conf(t))
 			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			knob := filepath.Join(proc, "default/disable_ipv6")
+			knob := proc + "/default/disable_ipv6"
 			switch mode {
 			case "PreDown restores default":
-				s.Hooks.PreDown = fmt.Sprintf("echo 0 > %q", knob)
+				s.Hooks.PreDown = "echo 0 > " + knob
 			case "PostDown restores default":
-				s.Hooks.PreDown = fmt.Sprintf("echo 1 > %q", knob)
-				s.Hooks.PostDown = fmt.Sprintf("echo 0 > %q", knob)
+				s.Hooks.PreDown = "echo 1 > " + knob
+				s.Hooks.PostDown = "echo 0 > " + knob
 			}
 			warm := mode != "cold PreUp enables IPv6"
 			if warm {
@@ -239,7 +240,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			case "IPv4 only":
 				s.DisableIPv6 = true
 			case "PreUp enables IPv6", "cold PreUp enables IPv6":
-				s.Hooks.PreUp = fmt.Sprintf("echo 0 > %q", filepath.Join(proc, "%i/disable_ipv6"))
+				s.Hooks.PreUp = "echo 0 > " + proc + "/%i/disable_ipv6"
 			}
 			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
 			if err != nil {

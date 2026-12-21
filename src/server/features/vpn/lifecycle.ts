@@ -1135,7 +1135,7 @@ function amneziaCheck(settings: ReturnType<typeof tunnelSettings>) {
   }
 }
 
-export function maintain() {
+export function maintain(run: 'startup' | 'scheduled' = 'scheduled') {
   return enqueue(async () => {
     const database = getDatabase();
     const expired = await database.transaction(async (tx) => {
@@ -1178,7 +1178,9 @@ export function maintain() {
       }
       const targets = host?.access.maintenanceTargets(expired) ?? expired;
       await applyRevocation(database, expired.length, targets);
-    } else if (host) {
+    } else if (host && run === 'scheduled') {
+      // Boot already reconciled the tunnel. Sweep expiries immediately,
+      // but leave a second attempt to the timer or an explicit restart.
       await reconcile(database);
     }
   });

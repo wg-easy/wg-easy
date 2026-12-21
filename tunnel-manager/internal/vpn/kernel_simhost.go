@@ -3,6 +3,7 @@
 package vpn
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"slices"
@@ -81,9 +82,17 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 				}
 			}
 		}
-		if cfg.HeaderProtectionKey != nil {
-			d.HeaderProtectionKey = cfg.HeaderProtectionKey
-		}
+		d.I1, d.I2, d.I3 = effective(cfg.I1, d.I1), effective(cfg.I2, d.I2), effective(cfg.I3, d.I3)
+		d.I4, d.I5 = effective(cfg.I4, d.I4), effective(cfg.I5, d.I5)
+		d.HeaderProtectionKey = cmp.Or(cfg.HeaderProtectionKey, d.HeaderProtectionKey)
+		d.ContentPaddingAddition = cmp.Or(cfg.ContentPaddingAddition, d.ContentPaddingAddition)
+		d.RekeyAfterTime = cmp.Or(cfg.RekeyAfterTime, d.RekeyAfterTime)
+		d.RekeyTimeout = cmp.Or(cfg.RekeyTimeout, d.RekeyTimeout)
+		d.RejectAfterTime = cmp.Or(cfg.RejectAfterTime, d.RejectAfterTime)
+		d.KeepaliveTimeout = cmp.Or(cfg.KeepaliveTimeout, d.KeepaliveTimeout)
+		d.MaxHandshakeAttempts = cmp.Or(cfg.MaxHandshakeAttempts, d.MaxHandshakeAttempts)
+		d.RandomTrailers = effective(cfg.RandomTrailers, d.RandomTrailers)
+		d.DisableCookies = effective(cfg.DisableCookies, d.DisableCookies)
 		if cfg.ReplacePeers {
 			d.Peers = nil
 		}

@@ -16,19 +16,62 @@ import (
 )
 
 func TestCommandPreservesRejectionDuringDrain(t *testing.T) {
-	binary := filepath.Join(t.TempDir(), "iptables")
-	script := "#!/bin/sh\necho 'chain exists' >&2\nsleep 3 &\nexit 1\n"
-	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel()
-	output, err := command(ctx, binary, "", "-N", "existing")
+	output, err := commandWithHelper(t, "echo 'chain exists' >&2; exit 1", 250*time.Millisecond)
 	// A failed creation must never authorize cleanup of a foreign chain.
 	exit, ok := errors.AsType[*exec.ExitError](err)
 	if !ok || exit.ExitCode() != 1 || errors.Is(err, context.DeadlineExceeded) || output != "chain exists\n" {
 		t.Fatalf("lost completed rejection: output=%q, err=%v", output, err)
 	}
+}
+
+func TestCommandStopsHelpers(t *testing.T) {
+	for _, tc := range []struct {
+		name, wrapper string
+		timeout       time.Duration
+		want          error
+	}{
+		{"waiting wrapper", "wait", 250 * time.Millisecond, context.DeadlineExceeded},
+		{"exited wrapper", "exit 0", 250 * time.Millisecond, context.DeadlineExceeded},
+		{"drain timeout", "exit 0", 5 * time.Second, exec.ErrWaitDelay},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := commandWithHelper(t, tc.wrapper, tc.timeout)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("expected %v, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func commandWithHelper(t *testing.T, wrapper string, timeout time.Duration) (string, error) {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "iptables")
+	script := "#!/bin/sh\nsleep 5 &\necho $! > \"$0.pid\"\n" + wrapper + "\n"
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	output, cmdErr := command(ctx, binary, "", "-N", "existing")
+	pid, err := os.ReadFile(binary + ".pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A container's init may not have reaped the orphan yet.
+	stat := filepath.Join("/proc", strings.TrimSpace(string(pid)), "stat")
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		data, err := os.ReadFile(stat)
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(string(data), ") Z ") {
+			return output, cmdErr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("helper survived cancellation (%s)", stat)
+	return output, cmdErr
 }
 
 func TestCommandDrainsOutputWhileWritingRestore(t *testing.T) {

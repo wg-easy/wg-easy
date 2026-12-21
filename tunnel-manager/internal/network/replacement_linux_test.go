@@ -38,13 +38,14 @@ func TestSaveStagesGatewayWithoutTeardown(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	const name = "wg-staged"
+	log := filepath.Join(dir, "hook phases $TABLE %i {{device}}")
+	output := hookPath(t, "HOOK_LOG", log)
 	m := testManager(t, dir)
 	s := testStartup(t)
 	s.RoutingTable = "100"
 	s.Clients = testClients(testKey(t))
-	log := filepath.Join(dir, "phases")
-	s.Hooks.PreDown = "echo pre >> " + log
-	s.Hooks.PostDown = "echo post >> " + log
+	s.Hooks.PreDown = "echo pre >> " + output
+	s.Hooks.PostDown = "echo post >> " + output
 	original, err := m.StartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)

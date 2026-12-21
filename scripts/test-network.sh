@@ -52,6 +52,13 @@ if [[ "$driver" == userspace ]]; then
     TestDeletionInvalidatesPortCheck)
   network_test "-test.run=$userspace_tests" -e WG_TEST_DENY_MOUNT=1
 else
+  # On non-Linux hosts the portable Go suite cannot run the Linux-only
+  # cancellation and routing tests. Run them here without NET_ADMIN.
+  for package in firewall netlinkctx policy; do
+    GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go test -c -o "$dir/$package.test" "./internal/$package"
+    docker run --rm --network none -v "$dir/$package.test:/check.test:ro" "$image" /check.test -test.v
+  done
+
   # Only these cases mount procfs or bind-mount test paths. Deny mount(2) for
   # everything else even on hosts without Docker's default AppArmor profile.
   mount_tests=$(test_names \

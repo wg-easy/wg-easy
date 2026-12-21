@@ -30,6 +30,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Keep paths out of the hook source. Both hook placeholders and Bash would
+// otherwise interpret parts of a temporary directory name. Bind down-hook
+// paths before testManager so they remain available through manager cleanup.
+func hookPath(t *testing.T, name, path string) string {
+	t.Helper()
+	key := "WG_TEST_" + name
+	t.Setenv(key, path)
+	return `"$` + key + `"`
+}
+
 func TestMain(m *testing.M) {
 	hooks.MaybeRunSupervisor()
 	if os.Getenv("WG_TEST_DENY_MOUNT") == "1" {
@@ -145,11 +155,12 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
+			log := filepath.Join(dir, "hook-runs")
+			output := hookPath(t, "HOOK_LOG", log)
 			m := testManager(t, dir)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			log := filepath.Join(dir, "hook-runs")
-			command := fmt.Sprintf("wg set wg-port-owner listen-port %d && echo ran >> %q", tc.port, log)
+			command := fmt.Sprintf("wg set wg-port-owner listen-port %d && echo ran >> %s", tc.port, output)
 			if tc.phase == "PreDown" {
 				s.Hooks.PreDown = command
 			} else {

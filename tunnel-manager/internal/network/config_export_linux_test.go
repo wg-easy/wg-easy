@@ -78,12 +78,12 @@ func TestDownHookChangesConfigExport(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-export"
 			dir := t.TempDir()
-			path := filepath.Join(dir, name+".conf")
+			path := hookPath(t, "EXPORT", filepath.Join(dir, name+".conf"))
 			m := testManager(t, dir)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			block := fmt.Sprintf("rm %q && mkdir %q", path, path)
-			repair := fmt.Sprintf("rmdir %q", path)
+			block := "rm " + path + " && mkdir " + path
+			repair := "rmdir " + path
 			switch phase {
 			case "PreDown blocks":
 				s.Hooks.PreDown = block
@@ -162,7 +162,7 @@ func TestExportCanFailAfterAdmission(t *testing.T) {
 				}
 			}
 			log := filepath.Join(dir, "pre-up")
-			s.Hooks.PreUp = fmt.Sprintf("echo ran >> %q", log)
+			s.Hooks.PreUp = "echo ran >> " + hookPath(t, "HOOK_LOG", log)
 			s.AddressPlan = strings.Repeat("c", 64)
 			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
 			if err != nil {

@@ -17,7 +17,7 @@ type markSelector struct{ value, mask uint32 }
 // Inverting the whole rule changes whether a non-UDP selector matches,
 // never whether its match depends on the UDP socket mark.
 func (r rule) usesUDPMark() bool {
-	return r.hasMark && r.mask != 0 && (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP)
+	return !r.nop && r.hasMark && r.mask != 0 && (r.ipProtocol == 0 || r.ipProtocol == unix.IPPROTO_UDP)
 }
 
 func availableMark(preferred uint32, rules []rule) (uint32, error) {

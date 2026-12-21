@@ -111,6 +111,8 @@ The public server export can include staged fields. The [shutdown snapshot](inte
 
 ### Recovery and compatibility
 
+After the boot attempt, [maintenance](../src/server/jobs/maintenance.ts) immediately expires clients and one-time links. The first scheduled tick retries recoverable startup failures after one minute. An administrator can restart sooner. A failed hook that requires inspection still waits for an explicit restart.
+
 The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a failed checkpoint while it knows the result, including when a rename was visible before directory sync failed. A command known never to have launched can be retried. An uncertain command requires inspection. Shutdown closes stdin to cancel active work before draining the application queue. Unfinished cleanup remains in the journal for the next manager.
 
 [Recovery](internal/network/hooks.go) verifies namespace, link group, index, protocol and any required private userspace socket identity. Older Go records may identify the link by its ownership alternate name. A missing AmneziaWG flag denotes WireGuard. Preserve legacy hook failure markers and the explicit acknowledgement path. Only after recorded generations are recovered can migration adopt an untracked kernel VPN on the configured name. An untracked userspace tunnel needs operator intervention.
@@ -159,7 +161,7 @@ For changes to grant confirmation, exercise a [retained link](internal/network/g
 
 The [failure sweeps](internal/api/effects_simhost_test.go) record the host writes for a filtered start with a default route and for removal of a live peer. They inject a failure before and after each write. Startup must clean up the failed generation. Removal must leave the retired peer absent or the link down. The tests check the removal proof before retrying and verify that service recovers without the retired peer. Use `simhost.Effect` for new simulated writes so the sweeps discover them. Trace only nonsecret details.
 
-For changes to the Linux driver or host interactions, run `pnpm test:e2e test/e2e/lifecycleModel.spec.ts` in `src`, then `bash scripts/test-network.sh` from the repository root using the image it built. The [replay guide](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures) lists the simulated resources and supported Linux cases.
+For changes to the Linux driver or host interactions, run `pnpm test:e2e test/e2e/lifecycleModel.spec.ts` in `src`, then `bash scripts/test-network.sh` from the repository root using the image it built. The default run also executes Linux firewall, netlink and policy tests in Docker, including on macOS. The [policy test](internal/policy/rules_linux_test.go) compares the walk through uncertain selectors with every concrete flow in a small routing policy. The [replay guide](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures) lists the simulated resources and supported Linux cases.
 
 Keep a minimal failing replay for each broken guarantee. Prove that the fault fired at the intended step, then inspect the host and database immediately after failure, before maintenance can repair them. Repeat the same operation after removing the fault. For example, a busy SQLite writer test should observe `SQLITE_BUSY` before releasing the writer. A failed restart should check that the original route, listener and grants survived and count every address write, even if it repeated the previous value.
 

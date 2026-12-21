@@ -536,7 +536,9 @@ func rejectedRoamingRestart(t *testing.T, roamBack bool) {
 	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
 	runCommand(t, "ip", "link", "set", "wan", "up")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan")
-	s.Hooks.PostUp = "ip route get 198.51.100.99 | grep -q 'dev wan' && ip route add 198.51.100.99/32 dev wan"
+	// Drain all of ip's output. An early grep exit can give ip SIGPIPE
+	// while it prints the cache line, failing the hook under pipefail.
+	s.Hooks.PostUp = "ip route get 198.51.100.99 | grep 'dev wan' >/dev/null && ip route add 198.51.100.99/32 dev wan"
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatalf("pool diverted the passive endpoint before PostUp installed its exception: %v", err)
 	}

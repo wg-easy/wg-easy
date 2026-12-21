@@ -442,7 +442,7 @@ func TestAutomaticMTUAfterPostUp(t *testing.T) {
 			key := testKey(t)
 			s.Clients = testClients(key)
 			s.Clients[0].ServerEndpoint = new("192.0.2.2:51820")
-			s.Hooks.PostUp = `ip link show dev {{interface}} | grep -q "mtu 1440 " && ip rule add pref 100 to 192.0.2.2 table 100` + tc.extraHook
+			s.Hooks.PostUp = `ip link show dev {{interface}} | grep "mtu 1440 " >/dev/null && ip rule add pref 100 to 192.0.2.2 table 100` + tc.extraHook
 
 			m := testManager(t, t.TempDir())
 			const name = "wg-postup-mtu"
@@ -487,7 +487,7 @@ func TestAutomaticMTUUsesStartupSocketMark(t *testing.T) {
 	key := testKey(t)
 	s.Clients = testClients(key, "::/0")
 	s.Clients[0].ServerEndpoint = new("198.51.100.2:51820")
-	s.Hooks.PostUp = `ip link show dev {{interface}} | grep -q "mtu 1340 "`
+	s.Hooks.PostUp = `ip link show dev {{interface}} | grep "mtu 1340 " >/dev/null`
 	const name = "wg-mark-mtu"
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)

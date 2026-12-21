@@ -353,7 +353,7 @@ test('starts with a site conflict, preserves hook and backup routes, and retries
     headers: { Origin: app.url },
     data: {
       preUp: `ip route replace ${siteSubnet} dev eth0; ip route replace ${backup} dev eth0 metric 500`,
-      postUp: `ip route get 192.0.2.1 | grep -q "dev %i"; ip -4 route add ${manual} dev %i # office`,
+      postUp: `ip route get 192.0.2.1 | grep "dev %i" >/dev/null; ip -4 route add ${manual} dev %i # office`,
       preDown: '',
       postDown: '',
     },

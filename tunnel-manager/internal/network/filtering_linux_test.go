@@ -248,7 +248,7 @@ func testFilterPolicyAfterPreparation(t *testing.T, fault string) {
 	s.Clients = testClients(testKey(t))
 	dir := t.TempDir()
 	log := filepath.Join(dir, "hook")
-	command := fmt.Sprintf("echo ran >> %q", log)
+	command := "echo ran >> " + hookPath(t, "HOOK_LOG", log)
 	if fault == "outbound guard" {
 		s.Hooks.PreUp = command
 	} else {
@@ -401,7 +401,7 @@ func TestPreflightChecksFilterRulesBeforeTheirFirstUse(t *testing.T) {
 			if err := m.CheckStart(name, vpn.WireGuard, nil, s); err == nil || !strings.Contains(err.Error(), "-restore") {
 				t.Fatalf("preflight without %s: %v", extension, err)
 			}
-			s.Hooks.PreUp = fmt.Sprintf("ln -s %q %q", module, private)
+			s.Hooks.PreUp = "ln -s " + hookPath(t, "MODULE", module) + " " + hookPath(t, "LINK", private)
 			err := m.CheckStart(name, vpn.WireGuard, nil, s)
 			if (err != nil) != (extension == "comment") {
 				t.Fatalf("preflight with PreUp restoring %s: %v", extension, err)
@@ -643,6 +643,8 @@ func TestHookFreeTeardownProtectsRollbackUntilFirewallCleanup(t *testing.T) {
 func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
+	log := filepath.Join(dir, "down.log")
+	output := hookPath(t, "DOWN_LOG", log)
 	m := testManager(t, dir)
 	const name = "wg-postdown"
 	s := testStartup(t)
@@ -651,9 +653,7 @@ func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
 	s.RoutingTable = "100"
 	key := testKey(t)
 	s.Clients = testClients(key, "192.0.2.0/24")
-	log := filepath.Join(dir, "down.log")
-	t.Setenv("WG_TEST_DOWN_LOG", log)
-	s.Hooks.PostDown = `grep '^Table = ' "$CONFIG_FILE" >> "$WG_TEST_DOWN_LOG"`
+	s.Hooks.PostDown = `grep '^Table = ' "$CONFIG_FILE" >> ` + output
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -670,12 +670,14 @@ func TestCleanupRetryPreservesPostDownConfig(t *testing.T) {
 	if err := os.WriteFile(pending, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("WG_TEST_PENDING", pending)
+	t.Setenv("REAL_IPTABLES", iptables)
 	script := fmt.Sprintf(`#!/bin/sh
-if test -f %q && ! ip link show dev %q >/dev/null 2>&1; then
-  %q -A host_filter -j %q && rm %q || exit 1
+if test -f "$WG_TEST_PENDING" && ! ip link show dev %s >/dev/null 2>&1; then
+  "$REAL_IPTABLES" -A host_filter -j %s && rm "$WG_TEST_PENDING" || exit 1
 fi
-exec %q "$@"
-`, pending, name, iptables, chain, pending, iptables)
+exec "$REAL_IPTABLES" "$@"
+`, name, chain)
 	if err := os.WriteFile(filepath.Join(wrapper, "iptables"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}

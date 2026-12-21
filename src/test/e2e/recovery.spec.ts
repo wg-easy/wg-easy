@@ -1238,9 +1238,10 @@ test('recovers the serving subnet after a crash between PostUp and the SQLite co
   }
   await app.startProcess();
   await expect(async () => {
-    expect(await app.read('/tmp/addresses-at-teardown')).toBe('10.91.0.2');
-    await scenario.expectReplacement(interrupted);
+    expect((await request.get('/api/health')).status()).toBe(204);
   }).toPass({ timeout: 10_000 });
+  expect(await app.read('/tmp/addresses-at-teardown')).toBe('10.91.0.2');
+  await scenario.expectReplacement(interrupted);
 });
 
 test('maintenance resumes a corrected PreDown checkpoint without repeating the hook', async ({
@@ -1761,7 +1762,16 @@ test('recovers down hooks with the running file after a deferred table change', 
   );
   expect((await request.get('/api/health')).status()).toBe(204);
 
+  const restoredLog = [
+    'PostUp 100 100 100',
+    'PreDown 100 100 auto',
+    'PostDown 100 100 auto',
+    'PostUp 100 100 auto',
+  ];
+  const tables = () => app.read('/tmp/tables');
+  expect(await tables()).toBe(restoredLog.join('\n'));
   await app.stopProcess('KILL');
+  expect(await tables()).toBe(restoredLog.join('\n'));
   await app.startProcess();
   await expect(async () => {
     const status = await json(iface);
@@ -1772,22 +1782,18 @@ test('recovers down hooks with the running file after a deferred table change', 
     expect(status.routingRestartReason).toContain('tunnel is down');
     expect(status.restartReason).toBe(status.routingRestartReason);
   }).toPass({ timeout: 10_000 });
+  const recoveredLog = [
+    ...restoredLog,
+    'PreDown 100 100 auto',
+    'PostDown 100 100 auto',
+  ];
+  expect(await tables()).toBe(recoveredLog.join('\n'));
   await app.shell('ip -4 rule del ' + hostRule);
   await post(iface + '/restart');
   expect((await json(iface)).restartRequired).toBe(false);
-  await expect
-    .poll(() => app.read('/tmp/tables'))
-    .toBe(
-      [
-        'PostUp 100 100 100',
-        'PreDown 100 100 auto',
-        'PostDown 100 100 auto',
-        'PostUp 100 100 auto',
-        'PreDown 100 100 auto',
-        'PostDown 100 100 auto',
-        'PostUp auto auto auto',
-      ].join('\n')
-    );
+  expect(await tables()).toBe(
+    [...recoveredLog, 'PostUp auto auto auto'].join('\n')
+  );
 });
 
 test('retains both failed hook names and guards the old filtered link during an explicit restart', async ({
@@ -1928,9 +1934,10 @@ test('keeps a failed boot hook stopped across container replacement until an adm
   };
   await post(hooksUrl, hooks);
   const expectStopped = async (api: APIRequestContext, origin: string) => {
+    let session: Awaited<ReturnType<typeof admin>> | undefined;
     await expect(async () => {
-      const { json } = await admin(api, origin);
-      expect(await json(iface)).toMatchObject({
+      session ??= await admin(api, origin);
+      expect(await session.json(iface)).toMatchObject({
         restartRequired: true,
         restartReason: expect.stringContaining('PostUp failed for wg0'),
       });

@@ -332,7 +332,7 @@ func TestRecoverLegacyWildcardName(t *testing.T) {
 		}
 		record := &state.HookRecord{Name: old, Index: link.Attrs().Index,
 			Namespace: strings.TrimSpace(string(boot)) + "/" + ns, Filtering: true, Env: hooks.Environment{DisableIPv6: true},
-			PreDown: `ip -o link show dev "$INTERFACE" | grep -q 'state DOWN'`}
+			PreDown: `ip -o link show dev "$INTERFACE" | grep 'state DOWN' >/dev/null`}
 		if err := journal.Save(record, state.HookReady); err != nil {
 			t.Fatal(err)
 		}
@@ -520,9 +520,6 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-mnt-sock"
 			dir := t.TempDir()
-			m := testManager(t, dir)
-			s := testStartup(t)
-			s.Clients = testClients(testKey(t))
 			public := "/var/run/amneziawg/" + name + ".sock"
 			source := public
 			if tc.foreign {
@@ -532,7 +529,13 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 				}
 			}
 			marker := filepath.Join(dir, "mount-socket")
-			s.Hooks.PreDown = fmt.Sprintf("if test -f %q; then rm %q && mount -o bind %q %q; fi", marker, marker, source, public)
+			once := hookPath(t, "MARKER", marker)
+			src := hookPath(t, "SOURCE", source)
+			dst := hookPath(t, "SOCKET", public)
+			m := testManager(t, dir)
+			s := testStartup(t)
+			s.Clients = testClients(testKey(t))
+			s.Hooks.PreDown = fmt.Sprintf("if test -f %[1]s; then rm %[1]s && mount -o bind %[2]s %[3]s; fi", once, src, dst)
 			s.Hooks.PostDown = tc.postDown
 			link, err := m.StartTunnel(name, vpn.AmneziaWG, s)
 			if err != nil {
@@ -545,6 +548,16 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 			if !control.Userspace {
 				t.Skip("requires userspace AmneziaWG")
 			}
+			t.Cleanup(func() {
+				// Preparation can fail before PreDown consumes the marker.
+				// Disarm it before the manager runs its shutdown hooks.
+				if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Error(err)
+				}
+				if err := unix.Unmount(public, 0); err != nil && err != unix.EINVAL && err != unix.ENOENT {
+					t.Error(err)
+				}
+			})
 			if err := os.WriteFile(marker, nil, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -553,11 +566,6 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = m.Recover(name, true)
-			t.Cleanup(func() {
-				if err := unix.Unmount(public, 0); err != nil && err != unix.EINVAL && err != unix.ENOENT {
-					t.Error(err)
-				}
-			})
 			if !errors.Is(err, tc.want) || !errors.Is(err, network.ErrRestartRejected) {
 				t.Fatalf("recovery = %v, want retained generation and %v", err, tc.want)
 			}

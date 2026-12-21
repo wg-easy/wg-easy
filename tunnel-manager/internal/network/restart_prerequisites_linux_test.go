@@ -26,15 +26,16 @@ func TestPostDownRestoresOperatorFilter(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, chain = "wg-filter", "WG_CLIENTS_wg-filter"
 	dir := t.TempDir()
+	rules := filepath.Join(dir, "operator's $TABLE.rules")
+	input := hookPath(t, "OPERATOR_RULES", rules)
 	m := testManager(t, dir)
 	s := testStartup(t)
 	s.Firewall.Enabled = new(true)
 	s.Clients = testClients(testKey(t))
-	rules := filepath.Join(dir, "operator.rules")
 	if err := os.WriteFile(rules, []byte("*filter\n:"+chain+" - [0:0]\n-A "+chain+" -j RETURN\nCOMMIT\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s.Hooks.PostDown = fmt.Sprintf("iptables-restore --noflush < %q", rules)
+	s.Hooks.PostDown = "iptables-restore --noflush < " + input
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestDownHookChangesBash(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			down := fmt.Sprintf("%q %q", remove, private)
+			down := hookPath(t, "UNLINK", remove) + " " + hookPath(t, "BASH_LINK", private)
 			m := testManager(t, dir)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
@@ -247,14 +248,15 @@ func TestDownHookChangesDriver(t *testing.T) {
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", private)
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
-			m := testManager(t, dir)
-			command := fmt.Sprintf("ln -sf /bin/false %q", private)
+			driver := hookPath(t, "DRIVER_LINK", private)
+			restore := "ln -sf " + hookPath(t, "DRIVER_SOURCE", original) + " " + driver
+			command := "ln -sf /bin/false " + driver
 			expected := "executable changed"
 			switch tc.change {
 			case "repaired by PostDown":
-				s.Hooks.PostDown = fmt.Sprintf("ln -sf %q %q", original, private)
+				s.Hooks.PostDown = restore
 			case "previous executable":
-				command = fmt.Sprintf("ln -sf %q %q", original, private)
+				command = restore
 			case "TUN", "wrong TUN device":
 				netDir := t.TempDir()
 				if tc.change == "wrong TUN device" {
@@ -262,7 +264,7 @@ func TestDownHookChangesDriver(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				command = fmt.Sprintf("mount --bind %q /dev/net", netDir)
+				command = "mount --bind " + hookPath(t, "NET_DIR", netDir) + " /dev/net"
 				expected = "/dev/net/tun"
 				t.Cleanup(func() {
 					if err := unix.Unmount("/dev/net", 0); err != nil && !errors.Is(err, unix.EINVAL) {
@@ -275,6 +277,7 @@ func TestDownHookChangesDriver(t *testing.T) {
 			} else {
 				s.Hooks.PostDown = command
 			}
+			m := testManager(t, dir)
 			serving, err := m.StartTunnel(name, kind, s)
 			if err != nil {
 				t.Fatal(err)

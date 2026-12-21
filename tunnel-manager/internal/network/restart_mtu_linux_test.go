@@ -212,6 +212,25 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 			"default dev wan mtu 100",
 			"throw 10.8.0.0/20",
 		}},
+		{name: "reply route cannot hide a narrow fallback", narrow: true, noUDPRoute: true, routes: []string{
+			"default dev wan mtu 100",
+			"throw 10.8.0.0/20",
+			endpoint + "/32 dev wan mtu 1500 table 600",
+		}, rules: []string{"pref 100 from 192.0.2.1 lookup 600"}},
+		{name: "reply throw leaves initial route intact", routes: []string{
+			"default dev wan mtu 100",
+			"10.8.0.0/16 dev wan mtu 1500",
+			"throw 10.8.0.0/20 table 600",
+		}, rules: []string{"pref 100 from 192.0.2.1 goto 40000", "pref 40000 lookup 600"}},
+		{name: "reply rejection leaves initial route intact", routes: []string{
+			"default dev wan mtu 100",
+			"10.8.0.0/16 dev wan mtu 1500",
+		}, rules: []string{"pref 100 from 192.0.2.1 unreachable"}},
+		{name: "terminal reply route leaves initial route intact", routes: []string{
+			"default dev wan mtu 100",
+			"10.8.0.0/16 dev wan mtu 1500",
+			"unreachable 10.8.0.0/20 table 600",
+		}, rules: []string{"pref 100 from 192.0.2.1 lookup 600 suppress_prefixlength 24"}},
 		{name: "terminal rule uses narrow default", narrow: true, noUDPRoute: true, routes: []string{
 			"default dev wan mtu 100",
 			"10.8.0.0/16 dev wan mtu 1500",

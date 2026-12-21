@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/netlinkctx"
@@ -168,22 +167,28 @@ func (g *Gateway) Install(ctx context.Context, name string, index int, port uint
 		if err != nil {
 			return err
 		}
-		if slices.ContainsFunc(live, func(other rule) bool { return other.priority == r.Priority }) {
-			return occupiedPriority(r.IPv6, r.Priority)
+		if err := checkPriority(live, r.IPv6, r.Priority); err != nil {
+			return err
 		}
 		g.Rules = append(g.Rules, r)
 		if err := save(); err != nil {
 			return err
 		}
-		if err := netlink.RuleAdd(g.selector(r)); err != nil {
-			// EEXIST is a definitive refusal. With a lost acknowledgement,
-			// retain the journal entry until the exact selector is confirmed absent.
-			if !errors.Is(err, unix.EEXIST) {
+		// If cancellation happened during the journal write, no request
+		// was sent. Drop that claim just as for a confirmed collision.
+		err = ctx.Err()
+		if err == nil {
+			err = g.changeRule(ctx, unix.RTM_NEWRULE, r)
+			// A lost acknowledgement requires proof of absence before
+			// releasing ownership of this exact selector.
+			if err != nil && !errors.Is(err, unix.EEXIST) {
 				live, readErr := readRules(ctx, r.IPv6)
 				if readErr != nil || slices.ContainsFunc(live, func(other rule) bool { return g.matches(other, r) }) {
 					return errors.Join(err, readErr)
 				}
 			}
+		}
+		if err != nil {
 			g.Rules = g.Rules[:len(g.Rules)-1]
 			return errors.Join(err, save())
 		}

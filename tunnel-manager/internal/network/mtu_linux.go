@@ -354,6 +354,12 @@ type mtuPath struct {
 	route mtuRoute
 	index int
 	mtu   int
+	group *uint32
+}
+
+func (path mtuPath) possible(lookup policy.Lookup) bool {
+	possible, _ := lookup.Accepts(path.route.prefix.Bits(), path.group)
+	return possible
 }
 
 type mtuPaths []mtuPath
@@ -369,7 +375,7 @@ func (paths mtuPaths) smallest(ctx context.Context, tables policy.PrefixLookups,
 			continue
 		}
 		if r.matchesEndpoint(endpoints, path.index, func(ep mtuEndpoint) bool {
-			return (defaults || !ep.fallbackOnly) && tables.Match(r.table, uint8(r.prefix.Bits()), netip.AddrPortFrom(ep.addr, ep.port), ep.vrf)
+			return (defaults || !ep.fallbackOnly) && tables.Match(r.table, netip.AddrPortFrom(ep.addr, ep.port), ep.vrf, path.possible)
 		}) {
 			smallest = path.mtu
 		}
@@ -399,14 +405,14 @@ func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLook
 		}
 		r := path.route
 		if r.tos != 0 || !r.prefix.Contains(ep.addr) || path.index != 0 && ep.index != 0 && ep.index != path.index ||
-			!tables.Match(r.table, uint8(r.prefix.Bits()), socket, ep.vrf) {
+			!tables.Match(r.table, socket, ep.vrf, nil) {
 			continue
 		}
 		if mayChange {
 			// A down hook may withdraw the preferred route or change the rules.
 			if r.terminal {
 				fallback = true
-			} else if path.mtu > 0 && (limit == 0 || path.mtu < limit) {
+			} else if path.mtu > 0 && (limit == 0 || path.mtu < limit) && tables.Match(r.table, socket, ep.vrf, path.possible) {
 				limit = path.mtu
 			}
 			continue
@@ -425,53 +431,57 @@ func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLook
 		return limit, fallback || limit == 0, ctx.Err()
 	}
 	mark, port := uint32(inputs.firewallMark), uint16(inputs.listenPort)
-	if inputs.transportPadding != 0 {
-		// Check reachability independently. A later source-specific route
-		// cannot rescue an initial lookup that fails or hits a terminal rule.
-		var reachable bool
-		rules.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
-			if table == 0 || ctx.Err() != nil {
-				return true
-			}
-			path, ok := initial[table]
-			if !ok || uint32(path.route.prefix.Bits()) < shortest {
-				return false
-			}
-			reachable = reachable || path.mtu > 0
-			return path.route.terminal || path.mtu > 0 // A throw continues.
-		})
-		if err := ctx.Err(); err != nil {
-			return 0, false, err
-		}
-		if !reachable {
-			return 0, false, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, socket)
-		}
-	}
-	// Bound both the first packet and replies with a selected source.
-	replies.VisitLookups(socket, mark, port, ep.vrf, func(table, shortest uint32) bool {
-		if table == 0 {
-			fallback = true // The routing policy rejects this lookup.
+	// A reply with a selected source can have a route even when the
+	// first packet needs startup's fallback.
+	complete := rules.VisitLookups(socket, mark, port, ep.vrf, func(lookup policy.Lookup) bool {
+		if lookup.Table == 0 || ctx.Err() != nil {
+			fallback = true
 			return true
 		}
-		best, found := preferred[table]
-		certain := found && uint32(best.prefix.Bits()) >= shortest
-		for _, path := range matching[table] {
+		path, ok := initial[lookup.Table]
+		if !ok {
+			return false
+		}
+		// Terminal errors precede suppression of successful routes.
+		if path.route.terminal {
+			fallback = true
+			return true
+		}
+		_, certain := lookup.Accepts(path.route.prefix.Bits(), path.group)
+		return path.mtu > 0 && certain
+	})
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	fallback = fallback || !complete
+	if fallback && inputs.transportPadding != 0 {
+		return 0, false, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, socket)
+	}
+	// Bound usable paths for both the initial packet and replies. A
+	// rejected reply cannot carry traffic or change the initial fallback.
+	replies.VisitLookups(socket, mark, port, ep.vrf, func(lookup policy.Lookup) bool {
+		if lookup.Table == 0 {
+			return true
+		}
+		best, found := preferred[lookup.Table]
+		stop := found
+		for _, path := range matching[lookup.Table] {
 			if ctx.Err() != nil {
 				return true
 			}
 			r := path.route
-			if uint32(r.prefix.Bits()) < shortest || found && r.compare(best) > 0 {
+			if r.terminal || found && r.compare(best) > 0 {
 				continue
 			}
-			if r.terminal {
-				fallback = true
-			} else if path.mtu == 0 {
-				certain = false // A throw route continues at the next rule.
-			} else if limit == 0 || path.mtu < limit {
+			possible, certain := lookup.Accepts(r.prefix.Bits(), path.group)
+			if path.mtu == 0 || !certain {
+				stop = false // A throw or a suppressed route continues.
+			}
+			if possible && path.mtu > 0 && (limit == 0 || path.mtu < limit) {
 				limit = path.mtu
 			}
 		}
-		return certain
+		return stop
 	})
 	return limit, fallback || limit == 0, ctx.Err()
 }
@@ -538,7 +548,7 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs m
 		if err != nil {
 			return nil, err
 		}
-		if !tables.Match(route.table, msg.Dst_len, netip.AddrPort{}, 0) {
+		if !tables.Match(route.table, netip.AddrPort{}, 0, nil) {
 			continue
 		}
 		// Removing one device flushes an inline IPv4 multipath route in full.
@@ -573,6 +583,7 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs m
 			}
 			route.hops = hops
 		}
+		group := route.outputGroup(links)
 		for _, hop := range route.hops {
 			link := links[hop.index]
 			path := pathMTU(link, route.mtu)
@@ -584,7 +595,7 @@ func readMTURoutes(ctx context.Context, links map[int]*netlink.LinkAttrs, vrfs m
 				return nil, err
 			}
 			if usable {
-				paths = append(paths, mtuPath{route, hop.index, path})
+				paths = append(paths, mtuPath{route: route, index: hop.index, mtu: path, group: group})
 			}
 		}
 	}
@@ -598,6 +609,20 @@ type mtuRoute struct {
 	mtu                 int
 	prefix, source      netip.Prefix
 	hops                []routeHop
+}
+
+// A multipath route can prove group suppression only when every possible
+// output agrees. Keep both policy branches for missing or mixed groups.
+func (r mtuRoute) outputGroup(links map[int]*netlink.LinkAttrs) *uint32 {
+	var group *uint32
+	for _, hop := range r.hops {
+		link := links[hop.index]
+		if link == nil || group != nil && *group != link.Group {
+			return nil
+		}
+		group = &link.Group
+	}
+	return group
 }
 
 func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
@@ -662,7 +687,10 @@ func parseMTURoute(data []byte, msg *nl.RtMsg) (mtuRoute, error) {
 }
 
 func (route mtuRoute) matchesEndpoint(endpoints []mtuEndpoint, index int, eligible func(mtuEndpoint) bool) bool {
-	return len(endpoints) == 0 || slices.ContainsFunc(endpoints, func(ep mtuEndpoint) bool {
+	if len(endpoints) == 0 {
+		return eligible(mtuEndpoint{}) // Roaming peers still respect prefix suppression.
+	}
+	return slices.ContainsFunc(endpoints, func(ep mtuEndpoint) bool {
 		return route.prefix.Contains(ep.addr) && (ep.index == 0 || ep.index == index) && eligible(ep)
 	})
 }

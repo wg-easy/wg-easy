@@ -374,7 +374,6 @@ func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
 			if numeric {
 				zone = strconv.Itoa(uplink.Attrs().Index)
 			}
-			m := testManager(t, t.TempDir())
 			s := testStartup(t)
 			s.MTU = 1400
 			s.Clients = testClients(testKey(t))
@@ -382,8 +381,9 @@ func TestRestartPreservesTunnelWhenPreDownRemovesEndpointZone(t *testing.T) {
 			if numeric {
 				// Device configuration consumes the endpoint zone before
 				// gateway assignment consumes the namespace IPv6 default.
-				s.Hooks.PreDown += " && echo 1 > " + writableIPv6Conf(t) + "/default/disable_ipv6"
+				s.Hooks.PreDown += " && echo 1 > " + hookPath(t, "IPV6_CONF", writableIPv6Conf(t)) + "/default/disable_ipv6"
 			}
+			m := testManager(t, t.TempDir())
 			original, err := m.StartTunnel(name, "wireguard", s)
 			if err != nil {
 				t.Fatal(err)

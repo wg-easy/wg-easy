@@ -242,10 +242,10 @@ for tool in iptables ip6tables; do
   for direction in -i -o; do
     "$tool" -C FORWARD "$direction" wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP
   done
-  "$tool" -S | grep -q '^-A WG_OWNER_.* -j WG_CLIENTS_wg0$'
+  "$tool" -S | grep '^-A WG_OWNER_.* -j WG_CLIENTS_wg0$' >/dev/null
 done
 if test -f /tmp/remove-rule; then
-  ip6tables -t mangle -S PREROUTING 1 | grep -q -- '--restore-mark'
+  ip6tables -t mangle -S PREROUTING 1 | grep -- '--restore-mark' >/dev/null
   ip6tables -t mangle -D PREROUTING 1
 fi
 echo guarded >> /tmp/guards`,

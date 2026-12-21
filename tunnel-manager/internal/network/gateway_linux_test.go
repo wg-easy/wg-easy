@@ -3,6 +3,7 @@
 package network_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -41,6 +42,7 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 					runCommand(t, "ip", "link", "set", "lo", "up")
 					dir := t.TempDir()
 					log := filepath.Join(dir, "hook-runs")
+					output := hookPath(t, "HOOK_LOG", log)
 					if gateway.name == "gateway match" {
 						path, source := privateXtablesModule(t, "libxt_addrtype.so")
 						t.Setenv("WG_TEST_GATEWAY_MATCH", path)
@@ -68,7 +70,7 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 					}
 					key := testKey(t)
 					s.Clients = testClients(key)
-					down := fmt.Sprintf("%s && echo ran >> %q", gateway.occupy, log)
+					down := gateway.occupy + " && echo ran >> " + output
 					if phase == "PreDown" {
 						s.Hooks.PreDown = down
 					} else {
@@ -365,10 +367,11 @@ func TestGatewayPreDownRestoresCleanupExtension(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-gw-repair"
 	private, source := privateXtablesModule(t, "libxt_connmark.so")
+	restore := "ln -s " + hookPath(t, "MODULE", source) + " " + hookPath(t, "LINK", private)
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.RoutingTable = "auto"
-	s.Hooks.PreDown = fmt.Sprintf("ln -s %q %q", source, private)
+	s.Hooks.PreDown = restore
 	s.Clients = testClients(testKey(t), "::/0")
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
@@ -503,8 +506,17 @@ func TestColdGatewayPriorities(t *testing.T) {
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t), "::/0")
 	s.RoutingTable = "auto"
-	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "100")
 	const name = "wg-cold-gw"
+	// Installing a rule at an unresolved goto target would make Linux
+	// skip the operator's policy between the jump and the new rule.
+	for _, target := range []string{"32764", "32765"} {
+		runCommand(t, "ip", "-6", "rule", "add", "pref", "100", "goto", target)
+		if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, policy.ErrPriorities) || !strings.Contains(err.Error(), target) {
+			t.Errorf("cold gateway accepted a jump to %s: %v", target, err)
+		}
+		runCommand(t, "ip", "-6", "rule", "del", "pref", "100")
+	}
+	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "100")
 	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "priorit") {
 		t.Fatalf("cold gateway accepted an occupied priority: %v", err)
 	}
@@ -800,7 +812,7 @@ func TestAutomaticGatewayReservesEmptyVRF(t *testing.T) {
 }
 
 func TestGatewayInstallRechecksRouting(t *testing.T) {
-	for _, fault := range []string{"priority", "extra route", "replaced default"} {
+	for _, fault := range []string{"priority", "extra route", "replaced default", "canceled"} {
 		t.Run(fault, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name = "wg-rule-pair"
@@ -816,11 +828,18 @@ func TestGatewayInstallRechecksRouting(t *testing.T) {
 			}
 			table := strconv.Itoa(int(g.Table))
 			runCommand(t, "ip", "-6", "route", "add", "default", "table", table, "dev", name, "proto", "242")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			before := runCommand(t, "ip", "-6", "rule")
 			fired := false
+			var journal []policy.RoutingRule
 			save := func() error {
+				journal = slices.Clone(g.Rules)
 				if len(g.Rules) == 2 && !fired {
 					fired = true
 					switch fault {
+					case "canceled":
+						cancel()
 					case "priority":
 						runCommand(t, "ip", "-6", "rule", "del", "pref", strconv.Itoa(int(rules[0].Priority)))
 					case "extra route":
@@ -832,15 +851,30 @@ func TestGatewayInstallRechecksRouting(t *testing.T) {
 				return nil
 			}
 			runCommand(t, "ip", "link", "set", "lo", "up")
-			err = g.Install(t.Context(), name, link.Attrs().Index, 51820, rules, nil, save)
-			if !fired || err == nil || fault == "priority" && !strings.Contains(err.Error(), fault) || fault != "priority" && !errors.Is(err, network.ErrRouteConflict) {
+			err = g.Install(ctx, name, link.Attrs().Index, 51820, rules, nil, save)
+			if !fired || err == nil {
 				t.Fatalf("fault fired=%t, install: %v", fired, err)
+			}
+			switch fault {
+			case "canceled":
+				got := runCommand(t, "ip", "-6", "rule")
+				if !errors.Is(err, context.Canceled) || !slices.Equal(journal, rules[:1]) || strings.Contains(got, "lookup "+table) {
+					t.Fatalf("canceled before second rule: %v, journal %+v, live %s", err, journal, got)
+				}
+			case "priority":
+				if !strings.Contains(err.Error(), fault) {
+					t.Fatal(err)
+				}
+			default:
+				if !errors.Is(err, network.ErrRouteConflict) {
+					t.Fatal(err)
+				}
 			}
 			if err := g.Remove(t.Context(), name, save); err != nil {
 				t.Fatal(err)
 			}
-			if got := runCommand(t, "ip", "-6", "rule"); strings.Contains(got, "lookup "+table) {
-				t.Fatal("gateway lookup survived rollback:", got)
+			if got := runCommand(t, "ip", "-6", "rule"); got != before || len(journal) != 0 {
+				t.Fatalf("gateway rules survived rollback: journal %+v, live %s", journal, got)
 			}
 		})
 	}
@@ -908,12 +942,13 @@ func TestGatewayWithdrawalChecksAmbiguousPriorityBeforeDeletion(t *testing.T) {
 	const name = "wg-ambiguous"
 	const other = "pref 32765 ipproto tcp lookup 600 protocol 242"
 	const release = "ip -6 rule del " + other
+	log := filepath.Join(t.TempDir(), "runs")
+	output := hookPath(t, "HOOK_LOG", log)
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.RoutingTable = "auto"
 	s.Clients = testClients(testKey(t), "::/0")
-	log := filepath.Join(t.TempDir(), "runs")
-	s.Hooks.PreDown = fmt.Sprintf("ip -6 rule add %s && echo pre >> %q", other, log)
+	s.Hooks.PreDown = "ip -6 rule add " + other + " && echo pre >> " + output
 	original, err := m.StartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
@@ -951,12 +986,15 @@ func TestGatewayWithdrawalCannotWaitForPostDown(t *testing.T) {
 	private, module := privateXtablesModule(t, "libxt_connmark.so")
 	dir := t.TempDir()
 	log := filepath.Join(dir, "hooks")
+	output := hookPath(t, "HOOK_LOG", log)
+	source := hookPath(t, "MODULE", module)
+	target := hookPath(t, "LINK", private)
 	m := testManager(t, dir)
 	s := testStartup(t)
 	s.RoutingTable = "auto"
 	s.Clients = testClients(testKey(t), "::/0")
-	s.Hooks.PreDown = fmt.Sprintf("unlink %q && echo pre >> %q", private, log)
-	s.Hooks.PostDown = fmt.Sprintf("ln -sf %q %q && echo post >> %q", module, private, log)
+	s.Hooks.PreDown = "unlink " + target + " && echo pre >> " + output
+	s.Hooks.PostDown = "ln -sf " + source + " " + target + " && echo post >> " + output
 	original, err := m.StartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
