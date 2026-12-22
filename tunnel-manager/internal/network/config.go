@@ -16,23 +16,15 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-// Startup contains the settings supplied by the application.
+// Only a requested start can carry a client allocation.
 type Startup struct {
-	AddressPlan        string              `json:"addressPlan,omitempty"`
-	ReplacementClients []ClientSettings    `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
-	Clients            []ClientSettings    `json:"clients"`
-	Network            *NetworkSettings    `json:"network"`
-	Device             *vpn.DeviceSettings `json:"device"`
-	Firewall           *firewall.Config    `json:"firewall"`
-	MTU                int                 `json:"mtu"`
-	RoutingTable       string              `json:"routingTable"`
-	Hooks              hooks.Commands      `json:"hooks"`
-	DisableIPv6        bool                `json:"disableIpv6"`
+	Settings
+	AddressPlan    string
+	AddressChanges []AddressChange
 }
 
-// Only a requested start can authorize a client renumber. Drop the allocation
-// inputs when projecting settings for a live update or a restoration.
-type desiredConfig struct {
+// Settings are shared by startup, live updates, grant reads and restoration.
+type Settings struct {
 	Clients      []ClientSettings    `json:"clients"`
 	Network      *NetworkSettings    `json:"network"`
 	Device       *vpn.DeviceSettings `json:"device"`
@@ -43,33 +35,17 @@ type desiredConfig struct {
 	DisableIPv6  bool                `json:"disableIpv6"`
 }
 
-func (s desiredConfig) startup() Startup {
-	return Startup{
-		Clients: s.Clients, Network: s.Network, Device: s.Device, Firewall: s.Firewall,
-		MTU: s.MTU, RoutingTable: s.RoutingTable, Hooks: s.Hooks, DisableIPv6: s.DisableIPv6,
-	}
-}
-
-func (s Startup) desired() desiredConfig {
-	return desiredConfig{
-		Clients: s.Clients, Network: s.Network, Device: s.Device, Firewall: s.Firewall,
-		MTU: s.MTU, RoutingTable: s.RoutingTable, Hooks: s.Hooks, DisableIPv6: s.DisableIPv6,
-	}
-}
-
 // tunnelConfig holds the parsed peers and files used by one start or update.
 type tunnelConfig struct {
-	desiredConfig
-	driver        *restartDriver
-	peerConfig    string
-	exportPeers   string // Public copy when rejected peer fields must stay out of hooks.
-	peers         []vpn.Peer
-	explicitSites map[netip.Prefix]bool
-	addresses     []netip.Prefix
-	config        string
-	hookTemplates hooks.Commands // Re-expand against the serving table and MTU during rollback.
-	hookConfig    string         // Running configuration when the public export contains staged fields.
-	downConfig    string         // Teardown configuration with the recorded hook's table and MTU.
+	Settings
+	driver          *restartDriver
+	peers           []vpn.Peer
+	savedAllowedIPs [][]string // Original AllowedIPs until the serving grants are narrowed.
+	explicitSites   map[netip.Prefix]bool
+	addresses       []netip.Prefix
+	publicConfig    string         // Public export, retained when restoring the serving network.
+	hookTemplates   hooks.Commands // Re-expand against the serving table and MTU during rollback.
+	startupConfig   string         // Private startup input.
 }
 
 // NetworkSettings are the saved values for the next explicit start.
@@ -80,18 +56,9 @@ type NetworkSettings struct {
 	UIPort   string `json:"uiPort"`
 }
 
-// A PreUp hook can make its mark depend on the contents or path of $CONFIG_FILE.
-type hookConfigFile struct {
-	digest  [sha256.Size]byte
-	private bool
-	command string
-}
-
-func (s tunnelConfig) preUpFile() hookConfigFile {
-	if s.hookConfig != "" {
-		return hookConfigFile{digest: sha256.Sum256([]byte(s.hookConfig)), private: true, command: s.Hooks.PreUp}
-	}
-	return hookConfigFile{digest: sha256.Sum256([]byte(s.config)), command: s.Hooks.PreUp}
+// A PreUp hook can make its mark depend on the contents of $CONFIG_FILE.
+func (s tunnelConfig) preUpDigest() [sha256.Size]byte {
+	return sha256.Sum256([]byte(s.startupConfig))
 }
 
 // Keep a comparison value for the last device write, not a second copy
@@ -100,7 +67,7 @@ func (s tunnelConfig) keyDigest() [sha256.Size]byte {
 	return sha256.Sum256([]byte(s.Device.PrivateKey))
 }
 
-func (s Startup) startConfig(name string) (tunnelConfig, error) {
+func (s Settings) startConfig(name string) (tunnelConfig, error) {
 	saved, err := s.parseConfig()
 	if err != nil {
 		return tunnelConfig{}, err
@@ -126,62 +93,65 @@ func (s *tunnelConfig) setPools(network *NetworkSettings, values *hooks.Variable
 }
 
 func (s tunnelConfig) forGeneration(name string, running configuredTunnel) (tunnelConfig, error) {
-	saved := s.Network
+	export := s
+	values, err := s.setGeneration(name, running)
+	if err != nil {
+		return tunnelConfig{}, err
+	}
+	export.addresses, export.Hooks = s.addresses, s.Hooks
+	if export.stagesNetwork(running) {
+		values.Uplink, values.Port = export.Network.Uplink, export.Device.ListenPort
+		// A malformed legacy pool cannot block withdrawal. Keep the serving
+		// prefixes in that case, just as before the edit.
+		export.setPools(export.Network, &values)
+		export.Hooks = values.Expand(s.hookTemplates)
+	}
+	s.publicConfig = export.renderConfig()
+	if running.network == nil && s.Hooks != (hooks.Commands{}) {
+		s.startupConfig = s.publicConfig
+	}
+	return s, nil
+}
+
+func (s *tunnelConfig) setGeneration(name string, running configuredTunnel) (hooks.Variables, error) {
 	active, device := s.deviceFor(running)
 	values := hooks.Variables{
 		Interface: name,
 		Table:     s.RoutingTable,
 		MTU:       s.MTU,
-		UIPort:    saved.UIPort,
+		UIPort:    s.Network.UIPort,
 		Uplink:    active.Uplink,
 		Port:      device.ListenPort,
 	}
 	if !s.setPools(active, &values) {
-		return tunnelConfig{}, errors.New("server configuration requires IPv4 and IPv6 address pools")
+		return values, errors.New("server configuration requires IPv4 and IPv6 address pools")
 	}
 	if ipv4 := s.addresses[0]; ipv4.Addr().IsUnspecified() {
-		return tunnelConfig{}, fmt.Errorf("cannot assign IPv4 gateway %s to %s", ipv4, name)
+		return values, fmt.Errorf("cannot assign IPv4 gateway %s to %s", ipv4, name)
 	}
 	if !s.DisableIPv6 {
 		gateway := s.addresses[1]
 		addr := gateway.Addr()
 		// Linux treats mapped addresses as IPv6 when installing the gateway.
 		if !addr.Is4In6() && (addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast()) {
-			return tunnelConfig{}, fmt.Errorf("cannot assign IPv6 gateway %s to %s", gateway, name)
+			return values, fmt.Errorf("cannot assign IPv6 gateway %s to %s", gateway, name)
 		}
 	}
 	filter := *s.Firewall
 	filter.IPv4CIDR, filter.IPv6CIDR = active.IPv4CIDR, active.IPv6CIDR
 	s.Firewall = &filter
 	s.hookTemplates = s.Hooks
-	export := s
 	s.Device, s.Network = device, new(*active)
 	s.Hooks = values.Expand(s.hookTemplates)
-	s.config = s.renderConfig()
-	if export.stagesNetwork(running) || s.exportPeers != "" {
-		if s.exportPeers != "" {
-			export.peerConfig, s.exportPeers = s.exportPeers, ""
-		}
-		values.Uplink, values.Port = saved.Uplink, export.Device.ListenPort
-		// A malformed legacy pool cannot block withdrawal. Keep the serving
-		// prefixes in that case, just as before the edit.
-		export.setPools(saved, &values)
-		export.Hooks = values.Expand(export.hookTemplates)
-		if public := export.renderConfig(); public != s.config {
-			s.hookConfig, s.config = s.config, public
-		}
-	}
-	return s, nil
+	return values, nil
 }
 
 // A saved template edit cannot change the commands or environment that
 // were armed when this generation started. A restoration arms its own set.
-func (s *tunnelConfig) cleanupSettings(base configuredTunnel, r *state.HookRecord) {
+func (s tunnelConfig) renderDownConfig(base configuredTunnel, r *state.HookRecord) string {
 	s.MTU, s.RoutingTable = r.Env.MTU, r.Env.Table
-	s.Hooks = hooks.Commands{
-		PreUp: base.preUpFile.command, PostUp: base.postUp,
-		PreDown: r.PreDown, PostDown: r.PostDown,
-	}
+	s.Hooks = base.armedHooks
+	return s.renderConfig()
 }
 
 func gatewayCIDR(pool netip.Prefix) netip.Prefix {
@@ -209,10 +179,6 @@ func writeConfigLine(b *strings.Builder, key, value string) {
 }
 
 func (s tunnelConfig) renderConfig() string {
-	return s.renderInterface() + s.peerConfig
-}
-
-func (s tunnelConfig) renderInterface() string {
 	var b strings.Builder
 	b.WriteString("# Note: Do not edit this file directly.\n# Your changes will be overwritten!\n\n# Server\n[Interface]\n")
 	writeConfigLine(&b, "PrivateKey", s.Device.PrivateKey)
@@ -235,22 +201,36 @@ func (s tunnelConfig) renderInterface() string {
 	writeConfigLine(&b, "PreDown", s.Hooks.PreDown)
 	writeConfigLine(&b, "PostDown", s.Hooks.PostDown)
 	b.WriteByte('\n')
+	for i, peer := range s.peers {
+		if len(peer.AllowedIPs) == 0 {
+			continue
+		}
+		var allowed []string
+		if s.savedAllowedIPs != nil {
+			allowed = s.savedAllowedIPs[i]
+		} else {
+			for _, prefix := range peer.AllowedIPs {
+				allowed = append(allowed, prefix.String())
+			}
+		}
+		writePeer(&b, s.Clients[i].Name, peer, allowed)
+	}
 	return b.String()
 }
 
 var zeroPresharedKey = (wgtypes.Key{}).String()
 
-func writePeer(b *strings.Builder, c ClientSettings, allowedIPs []string) {
+func writePeer(b *strings.Builder, name string, p vpn.Peer, allowedIPs []string) {
 	psk := zeroPresharedKey
-	if c.PreSharedKey != nil {
-		psk = *c.PreSharedKey
+	if p.PreSharedKey != nil {
+		psk = *p.PreSharedKey
 	}
-	fmt.Fprintf(b, "# Client: %s (%d)\n[Peer]\n", singleLine.Replace(c.Name), c.ID)
-	writeConfigLine(b, "PublicKey", c.PublicKey)
+	fmt.Fprintf(b, "# Client: %s (%d)\n[Peer]\n", singleLine.Replace(name), p.ID)
+	writeConfigLine(b, "PublicKey", p.PublicKey)
 	writeConfigLine(b, "PresharedKey", psk)
 	writeConfigLine(b, "AllowedIPs", strings.Join(allowedIPs, ", "))
-	if c.ServerEndpoint != nil && *c.ServerEndpoint != "" {
-		writeConfigLine(b, "Endpoint", *c.ServerEndpoint)
+	if p.Endpoint != nil && *p.Endpoint != "" {
+		writeConfigLine(b, "Endpoint", *p.Endpoint)
 	}
 	b.WriteByte('\n')
 }

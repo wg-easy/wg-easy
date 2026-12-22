@@ -579,9 +579,7 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			runCommand(t, "wg", "set", name, "peer", s.Clients[1].PublicKey, "endpoint", "192.0.2.10:51821")
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
 			s.Network.IPv4CIDR = "198.51.100.0/24"
-			s.ReplacementClients = []network.ClientSettings{s.Clients[0], s.Clients[1]}
-			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
-			s.ReplacementClients[1].IPv4Address = "198.51.100.3"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("198.51.100.2")}, {ID: 2, IPv4Address: new("198.51.100.3")}}
 			if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
 				t.Fatalf("cached hint masked a newer observation: %v", err)
 			}
@@ -600,7 +598,6 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 				t.Fatal(err)
 			}
 			m = testManager(t, dir)
-			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 			if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
 				t.Fatalf("cold retry lost the newer observation: %v", err)
 			}
@@ -629,8 +626,7 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 	runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
 	s.Hooks.PostDown = ""
 	s.Network.IPv4CIDR = "198.51.100.0/24"
-	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
-	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("198.51.100.2")}}
 	prepared, err := m.PrepareStart(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
@@ -650,7 +646,6 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = testManager(t, dir)
-	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 	if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("cold retry missed the failed path: %v", err)
 	}

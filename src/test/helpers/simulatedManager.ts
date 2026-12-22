@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import {
   lstat,
   mkdtemp,
@@ -7,12 +6,9 @@ import {
   readFile,
   unlink,
 } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 
-import { afterAll, beforeAll, expect, onTestFinished, vi } from 'vitest';
+import { beforeAll, expect, onTestFinished, vi } from 'vitest';
 
 import type { Driver } from './lifecycleModel';
 
@@ -22,30 +18,9 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 // Use the application's normal child process and JSON transport. Only the
 // test binary sees a simulated link, WireGuard device and UDP bindings.
 let bin: string;
-const build = new AbortController();
 beforeAll(async () => {
-  bin = await mkdtemp(join(tmpdir(), 'wg-bin-'));
-  await promisify(execFile)(
-    'go',
-    [
-      'build',
-      '-tags=simhost',
-      '-o',
-      join(bin, 'tunnel-manager'),
-      './cmd/simhost',
-    ],
-    {
-      signal: build.signal,
-      cwd: fileURLToPath(new URL('../../../tunnel-manager', import.meta.url)),
-    }
-  );
+  bin = (await import('virtual:simulator-bin')).default;
 }, 120_000);
-
-afterAll(async () => {
-  build.abort();
-  vi.unstubAllEnvs();
-  await rm(bin, { recursive: true, force: true });
-});
 
 export function ignoreMissing(error: NodeJS.ErrnoException) {
   if (error.code !== 'ENOENT') {
@@ -54,7 +29,8 @@ export function ignoreMissing(error: NodeJS.ErrnoException) {
 }
 
 export async function simulatedManager(backend = 'kernel') {
-  const dir = await mkdtemp(join(tmpdir(), 'wg-host-'));
+  // Vitest can reclaim an abandoned host if its worker exits before teardown.
+  const dir = await mkdtemp(join(bin, 'host-'));
   if (!process.env.PATH?.startsWith(bin + ':')) {
     vi.stubEnv('PATH', bin + ':' + process.env.PATH);
   }
@@ -67,6 +43,7 @@ export async function simulatedManager(backend = 'kernel') {
         await lifecycle.stop();
       }
     } finally {
+      vi.unstubAllEnvs();
       await rm(dir, { recursive: true, force: true });
     }
   });

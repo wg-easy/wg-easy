@@ -81,14 +81,16 @@ func TestStartedPlanAfterManagerCrash(t *testing.T) {
 		}
 	})
 	input := Startup{
-		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
-		Device:       &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
-		Firewall:     &firewall.Config{Enabled: new(false)},
-		RoutingTable: "off",
-		Clients: []ClientSettings{{
-			ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-			IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
-		}},
+		Settings: Settings{
+			Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
+			Device:       &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
+			Firewall:     &firewall.Config{Enabled: new(false)},
+			RoutingTable: "off",
+			Clients: []ClientSettings{{
+				ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
+			}},
+		},
 		AddressPlan: strings.Repeat("a", 64),
 	}
 	request := &ReconcileRequest{Name: name, Intent: boot}
@@ -345,7 +347,7 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			}
 			// A save can still request revocation while cleanup is blocked.
 			const retired = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-			if err := m.ReconcileAccess(next, Startup{}, nil, retired); !errors.Is(err, ErrAccessPending) {
+			if err := m.ReconcileAccess(next, Startup{}, retired); !errors.Is(err, ErrAccessPending) {
 				t.Fatalf("unverified removal: %v", err)
 			}
 			if o := m.Outcome(next); o.Generation != Unknown || o.AccessConfirmed || o.InspectionHold != interrupted {

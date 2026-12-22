@@ -35,9 +35,11 @@ func TestStartupStepFailures(t *testing.T) {
 					}
 				})
 				input := Startup{
-					Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
-					Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
-					Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
+					Settings: Settings{
+						Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
+						Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
+						Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
+					},
 					AddressPlan: strings.Repeat("a", 64),
 				}
 				s, err := input.startConfig(name)
@@ -126,7 +128,7 @@ func recoverLostStart(t *testing.T, m *Manager, name string, input Startup) {
 	if !ok || refresh.Kind != requestServing {
 		t.Fatalf("expected live refresh: %+v", refresh)
 	}
-	if send(&dataResponse{Token: refresh.Token, Serving: &savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard}}) != true {
+	if send(&dataResponse{Token: refresh.Token, Serving: &savedSettings{Settings: input.Settings, Kind: vpn.WireGuard}}) != true {
 		t.Fatal("incomplete refresh")
 	}
 	after, err := m.Status(name)

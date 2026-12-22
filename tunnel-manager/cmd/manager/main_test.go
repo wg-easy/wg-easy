@@ -31,7 +31,7 @@ func TestManagerReportsBrokenStdout(t *testing.T) {
 		}
 	})
 	// The parent can still hold stdin open after losing the reply stream.
-	if _, err := io.WriteString(sender, "{\"id\":1,\"method\":\"ping\"}\n"); err != nil {
+	if _, err := io.WriteString(sender, `{"id":1,"method":"tunnel.ready","params":{"name":"wg0"}}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
 	reader, output, err := os.Pipe()

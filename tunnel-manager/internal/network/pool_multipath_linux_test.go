@@ -170,8 +170,7 @@ func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
 	pools := *s.Network
 	pools.IPv4CIDR = "198.51.100.0/24"
 	s.Network = &pools
-	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
-	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("198.51.100.2")}}
 	s.Hooks.PostDown = ""
 	if _, err := m.PrepareStart(name, "wireguard", s); err != nil {
 		t.Fatalf("recheck after PostDown installed external nexthops: %v", err)
@@ -180,7 +179,6 @@ func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	m = testManager(t, dir)
-	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 	if got := runCommand(t, "ip", "route", "show", "exact", endpoint+"/32"); !strings.Contains(got, "via 192.0.2.2") || !strings.Contains(got, "via 192.0.2.3") {
 		t.Fatalf("PostDown did not install the multipath route: %s", got)
 	}

@@ -1,7 +1,6 @@
 package network
 
 import (
-	"cmp"
 	"errors"
 	"net/netip"
 	"reflect"
@@ -42,7 +41,7 @@ func TestClientSettings(t *testing.T) {
 		{"dual-stack", false, []string{"10.8.0.2/32", "fd08::2/128", "192.0.2.0/24", "2001:db8::/64"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := Startup{
+			input := Settings{
 				Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 				Device:  &vpn.DeviceSettings{}, DisableIPv6: tc.disableIPv6, Clients: clients,
 				Firewall: &firewall.Config{Enabled: new(true)},
@@ -100,11 +99,12 @@ func TestClientSourceOwnership(t *testing.T) {
 		{[]ClientSettings{a, b}, [][]string{{"10.8.0.0/24"}, {"192.0.2.0/24"}}},
 		{[]ClientSettings{b, a}, [][]string{nil, {"192.0.2.7/24", "10.8.0.0/24"}}},
 	} {
-		input := Startup{
-			Network: &NetworkSettings{}, Device: &vpn.DeviceSettings{}, Clients: tc.clients,
+		input := Settings{
+			Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
+			Device:  &vpn.DeviceSettings{}, Clients: tc.clients,
 			Firewall: &firewall.Config{Enabled: new(true)},
 		}
-		s, err := input.parseConfig()
+		s, err := input.startConfig("wg0")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,11 +116,11 @@ func TestClientSourceOwnership(t *testing.T) {
 				t.Errorf("client %d firewall sites = %v, want %v", c.ID, got, tc.sites[i])
 			}
 			wantIPs := append([]string{c.IPv4Address + "/32", c.IPv6Address + "/128"}, tc.sites[i]...)
-			sections := strings.Split(s.peerConfig, "[Peer]\n")[1:]
+			sections := strings.Split(s.publicConfig, "[Peer]\n")[1:]
 			if !slices.ContainsFunc(sections, func(section string) bool {
 				return strings.HasPrefix(section, "PublicKey = "+c.PublicKey+"\n") && strings.Contains(section, "\nAllowedIPs = "+strings.Join(wantIPs, ", ")+"\n")
 			}) {
-				t.Errorf("client %d exported prefixes differ from saved spellings: %s", c.ID, s.peerConfig)
+				t.Errorf("client %d exported prefixes differ from saved spellings: %s", c.ID, s.publicConfig)
 			}
 			if !slices.Equal(s.peers[i].AllowedIPs, testPrefixes(wantIPs)) {
 				t.Errorf("client %d peer prefixes = %v, want %v", c.ID, s.peers[i].AllowedIPs, wantIPs)
@@ -128,7 +128,7 @@ func TestClientSourceOwnership(t *testing.T) {
 		}
 	}
 	b.IPv4Address = a.IPv4Address
-	input := Startup{
+	input := Settings{
 		Network: &NetworkSettings{}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{a, b},
 		Firewall: &firewall.Config{Enabled: new(true)},
 	}
@@ -142,7 +142,7 @@ func TestClientSourceOwnership(t *testing.T) {
 }
 
 func TestClientListRevocation(t *testing.T) {
-	input := Startup{
+	input := Settings{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{},
 		Firewall: &firewall.Config{Enabled: new(true)},
@@ -155,7 +155,7 @@ func TestClientListRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.peers == nil || len(s.peers) != 0 || len(s.Firewall.Clients) != 0 || strings.Contains(s.config, "[Peer]") {
+	if s.peers == nil || len(s.peers) != 0 || len(s.Firewall.Clients) != 0 || strings.Contains(s.publicConfig, "[Peer]") {
 		t.Fatal("an empty client array must produce an empty peer list, export and firewall")
 	}
 }
@@ -177,7 +177,7 @@ func TestInvalidClientAddressesReachPeerValidation(t *testing.T) {
 				ID: 7, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: tc.ipv4, IPv6Address: tc.ipv6,
 				ServerAllowedIPs: tc.sites,
 			}
-			input := Startup{
+			input := Settings{
 				Network: &NetworkSettings{}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{client},
 				Firewall: &firewall.Config{Enabled: new(false)}, DisableIPv6: tc.disableIPv6,
 			}
@@ -194,7 +194,7 @@ func TestInvalidClientAddressesReachPeerValidation(t *testing.T) {
 }
 
 func TestServerConfig(t *testing.T) {
-	input := Startup{
+	input := Settings{
 		Network:      &NetworkSettings{Uplink: "eth0", IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::f/64", UIPort: "8080"},
 		Device:       &vpn.DeviceSettings{PrivateKey: "private", ListenPort: 51820},
 		RoutingTable: "auto", MTU: 1420,
@@ -251,7 +251,7 @@ AllowedIPs = 10.8.0.3/32, fd00::3/128
 Endpoint = [2001:db8::1]:1234
 
 `
-	if got := s.config; got != want {
+	if got := s.publicConfig; got != want {
 		t.Errorf("server file differs:\n%q\nwant:\n%q", got, want)
 	}
 	if got := s.Hooks.PreUp; got != "echo 10.8.0.0/24 fd00::/64\r\necho eth0 auto\recho {{unknown}}" {
@@ -261,18 +261,26 @@ Endpoint = [2001:db8::1]:1234
 
 func TestExportKeepsMalformedValuesOnOneLine(t *testing.T) {
 	const value = "first\r\nsecond"
-	s := Startup{
+	s := Settings{
+		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:       &vpn.DeviceSettings{PrivateKey: value, Amnezia: &vpn.AmneziaSettings{I1: new(value)}},
+		Firewall:     &firewall.Config{Enabled: new(false)},
+		DisableIPv6:  true,
 		RoutingTable: value,
+		Clients: []ClientSettings{{
+			IPv4Address: "10.8.0.2", ServerAllowedIPs: []string{value},
+			PublicKey: value, PreSharedKey: new(value), ServerEndpoint: new(value),
+		}},
 	}
-	var peer strings.Builder
-	writePeer(&peer, ClientSettings{
-		PublicKey: value, PreSharedKey: new(value), ServerEndpoint: new(value),
-	}, []string{value})
-	config := tunnelConfig{desiredConfig: s.desired(), peerConfig: peer.String()}
-	file := config.renderConfig()
-	for _, field := range []string{"PrivateKey", "Table", "I1", "PublicKey", "PresharedKey", "AllowedIPs", "Endpoint"} {
-		if !strings.Contains(file, "\n"+field+" = first second\n") {
+	config, err := s.startConfig("wg0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(config.publicConfig, "\nAllowedIPs = 10.8.0.2/32, first second\n") {
+		t.Error("multiline AllowedIPs was not exported as a single value")
+	}
+	for _, field := range []string{"PrivateKey", "Table", "I1", "PublicKey", "PresharedKey", "Endpoint"} {
+		if !strings.Contains(config.publicConfig, "\n"+field+" = first second\n") {
 			t.Errorf("multiline %s was not exported as a single value", field)
 		}
 	}
@@ -292,7 +300,7 @@ func TestServerConfigDuringStagedEdit(t *testing.T) {
 		network: &NetworkSettings{Uplink: "eth0", IPv4CIDR: "10.8.0.15/24", IPv6CIDR: "fd00::/64"},
 		port:    51820,
 	}
-	saved := Startup{
+	saved := Settings{
 		Network:      &NetworkSettings{Uplink: "eth1", IPv4CIDR: "10.9.0.0/24", IPv6CIDR: "fd09::/64", UIPort: "8080"},
 		Device:       &vpn.DeviceSettings{ListenPort: 51830},
 		RoutingTable: "off", DisableIPv6: true,
@@ -325,7 +333,7 @@ func TestServerConfigDuringStagedEdit(t *testing.T) {
 			if s.Device.ListenPort != tc.port || s.Hooks.PostUp != tc.runtimeHook || s.Firewall.IPv4CIDR != tc.subnet {
 				t.Fatalf("runtime listener %d, PostUp %q, firewall pool %q", s.Device.ListenPort, s.Hooks.PostUp, s.Firewall.IPv4CIDR)
 			}
-			header := s.config
+			header := s.publicConfig
 			if !strings.Contains(header, "Address = "+tc.gateway+"\nListenPort = 51830\nTable = off\n") ||
 				!strings.HasSuffix(header, "PostUp = "+tc.exportHook+"\nPreDown = \nPostDown = \n\n") {
 				t.Fatalf("unexpected export: %q", header)
@@ -335,7 +343,7 @@ func TestServerConfigDuringStagedEdit(t *testing.T) {
 }
 
 func TestAmneziaServerConfigOrder(t *testing.T) {
-	s := Startup{Device: &vpn.DeviceSettings{Amnezia: &vpn.AmneziaSettings{
+	s := Settings{Device: &vpn.DeviceSettings{Amnezia: &vpn.AmneziaSettings{
 		Jc: new(7), Jmin: new(20), Jmax: new(30), S1: new(128), S2: new(64), S3: new(0), S4: new(16),
 		H1: new("0"), H2: new("5"), H3: new("6"), H4: new("400-410"),
 		I1: new("<b 0x01>"), I2: new(""), I3: new("three"), I4: new("four"), I5: new("five"),
@@ -369,7 +377,7 @@ RandomTrailers = on
 DisableCookies = off
 
 PreUp =`
-	config := tunnelConfig{desiredConfig: s.desired()}
+	config := tunnelConfig{Settings: s}
 	if got := config.renderConfig(); !strings.Contains(got, lines) {
 		t.Fatalf("AWG fields differ:\n%s", got)
 	}
@@ -380,7 +388,7 @@ func TestMappedIPv6ServerConfig(t *testing.T) {
 		{"::ffff:192.0.2.0/120", "::ffff:192.0.2.0/120"},
 		{"::ffff:c000:200/120", "::ffff:c000:200/120"},
 	} {
-		input := Startup{
+		input := Settings{
 			Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: tc.pool},
 			Device:   &vpn.DeviceSettings{},
 			Clients:  []ClientSettings{},
@@ -391,20 +399,20 @@ func TestMappedIPv6ServerConfig(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(s.config, "Address = 10.8.0.1/24, ::ffff:c000:201/120\n") || s.Hooks.PostUp != tc.hook {
-			t.Fatalf("pool %s produced config:\n%s", tc.pool, s.config)
+		if !strings.Contains(s.publicConfig, "Address = 10.8.0.1/24, ::ffff:c000:201/120\n") || s.Hooks.PostUp != tc.hook {
+			t.Fatalf("pool %s produced config:\n%s", tc.pool, s.publicConfig)
 		}
 	}
 }
 
 func TestRollbackKeepsPendingGatewayOutOfServingConfig(t *testing.T) {
 	base := configuredTunnel{network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, port: 51820}
-	saved := Startup{
+	saved := Startup{AddressPlan: "proposed", Settings: Settings{
 		Network: base.network, Device: &vpn.DeviceSettings{ListenPort: 51901},
-		AddressPlan: "proposed", RoutingTable: "100", Firewall: &firewall.Config{Enabled: new(true)},
+		RoutingTable: "100", Firewall: &firewall.Config{Enabled: new(true)},
 		Hooks:   hooks.Commands{PostUp: "echo {{table}} {{port}}"},
 		Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerAllowedIPs: []string{"0.0.0.0/0", "192.0.2.0/24"}}},
-	}
+	}}
 	s, err := saved.parseConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -420,17 +428,17 @@ func TestRollbackKeepsPendingGatewayOutOfServingConfig(t *testing.T) {
 	if plan.table != base.table || servingPlan(restored, plan).addressPlan != "" || restored.Hooks.PostUp != "echo off 51820" {
 		t.Fatal("rollback used staged settings")
 	}
-	if slices.Contains(restored.peers[0].AllowedIPs, defaultIPv4) || slices.Contains(restored.Firewall.Clients[0].SitePrefixes, defaultIPv4) || strings.Contains(restored.hookConfig, "0.0.0.0/0") {
+	if slices.Contains(restored.peers[0].AllowedIPs, defaultIPv4) || slices.Contains(restored.Firewall.Clients[0].SitePrefixes, defaultIPv4) || strings.Contains(restored.startupConfig, "0.0.0.0/0") {
 		t.Fatal("rollback activated the proposed default")
 	}
-	if !strings.Contains(restored.hookConfig, "192.0.2.0/24") || !strings.Contains(restored.config, "0.0.0.0/0") || !slices.Contains(s.peers[0].AllowedIPs, defaultIPv4) {
+	if !strings.Contains(restored.startupConfig, "192.0.2.0/24") || !strings.Contains(restored.publicConfig, "0.0.0.0/0") || !slices.Contains(s.peers[0].AllowedIPs, defaultIPv4) {
 		t.Fatal("lost the live site or overwrote the saved gateway")
 	}
 }
 
 func TestAccessPolicyExcludesEndpointAndPendingDefaults(t *testing.T) {
 	endpoint := "vpn.example.org:51820"
-	saved := Startup{
+	saved := Settings{
 		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"},
 		Device:       &vpn.DeviceSettings{ListenPort: 51820},
 		RoutingTable: "auto", Firewall: &firewall.Config{Enabled: new(true)},
@@ -469,7 +477,8 @@ func TestPendingDefaultGrants(t *testing.T) {
 
 func checkDefaultGrants(t *testing.T, serving, saved string, existing bool) {
 	t.Helper()
-	input := Startup{
+	input := Settings{
+		Hooks:   hooks.Commands{PostDown: "true"},
 		Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"},
 		Device:  &vpn.DeviceSettings{ListenPort: 51820}, Firewall: &firewall.Config{Enabled: new(true)},
 		RoutingTable: serving, Clients: []ClientSettings{{ID: 1, PublicKey: (wgtypes.Key{1}).String(), IPv4Address: "10.8.0.2", IPv6Address: "fd00::2", ServerAllowedIPs: []string{"0.0.0.0/0"}}},
@@ -515,10 +524,10 @@ func checkDefaultGrants(t *testing.T, serving, saved string, existing bool) {
 			t.Fatalf("unexpected %s default grant while serving %s and saving %s", family, serving, saved)
 		}
 		if !granted(restored.peers, restored.Firewall, retained) ||
-			strings.Contains(cmp.Or(restored.hookConfig, restored.config), prefix.String()) != retained {
+			strings.Contains(restored.startupConfig, prefix.String()) != retained {
 			t.Fatalf("restoration used the wrong %s default grant", family)
 		}
-		if !strings.Contains(restored.config, prefix.String()) || !strings.Contains(u.live.config, prefix.String()) {
+		if !strings.Contains(restored.publicConfig, prefix.String()) || !strings.Contains(u.live.publicConfig, prefix.String()) {
 			t.Fatalf("lost the %s default grant from the saved export", family)
 		}
 		// A full update may switch tables immediately if it has no

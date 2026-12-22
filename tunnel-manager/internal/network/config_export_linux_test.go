@@ -104,8 +104,7 @@ func TestDownHookChangesConfigExport(t *testing.T) {
 			pool := *s.Network
 			pool.IPv4CIDR = "10.19.0.0/24"
 			s.Network = &pool
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address = "10.19.0.2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.19.0.2")}}
 			s.Hooks = hooks.Commands{PreUp: "true"}
 			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatal(err)
@@ -161,8 +160,7 @@ func TestExportCanFailAfterAdmission(t *testing.T) {
 			s.Hooks.PreUp = "echo ran >> " + hookPath(t, "HOOK_LOG", log)
 			s.AddressPlan = strings.Repeat("c", 64)
 			if warm {
-				s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-				s.ReplacementClients[0].IPv4Address = "10.8.0.42"
+				s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.8.0.42")}}
 			}
 			prepared, err := m.PrepareStart(name, "wireguard", s)
 			if err != nil {

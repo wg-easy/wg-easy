@@ -191,11 +191,12 @@ func TestRejectedRestartPendingDefault(t *testing.T) {
 			if !strings.Contains(r.Error, reason) || !r.Outcome.RestartRequired {
 				t.Fatalf("lost the original rejection: %+v", r)
 			}
-			if path == "already-reported" {
-				if r.Outcome.SyncPending || r.Outcome.Next != network.Maintain || r.Outcome.StagedOnly {
-					t.Fatalf("repeated a reported gateway change: %+v", r)
-				}
-				return
+			report := r.Outcome.Terminal
+			if report == nil || report.Scope != "startup" || report.Rejection != "network" || report.State != "previous" {
+				t.Fatalf("lost the rejected network during reconciliation: %+v", report)
+			}
+			if path == "already-reported" && r.Outcome.StagedOnly {
+				t.Fatalf("lost a reported gateway change: %+v", r)
 			}
 			if !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
 				t.Fatalf("rejection lost the staged default: %+v", r)
@@ -224,7 +225,7 @@ func TestRejectedRestartRetriesExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(simhost.Dir, ".wg-easy", "down-configs")
-	if err := os.WriteFile(dir, nil, 0600); err != nil {
+	if err := os.Chmod(dir, 0710); err != nil {
 		t.Fatal(err)
 	}
 	token := begin(t, call, "restart", "replacement")
@@ -234,7 +235,7 @@ func TestRejectedRestartRetriesExport(t *testing.T) {
 		!r.Outcome.AccessConfirmed || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
 		t.Fatalf("rejection lost the failed export: %+v", r)
 	}
-	if err := os.Remove(dir); err != nil {
+	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	delete(s, "fingerprint")

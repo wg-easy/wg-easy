@@ -31,28 +31,17 @@ func (r ReconcileRequest) operation() reconciliation {
 	return reconciliation{Name: r.Name, Intent: r.Intent, Unchanged: r.Unchanged, revoked: retiredKeys(r.RevokedKeys)}
 }
 
-// Only a startup proposal can authorize renumbering.
+// A live save and a grant read share the same peer fields. Only a startup
+// proposal can authorize renumbering.
 type savedSettings struct {
-	desiredConfig
+	Settings
 	Kind string `json:"kind"`
 }
 
 type restartProposal struct {
 	coldProposal
 
-	ReplacementClients []ClientSettings `json:"replacementClients"`
-}
-
-// The saved snapshot is also used to render the public export and to
-// restore a departed generation. Only grantSettings reaches the peer write.
-type grantSnapshot struct {
-	desiredConfig
-	Kind         string             `json:"kind"`
-	ExportFields map[int]PeerExport `json:"exportFields"`
-}
-
-func (s savedSettings) grants() grantSnapshot {
-	return grantSnapshot{desiredConfig: s.desiredConfig, Kind: s.Kind}
+	AddressChanges []AddressChange `json:"addressChanges"`
 }
 
 type dataResponse struct {
@@ -65,7 +54,7 @@ type dataResponse struct {
 	Operation   Operation          `json:"operation"`
 	Snapshot    string             `json:"snapshot"`
 	Token       string             `json:"token"`
-	Grants      *grantSnapshot     `json:"grants"`
+	Grants      *savedSettings     `json:"grants"`
 	Failure     string             `json:"failure"`
 }
 
@@ -106,7 +95,7 @@ var ErrInvalidReconcile = errors.New("invalid or stale tunnel reconciliation req
 
 func (m *Manager) AwaitingResponse() bool { return m.pending != nil }
 
-func (s desiredConfig) complete() bool {
+func (s Settings) complete() bool {
 	return s.Device != nil && s.Network != nil && s.Firewall != nil && s.Firewall.Enabled != nil && s.Clients != nil && s.RoutingTable != ""
 }
 

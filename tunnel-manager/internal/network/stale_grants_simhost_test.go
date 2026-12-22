@@ -64,15 +64,14 @@ func TestStaleServingGrants(t *testing.T) {
 					changed.PreSharedKey = &expiring.PublicKey
 					changed.ServerAllowedIPs = []string{"198.51.100.0/24"}
 					s.Clients = []ClientSettings{expiring, changed, simulatedPeer(4, "10.8.0.5", "fd08::5")}
-					saved := savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}
+					saved := savedSettings{Settings: s.Settings, Kind: vpn.WireGuard}
 					if path == "access" || path == "fallback" {
 						response.Failure, response.Invalid = "invalid settings", true
 						next, err = m.Reconcile(request)
 						if err != nil || next.(dataRequest).Kind != requestGrants {
 							t.Fatalf("expected fallback grants: %v", err)
 						}
-						grants := saved.grants()
-						response = dataResponse{Token: next.(dataRequest).Token, Grants: &grants}
+						response = dataResponse{Token: next.(dataRequest).Token, Grants: &saved}
 					} else {
 						response.Serving = &saved
 					}
@@ -109,7 +108,7 @@ func TestStaleServingGrants(t *testing.T) {
 					if err != nil || next.(dataRequest).Kind != requestServing {
 						t.Fatalf("expected fresh settings: %v", err)
 					}
-					saved.desiredConfig = s.desired()
+					saved.Settings = s.Settings
 					response = dataResponse{Token: next.(dataRequest).Token, Serving: &saved}
 					_, err = m.Reconcile(ReconcileRequest{Name: "wg0", Intent: maintain, Resume: &response})
 					if o := m.Outcome("wg0"); err != nil || !o.Ready || !o.AccessConfirmed || o.SyncPending {
@@ -257,7 +256,7 @@ func TestPendingWithdrawalAtDisconnect(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				resume := dataResponse{Token: result.(dataRequest).Token, Serving: &savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}}
+				resume := dataResponse{Token: result.(dataRequest).Token, Serving: &savedSettings{Settings: s.Settings, Kind: vpn.WireGuard}}
 				if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save, Resume: &resume}); err != nil {
 					t.Fatal(err)
 				}
@@ -290,8 +289,7 @@ func TestWithdrawalAfterLinkDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Device.ListenPort++
-	saved := savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}
-	proposed := restartProposal{coldProposal: coldProposal{savedSettings: saved, Fingerprint: strings.Repeat("a", 64)}}
+	proposed := restartProposal{coldProposal: s.fixtureProposal(vpn.WireGuard)}
 	_, err = send(restart, nil, &dataResponse{Token: first.(dataRequest).Token, Replacement: &proposed})
 	if err == nil || !strings.Contains(err.Error(), "before:ip6tables") || m.generation("wg0").cleanup == nil {
 		t.Fatalf("expected interruption before PostDown: %v, %+v", err, m.Outcome("wg0"))
@@ -305,7 +303,7 @@ func TestWithdrawalAfterLinkDeletion(t *testing.T) {
 		t.Fatalf("expected grants after interrupted cleanup: %v", err)
 	}
 	s.Clients = []ClientSettings{}
-	_, err = send(revoke, nil, &dataResponse{Token: result.(dataRequest).Token, Grants: &grantSnapshot{desiredConfig: s.desired(), Kind: vpn.WireGuard}})
+	_, err = send(revoke, nil, &dataResponse{Token: result.(dataRequest).Token, Grants: &savedSettings{Settings: s.Settings, Kind: vpn.WireGuard}})
 	if !errors.Is(err, ErrAccessPending) || m.Outcome("wg0").AccessProof != nil {
 		t.Fatalf("confirmed removal with unfiltered PostDown pending: %v", err)
 	}
@@ -378,7 +376,8 @@ func TestWithdrawalDownConfig(t *testing.T) {
 			}
 			interrupted := strings.HasPrefix(path, "interrupted")
 			if interrupted {
-				if err := os.WriteFile(down, nil, 0600); err != nil {
+				// Leave the stale file in place, but fail the directory check.
+				if err := os.Chmod(down, 0710); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -397,10 +396,13 @@ func TestWithdrawalDownConfig(t *testing.T) {
 				t.Fatal("withdrawal replaced public settings")
 			}
 			if interrupted {
-				if err := m.Close(); err == nil {
-					t.Fatal("expected blocked teardown")
+				if !strings.Contains(err.Error(), "unsafe hook recovery") {
+					t.Fatalf("private snapshot fault did not fire: %v", err)
 				}
-				if err := os.Remove(down); err != nil {
+				if err := m.Close(); err == nil || !strings.Contains(err.Error(), "unsafe hook recovery") {
+					t.Fatalf("expected blocked teardown: %v", err)
+				}
+				if err := os.Chmod(down, 0700); err != nil {
 					t.Fatal(err)
 				}
 				if path == "interrupted-gone" {
@@ -432,13 +434,13 @@ func TestPostDownKeepsRemovedPrivatePath(t *testing.T) {
 		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
 			m, s := simulatedTunnel(t)
 			t.Setenv("WG_TEST_HOST", simhost.Dir)
-			s.Hooks.PreDown = `rm "$CONFIG_FILE" && echo lookup > "$WG_TEST_HOST/fault"`
-			s.Hooks.PostDown = `test ! -e "$CONFIG_FILE" && echo "$CONFIG_FILE" > "$WG_TEST_HOST/post.path"`
+			s.Hooks.PreDown = `echo "$CONFIG_FILE" >> "$WG_TEST_HOST/paths" && rm "$CONFIG_FILE" && echo lookup > "$WG_TEST_HOST/fault"`
+			s.Hooks.PostDown = `test ! -e "$CONFIG_FILE" && echo "$CONFIG_FILE" >> "$WG_TEST_HOST/paths"`
 			s.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
 			if published {
 				StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
 				s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
-				if err := m.ReconcileAccess("wg0", s, nil); !errors.Is(err, ErrStaleSnapshot) {
+				if err := m.ReconcileAccess("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
 					t.Fatal(err)
 				}
 			} else {
@@ -450,16 +452,21 @@ func TestPostDownKeepsRemovedPrivatePath(t *testing.T) {
 			if err := os.Remove(filepath.Join(simhost.Dir, "fault")); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.SaveHeldConfig("wg0", s); err != nil {
+			s.Device.ListenPort = 51901
+			if err := m.SaveHeldConfig("wg0", s.Settings); err != nil {
 				t.Fatal(err)
+			}
+			if file, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf")); err != nil || !strings.Contains(string(file), "ListenPort = 51901") {
+				t.Fatalf("expected a changed public export: %v", err)
 			}
 			if err := m.owner.Close(); err != nil {
 				t.Fatal(err)
 			}
 			recoverAfterPublisherLoss(t)
-			file, err := os.ReadFile(filepath.Join(simhost.Dir, "post.path"))
-			if err != nil || strings.TrimSpace(string(file)) != filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf") {
-				t.Fatalf("PostDown switched to the stale public export: %q, %v", file, err)
+			file, err := os.ReadFile(filepath.Join(simhost.Dir, "paths"))
+			path := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
+			if err != nil || string(file) != path+"\n"+path+"\n" {
+				t.Fatalf("shutdown changed paths or replayed a hook: %q, %v", file, err)
 			}
 		})
 	}
@@ -483,7 +490,7 @@ func TestStaleGrantWithdrawalFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
-			err := m.ReconcileAccess("wg0", s, nil)
+			err := m.ReconcileAccess("wg0", s)
 			if clear := os.Remove(path); clear != nil {
 				t.Fatal(clear)
 			}

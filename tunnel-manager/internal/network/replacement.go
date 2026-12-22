@@ -28,11 +28,6 @@ type startPlan struct {
 }
 
 func proposalPlan(s tunnelConfig, routes *routePlan, input Startup) startPlan {
-	// PreUp can depend on both the contents and the path of its file.
-	// Account for a private allocation during admission as well as startup.
-	if input.AddressPlan != "" && s.hookConfig == "" {
-		s.hookConfig = s.config
-	}
 	return startPlan{next: s, routes: routes, addressPlan: input.AddressPlan}
 }
 
@@ -83,7 +78,7 @@ type restoration struct {
 // interrupted journal remained, check the proposed clients on the cleaned host.
 func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, input Startup) (_ *startPlan, err error) {
 	name := r.Name
-	a := m.beginUpdate(r, prepare, input.desired())
+	a := m.beginUpdate(r, prepare, input.Settings)
 	defer a.finish(&err)
 	if !validName(name) {
 		return nil, errInvalidName
@@ -95,12 +90,12 @@ func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, input S
 	if g.base.kind != "" && g.base.kind != kind {
 		return nil, errors.New("tunnel protocol changed during restart")
 	}
-	proposal, err := m.PrepareRestart(name, input)
+	proposal, err := m.prepareRestart(r, input)
 	if err != nil {
 		return nil, err
 	}
-	if proposal == nil && input.ReplacementClients != nil {
-		input.Clients, input.ReplacementClients = input.ReplacementClients, nil
+	if proposal == nil {
+		input = input.proposed()
 	}
 	if proposal == nil && g.base.rebuild {
 		// The failed stop cleared the runtime record. An explicit restart

@@ -10,6 +10,10 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 )
 
+func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error) {
+	return m.prepareRestart(reconciliation{Name: name}, input)
+}
+
 // Start a verified, published generation before interrupting the next command.
 func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startup) {
 	t.Helper()
@@ -21,6 +25,15 @@ func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startu
 	}
 }
 
+func (s Startup) fixtureProposal(kind string) coldProposal {
+	proposal := coldProposal{savedSettings: savedSettings{Settings: s.Settings, Kind: kind}}
+	proposal.Fingerprint = cmp.Or(s.AddressPlan, strings.Repeat("a", 64))
+	if s.AddressPlan != "" || s.AddressChanges != nil {
+		proposal.PublishedFingerprint = strings.Repeat("f", 64)
+	}
+	return proposal
+}
+
 // Host tests supply a fixed settings snapshot. The production controller
 // chooses every operation, including grant reads after shutdown hooks.
 func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause requestKind) (*Status, error) {
@@ -28,11 +41,8 @@ func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause 
 	if s.Network != nil {
 		s.Network = new(*s.Network)
 	}
-	saved := savedSettings{desiredConfig: s.desired(), Kind: kind}
-	proposal := coldProposal{savedSettings: saved, Fingerprint: cmp.Or(s.AddressPlan, strings.Repeat("a", 64)), AddressPlan: s.AddressPlan}
-	if s.ReplacementClients != nil {
-		proposal.AddressPlan = proposal.Fingerprint
-	}
+	proposal := s.fixtureProposal(kind)
+	saved := proposal.savedSettings
 	var link *Status
 	op := start
 	if r.Resume != nil {
@@ -54,16 +64,14 @@ func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause 
 		answer := &dataResponse{Token: req.Token}
 		switch req.Kind {
 		case requestCold:
-			if s.ReplacementClients != nil {
-				proposal.Clients = s.ReplacementClients
-			}
+			proposal.Clients = s.proposed().Clients
 			// A cold start needs an allocation or filtering to pause for a reread.
 			if pause == requestSnapshot && !*s.Firewall.Enabled {
-				proposal.AddressPlan = proposal.Fingerprint
+				proposal.PublishedFingerprint = strings.Repeat("f", 64)
 			}
 			answer.Cold = &proposal
 		case requestReplacement:
-			answer.Replacement = &restartProposal{coldProposal: proposal, ReplacementClients: s.ReplacementClients}
+			answer.Replacement = &restartProposal{coldProposal: proposal, AddressChanges: s.AddressChanges}
 		case requestSnapshot, requestConfirm:
 			if req.Kind == requestSnapshot {
 				op = activate
@@ -78,8 +86,7 @@ func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause 
 		case requestServing, requestRebuild, requestHeld:
 			answer.Serving = &saved
 		case requestGrants:
-			grants := saved.grants()
-			answer.Grants = &grants
+			answer.Grants = &saved
 		default:
 			return nil, fmt.Errorf("unexpected request %q", req.Kind)
 		}
@@ -102,8 +109,18 @@ func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error)
 	return m.runFixture(&ReconcileRequest{Name: name, Intent: boot}, kind, input, "")
 }
 
+// Single-host and point-to-point prefixes have no assignable client slots.
+// Exercise Linux local-route capture on those links below the allocation protocol.
+func (m *Manager) StartForPoolRouteTest(name, kind string, input Startup) (*Status, error) {
+	plan, err := input.startPlan(name)
+	if err != nil {
+		return nil, err
+	}
+	return m.executeStart(name, kind, *plan)
+}
+
 func (m *Manager) CheckStart(name, kind string, input Startup) error {
-	_, err := m.prepareColdStart(name, kind, input)
+	_, err := m.prepareColdStart(name, kind, input.proposed())
 	return err
 }
 
@@ -161,6 +178,6 @@ func (m *Manager) Revoke(name string, s Startup, keys ...string) error {
 }
 
 // Isolate the grant-only write for malformed grants or missing host resources.
-func (m *Manager) ReconcileAccess(name string, s Startup, rejected map[int]PeerExport, keys ...string) error {
-	return m.applyAccess(reconciliation{Name: name, revoked: retiredKeys(keys)}, grantSnapshot{desiredConfig: s.desired(), ExportFields: rejected})
+func (m *Manager) ReconcileAccess(name string, s Startup, keys ...string) error {
+	return m.applyAccess(reconciliation{Name: name, revoked: retiredKeys(keys)}, savedSettings{Settings: s.Settings})
 }

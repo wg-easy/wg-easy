@@ -66,13 +66,13 @@ func testManager(t *testing.T, dir string) *network.Manager {
 func testStartup(t *testing.T) network.Startup {
 	t.Helper()
 	key := testKey(t)
-	return network.Startup{
+	return network.Startup{Settings: network.Settings{
 		Device:       &vpn.DeviceSettings{PrivateKey: key.String(), ListenPort: 51820},
 		Network:      &network.NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Clients:      []network.ClientSettings{},
 		Firewall:     &firewall.Config{Enabled: new(false)},
 		RoutingTable: "off",
-	}
+	}}
 }
 
 func TestSessionEndInterruptsEndpointLookup(t *testing.T) {
@@ -259,7 +259,7 @@ func TestRecoverReusedVPNIndex(t *testing.T) {
 	if err := fresh.Recover(name, true); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("recovered a different generation: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, name+".conf.ran-down")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(hookConfigPath(dir, name) + ".ran-down"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("ran the old generation's hook: %v", err)
 	}
 	if got, err := netlink.LinkByName(name); err != nil || got.Attrs().Index != original.Index || got.Attrs().Group != replacement.Group {
@@ -555,8 +555,7 @@ func TestListenPortTakenAfterPreparation(t *testing.T) {
 			s.AddressPlan = strings.Repeat("a", 64)
 			s.Device.ListenPort = 51901
 			s.Network.IPv4CIDR = "10.91.0.0/24"
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.91.0.2")}}
 			prepared, err := m.PrepareStart(name, kind, s)
 			if err != nil || prepared == nil {
 				t.Fatalf("prepare: %v", err)
@@ -580,7 +579,6 @@ func TestListenPortTakenAfterPreparation(t *testing.T) {
 			if plan, err := m.StartedPlan(name); err != nil || plan != nil {
 				t.Fatalf("confirmed failed activation: %+v (%v)", plan, err)
 			}
-			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 			if _, err := m.RestartTunnel(name, kind, s); err != nil {
 				t.Fatal(err)
 			}

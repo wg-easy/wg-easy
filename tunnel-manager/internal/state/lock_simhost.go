@@ -26,12 +26,16 @@ func syncFile(f *os.File) error {
 }
 
 func (o *Owner) CheckConfigTarget(name string) error {
+	return checkFileTarget(nil, o.Dir, name+".conf")
+}
+
+func checkFileTarget(_ *os.File, parent, file string) error {
 	// WriteConfig opens the directory and creates a temporary file before
 	// replacing the old entry, even when that entry is already writable.
-	if err := unix.Access(o.Dir, unix.R_OK|unix.W_OK|unix.X_OK); err != nil {
-		return &os.PathError{Op: "write directory", Path: o.Dir, Err: err}
+	if err := unix.Access(parent, unix.R_OK|unix.W_OK|unix.X_OK); err != nil {
+		return &os.PathError{Op: "write directory", Path: parent, Err: err}
 	}
-	path := filepath.Join(o.Dir, name+".conf")
+	path := filepath.Join(parent, file)
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

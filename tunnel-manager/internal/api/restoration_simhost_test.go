@@ -137,13 +137,13 @@ func TestMaintenanceChecksRetiredKeysAcrossRestoration(t *testing.T) {
 	}
 }
 
-func TestRestorationPreservesRejectedFieldsBeforeRefresh(t *testing.T) {
+func TestRestorationExportsOnlyCurrentGrantsBeforeRefresh(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	_, resume := waitForPostDown(t, call)
 	grants := servingSettings()
 	delete(grants, "name")
 	grants["hooks"] = message{"preUp": `grep -E '^(AllowedIPs|Endpoint) =' "$CONFIG_FILE" > "$WG_TEST_HOST/pre-up"`}
-	grants["exportFields"] = message{"1": message{"endpoint": "bad-address", "invalidSites": []string{"bad-site"}}}
+	grants["clients"].([]message)[0]["serverAllowedIps"] = []string{"192.0.2.0/24"}
 	r := resume(grants)
 	token := requestToken(t, r, "grants")
 	checkGrantGuards(t, true)
@@ -155,16 +155,17 @@ func TestRestorationPreservesRejectedFieldsBeforeRefresh(t *testing.T) {
 	if !strings.Contains(r.Error, "refresh failed") || r.Outcome.Generation != network.Restored {
 		t.Fatalf("expected a failed refresh after restoration: %+v", r)
 	}
+	const allowed = "AllowedIPs = 10.8.0.42/32, fd08::2/128, 192.0.2.0/24\n"
 	public, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf"))
-	if err != nil || !strings.Contains(string(public), "Endpoint = bad-address") || !strings.Contains(string(public), "bad-site") {
-		t.Fatalf("restoration dropped rejected saved fields: %v", err)
+	if err != nil || !strings.Contains(string(public), allowed) || strings.Contains(string(public), "Endpoint =") {
+		t.Fatalf("restoration did not export the current grants: %v", err)
 	}
 	hook, err := os.ReadFile(filepath.Join(simhost.Dir, "pre-up"))
-	if err != nil || string(hook) != "AllowedIPs = 10.8.0.42/32, fd08::2/128\n" {
+	if err != nil || string(hook) != allowed {
 		t.Fatalf("restoration hook did not receive serving grants: %q (%v)", hook, err)
 	}
 	link, err := simhost.Read()
-	if err != nil || link == nil || len(link.Device.Peers) != 1 || link.Device.Peers[0].Endpoint != nil || len(link.Device.Peers[0].AllowedIPs) != 2 {
-		t.Fatalf("restoration used rejected fields on device: %v", err)
+	if err != nil || link == nil || len(link.Device.Peers) != 1 || link.Device.Peers[0].Endpoint != nil || len(link.Device.Peers[0].AllowedIPs) != 3 {
+		t.Fatalf("restoration did not install the current grants: %v", err)
 	}
 }

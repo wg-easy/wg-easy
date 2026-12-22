@@ -10,6 +10,106 @@ import { roles } from '#shared/utils/permissions';
 const admin = { id: 1, role: roles.ADMIN };
 const occupy = 'echo 51901 > "$WG_TEST_HOST/occupied"';
 
+test.each(['save', 'restart'])(
+  'removing a rejected default route first read on %s clears its restart notice',
+  async (firstRead) => {
+    const { store, control, live } = await simulatedHost('', {
+      gateway: true,
+      noDownHook: true,
+    });
+    const serving = await live();
+    const status = async () =>
+      lifecycle.interfaceStatus(await store.interfaces.get());
+    const save = (serverAllowedIps: string[]) =>
+      lifecycle.commitClient(admin, (tx) =>
+        tx.clients.update(1, { serverAllowedIps })
+      );
+    if (firstRead === 'save') {
+      await save(['0.0.0.0/0']);
+    } else {
+      await store.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] });
+    }
+    await control('default-table', '600');
+    await expect(lifecycle.restart()).rejects.toThrow('table 600');
+    expect((await status()).restartReason).toContain('table 600');
+    await save([]);
+    expect(await live()).toEqual(serving);
+    expect(await status()).toMatchObject({
+      restartRequired: false,
+      restartReason: undefined,
+      syncPending: false,
+    });
+  }
+);
+
+test.each([
+  { routingTable: '600', rejection: 'table 600' },
+  { routingTable: 'auto', rejection: 'No firewall mark' },
+])(
+  'withdrawing a rejected $routingTable gateway leaves independent transport and live work',
+  async ({ routingTable, rejection }) => {
+    const { store, control, live } = await simulatedHost('', {
+      protocol: 'amneziawg',
+      noDownHook: true,
+    });
+    const serving = await live();
+    const status = async () =>
+      lifecycle.interfaceStatus(await store.interfaces.get());
+    await lifecycle.commit(async (tx) => {
+      await tx.interfaces.update({ routingTable, s4: 32 });
+      await tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] });
+    });
+    await control('default-table', '600');
+    await expect(lifecycle.restart()).rejects.toThrow(rejection);
+    expect((await status()).restartReason).toContain(rejection);
+    await control('fault', 'read-routes');
+    await expect(
+      lifecycle.commitClient(admin, (tx) =>
+        tx.clients.update(1, { serverAllowedIps: [] })
+      )
+    ).rejects.toThrow('read-routes');
+    expect(await status()).toMatchObject({
+      restartRequired: true,
+      restartReason: expect.stringContaining('AmneziaWG'),
+      routingRestartReason: undefined,
+      syncPending: true,
+      syncReason: expect.stringContaining('read-routes'),
+      pendingFields: [],
+    });
+    await control('fault');
+    await lifecycle.maintain();
+    expect(await live()).toEqual(serving);
+    expect(await status()).toMatchObject({
+      restartReason: expect.stringContaining('AmneziaWG'),
+      syncPending: false,
+      syncReason: undefined,
+    });
+  }
+);
+
+test('a cold routing failure describes the absent tunnel until publication', async () => {
+  const { store, observeDevice } = await simulatedHost();
+  await lifecycle.stop();
+  await store.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] });
+  await expect(lifecycle.restart()).rejects.toThrow('No firewall mark');
+  const status = lifecycle.interfaceStatus(await store.interfaces.get());
+  expect(status.routingRestartReason).toContain('No firewall mark');
+  expect(status.restartReason).toBe(status.routingRestartReason);
+  expect((await observeDevice()).generation).toBeNull();
+  expect(await lifecycle.tunnelReady()).toBe(false);
+  await lifecycle.commit((tx) =>
+    tx.clients.update(1, { serverAllowedIps: [] })
+  );
+  expect(await lifecycle.tunnelReady()).toBe(true);
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      restartRequired: false,
+      routingRestartReason: undefined,
+      restartReason: undefined,
+    }
+  );
+});
+
 test('revoking a failed gateway proposal clears only the routing notice', async () => {
   const { store, driver, control, live } = await simulatedHost();
   const status = async () =>
@@ -204,3 +304,120 @@ test('a rebuild cannot silently regrant an earlier key from an unconfirmed rotat
     `${testKey(53)} 10.8.0.3/32 fdcc:ad94:bacf:61a4::cafe:3/128`,
   ]);
 });
+
+test('after worker loss a removal proof releases a disputed key but does not settle a failed live save', async () => {
+  const { driver, store, observeDevice, live } = await simulatedHost();
+  const first = (await store.clients.get(1))!;
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  const rotated = await driver.step('lostRotation');
+  expect(rotated.peers).toEqual([]);
+  const { syncReason } = await status();
+  expect(syncReason).toContain('after:peers');
+  await driver.step('lostRevoke');
+  expect((await status()).syncReason).toContain('removal is pending');
+  expect(await lifecycle.tunnelReady()).toBe(false);
+  const pending = await store.peerWithdrawals.list();
+  expect(pending).toHaveLength(2);
+  expect(pending).toEqual(
+    expect.arrayContaining([
+      { id: 1, publicKey: first.publicKey },
+      { id: 1, publicKey: rotated.savedKey },
+    ])
+  );
+  await store.clients.insert({
+    ...first,
+    id: 2,
+    ipv4Address: '10.8.0.3',
+    ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+  });
+  await lifecycle.maintain();
+  expect(await store.peerWithdrawals.list()).toEqual([]);
+  expect((await observeDevice()).generation).toBeNull();
+  expect((await status()).syncReason).toBe(syncReason);
+  await lifecycle.maintain();
+  expect((await live()).peers).toEqual([
+    `${first.publicKey} 10.8.0.3/32 fdcc:ad94:bacf:61a4::cafe:3/128`,
+  ]);
+  expect(await lifecycle.tunnelReady()).toBe(true);
+  expect((await status()).syncReason).toBeUndefined();
+});
+
+test.each([
+  { fault: 'tun', reason: 'simulated failure: tun' },
+  { fault: 'default-table', reason: 'table 600' },
+  { fault: 'occupied', reason: 'listen port' },
+])(
+  'withdrawing a gateway clears only its own rejection with a staged port ($fault)',
+  async ({ fault, reason }) => {
+    const { store, control } = await simulatedHost('', {
+      gateway: true,
+      noDownHook: true,
+    });
+    const status = async () =>
+      lifecycle.interfaceStatus(await store.interfaces.get());
+    const gateway = (serverAllowedIps: string[]) =>
+      lifecycle.commitClient(admin, (tx) =>
+        tx.clients.update(1, { serverAllowedIps })
+      );
+    await gateway(['0.0.0.0/0']);
+    await lifecycle.commit(
+      (tx) => tx.interfaces.update({ port: 51901 }),
+      'live'
+    );
+    if (fault === 'tun') {
+      await control('driver', 'userspace');
+      await control('fault', 'tun');
+    } else {
+      await control(fault, fault === 'occupied' ? '51901' : '600');
+    }
+    await expect(lifecycle.restart()).rejects.toThrow(reason);
+    expect((await status()).restartReason).toContain(reason);
+    await gateway([]);
+    expect(await status()).toMatchObject({
+      restartRequired: true,
+      pendingFields: ['port'],
+      restartReason:
+        fault === 'default-table' ? undefined : expect.stringContaining(reason),
+      routingRestartReason: undefined,
+    });
+    await lifecycle.commit(
+      (tx) => tx.interfaces.update({ port: 51820 }),
+      'live'
+    );
+    expect((await status()).restartRequired).toBe(fault === 'tun');
+  }
+);
+
+test.each(['table', 'family'])(
+  'changing the proposed gateway %s replaces the rejection with a pending notice',
+  async (change) => {
+    const { store, control } = await simulatedHost('', {
+      gateway: true,
+      noDownHook: true,
+    });
+    const status = async () =>
+      lifecycle.interfaceStatus(await store.interfaces.get());
+    const gateway = (prefix: string) =>
+      lifecycle.commitClient(admin, (tx) =>
+        tx.clients.update(1, { serverAllowedIps: [prefix] })
+      );
+    await gateway('0.0.0.0/0');
+    await control('default-table', '600');
+    await expect(lifecycle.restart()).rejects.toThrow('table 600');
+    await lifecycle.commit((tx) => tx.clients.update(1, { name: 'Renamed' }));
+    expect((await status()).restartReason).toContain('table 600');
+    if (change === 'table') {
+      await lifecycle.commit((tx) =>
+        tx.interfaces.update({ routingTable: '601' })
+      );
+    } else {
+      await gateway('::/0');
+    }
+    expect(await status()).toMatchObject({
+      restartRequired: true,
+      restartReason: expect.stringContaining('default routes'),
+      routingRestartReason: undefined,
+    });
+  }
+);

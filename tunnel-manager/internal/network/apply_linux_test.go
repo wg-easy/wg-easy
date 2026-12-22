@@ -705,7 +705,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Clients = testClients(key, old, "0.0.0.0/0")
 			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
 			revoked := testClients(testKey(t))[0]
-			revoked.ID, revoked.IPv4Address = 7, "10.8.0.8"
+			revoked.ID, revoked.IPv4Address, revoked.IPv6Address = 7, "10.8.0.8", "fd08::8"
 			s.Clients = append(s.Clients, revoked)
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
@@ -887,7 +887,7 @@ func TestApplyTunnelMovesSite(t *testing.T) {
 		}
 		use(serverNS)
 		s.Clients = append(s.Clients, network.ClientSettings{
-			ID: i + 1, PublicKey: key.PublicKey().String(), IPv4Address: host,
+			ID: i + 1, PublicKey: key.PublicKey().String(), IPv4Address: host, IPv6Address: fmt.Sprintf("fd08::%d", i+2),
 		})
 	}
 	s.Clients[0].ServerAllowedIPs = []string{site}
@@ -1024,7 +1024,7 @@ func TestLiveExportDuringFirewallAndWriteFailures(t *testing.T) {
 		key := testKey(t)
 		keys = append(keys, key.PublicKey().String())
 		s.Clients = append(s.Clients, network.ClientSettings{
-			ID: i + 1, PublicKey: keys[i], IPv4Address: fmt.Sprintf("10.8.0.%d", i+2),
+			ID: i + 1, PublicKey: keys[i], IPv4Address: fmt.Sprintf("10.8.0.%d", i+2), IPv6Address: fmt.Sprintf("fd08::%d", i+2),
 		})
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -1099,13 +1099,13 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 	next := testKey(t)
 	s.Clients = testClients(next, "::/0", "198.51.100.0/24")
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "600")
+	routes := func() string { return runCommand(t, "ip", "-4", "route", "show", "dev", name) }
 	for range 2 {
 		if err := replace(m, name, "wireguard", s); !errors.Is(err, policy.ErrPriorities) {
 			t.Fatalf("expected priority conflict: %v", err)
 		}
-		routes := runCommand(t, "ip", "-4", "route", "show", "dev", name)
-		if strings.Contains(routes, "192.0.2.0/24") || !strings.Contains(routes, "198.51.100.0/24") {
-			t.Fatal("blocked restart left stale site routes:", routes)
+		if got := routes(); !strings.Contains(got, "192.0.2.0/24") || strings.Contains(got, "198.51.100.0/24") {
+			t.Fatal("blocked restart changed site routes:", got)
 		}
 	}
 	if got := runCommand(t, "wg", "show", name, "peers"); got != next.PublicKey().String() {
@@ -1113,6 +1113,12 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 	}
 	if link, err := m.Status(name); err != nil || link == nil || link.Index != first.Index {
 		t.Fatalf("priority conflict replaced the link: %+v (%v)", link, err)
+	}
+	if err := m.Maintain(name, s); err != nil {
+		t.Fatal(err)
+	}
+	if got := routes(); strings.Contains(got, "192.0.2.0/24") || !strings.Contains(got, "198.51.100.0/24") {
+		t.Fatal("maintenance left stale site routes:", got)
 	}
 	runCommand(t, "ip", "-6", "rule", "del", "pref", "32765", "lookup", "600")
 	runCommand(t, "ip", "link", "set", "lo", "up")
@@ -1145,7 +1151,7 @@ func TestApplyTunnelRetriesDefaultChange(t *testing.T) {
 	if got := runCommand(t, "ip", "-6", "rule", "show"); strings.Contains(got, "suppress_prefixlength") {
 		t.Fatal("default rule survived removal:", got)
 	}
-	seen, err := os.ReadFile(filepath.Join(dir, name+".conf.log"))
+	seen, err := os.ReadFile(hookConfigPath(dir, name) + ".log")
 	if err != nil || string(seen) != "PublicKey = "+key.PublicKey().String()+"\nPublicKey = "+next.PublicKey().String()+"\n" {
 		t.Fatalf("unexpected configurations seen by PostUp: %q (%v)", seen, err)
 	}
@@ -1380,6 +1386,9 @@ func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
 	if got := runCommand(t, "ip", "route", "show", "table", "200", "exact", site); !strings.Contains(got, "dev "+name) {
 		t.Fatal("lost the site in the serving table:", got)
 	}
+	if err := m.Maintain(name, s); err != nil {
+		t.Fatal(err)
+	}
 	if hints, err := os.ReadFile(path); err != nil || !bytes.Contains(hints, []byte("10.8.0.99:51821")) {
 		t.Fatalf("failed hint write was not retried: %s (%v)", hints, err)
 	}
@@ -1430,7 +1439,7 @@ func TestReconcileAccessExportsServingPeersToDownHook(t *testing.T) {
 	oldPSK, newPSK := testKey(t).String(), testKey(t).String()
 	s.Clients[0].PreSharedKey = &oldPSK
 	revoked := testClients(testKey(t))[0]
-	revoked.ID, revoked.IPv4Address = 2, "10.8.0.3"
+	revoked.ID, revoked.IPv4Address, revoked.IPv6Address = 2, "10.8.0.3", "fd08::3"
 	s.Clients = append(s.Clients, revoked)
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
@@ -1441,10 +1450,10 @@ func TestReconcileAccessExportsServingPeersToDownHook(t *testing.T) {
 	s.Hooks.PreUp = "true # staged"
 	s.RoutingTable, s.MTU = "200", 1300
 	s.Clients = s.Clients[:1]
-	s.Clients[0].PreSharedKey, s.Clients[0].ServerEndpoint = &newPSK, nil
+	const stagedEndpoint = "192.0.2.2:51820"
+	s.Clients[0].PreSharedKey, s.Clients[0].ServerEndpoint = &newPSK, new(stagedEndpoint)
 	s.Clients[0].ServerAllowedIPs = []string{servedSite, stagedSite}
-	rejected := map[int]network.PeerExport{1: {Endpoint: new("bad-endpoint"), InvalidSites: []string{"bad-site"}}}
-	if err := m.ReconcileAccess(name, s, rejected); err != nil {
+	if err := m.ReconcileAccess(name, s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "wg", "show", name, "preshared-keys"); got != s.Clients[0].PublicKey+"\t"+newPSK {
@@ -1457,7 +1466,7 @@ func TestReconcileAccessExportsServingPeersToDownHook(t *testing.T) {
 		path, key, port, mtu, table, preUp, endpoint, allowed string
 	}{
 		{captured, oldPrivate, "51820", "1400", "100", "true # original", endpoint, "10.8.0.2/32, " + servedSite},
-		{filepath.Join(dir, name+".conf"), s.Device.PrivateKey, "51830", "1300", "200", "true # staged", "bad-endpoint", "10.8.0.2/32, " + servedSite + ", " + stagedSite + ", bad-site"},
+		{filepath.Join(dir, name+".conf"), s.Device.PrivateKey, "51830", "1300", "200", "true # staged", stagedEndpoint, "10.8.0.2/32, " + servedSite + ", " + stagedSite},
 	} {
 		data, err := os.ReadFile(file.path)
 		if err != nil {
@@ -1499,8 +1508,7 @@ func TestRejectedRecoveryExportsServingPeersToPostDown(t *testing.T) {
 	s.Clients = s.Clients[:1]
 	s.Network = new(*s.Network)
 	s.Network.IPv4CIDR = "198.51.100.0/24"
-	s.ReplacementClients = slices.Clone(s.Clients)
-	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("198.51.100.2")}}
 	s.Device.ListenPort = 51830
 	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("recovery after peer roamed into the staged pool: %v", err)
@@ -1550,11 +1558,11 @@ func TestReconcileAccessKeepsRecreatedPeerPassive(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Clients = []network.ClientSettings{}
-	if err := m.ReconcileAccess(name, s, nil); err != nil {
+	if err := m.ReconcileAccess(name, s); err != nil {
 		t.Fatal(err)
 	}
 	s.Clients = clients
-	if err := m.ReconcileAccess(name, s, nil); err != nil {
+	if err := m.ReconcileAccess(name, s); err != nil {
 		t.Fatal(err)
 	}
 	// Access reconciliation recreated the peer without configuring an endpoint.
@@ -1563,7 +1571,7 @@ func TestReconcileAccessKeepsRecreatedPeerPassive(t *testing.T) {
 	}
 	// Model an observed roaming address before the next retry.
 	runCommand(t, "wg", "set", name, "peer", clients[0].PublicKey, "endpoint", "192.0.2.2:51820")
-	if err := m.ReconcileAccess(name, s, nil); err != nil {
+	if err := m.ReconcileAccess(name, s); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Recover(name, false); err != nil {
@@ -1587,7 +1595,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	for i := range 2 {
 		key := testKey(t)
 		s.Clients = append(s.Clients, network.ClientSettings{
-			PublicKey:   key.PublicKey().String(),
+			ID: i + 1, PublicKey: key.PublicKey().String(),
 			IPv4Address: fmt.Sprintf("10.8.0.%d", i+2), IPv6Address: fmt.Sprintf("fd08::%d", i+2),
 		})
 	}
@@ -1595,28 +1603,29 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The application rejected a site. Only its text belongs in the export.
+	// Only the remaining peer's usable sites reach access reconciliation.
 	access := s
 	access.Clients = slices.Clone(s.Clients[1:])
-	rejected := map[int]network.PeerExport{access.Clients[0].ID: {InvalidSites: []string{"invalid-site"}}}
+	access.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/24"}
 	for _, table := range []string{"auto", "off"} {
 		if err := m.ApplySettings(name, s); err != nil {
 			t.Fatal(err)
 		}
 		access.RoutingTable = table
-		if err := m.ReconcileAccess(name, access, rejected); err != nil {
+		if err := m.ReconcileAccess(name, access); err != nil {
 			t.Fatalf("reconciling access with table %s: %v", table, err)
 		}
 		if got := runCommand(t, "wg", "show", name, "peers"); got != access.Clients[0].PublicKey {
-			t.Fatalf("malformed site blocked revocation with table %s: %s", table, got)
+			t.Fatalf("unexpected peers after revocation with table %s: %s", table, got)
 		}
 		file, err := os.ReadFile(filepath.Join(dir, name+".conf"))
-		if err != nil || strings.Contains(string(file), s.Clients[0].PublicKey) || !strings.Contains(string(file), access.Clients[0].PublicKey) || !bytes.Contains(file, []byte("invalid-site")) {
+		if err != nil || strings.Contains(string(file), s.Clients[0].PublicKey) || !strings.Contains(string(file), access.Clients[0].PublicKey) || !bytes.Contains(file, []byte("AllowedIPs = 10.8.0.3/32, fd08::3/128, 192.0.2.0/24\n")) {
 			t.Fatalf("restart with table %s did not export the saved peer list: %v", table, err)
 		}
 	}
 	// Withdraw the rejected save and make a live edit before the next restart.
 	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/24"}
+	s.Clients[1].ServerAllowedIPs = []string{"198.18.0.0/24"}
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
@@ -1626,7 +1635,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	s.Clients = s.Clients[1:]
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "route", "add", "198.51.100.0/24", "dev", "lo")
-	s.Clients[0].ServerAllowedIPs = []string{"::/0", "198.51.100.0/24", "203.0.113.0/24"}
+	s.Clients[0].ServerAllowedIPs = []string{"::/0", "198.18.0.0/24", "198.51.100.0/24", "203.0.113.0/24"}
 	if _, err := m.PrepareRestart(name, s); !errors.Is(err, policy.ErrMark) {
 		t.Fatalf("restart preflight missed the mark conflict: %v", err)
 	}
@@ -1643,8 +1652,8 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	if err := m.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}
-	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || bytes.Contains(seen, []byte("::/0")) || bytes.Contains(seen, []byte("198.51.100.0/24")) || !bytes.Contains(seen, []byte("203.0.113.0/24")) || strings.Contains(string(seen), removedKey) || !strings.Contains(string(seen), s.Clients[0].PublicKey) {
-		t.Fatal("recovered PostDown did not see the last live edit:", err)
+	if seen, err := os.ReadFile(os.Getenv("WG_TEST_TEARDOWN")); err != nil || !bytes.Contains(seen, []byte("AllowedIPs = 10.8.0.3/32, fd08::3/128, 198.18.0.0/24\n")) || strings.Contains(string(seen), removedKey) || !strings.Contains(string(seen), s.Clients[0].PublicKey) {
+		t.Fatal("recovered PostDown did not see just the verified serving routes:", err)
 	}
 	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, saved) {
 		t.Fatal("teardown changed the saved export:", err)
@@ -1701,8 +1710,8 @@ func TestCancelStagedPortRefreshesDownConfigBeforePublish(t *testing.T) {
 	if err := m.ApplySettings(name, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(private); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("redundant private file survived: %v", err)
+	if after, err := os.ReadFile(private); err != nil || !bytes.Equal(after, cfg) {
+		t.Fatalf("matching public export displaced the live hook input: %v", err)
 	}
 }
 

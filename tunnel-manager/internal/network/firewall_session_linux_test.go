@@ -124,18 +124,18 @@ func (w *sessionOutput) send(input io.Writer, name, operation, kind string, s ne
 	case "serving":
 		intent = "save"
 		data = struct {
-			network.Startup
+			network.Settings
 			Kind string `json:"kind"`
-		}{s, kind}
+		}{s.Settings, kind}
 	case "replacement", "cold":
 		if operation == "replacement" {
 			intent = "restart"
 		}
 		data = struct {
-			network.Startup
+			network.Settings
 			Kind        string `json:"kind"`
 			Fingerprint string `json:"fingerprint"`
-		}{s, kind, strings.Repeat("a", 64)}
+		}{s.Settings, kind, strings.Repeat("a", 64)}
 	}
 	params := map[string]any{"name": name, "intent": intent}
 	enc := json.NewEncoder(input)

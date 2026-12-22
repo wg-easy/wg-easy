@@ -117,6 +117,87 @@ func interruptedTunnel(t *testing.T, postDown string) (*Manager, Startup, string
 	return fresh, input, marker
 }
 
+func TestRecoveryKeepsMissingHookInput(t *testing.T) {
+	fresh, _, _ := interruptedTunnel(t, `echo "$CONFIG_FILE" >> "$WG_TEST_HOST/paths"; test ! -e "$CONFIG_FILE"`)
+	private := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(simhost.Dir, "wg0.conf"), []byte("later export"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(simhost.Dir, "paths")); err != nil || string(data) != private+"\n" {
+		t.Fatalf("PostDown did not keep its private path: %q, %v", data, err)
+	}
+}
+
+func TestPreviousManagerHookInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase, extra string
+		private, want      string
+	}{
+		{"public", "ready", "", "", "public"},
+		{"staged", "ready", "", "serving", "serving"},
+		{"reverted after PreDown", "ready", `,"privateDownConfig":true`, "", "public"},
+		{"pinned", "deleting", `,"privateDownConfig":true`, "serving", "serving"},
+		{"missing pinned", "deleting", `,"privateDownConfig":true`, "", ""},
+		{"interrupted PostDown", "PostDown", `,"privateHookConfig":true`, "serving", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, marker := previousGoVolume(t)
+			dir := filepath.Dir(marker)
+			public := filepath.Join(simhost.Dir, "wg0.conf")
+			private := filepath.Join(dir, "down-configs", "wg0.conf")
+			const command = `echo "$CONFIG_FILE" >> "$WG_TEST_HOST/seen"; if test -f "$CONFIG_FILE"; then cat "$CONFIG_FILE" >> "$WG_TEST_HOST/seen"; fi`
+			record := fmt.Sprintf(`{"owner":"12345678901234567890123456789012","namespace":"simulated","name":"wg0","index":2,"linkGroup":1,"phase":%q,"postDown":%q%s}`, tc.phase, command, tc.extra)
+			if err := os.WriteFile(filepath.Join(dir, "go-hooks-wg0"), []byte(record), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(public, []byte("public"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.private != "" {
+				if err := os.Mkdir(filepath.Dir(private), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(private, []byte(tc.private), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := private
+			if tc.want == "public" {
+				path = public
+			}
+			seen := filepath.Join(simhost.Dir, "seen")
+			want := path + "\n" + tc.want
+			if tc.phase == "PostDown" {
+				// The command left a partial effect before the previous worker died.
+				want = path + "\n"
+				if err := os.WriteFile(seen, []byte(want), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Recover("wg0", false); !errors.Is(err, ErrHookHold) {
+					t.Fatalf("interrupted PostDown escaped inspection: %v", err)
+				}
+			} else if err := m.Recover("wg0", false); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Recover("wg0", tc.phase == "PostDown"); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(seen); err != nil || string(data) != want {
+				t.Fatalf("unexpected PostDown input or replay: %q, %v", data, err)
+			}
+			if _, err := os.Stat(private); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("private input after recovery: %v", err)
+			}
+		})
+	}
+}
+
 func TestRecoveryVerifiesPreviousGoMarker(t *testing.T) {
 	fresh, input, marker := interruptedTunnel(t, `echo down >> "$WG_TEST_HOST/ran-down"`)
 	for _, invalid := range []string{
@@ -474,7 +555,7 @@ func TestStagedAutoRoutingPreservesOnlyServingDefaultOwners(t *testing.T) {
 				input.Clients[0].ServerAllowedIPs, input.Clients[1].ServerAllowedIPs = step.first, step.second
 				if mode == "save" {
 					m.ExpectStagedSave(t, "wg0", input, ErrPendingDefaultRoutes)
-				} else if err := m.ReconcileAccess("wg0", input, nil); err != nil {
+				} else if err := m.ReconcileAccess("wg0", input); err != nil {
 					t.Fatalf("%s: %v", step.name, err)
 				}
 				link, err := simhost.Read()
@@ -513,8 +594,7 @@ func TestRestartDownLinkWithStagedDefault(t *testing.T) {
 			}
 			input.RoutingTable = "600"
 			input.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
-			saved := savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard}
-			proposal := restartProposal{coldProposal: coldProposal{savedSettings: saved, Fingerprint: strings.Repeat("a", 64)}}
+			proposal := restartProposal{coldProposal: input.fixtureProposal(vpn.WireGuard)}
 			send := func(answer *dataResponse) any {
 				t.Helper()
 				result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart, Resume: answer})
@@ -538,8 +618,7 @@ func TestRestartDownLinkWithStagedDefault(t *testing.T) {
 					t.Fatal(err)
 				}
 				request = send(nil).(dataRequest)
-				grants := saved.grants()
-				request = send(&dataResponse{Token: request.Token, Grants: &grants}).(dataRequest)
+				request = send(&dataResponse{Token: request.Token, Grants: &proposal.savedSettings}).(dataRequest)
 				link, err := simhost.Read()
 				if err != nil || link == nil || link.Group != original.Group || link.Up || len(link.Device.Peers) != 1 {
 					t.Fatalf("expected the original down link before replacement: %v", err)

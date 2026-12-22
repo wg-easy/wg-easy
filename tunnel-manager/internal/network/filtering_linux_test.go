@@ -43,7 +43,7 @@ func TestExpiredPeerSiteHandoff(t *testing.T) {
 			s.Clients = append(s.Clients, second)
 			network.StartPublishedForTest(t, m, name, kind, s)
 			s.Clients[1].GrantExpiresAt = time.Now().UnixMilli()
-			if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, network.ErrStaleSnapshot) {
+			if err := m.ReconcileAccess(name, s); !errors.Is(err, network.ErrStaleSnapshot) {
 				t.Fatalf("expected expired access snapshot: %v", err)
 			}
 			peers, err := m.PeerStats(t.Context(), name)
@@ -485,13 +485,10 @@ func TestAccessFailureRequiresServingRecovery(t *testing.T) {
 	s := testStartup(t)
 	key := testKey(t)
 	s.Clients = testClients(key)
-	// Peer drift can move CONFIG_FILE into the private directory. Inject
-	// the same cleanup fault regardless of the path selected for the hook.
 	t.Setenv("WG_TEST_ROOT", dir)
 	s.Hooks.PostDown = `if test -e "$WG_TEST_ROOT/$INTERFACE.conf.interrupt-cleanup"; then
 umask 077
-target="$WG_TEST_ROOT/.wg-easy/down-configs/$INTERFACE.conf"
-rm -f "$target" && mkdir -p "$target/obstacle"
+rm "$CONFIG_FILE" && mkdir -p "$CONFIG_FILE/obstacle"
 fi`
 	if err := os.WriteFile(filepath.Join(dir, name+".conf.interrupt-cleanup"), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -507,7 +504,7 @@ fi`
 		t.Fatal(err)
 	}
 	runCommand(t, "wg", "set", name, "private-key", path)
-	if err := m.ReconcileAccess(name, s, nil); !errors.Is(err, syscall.ENOTEMPTY) || !errors.Is(err, network.ErrRebuildRequired) {
+	if err := m.ReconcileAccess(name, s); !errors.Is(err, syscall.ENOTEMPTY) || !errors.Is(err, network.ErrRebuildRequired) {
 		t.Fatalf("expected unfinished teardown after peer access failure: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
@@ -537,8 +534,7 @@ fi`
 	// and transport. A staged table without a default is a later live edit.
 	s.Network.IPv4CIDR = "10.91.0.0/24"
 	s.AddressPlan = "must-not-confirm"
-	s.ReplacementClients = testClients(testKey(t))
-	s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.91.0.2")}}
 	s.Device.ListenPort, s.MTU, s.RoutingTable = 51901, 1300, "100"
 	s.Clients[0].IPv4Address = "10.8.0.42"
 	s.Clients[0].ServerAllowedIPs = []string{"192.0.2.0/24"}
@@ -723,7 +719,7 @@ func TestBlockedRestartAppliesSavedAccess(t *testing.T) {
 	s.Clients = testClients(key, "198.51.100.0/24")
 	removed := testKey(t)
 	s.Clients = append(s.Clients, network.ClientSettings{
-		PublicKey: removed.PublicKey().String(), IPv4Address: "10.8.0.3", ID: 2,
+		PublicKey: removed.PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3", ID: 2,
 	})
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)

@@ -32,8 +32,8 @@ var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9_=+.-]{1,15}$`)
 type Status struct {
 	Name          string `json:"name"`
 	Kind          string `json:"kind"`
-	Index         int    `json:"index"`
-	MTU           int    `json:"mtu"`
+	Index         int    `json:"-"`
+	MTU           int    `json:"-"`
 	Up            bool   `json:"up"`
 	Owned         bool   `json:"owned"`
 	AddressPlan   string `json:"addressPlan,omitempty"`

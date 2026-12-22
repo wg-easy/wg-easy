@@ -62,7 +62,8 @@ func checkUpdate(t *testing.T, tag, operation, legacy string) {
 		t.Fatalf("accepted both serving and grants for %s", tag)
 	}
 	for field, value := range (message{
-		"ticket": "x", "token": "x", "addressPlan": "x", "replacementClients": []message{},
+		"ticket": "x", "token": "x", "addressPlan": "x", "addressChanges": []message{},
+		"fingerprint": strings.Repeat("a", 64), "publishedFingerprint": strings.Repeat("b", 64),
 		"publication": message{"status": "committed"}, "manualRestart": true, "kind": "amneziawg",
 	}) {
 		update := maps.Clone(base)
@@ -223,18 +224,25 @@ func TestHeldExportPreservesPendingPostDown(t *testing.T) {
 			t.Fatalf("expected %s to use port %s: %v", file, port, err)
 		}
 	}
-	// If the private copy cannot be written, the only copy must survive.
-	blocker := filepath.Join(simhost.Dir, ".wg-easy", "down-configs")
-	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+	// A failed public export must not disturb PostDown's input.
+	blocker := filepath.Join(simhost.Dir, "wg0.conf")
+	if err := os.Rename(blocker, blocker+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocker, 0700); err != nil {
 		t.Fatal(err)
 	}
 	r = held("restart", r)
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
-	if !r.Outcome.InspectionHold || !strings.Contains(r.Error, "export held settings") {
-		t.Fatalf("expected failed preservation: %+v", r)
+	if err := os.Rename(blocker+".previous", blocker); err != nil {
+		t.Fatal(err)
 	}
+	if !r.Outcome.InspectionHold || !strings.Contains(r.Error, "export held settings") {
+		t.Fatalf("expected failed export: %+v", r)
+	}
+	checkPort(".wg-easy/down-configs/wg0.conf", "51820")
 	checkPort("wg0.conf", "51820")
 	held("save", call("tunnel.reconcile", message{"name": "wg0", "intent": "save"}))
 	checkPort("wg0.conf", "51901")
@@ -344,7 +352,7 @@ func TestCheckCannotChangeServingPeers(t *testing.T) {
 	for _, params := range []message{
 		base,
 		{"name": "wg0", "addressPlan": "other"},
-		{"name": "wg0", "replacementClients": []message{}},
+		{"name": "wg0", "addressChanges": []message{}},
 		{"name": "wg0", "routingTable": "off"},
 		{"name": "wg0", "device": message{"listenPort": 51901}},
 		{"name": "wg0", "clients": []message{{"ipv4Address": "10.8.0.5"}}},

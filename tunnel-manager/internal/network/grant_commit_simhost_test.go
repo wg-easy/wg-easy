@@ -34,7 +34,7 @@ func retainedAfterPreDown(t *testing.T, filtering bool) (*Manager, grantSettings
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := coldProposal{savedSettings: savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}, Fingerprint: strings.Repeat("a", 64)}
+	snapshot := s.fixtureProposal(vpn.WireGuard)
 	answer := dataResponse{Token: request.(dataRequest).Token, Replacement: &restartProposal{coldProposal: snapshot}}
 	result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: restart, Resume: &answer})
 	next, ok := result.(dataRequest)

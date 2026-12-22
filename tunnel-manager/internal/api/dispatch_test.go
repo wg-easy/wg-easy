@@ -96,9 +96,9 @@ func testBusyReader(t *testing.T, busyMethod string) {
 	// An unrelated completion with a reused ID must not release the active reader.
 	input <- readResult{req: &request{ID: active.ID, Method: otherMethod}}
 	replies <- completion(<-other, true)
-	input <- readResult{req: &request{ID: active.ID, Method: "ping"}}
-	ping := <-commands
-	replies <- completion(ping, "pong")
+	input <- readResult{req: &request{ID: active.ID, Method: "tunnel.check"}}
+	check := <-commands
+	replies <- completion(check, true)
 	input <- readResult{err: io.EOF}
 	replies <- completion(active, true)
 	if err := <-finished; err != nil {
@@ -108,7 +108,7 @@ func testBusyReader(t *testing.T, busyMethod string) {
 	for _, want := range []response{
 		{ID: maxQueuedReads + 2, Status: 503, Error: busyError},
 		{ID: active.ID, Result: true},
-		{ID: ping.ID, Result: "pong"},
+		{ID: check.ID, Result: true},
 	} {
 		var got response
 		if err := decoder.Decode(&got); err != nil || got != want {

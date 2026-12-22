@@ -255,7 +255,7 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	check(1376)
 	secondKey := testKey(t)
 	second := testClients(secondKey)[0]
-	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd00::3"
+	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
 	s.Clients = append(s.Clients, second)
 	check(1356) // Incoming peer may use IPv6. Known IPv4 endpoint is unchanged.
 	s.Clients[1].ServerEndpoint = s.Clients[0].ServerEndpoint

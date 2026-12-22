@@ -399,18 +399,20 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     if (action === 'checkpoint') {
       checkpointRuns++;
     }
-    const failed =
-      lostRemoval ||
-      ['failSync', 'beforeWrite', 'lostAck', 'lostRotation'].includes(action);
-    // A surviving link can have unfinished work after a rejected restart.
-    // The export must be rewritten, or the removed peer's routes withdrawn.
-    const retryLive =
-      blocked &&
-      ((resource === 'export' && conflict !== 'postDown') ||
-        (driver.revokeInHook && conflict === 'preDown' && !ran && enabled));
-    if (failed || retryLive) {
+    const failed = [
+      'failSync',
+      'beforeWrite',
+      'lostAck',
+      'lostRotation',
+    ].includes(action);
+    // A rejection leaves one live sync on a retained or restored link.
+    // An ordinary withdrawal preserves any outstanding work.
+    const unavailable: boolean = blocked && shared && conflict === 'postDown';
+    if (failed || (blocked && !unavailable)) {
       syncPending = true;
     } else if (
+      !lostRemoval &&
+      actions[index - 1] !== 'lostRevoke' &&
       action !== 'release' &&
       !blocked &&
       action !== 'disable' &&
@@ -437,7 +439,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
         enabled = false;
       }
       ran = true;
-      absent = blocked && shared && conflict === 'postDown';
+      absent = unavailable;
       if (!blocked) {
         if (resource === 'dns' && released) {
           endpoint = '198.51.100.78:51821';
@@ -515,9 +517,11 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
         (resource === 'gateway' && gatewayActive !== enabled) ||
         retryPending ||
         action === 'checkpoint',
-      syncPending,
+      // Proving removal settles only the lost revoke. The prior live
+      // failure is resolved when the next pass publishes a replacement.
+      syncPending: lostRemoval || syncPending,
       hookRuns: Number(ran && !earlyWithoutHook) + checkpointRuns,
-      rejected: blocked || failed || action === 'checkpoint',
+      rejected: blocked || failed || lostRemoval || action === 'checkpoint',
     };
     let observation;
     try {

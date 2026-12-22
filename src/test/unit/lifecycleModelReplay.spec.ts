@@ -225,7 +225,7 @@ test.each([
 );
 
 test(
-  'preserves independent live work through the rejected gateway restart',
+  'detects a missed sync after a gateway rejection even without a prior live failure',
   { timeout: 30_000 },
   async () => {
     const run = checkReplay(
@@ -238,7 +238,7 @@ test(
       }
     );
     await expect(run).rejects.toThrow(
-      /guarantee=syncPending .*expected=true actual=false replay=save,failSync,restart$/
+      /guarantee=syncPending .*expected=true actual=false replay=save,restart$/
     );
   }
 );

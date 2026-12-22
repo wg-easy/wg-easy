@@ -38,6 +38,18 @@ func TestControllerIntents(t *testing.T) {
 			t.Fatalf("accepted unrelated request: %+v", r)
 		}
 	}
+	// Only a distinct expected post-commit snapshot identifies an allocation.
+	for _, bad := range []struct{ field, value string }{
+		{"addressPlan", id},
+		{"publishedFingerprint", strings.ToUpper(id)},
+		{"publishedFingerprint", id},
+	} {
+		settings[bad.field] = bad.value
+		if r := send("boot", message{"token": boot, "cold": settings}); r.Error == "" {
+			t.Fatalf("accepted ambiguous proposal %v", bad)
+		}
+		delete(settings, bad.field)
+	}
 	r := send("boot", message{"token": boot, "cold": settings})
 	var verified struct{ Request struct{ Kind, Token string } }
 	if json.Unmarshal(r.Result, &verified) != nil || verified.Request.Kind != "confirm" || r.Outcome.Operation != "start" {

@@ -48,8 +48,9 @@ type HookRecord struct {
 	AddressProof   string         `json:"addressProof,omitempty"`
 	GrantsExpireAt int64          `json:"grantsExpireAt,omitempty"`
 	Gateways       []netip.Prefix `json:"gateways,omitempty"`
-	// PreDown may unlink its input before PostDown is retried.
-	PrivateDownConfig bool `json:"privateDownConfig,omitempty"`
+	// New generations pin their input before startup hooks. Older workers
+	// selected a private copy, if present, only when teardown began.
+	PrivateHookConfig bool `json:"privateHookConfig,omitempty"`
 	// Keep the pre-hook observation across an interrupted teardown.
 	LegacyHookDigest string `json:"legacyHookDigest,omitempty"`
 
@@ -360,7 +361,10 @@ func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var r HookRecord
+	var r struct {
+		HookRecord
+		PrivateDownConfig bool `json:"privateDownConfig"`
+	}
 	data, err := io.ReadAll(f)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
@@ -374,7 +378,12 @@ func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
 	if err := r.validate(name, j.owner); err != nil {
 		return nil, err
 	}
-	return &r, nil
+	// An older manager could keep the flag after reverting a staged
+	// change and clearing its copy. Only a teardown in progress pinned it.
+	if r.PrivateDownConfig && r.Phase != HookReady {
+		r.PrivateHookConfig = true
+	}
+	return &r.HookRecord, nil
 }
 
 // Earlier development builds used alternate names for ownership, allowed

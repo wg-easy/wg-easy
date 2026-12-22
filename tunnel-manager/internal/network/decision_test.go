@@ -123,9 +123,19 @@ func TestRemovalProofPrecedesStartupSnapshot(t *testing.T) {
 
 func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 	r := reconciliation{Intent: revoke, revoked: removalTargets{{1}: true}}
-	before := Outcome{Next: Sync, RestartRequired: true, RestartCause: Transport, SyncPending: true}
-	c := controller{serving: true, last: before}
-	c, step := c.decide(r, event{step: beginIntent})
+	// Stage a real driver reset alongside a live failure. A later
+	// withdrawal checks the defaults, but never probes the transport.
+	c := controller{serving: true, last: Outcome{Next: Maintain}}
+	c, step := c.decide(reconciliation{Intent: save}, event{step: beginIntent})
+	err := errors.Join(ErrPendingTransport, errors.New("live failure"))
+	c, step = c.decide(reconciliation{Intent: save}, event{
+		step: step, transportPending: new(true), err: err,
+		observations: []observation{{operation: apply, generation: Retained, ready: true, err: err}},
+	})
+	if step != done || c.last.Next != Sync || c.last.Terminal.RestartReason != ErrPendingTransport.Error() {
+		t.Fatalf("lost transport reset during failed save: %+v", c.last)
+	}
+	c, step = c.decide(r, event{step: beginIntent})
 	if step != withdraw || step.input() != requestServing {
 		t.Fatal("revocation needs the current snapshot without permission to apply the transport")
 	}
@@ -225,8 +235,8 @@ func TestActivationRequiresThePreparedAllocation(t *testing.T) {
 			c := m.controller(p.Name)
 			c.last = Outcome{Operation: activate, Generation: Started, Ready: true, AccessConfirmed: true}
 			m.generation(p.Name).runtime.record = &state.HookRecord{AddressPlan: test.recorded, AddressProof: test.proof}
-			link := &Status{Name: p.Name, Kind: p.kind, Up: true, Owned: true, AddressPlan: test.live}
-			err := m.verifyStart(p, link, activate, activationSnapshot{addressPlan: "expected"})
+			link := &Status{Name: p.Name, Kind: p.kind, Index: 2, Up: true, Owned: true, AddressPlan: test.live}
+			err := m.verifyStart(p, link, activate, activationSnapshot{Fingerprint: "expected", PublishedFingerprint: "published"})
 			after, next := c.decide(reconciliation{Intent: restart}, event{step: activatePrepared, err: err, verified: p.verified})
 			if err == nil || p.verified != nil || next != done || after.last.Ready || after.last.Next != Recover {
 				t.Fatalf("mismatched allocation advanced startup: %+v (%v)", after.last, err)
@@ -274,7 +284,8 @@ func TestDecideRejectedRestart(t *testing.T) {
 					t.Fatalf("refresh lost generation: %+v", c.last)
 				}
 			}
-			if next != done || c.last.Operation != prepare || c.last.RestartCause != Routing || c.last.SyncPending != pending {
+			wantSync := pending || test.generation == Retained || test.restore
+			if next != done || c.last.Operation != prepare || c.last.RestartCause != Routing || c.last.SyncPending != wantSync {
 				t.Fatalf("%+v lost original rejection or live work: %+v", test, c.last)
 			}
 		}

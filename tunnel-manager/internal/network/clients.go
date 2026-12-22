@@ -3,7 +3,7 @@ package network
 import (
 	"errors"
 	"net/netip"
-	"strings"
+	"slices"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
@@ -24,17 +24,7 @@ type ClientSettings struct {
 
 // Parse the network settings once, keeping the saved spellings for the export.
 // Invalid prefixes remain in their peer until validation can report its client ID.
-func (s Startup) parseConfig() (tunnelConfig, error) {
-	return s.desired().configWithExport(nil)
-}
-
-// Rejected peer fields are rendered only in the saved file during access reconciliation.
-type PeerExport struct {
-	Endpoint     *string  `json:"endpoint"`
-	InvalidSites []string `json:"invalidSites"`
-}
-
-func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConfig, error) {
+func (s Settings) parseConfig() (tunnelConfig, error) {
 	if s.Network == nil || s.Device == nil || s.Clients == nil || s.Firewall == nil {
 		return tunnelConfig{}, errors.New("tunnel settings require network, device, clients and firewall")
 	}
@@ -53,7 +43,7 @@ func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConf
 	if filtering {
 		cfg.Clients = make([]firewall.Client, len(s.Clients))
 	}
-	var live, export strings.Builder
+	savedAllowedIPs := make([][]string, len(s.Clients))
 	for i, c := range s.Clients {
 		p := &peers[i]
 		hosts := len(p.AllowedIPs)
@@ -80,20 +70,19 @@ func (s desiredConfig) configWithExport(rejected map[int]PeerExport) (tunnelConf
 				cfg.Clients[i].IPv6Address = ""
 			}
 		}
-		writePeer(&live, c, values)
-		if len(rejected) == 0 {
-			continue
-		}
-		if fields, ok := rejected[c.ID]; ok {
-			if fields.Endpoint != nil {
-				c.ServerEndpoint = fields.Endpoint
-			}
-			values = append(values, fields.InvalidSites...)
-		}
-		writePeer(&export, c, values)
+		savedAllowedIPs[i] = values
 	}
 	s.Firewall = &cfg
-	return tunnelConfig{desiredConfig: s, peers: peers, peerConfig: live.String(), exportPeers: export.String(), explicitSites: explicitSites}, nil
+	return tunnelConfig{Settings: s, peers: peers, savedAllowedIPs: savedAllowedIPs, explicitSites: explicitSites}, nil
+}
+
+// Narrowing serving grants must leave the saved peers and their export intact.
+func (s *tunnelConfig) detachPeers() {
+	s.peers = slices.Clone(s.peers)
+	for i := range s.peers {
+		s.peers[i].AllowedIPs = slices.Clone(s.peers[i].AllowedIPs)
+	}
+	s.savedAllowedIPs = nil
 }
 
 func (c ClientSettings) peer(disableIPv6 bool) vpn.Peer {
@@ -131,4 +120,86 @@ func parseClientSites(clients []ClientSettings, peers []vpn.Peer) ([][]netip.Pre
 		}
 	}
 	return sites, owners
+}
+
+// An address change can only move an existing grant.
+type AddressChange struct {
+	ID          int     `json:"id"`
+	IPv4Address *string `json:"ipv4Address,omitempty"`
+	IPv6Address *string `json:"ipv6Address,omitempty"`
+}
+
+// Validate the effective startup assignments before consuming the continuation.
+// Only a warm proposal can move active clients from outside the new pools.
+func (v Settings) validAddresses(changes []AddressChange) bool {
+	clients := make(map[int]*ClientSettings, len(v.Clients))
+	for i := range v.Clients {
+		c := &v.Clients[i]
+		if c.ID <= 0 || clients[c.ID] != nil {
+			return false
+		}
+		clients[c.ID] = c
+	}
+	// The allocator reserves usable addresses before moving any clients.
+	// An allocation cannot claim another peer's current or proposed address.
+	reserved := make(map[netip.Addr]bool)
+	v4, _ := netip.ParsePrefix(v.Network.IPv4CIDR)
+	v6, _ := netip.ParsePrefix(v.Network.IPv6CIDR)
+	check := func(current string, replacement *string, pool netip.Prefix, ipv6 bool) bool {
+		ip := iputil.HostPrefix(current, ipv6).Addr()
+		if !ip.IsValid() || reserved[ip] {
+			return false
+		}
+		reserved[ip] = true
+		if replacement != nil {
+			ip = iputil.HostPrefix(*replacement, ipv6).Addr()
+			if !ip.IsValid() || reserved[ip] {
+				return false
+			}
+			reserved[ip] = true
+		}
+		// The network, gateway and last address are never client slots.
+		return pool.Contains(ip.Prev()) && pool.Contains(ip.Next()) && ip != gatewayCIDR(pool).Addr()
+	}
+	valid := func(c *ClientSettings, change AddressChange) bool {
+		return check(c.IPv4Address, change.IPv4Address, v4, false) && check(c.IPv6Address, change.IPv6Address, v6, true)
+	}
+	for _, change := range changes {
+		c := clients[change.ID]
+		if c == nil || (change.IPv4Address == nil && change.IPv6Address == nil) || !valid(c, change) {
+			return false
+		}
+		delete(clients, change.ID)
+	}
+	for _, c := range clients {
+		if !valid(c, AddressChange{}) {
+			return false
+		}
+	}
+	return true
+}
+
+// Keep the serving addresses intact for rejection and use the same credentials,
+// deadlines and site order when planning the replacement.
+func (s Startup) proposed() Startup {
+	if len(s.AddressChanges) == 0 {
+		return s
+	}
+	changes := make(map[int]AddressChange, len(s.AddressChanges))
+	for _, change := range s.AddressChanges {
+		changes[change.ID] = change
+	}
+	s.Clients = slices.Clone(s.Clients)
+	for i := range s.Clients {
+		client := &s.Clients[i]
+		change := changes[client.ID]
+		if change.IPv4Address != nil {
+			client.IPv4Address = *change.IPv4Address
+		}
+		if change.IPv6Address != nil {
+			client.IPv6Address = *change.IPv6Address
+		}
+	}
+	s.AddressChanges = nil
+	return s
 }

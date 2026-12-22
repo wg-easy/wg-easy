@@ -65,9 +65,8 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
           ready: true,
           accessConfirmed: true,
           restartRequired: true,
-          // Only PostUp removes a peer already in the restored route plan.
-          syncPending: change === 'postUp',
-          next: change === 'postUp' ? 'sync' : 'routes',
+          syncPending: true,
+          next: 'sync',
         },
       });
       const serving = await readDevice();
@@ -87,7 +86,7 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
         ...unpublishedAfterDown(original.profile, true),
         enabled: change === 'keep' || change === 'expiry',
         savedKey: driver.key,
-        syncPending: change === 'postUp',
+        syncPending: true,
       });
       if (change === 'expiry') {
         expect((await store.clients.get(1))?.expiresAt).toBeTruthy();
@@ -99,13 +98,18 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
       expect(restartReason).toContain('listen port');
       expect(restartReason).toContain('51820');
     }
-    if (change === 'postUp') {
+    if (change === 'expiry') {
       await lifecycle.maintain();
-      expect(await observe()).toMatchObject({
-        ...unpublishedAfterDown(original.profile, true),
-        syncPending: false,
+      expect(await observe(true)).toMatchObject({
+        enabled: false,
+        syncPending: true,
       });
     }
+    await lifecycle.maintain();
+    expect(await observe()).toMatchObject({
+      ...unpublishedAfterDown(original.profile, true),
+      syncPending: false,
+    });
     await driver.step('release');
     const next = await restartAndVerify(driver, grants('10.91.0.2'));
     expect(next.generation.linkGroup).not.toBe(previous!.linkGroup);

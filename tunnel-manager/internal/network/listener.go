@@ -38,7 +38,10 @@ func (a *admission) probeListener(preUp bool) error {
 	}
 	if err := CheckListenPort(a.name, port); err != nil {
 		// A released original port is needed for restoration as well.
-		return prerequisiteFailure{cause: err, shared: unchanged}
+		if unchanged {
+			return prerequisiteFailure{cause: err, shared: true}
+		}
+		return prerequisiteFailure{cause: err, rejection: rejectNetwork}
 	}
 	return nil
 }

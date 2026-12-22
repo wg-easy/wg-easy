@@ -95,8 +95,7 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 					pool.IPv4CIDR = "10.19.0.0/24"
 					s.Network = &pool
 					s.Clients = testClients(key, gateway.site)
-					s.ReplacementClients = testClients(key, gateway.site)
-					s.ReplacementClients[0].IPv4Address = "10.19.0.2"
+					s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.19.0.2")}}
 					_, err = m.RestartTunnel(name, "wireguard", s)
 					if !repair {
 						if err == nil || (m.Outcome(name).Generation == network.Restored) != (phase == "PostDown") ||

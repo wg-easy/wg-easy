@@ -1,7 +1,7 @@
 import type { APIRequestContext } from '@playwright/test';
 
 import { type App, admin, expect, test } from './fixtures';
-import { clientCard, goto, login } from './helpers';
+import { clientCard, goto, login, reload } from './helpers';
 import {
   expectGateways,
   generation,
@@ -759,6 +759,7 @@ async function expectPortConflict(
 test('rejects an occupied port before PreDown and activates the corrected proposal', async ({
   app,
   api,
+  page,
   request,
 }) => {
   const scenario = await restartScenario(app, api, request);
@@ -769,6 +770,23 @@ test('rejects an occupied port before PreDown and activates the corrected propos
     await expectPortConflict(app, api);
     expect(await scenario.expectPreviousNetwork()).toEqual(original);
   }
+  await admin(page.request, app.url);
+  await goto(page, '/admin/interface');
+  const notice = page
+    .getByRole('status')
+    .filter({ hasText: 'Restart required' });
+  await expect(notice).toContainText('51901');
+  // Pool-only edits do not contact the manager. Returning to the original
+  // proposal must not bring its old rejection back.
+  const { ipv6Cidr } = await api.json(iface);
+  for (const ipv4Cidr of ['10.92.0.0/24', '10.91.0.0/24']) {
+    await api.post(iface + '/cidr', { ipv4Cidr, ipv6Cidr });
+    expect((await api.json(iface)).restartReason).toBeUndefined();
+  }
+  await reload(page);
+  await expect(notice).toBeVisible();
+  await expect(notice).not.toContainText('51901');
+  expect(await scenario.expectPreviousNetwork()).toEqual(original);
   await app.shell(releasePort);
   await api.post(iface + '/restart');
   await scenario.expectReplacement(original);

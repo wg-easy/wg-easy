@@ -91,44 +91,23 @@ export function tunnelSettings(
   };
 }
 
-// Old rows can contain a broken endpoint or site. Preserve their text in the
-// exported file while sending only usable prefixes to access reconciliation.
+// Keep malformed legacy values in SQLite for repair. Every consumer of the
+// fallback snapshot gets only the usable fields of each active peer.
 export function peerAccessSettings(
   saved: Saved,
   options: Parameters<typeof tunnelSettings>[1]
 ) {
-  const exportFields: Record<
-    number,
-    { endpoint?: string; invalidSites?: string[] }
-  > = {};
   const now = Date.now();
-  const clients = activeClients(saved.clients, now).map((client) => {
-    const validSites: string[] = [];
-    const invalidSites: string[] = [];
-    for (const site of client.serverAllowedIps) {
-      if (AllowedIpEntrySchema.safeParse(site).success) {
-        validSites.push(site);
-      } else if (typeof site === 'string') {
-        invalidSites.push(site);
-      }
-    }
-    const invalidEndpoint =
-      client.serverEndpoint !== null &&
-      !EndpointSchema.safeParse(client.serverEndpoint).success;
-    if (invalidEndpoint || invalidSites.length) {
-      exportFields[client.id] = {
-        endpoint: invalidEndpoint ? client.serverEndpoint! : undefined,
-        invalidSites,
-      };
-    }
-    return {
-      ...client,
-      serverAllowedIps: validSites,
-      serverEndpoint: invalidEndpoint ? null : client.serverEndpoint,
-    };
-  });
-  return {
-    settings: tunnelSettings({ ...saved, clients }, options, now),
-    exportFields,
-  };
+  const clients = activeClients(saved.clients, now).map((client) => ({
+    ...client,
+    serverAllowedIps: client.serverAllowedIps.filter(
+      (site) => AllowedIpEntrySchema.safeParse(site).success
+    ),
+    serverEndpoint:
+      client.serverEndpoint &&
+      EndpointSchema.safeParse(client.serverEndpoint).success
+        ? client.serverEndpoint
+        : null,
+  }));
+  return tunnelSettings({ ...saved, clients }, options, now);
 }

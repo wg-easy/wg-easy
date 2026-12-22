@@ -184,12 +184,35 @@ for (const phase of ['preDown', 'postDown']) {
 }
 
 test('withdrawing the staged port leaves the completed PreDown restart notice until a verified start', async () => {
-  const { driver, store, control, live } = await simulatedHost(
-    'echo 51901 > "$WG_TEST_HOST/occupied"'
+  const { driver, store, control, live, dir } = await simulatedHost(
+    'echo 51901 > "$WG_TEST_HOST/occupied"',
+    { gateway: true }
   );
   await lifecycle.commit((tx) => tx.interfaces.update({ port: 51901 }), 'live');
+  const file = join(dir, '.wg-easy', 'down-configs', 'wg0.conf');
+  expect(await readFile(file, 'utf8')).toContain(driver.key);
+  await control('occupied', '51901');
+  await expect(lifecycle.restart()).rejects.toThrow('listen port');
+  await control('occupied');
+  await control('fault', 'read-routes');
+  await expect(
+    lifecycle.commit((tx) =>
+      tx.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] })
+    )
+  ).rejects.toThrow('read-routes');
+  await control('fault');
   await expect(lifecycle.restart()).rejects.toThrow('PreDown');
-  await lifecycle.commit((tx) => tx.interfaces.update({ port: 51820 }), 'live');
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).restartReason
+  ).toContain('PreDown');
+  await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).syncPending
+  ).toBe(true);
+  await lifecycle.commit(async (tx) => {
+    await tx.interfaces.update({ port: 51820 });
+    await tx.clients.update(1, { serverAllowedIps: [] });
+  });
   expect(await live()).toMatchObject({
     generation: driver.original,
     port: 51820,
@@ -199,6 +222,7 @@ test('withdrawing the staged port leaves the completed PreDown restart notice un
       restartRequired: true,
       restartReason: expect.stringContaining('PreDown'),
       pendingFields: [],
+      syncPending: false,
       syncReason: undefined,
     }
   );
@@ -332,6 +356,9 @@ test('a failed live grant and PostDown hold prevent automatic rebuild', async ()
     postDown: 'false',
   });
   const staged = await driver.step('save');
+  await control('occupied', '51901');
+  await expect(lifecycle.restart()).rejects.toThrow('listen port');
+  await control('occupied');
   await control('fault', 'before:peers');
   await expect(
     lifecycle.commit(
@@ -370,8 +397,44 @@ test('a failed live grant and PostDown hold prevent automatic rebuild', async ()
   ]);
 });
 
+test('a rebuild reports the staged gateway through its follow-up grant read', async () => {
+  const { store, control, live } = await simulatedHost('', { gateway: true });
+  const serving = await live();
+  await control('fault', 'before:peers');
+  await expect(
+    lifecycle.commit((tx) =>
+      tx.clients.update(1, { serverAllowedIps: ['192.0.2.9/32'] })
+    )
+  ).rejects.toMatchObject({
+    outcome: { generation: 'absent', next: 'rebuild' },
+  });
+  await control('fault');
+  await store.clients.update(1, { serverAllowedIps: ['0.0.0.0/0'] });
+  await lifecycle.maintain();
+  expect((await live()).peers).toEqual(serving.peers);
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      restartReason: expect.stringContaining('default routes'),
+      syncPending: true,
+    }
+  );
+  await lifecycle.maintain();
+  expect(lifecycle.interfaceStatus(await store.interfaces.get())).toMatchObject(
+    {
+      restartReason: expect.stringContaining('default routes'),
+      syncPending: false,
+      syncReason: undefined,
+    }
+  );
+});
+
 test('keeps the gateway notice separate from live synchronization errors', async () => {
   const { store, driver, control, live } = await simulatedHost();
+  const savePort = (port: number) =>
+    lifecycle.commit((tx) => tx.interfaces.update({ port }), 'live');
+  await savePort(51901);
+  await control('occupied', '51901');
+  await expect(lifecycle.restart()).rejects.toThrow('listen port');
   await control('fault', 'read-routes');
   await expect(
     lifecycle.commit(
@@ -395,6 +458,7 @@ test('keeps the gateway notice separate from live synchronization errors', async
   await lifecycle.maintain();
   expect((await status()).syncReason).toBeUndefined();
   expect((await live()).generation).toEqual(driver.original);
+  await savePort(51820);
   await lifecycle.commit(
     (tx) => tx.clients.update(1, { serverAllowedIps: [] }),
     'peer'
@@ -439,3 +503,17 @@ test.each([false, true])(
     expect(corrected.generation.linkGroup).not.toBe(armed.generation.linkGroup);
   }
 );
+
+test('route maintenance recovers from a transient lookup failure without a restart', async () => {
+  const { control, observe } = await simulatedHost();
+  await control('fault', 'lookup');
+  await expect(lifecycle.maintain()).rejects.toThrow('lookup');
+  expect(await lifecycle.tunnelReady()).toBe(false);
+  await control('fault');
+  await lifecycle.maintain();
+  await lifecycle.maintain();
+  expect(await observe()).toMatchObject({
+    ready: true,
+    restartRequired: false,
+  });
+});

@@ -241,9 +241,9 @@ func (m *Manager) suspendPeerAccess(name string, r *state.HookRecord) error {
 
 // An access update can change grants and filtering, never the transport,
 // routes or network. A target key may predate the latest saved rotation.
-func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error) {
+func (m *Manager) applyAccess(r reconciliation, input savedSettings) (err error) {
 	name := r.Name
-	a := m.beginUpdate(r, access, input.desiredConfig)
+	a := m.beginUpdate(r, access, input.Settings)
 	defer a.finish(&err)
 	g := m.generation(name)
 	if g.runtime.record == nil {
@@ -263,21 +263,13 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	if err != nil {
 		return err
 	}
-	err = m.reconcileServing(r, u, restrict, nil)
-	a.retryLive = m.retryAfterAccess(name, u)
-	return err
+	return m.reconcileServing(r, u, restrict, nil)
 }
 
 // Publish the saved configuration and enforce its peer revocations even when
 // the proposed settings cannot run.
 func (m *Manager) rejectSettings(name string, u savePlan, cause error) error {
-	// Even an early rejection can withdraw a peer before any hook runs.
-	// Carry the remaining live work through the preparation error.
-	err := m.reconcileServing(reconciliation{Name: name}, u, restrict, cause)
-	if m.retryAfterAccess(name, u) {
-		return liveUpdateFailure{err}
-	}
-	return err
+	return m.reconcileServing(reconciliation{Name: name}, u, restrict, cause)
 }
 
 func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) error {
@@ -292,7 +284,7 @@ func (m *Manager) restrictAccess(r reconciliation, s tunnelConfig, cause error) 
 		cause = m.reconcileRejectedUpdate(r.Name, policy, cause)
 	}
 	if err := m.exportLiveUpdate(r.Name, s, nil, true); err != nil {
-		return errors.Join(cause, liveUpdateFailure{err})
+		return errors.Join(cause, err)
 	}
 	return cause
 }
@@ -439,6 +431,13 @@ func (m *Manager) confirmGrantRefresh(r *state.HookRecord, grants grantSettings)
 		return err
 	}
 	defer j.Release()
+	// A retained generation may serve indefinitely. After its last
+	// PreDown, release the private input with this retryable checkpoint.
+	if m.generation(r.Name).runtime.preDownCompleted && !r.HasDownHooks() {
+		if err := j.ClearDownConfig(r.Name); err != nil {
+			return err
+		}
+	}
 	// Restoration hooks can revoke a peer. Leave a peer-free fallback
 	// until exportLiveUpdate installs the verified shutdown snapshot.
 	if r.Unpublished && r.HasDownHooks() {

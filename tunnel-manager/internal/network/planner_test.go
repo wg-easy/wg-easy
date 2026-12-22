@@ -27,13 +27,13 @@ func TestClassifiedTunnelSettings(t *testing.T) {
 		}
 	}
 
-	const settings = "Clients Network Device Firewall MTU RoutingTable Hooks DisableIPv6"
 	check(ReconcileRequest{}, "Name Intent RevokedKeys Unchanged Resume")
-	check(Startup{}, settings+" AddressPlan ReplacementClients")
-	check(desiredConfig{}, settings)
-	check(savedSettings{}, "desiredConfig Kind")
-	check(grantSnapshot{}, "desiredConfig Kind ExportFields")
-	check(PeerExport{}, "Endpoint InvalidSites")
+	check(restartProposal{}, "coldProposal AddressChanges")
+	check(AddressChange{}, "ID IPv4Address IPv6Address")
+	check(coldProposal{}, "savedSettings activationSnapshot")
+	check(activationSnapshot{}, "Fingerprint PublishedFingerprint")
+	check(Settings{}, "Clients Network Device Firewall MTU RoutingTable Hooks DisableIPv6")
+	check(savedSettings{}, "Settings Kind")
 	check(NetworkSettings{}, "Uplink IPv4CIDR IPv6CIDR UIPort")
 	check(hooks.Commands{}, "PreUp PostUp PreDown PostDown")
 	check(vpn.DeviceSettings{}, "PrivateKey ListenPort Amnezia")

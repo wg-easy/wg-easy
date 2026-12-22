@@ -88,6 +88,7 @@ type Outcome struct {
 // Only the lifecycle worker accesses controllers. Pending work belongs to the
 // interface across stopLink, creation and restoration of a different generation.
 type controller struct {
+	restartFailed    bool  // A restart on the serving network failed before teardown.
 	transportPending bool  // Only a live transport check or publication can clear a driver reset.
 	defaultsPending  bool  // A reported gateway change remains staged until a fresh update clears it.
 	serving          bool  // A published generation, even while its teardown is interrupted.
@@ -114,11 +115,6 @@ func (m *Manager) controller(name string) *controller {
 func (m *Manager) Outcome(name string) Outcome {
 	c := m.controller(name)
 	o := c.last
-	// A stale snapshot cannot settle an earlier gateway or transport
-	// change. Report that restart separately from the live retry error.
-	if o.Terminal != nil && (c.defaultsPending || c.transportPending) && errors.Is(c.failure, ErrStaleSnapshot) {
-		o.RestartRequired, o.StagedOnly = true, false
-	}
 	if m.pending != nil && m.pending.Name == name {
 		// A continuation may still reject or withdraw the observed grants.
 		// Keep the proof private until the controller settles the intent.
@@ -151,7 +147,7 @@ func (m *Manager) begin(r reconciliation, op Operation, clients []ClientSettings
 	return a
 }
 
-func (m *Manager) beginUpdate(r reconciliation, op Operation, input desiredConfig) *attempt {
+func (m *Manager) beginUpdate(r reconciliation, op Operation, input Settings) *attempt {
 	a := m.begin(r, op, input.Clients)
 	a.staged = input.stagesNetwork(m.generation(r.Name).base)
 	return a

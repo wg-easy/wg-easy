@@ -255,9 +255,8 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.MTU, s.Network.IPv4CIDR = 0, "10.9.0.0/24"
-			s.ReplacementClients = testClients(testKey(t))
-			s.ReplacementClients[0].IPv4Address = "10.9.0.2"
-			s.ReplacementClients[0].ServerEndpoint = new(peerAddress + ":51821")
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.9.0.2")}}
+			s.Clients[0].ServerEndpoint = new(peerAddress + ":51821")
 			link, err := m.RestartTunnel(name, "wireguard", s)
 			if tc.narrow {
 				if !errors.Is(err, network.ErrAutomaticMTU) {
@@ -269,7 +268,6 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 				if err := m.Stop(name); err != nil {
 					t.Fatal(err)
 				}
-				s.Clients = s.ReplacementClients
 				if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrAutomaticMTU) {
 					t.Fatalf("actual start with a narrow surviving path: %v", err)
 				}
@@ -298,8 +296,7 @@ func TestRestartRequiresUsablePostUpMTU(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Network.IPv4CIDR = "10.91.0.0/24"
-	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
-	s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.91.0.2")}}
 	s.AddressPlan = strings.Repeat("a", 64)
 	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 100"
 	if link, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrAutomaticMTU) {
@@ -309,7 +306,6 @@ func TestRestartRequiresUsablePostUpMTU(t *testing.T) {
 		t.Fatalf("invalid MTU confirmed the new addresses: %+v (%v)", plan, err)
 	}
 	runCommand(t, "ip", "route", "replace", endpoint+"/32", "dev", "wan", "mtu", "1500")
-	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 1400"
 	link, err := m.RestartTunnel(name, "wireguard", s)
 	if err != nil || link.MTU != 1340 || link.AddressPlan != s.AddressPlan || !m.Ready(t.Context(), name) {

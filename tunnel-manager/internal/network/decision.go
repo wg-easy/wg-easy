@@ -65,6 +65,7 @@ type event struct {
 	err                           error
 	interrupted, cancelled, ready bool
 	invalid, readFailed           bool
+	defaultsPending               *bool // Nil until the planner compared the requested and serving defaults.
 	transportPending              *bool // Nil until the serving driver checked this proposal.
 	discardedProposal             bool  // Journal recovery began with a pending allocation.
 	unpublished, preDownCompleted bool
@@ -133,6 +134,11 @@ func (c controller) decide(r reconciliation, e event) (controller, work) {
 	before := c.last
 	for _, f := range e.observations {
 		c.last = c.last.observed(f)
+		// Record the proposal before a grant refresh can change the
+		// observed generation or use a different settings snapshot.
+		if (e.step == replace || e.step == fallbackGrants) && f.staged {
+			c.report.staged = true
+		}
 	}
 	// The link and journal match the proposal. A fresh start also needs
 	// physical readiness and exact grants from this command's device read.
@@ -140,6 +146,12 @@ func (c controller) decide(r reconciliation, e event) (controller, work) {
 		if len(e.observations) == 0 || c.last.Operation != a.operation || c.last.Generation != Started || !c.last.Ready || !c.last.AccessConfirmed {
 			e.err = errors.New("could not verify the newly started tunnel")
 		}
+	}
+	if e.transportPending != nil {
+		c.transportPending = *e.transportPending
+	}
+	if e.defaultsPending != nil {
+		c.defaultsPending = *e.defaultsPending
 	}
 	c.recordResult(e)
 	next := c.next(r, e, before)
@@ -168,9 +180,11 @@ func (c controller) decide(r reconciliation, e event) (controller, work) {
 // Mutates only the local copy held by decide.
 func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	o := &c.last
-	// A grant-only read can omit a reassigned key until the application
-	// receives the removal proof, even with no routes left to update.
-	if r.revoked != nil && e.step.input() == requestGrants && o.Generation.survived() {
+	// A rejected replacement or a grant refresh enforces access without
+	// applying all saved settings. One live sync covers any remaining edits.
+	failedAttempt := e.err != nil && !e.readFailed
+	rejected := e.step == replace && failedAttempt
+	if (rejected || e.step.input() == requestGrants) && o.Generation.survived() {
 		o.requestSync()
 	}
 	// A prepared plan can still leave restoration pending. Keep the
@@ -192,40 +206,11 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			}
 			return done
 		}
-	case update:
-		if e.transportPending != nil {
-			c.transportPending = *e.transportPending
-		}
-	case restore:
-		// A successful rebuild reapplies the previous transport. Only a
-		// compatible live write or a published start can resolve a reset.
-		if c.transportPending {
-			o.RestartRequired, o.StagedOnly = true, false
-			if o.RestartCause == "" {
-				o.RestartCause = Transport
-			}
-			if e.err == nil || OnlyPendingRestart(e.err) {
-				c.failure = withTransportReset(e.err)
-			}
-		}
 	case withdraw:
-		if c.transportPending && (e.err == nil || OnlyPendingRestart(e.err)) {
-			c.failure = withTransportReset(e.err)
-			o.RestartRequired, o.StagedOnly = true, false
-			o.RestartCause = RestartCauseFor(c.failure)
-		}
 		// Removing access can change routes, but cannot resolve an earlier
 		// live failure or complete a pending restart.
 		if before.SyncPending {
 			o.requestSync()
-		}
-		// The new grant set recomputes which defaults are still needed.
-		// Revoking the last proposed gateway withdraws that proposal.
-		if before.RestartRequired && !before.StagedOnly && before.RestartCause != Routing {
-			o.RestartRequired, o.StagedOnly = true, false
-			if o.RestartCause == "" {
-				o.RestartCause = before.RestartCause
-			}
 		}
 	case restoreRejected, refreshRejected, refresh:
 		// A grant refresh observes the restored link relative to itself.
@@ -243,7 +228,7 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	case confirmStart, publishRecovered:
 		if e.err == nil && e.published != nil && e.published.managed && r.Intent != revoke {
 			c.serving, c.hold = true, nil
-			c.transportPending, c.defaultsPending = false, false
+			c.transportPending, c.defaultsPending, c.restartFailed = false, false, false
 			c.report.State = "published"
 			if routes := e.published.pendingRoutes; routes != nil {
 				c.report.PendingRoutes = routes.Error()
@@ -301,7 +286,7 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	// A rebuild can resume the same shutdown hooks as an explicit restart.
 	// A retry of an existing restoration cannot reject a new proposal.
 	rebuilding := e.step == restore && !before.RestorePending
-	if (e.step == replace || rebuilding) && e.err != nil && !e.readFailed {
+	if rejected || rebuilding && failedAttempt {
 		switch {
 		case o.Generation == Retained && (!o.Ready || errors.Is(e.err, ErrStaleSnapshot)):
 			return refreshRejected
@@ -428,8 +413,7 @@ func (o Outcome) observed(f observation) Outcome {
 	case o.Operation == prepare || o.Operation == recoverOperation || f.restoring:
 		o.StagedOnly = f.staged && (o.Generation.survived() || o.RestorePending) && !f.preDownCompleted && (!o.RestartRequired || o.StagedOnly)
 		o.RestartRequired = true
-		_, failedLive := errors.AsType[liveUpdateFailure](f.err)
-		o.SyncPending = o.SyncPending || failedLive || o.Generation == Restored && f.pendingRoutes
+		o.SyncPending = o.SyncPending || o.Generation == Restored && f.pendingRoutes
 	case o.Operation == apply || o.Operation == rebuild:
 		pending := o.RestartCause != ""
 		o.RestartRequired = f.staged || pending || f.preDownCompleted
@@ -439,7 +423,7 @@ func (o Outcome) observed(f observation) Outcome {
 		if f.staged && !o.RestartRequired {
 			o.RestartRequired, o.StagedOnly = true, true
 		}
-		o.SyncPending = o.SyncPending || f.retryLive || f.err != nil
+		o.SyncPending = o.SyncPending || f.err != nil
 	}
 	o.SyncPending = o.SyncPending || errors.Is(f.err, ErrAccessPending) || errors.Is(f.err, ErrRebuildRequired)
 	if f.err == nil && (o.Operation == recoverOperation || o.Operation == prepare) {

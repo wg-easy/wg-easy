@@ -62,7 +62,7 @@ func handle(ctx context.Context, req *request, manager *network.Manager) respons
 	var result any
 	var err error
 	// Read workers never consult the session's mutable continuation.
-	read := req.Method == peerStatsMethod || req.Method == readyMethod || req.Method == "ping"
+	read := req.Method == peerStatsMethod || req.Method == readyMethod
 	if !read && req.Method != reconcileMethod && req.Method != verifyMethod && manager.AwaitingResponse() {
 		err = network.ErrInvalidReconcile
 	} else if run != nil {
@@ -109,8 +109,6 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 	}
 	p := &req.Params
 	switch req.Method {
-	case "ping":
-		return "pong", nil
 	case peerStatsMethod:
 		return readPeerStats(ctx, manager, p.Name)
 	case readyMethod:

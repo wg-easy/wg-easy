@@ -196,3 +196,55 @@ test('withholds readiness and access confirmation when the private control is re
   await restartAndVerify(driver);
   expect(await readFile(join(dir, 'operator'), 'utf8')).toBe('unrelated');
 });
+
+test('live maintenance leaves a failed driver restart visible until startup succeeds', async () => {
+  const { control, live, store } = await simulatedHost('', {
+    noDownHook: true,
+  });
+  const serving = await live();
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  await control('driver', 'userspace');
+  await control('fault', 'tun');
+  await expect(lifecycle.restart()).rejects.toThrow('simulated failure: tun');
+  const { restartReason } = await status();
+  expect(restartReason).toContain('simulated failure: tun');
+  expect((await status()).syncPending).toBe(true);
+  await control('fault');
+  await lifecycle.maintain();
+  expect(await live()).toEqual(serving);
+  expect(await status()).toMatchObject({
+    restartRequired: true,
+    restartReason,
+    pendingFields: [],
+    syncPending: false,
+  });
+  const save = (port: number) =>
+    lifecycle.commit((tx) => tx.interfaces.update({ port }), 'live');
+  await save(51901);
+  await control('occupied', '51901');
+  await expect(lifecycle.restart()).rejects.toThrow('listen port');
+  expect((await status()).restartReason).toContain('listen port');
+  await save(51820);
+  expect(await status()).toMatchObject({
+    restartRequired: true,
+    restartReason,
+    pendingFields: [],
+    syncPending: false,
+  });
+  await save(51901);
+  expect(await status()).toMatchObject({
+    restartReason,
+    pendingFields: ['port'],
+    syncPending: false,
+  });
+  await save(51820);
+  expect(await live()).toEqual(serving);
+  expect(await lifecycle.tunnelReady()).toBe(true);
+  await lifecycle.restart();
+  expect((await live()).generation).not.toEqual(serving.generation);
+  expect(await status()).toMatchObject({
+    restartRequired: false,
+    restartReason: undefined,
+  });
+});

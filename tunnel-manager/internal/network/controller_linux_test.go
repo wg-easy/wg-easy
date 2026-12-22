@@ -22,7 +22,7 @@ func TestGrantFallbackRemovesHostRoutes(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	s := Startup{
+	s := Startup{Settings: Settings{
 		Network:      &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:       &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall:     &firewall.Config{Enabled: new(false)},
@@ -30,7 +30,7 @@ func TestGrantFallbackRemovesHostRoutes(t *testing.T) {
 		Clients: []ClientSettings{{Client: firewall.Client{
 			ID: 1, PublicKey: "Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4=", IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
 		}}},
-	}
+	}}
 	StartPublishedForTest(t, m, name, vpn.WireGuard, s)
 	index := m.generation(name).link.index
 	check := func(want bool) {
@@ -57,9 +57,8 @@ func TestGrantFallbackRemovesHostRoutes(t *testing.T) {
 	token := request(restart, nil, requestReplacement)
 	token = request(restart, &dataResponse{Token: token, Invalid: true, Failure: "invalid proposal"}, requestGrants)
 	s.Clients = []ClientSettings{}
-	current := savedSettings{desiredConfig: s.desired(), Kind: vpn.WireGuard}
-	grants := current.grants()
-	_, err := m.Reconcile(ReconcileRequest{Name: name, Intent: restart, Resume: &dataResponse{Token: token, Grants: &grants}})
+	current := savedSettings{Settings: s.Settings, Kind: vpn.WireGuard}
+	_, err := m.Reconcile(ReconcileRequest{Name: name, Intent: restart, Resume: &dataResponse{Token: token, Grants: &current}})
 	if o := m.Outcome(name); err == nil || !o.AccessConfirmed || !o.Ready || o.Next != Sync {
 		t.Fatalf("missing live retry after fallback: %+v (%v)", o, err)
 	}
@@ -82,7 +81,7 @@ func BootHeldForTest(t *testing.T, m *Manager, name, kind string, s Startup) err
 	if err != nil || !ok || request.Kind != requestHeld {
 		t.Fatalf("expected a held export request: %v (%v)", result, err)
 	}
-	r.Resume = &dataResponse{Token: request.Token, Serving: &savedSettings{desiredConfig: s.desired(), Kind: kind}}
+	r.Resume = &dataResponse{Token: request.Token, Serving: &savedSettings{Settings: s.Settings, Kind: kind}}
 	_, err = m.Reconcile(r)
 	return err
 }

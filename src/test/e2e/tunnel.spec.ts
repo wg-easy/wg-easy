@@ -245,7 +245,8 @@ for (const backend of ['wg', 'awg'] as const) {
       const fixed = {
         ...hooks,
         postUp: [
-          'test "$CONFIG_FILE" = /etc/wireguard/wg0.conf',
+          'test "$CONFIG_FILE" = /etc/wireguard/.wg-easy/down-configs/wg0.conf',
+          'test "$(stat -c %a "$CONFIG_FILE")" = 600',
           `grep '^AllowedIPs = .*${siteSubnet}' "$CONFIG_FILE"`,
           'test "$INTERFACE" = {{interface}}',
           'test "$TABLE" = "{{table}}"',

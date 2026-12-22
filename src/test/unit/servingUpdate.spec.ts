@@ -1,5 +1,5 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, mkdir, readFile, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 import { expect, test } from 'vitest';
 
@@ -10,7 +10,158 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 
 const endpoint = '198.51.100.1:51820';
 const site = '192.0.2.9/32';
+const hookConfig = (dir: string) =>
+  join(dir, '.wg-easy', 'down-configs', 'wg0.conf');
 const capture = 'cp "$CONFIG_FILE" "$WG_TEST_HOST/served.conf"';
+const record = (phase: string) =>
+  `echo "$CONFIG_FILE" >> "$WG_TEST_HOST/paths" && cp "$CONFIG_FILE" "$WG_TEST_HOST/${phase}"`;
+
+test('all four hooks share a private configuration until teardown', async () => {
+  const { dir } = await simulatedHost('', { noDownHook: true });
+  const file = hookConfig(dir);
+  const folder = dirname(file);
+  const absent = () =>
+    expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  await absent();
+  await lifecycle.commit(
+    (tx) =>
+      tx.hooks.update({
+        preUp: record('preUp'),
+        postUp: record('postUp'),
+        preDown: record('preDown'),
+        postDown: record('postDown'),
+      }),
+    'live'
+  );
+  await absent();
+  await lifecycle.restart();
+  const read = (name: string) => readFile(join(dir, name), 'utf8');
+  const original = await read('wg0.conf');
+  expect((await stat(folder)).mode & 0o777).toBe(0o700);
+  expect((await stat(file)).mode & 0o777).toBe(0o600);
+  for (const phase of ['preUp', 'postUp']) {
+    expect(await read(phase)).toBe(original);
+  }
+  await lifecycle.commit(
+    (tx) => tx.clients.update(1, { serverAllowedIps: [site] }),
+    'peer'
+  );
+  const verified = await read('wg0.conf');
+  expect(verified).toContain(site);
+  await lifecycle.stop();
+  expect((await read('paths')).trim().split('\n')).toEqual(Array(4).fill(file));
+  for (const phase of ['preDown', 'postDown']) {
+    expect(await read(phase)).toBe(verified);
+  }
+  expect(await read('wg0.conf')).toBe(verified);
+  await absent();
+});
+
+test('PostDown keeps the armed commands after PreDown and drops a withdrawn peer', async () => {
+  const { dir, driver } = await simulatedHost(
+    record('before') + ' && echo 51901 > "$WG_TEST_HOST/occupied"',
+    { postDown: record('after') }
+  );
+  await driver.step('save');
+  expect(await driver.step('restart')).toMatchObject({
+    rejected: true,
+    ready: false,
+  });
+  expect((await driver.step('disable')).peers).toEqual([]);
+  await lifecycle.stop();
+  const before = await readFile(join(dir, 'before'), 'utf8');
+  expect(before).toContain(driver.key);
+  const after = await readFile(join(dir, 'after'), 'utf8');
+  expect(after).toBe(before.split('# Client: ')[0]);
+  expect(await readFile(join(dir, 'paths'), 'utf8')).toBe(
+    (hookConfig(dir) + '\n').repeat(2)
+  );
+});
+
+test('a retained link keeps the input removed by PreDown absent through retry', async () => {
+  const { dir, driver, control } = await simulatedHost(
+    'rm "$CONFIG_FILE" && echo 51901 > "$WG_TEST_HOST/occupied"',
+    {
+      postDown:
+        'echo "$CONFIG_FILE" >> "$WG_TEST_HOST/post"; test ! -e "$CONFIG_FILE"',
+    }
+  );
+  await driver.step('save');
+  await expect(lifecycle.restart()).rejects.toMatchObject({
+    outcome: { generation: 'retained', ready: false },
+  });
+  const file = hookConfig(dir);
+  await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  await lifecycle.maintain();
+  await control('occupied');
+  await restartAndVerify(driver);
+  expect(await readFile(join(dir, 'post'), 'utf8')).toBe(file + '\n');
+});
+
+test('keeps a healthy link when a new hook cannot use its private directory', async () => {
+  const { dir, driver, store } = await simulatedHost('', {
+    noDownHook: true,
+    rejectMessage: 'unsafe hook',
+  });
+  const serving = await driver.step('save');
+  await store.hooks.update({
+    postUp: 'test -s "$CONFIG_FILE" && echo ran >> "$WG_TEST_HOST/runs"',
+  });
+  const folder = dirname(hookConfig(dir));
+  await mkdir(folder);
+  await chmod(folder, 0o710);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await driver.step('restart')).toEqual({
+        ...serving,
+        rejected: true,
+        syncPending: true,
+      });
+    }
+  } finally {
+    await chmod(folder, 0o700);
+  }
+  await restartAndVerify(driver);
+});
+
+test('retries failed cleanup after the last PreDown without replaying it', async () => {
+  const { dir, driver, store } = await simulatedHost(
+    'chmod 0710 "$(dirname "$CONFIG_FILE")"'
+  );
+  const serving = await driver.step('save');
+  await store.hooks.update({ postUp: 'test -s "$CONFIG_FILE"' });
+  const file = hookConfig(dir);
+  const folder = dirname(file);
+  try {
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      message: expect.stringContaining('unsafe hook'),
+      outcome: { generation: 'retained', ready: false },
+    });
+    expect((await stat(folder)).mode & 0o777).toBe(0o710);
+    expect(await readFile(file, 'utf8')).toContain(driver.key);
+  } finally {
+    await chmod(folder, 0o700);
+  }
+  expect(await driver.step('maintain')).toEqual({
+    ...serving,
+    ready: false,
+    hookRuns: 1,
+  });
+  await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  await restartAndVerify(driver);
+});
+
+test('a startup-only hook releases its private file after activation', async () => {
+  const { dir, store } = await simulatedHost('', { noDownHook: true });
+  await store.hooks.update({
+    postUp:
+      'test -s "$CONFIG_FILE" && echo "$CONFIG_FILE" > "$WG_TEST_HOST/path"',
+  });
+  await lifecycle.restart();
+  const privateFile = hookConfig(dir);
+  expect(await readFile(join(dir, 'path'), 'utf8')).toBe(privateFile + '\n');
+  await expect(stat(privateFile)).rejects.toMatchObject({ code: 'ENOENT' });
+});
 
 async function installedDefaults(dir: string) {
   return (
@@ -381,7 +532,7 @@ test.each(['preDown', 'postDown'] as const)(
   async (phase) => {
     const block = [
       'if test -e "$WG_TEST_HOST/link.json"; then echo up; else echo absent; fi > "$WG_TEST_HOST/link-at-hook"',
-      capture,
+      record('served.conf'),
       'echo 51901 > "$WG_TEST_HOST/occupied"',
     ].join(' && ');
     const { dir, driver, control, store, readDevice, observe } =
@@ -395,15 +546,21 @@ test.each(['preDown', 'postDown'] as const)(
           /^(Address|ListenPort|PreUp|AllowedIPs) =/.test(line)
         );
     const original = await read('wg0.conf');
-    await driver.step('save');
+    const preUp = (pool: string) =>
+      `echo ${pool} && ${record('pre.conf')} && cp "$WG_TEST_HOST/wg0.conf" "$WG_TEST_HOST/public-at-start"`;
+    const { profile } = await driver.step('save');
     await lifecycle.commit(
-      (tx) => tx.hooks.update({ preUp: 'echo {{ipv4Cidr}}' }),
+      (tx) =>
+        tx.hooks.update({
+          preUp: preUp('{{ipv4Cidr}}'),
+          postUp: record('startup.conf'),
+        }),
       'live'
     );
     const server = [
       'Address = 10.91.0.1/24, fdcc:ad94:bacf:61a4::cafe:1/112',
       'ListenPort = 51901',
-      'PreUp = echo 10.91.0.0/24',
+      'PreUp = ' + preUp('10.91.0.0/24'),
     ];
     const saved = [...server, `AllowedIPs = 10.8.0.42/32, ${driver.ipv6}/128`];
     expect(await read('wg0.conf')).toEqual(saved);
@@ -424,18 +581,38 @@ test.each(['preDown', 'postDown'] as const)(
     expect(serving.gateways).toContain('10.8.0.1/24');
     expect(await observe()).toMatchObject({
       address: '10.8.0.42',
+      profile,
       publications: 0,
       hookRuns: 1,
     });
     expect((await store.interfaces.get()).ipv4Cidr).toBe('10.91.0.0/24');
     expect(await read('served.conf')).toEqual(original);
     expect(await read('wg0.conf')).toEqual(saved);
+    if (!retained) {
+      const restored = [
+        'Address = 10.8.0.1/24, fdcc:ad94:bacf:61a4::cafe:1/112',
+        'ListenPort = 51820',
+        'PreUp = ' + preUp('10.8.0.0/24'),
+        `AllowedIPs = 10.8.0.42/32, ${driver.ipv6}/128`,
+      ];
+      expect(await read('pre.conf')).toEqual(restored);
+      expect(await read('startup.conf')).toEqual(restored);
+      expect(await read('public-at-start')).toEqual(saved);
+    }
     await control('occupied');
     const active = await restartAndVerify(driver);
     expect(active.generation.linkGroup).not.toBe(serving.generation.linkGroup);
-    expect(await read('wg0.conf')).toEqual([
+    const proposed = [
       ...server,
       `AllowedIPs = 10.91.0.2/32, ${driver.ipv6}/128`,
-    ]);
+    ];
+    expect(await read('pre.conf')).toEqual(proposed);
+    expect(await read('startup.conf')).toEqual(proposed);
+    expect(await read('public-at-start')).toEqual(saved);
+    expect(await read('wg0.conf')).toEqual(proposed);
+    const file = hookConfig(dir);
+    expect(
+      (await readFile(join(dir, 'paths'), 'utf8')).trim().split('\n')
+    ).toEqual(Array(retained ? 3 : 5).fill(file));
   }
 );

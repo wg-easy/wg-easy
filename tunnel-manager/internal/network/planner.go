@@ -2,11 +2,8 @@ package network
 
 import (
 	"errors"
-	"maps"
 	"net/netip"
-	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -16,7 +13,7 @@ import (
 
 // Only a generation change may replace the listener, uplink and pools.
 // UIPort supplies a hook template argument and can change independently.
-func (s desiredConfig) stagesNetwork(base configuredTunnel) bool {
+func (s Settings) stagesNetwork(base configuredTunnel) bool {
 	if base.network == nil || s.Network == nil || s.Device == nil {
 		return false
 	}
@@ -27,7 +24,7 @@ func (s desiredConfig) stagesNetwork(base configuredTunnel) bool {
 
 // Initial activation uses the saved settings. While serving, only the private
 // key and compatible transport changes may reach the device.
-func (s desiredConfig) deviceFor(base configuredTunnel) (*NetworkSettings, *vpn.DeviceSettings) {
+func (s Settings) deviceFor(base configuredTunnel) (*NetworkSettings, *vpn.DeviceSettings) {
 	if base.network == nil {
 		return s.Network, new(*s.Device)
 	}
@@ -49,7 +46,7 @@ var errRetiredGrant = errors.New("a saved client still requests a key pending re
 
 // A partial rotation can leave an older key claimed by a different client.
 // Reject the conflicting grant before any live or access-only write.
-func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
+func (a attempt) planSave(input savedSettings) (savePlan, error) {
 	if a.revoked != nil {
 		for _, client := range input.Clients {
 			if key, err := wgtypes.ParseKey(client.PublicKey); err == nil && a.revoked[key] {
@@ -57,7 +54,7 @@ func (a attempt) planSave(input grantSnapshot) (savePlan, error) {
 			}
 		}
 	}
-	saved, err := input.configWithExport(input.ExportFields)
+	saved, err := input.parseConfig()
 	if err != nil {
 		return savePlan{}, err
 	}
@@ -86,7 +83,13 @@ func (m *Manager) planUpdate(request reconciliation, saved tunnelConfig, replaci
 			return savePlan{}, err
 		}
 	}
-	return g.planUpdate(request.Name, saved)
+	plan, err = g.planUpdate(request.Name, saved)
+	// Even a rejected restart can be the first observation of a changed
+	// gateway. A later grant read can be a restricted fallback.
+	if e := request.current; e != nil && e.step.input() != requestGrants && err == nil && plan.routeErr == nil {
+		e.defaultsPending = new(plan.pending == ErrPendingDefaultRoutes)
+	}
+	return plan, err
 }
 
 func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, error) {
@@ -107,15 +110,7 @@ func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, erro
 	if u.routeErr == nil {
 		table = u.routes.table
 	}
-	live := current.servingGrants(base, table)
-	if r := g.runtime.record; r.HasDownHooks() {
-		down := live
-		down.cleanupSettings(base, r)
-		if down.peerConfig != current.peerConfig || down.MTU != current.MTU || down.RoutingTable != current.RoutingTable || down.Hooks != current.Hooks {
-			live.downConfig = down.renderConfig()
-		}
-	}
-	u.live = live
+	u.live = current.servingGrants(base, table)
 	return u, nil
 }
 
@@ -126,13 +121,7 @@ func withTransportReset(pending error) error {
 	return ErrPendingTransport
 }
 
-// A rebuild restores the previous transport and table. Revisit compatible
-// live changes afterwards, leaving pending gateway changes for explicit restart.
-func (u savePlan) retryAfterRebuild(base configuredTunnel) bool {
-	return u.live.MTU != base.mtu || !reflect.DeepEqual(u.live.Device.Amnezia, base.amnezia) || u.routes.table != base.table
-}
-
-// An access write cannot apply the device key or endpoint policy. Compare
+// A withdrawal cannot apply the device key or endpoint policy. Compare
 // with the last full configuration even if the first SQLite read already
 // contains the edit. A removed peer has no endpoint left to update.
 func (u savePlan) needsDeviceUpdate(g *generation) bool {
@@ -151,26 +140,6 @@ func (u savePlan) needsDeviceUpdate(g *generation) bool {
 		}
 	}
 	return false
-}
-
-// Restoration can retain the old MTU and table even when both reads agree.
-func (m *Manager) retryAfterAccess(name string, u savePlan) bool {
-	g := m.generation(name)
-	if u.routeErr != nil || u.retryAfterRebuild(g.base) || u.needsDeviceUpdate(g) {
-		return true
-	}
-	if g.base.table.id != 0 {
-		// Include generated host routes and sites unmasked by a withdrawal.
-		// Kernel ownership alone omits hosts covered by a connected pool.
-		running := g.link.routePlan
-		if !reflect.DeepEqual(u.routes.entries, running.entries) ||
-			!maps.Equal(u.routes.explicitSites, running.explicitSites) {
-			return true
-		}
-	}
-	// A staged default keeps the serving routes even when a hook added
-	// or withdrew it. Sync only if the routing notice needs to change.
-	return (u.pending != nil) != m.controller(name).defaultsPending
 }
 
 // Access reconciliation can change peer keys, source ownership and
@@ -205,11 +174,10 @@ func (s tunnelConfig) servingGrants(base configuredTunnel, effective tableSettin
 	if !v4 && !v6 {
 		return s
 	}
-	s.peers = slices.Clone(s.peers)
+	s.detachPeers()
 	filter := *s.Firewall
 	filter.Clients = slices.Clone(filter.Clients)
 	s.Firewall = &filter
-	var peers strings.Builder
 	for i := range s.peers {
 		p := &s.peers[i]
 		// A table change alone must not break an existing operator route.
@@ -219,18 +187,12 @@ func (s tunnelConfig) servingGrants(base configuredTunnel, effective tableSettin
 		pending := func(prefix netip.Prefix) bool {
 			return (v4 && prefix == defaultIPv4 || v6 && prefix == defaultIPv6) && (base.table.id != 0 || !owns(prefix))
 		}
-		p.AllowedIPs = slices.DeleteFunc(slices.Clone(p.AllowedIPs), pending)
-		allowed := make([]string, len(p.AllowedIPs))
-		for j, prefix := range p.AllowedIPs {
-			allowed[j] = prefix.String()
-		}
-		writePeer(&peers, s.Clients[i], allowed)
+		p.AllowedIPs = slices.DeleteFunc(p.AllowedIPs, pending)
 		if *filter.Enabled {
 			c := &filter.Clients[i]
 			c.SitePrefixes = slices.DeleteFunc(slices.Clone(c.SitePrefixes), pending)
 		}
 	}
-	s.peerConfig = peers.String()
 	return s
 }
 
@@ -261,22 +223,18 @@ func (g *generation) remainingSites(live tunnelConfig, verified vpn.SourceOwners
 // Keep the saved export, but expand hooks for the actual table and transport.
 // A rollback can never authorize publication of the proposed client addresses.
 func (s tunnelConfig) forServingStart(name string, base configuredTunnel, recorded hooks.Environment) (tunnelConfig, *routePlan, error) {
-	export := s.config
 	s = s.servingGrants(base, base.table)
 	s.RoutingTable = base.table.spelling(s.RoutingTable, recorded.Table)
 	s.MTU, s.Hooks = base.mtu, s.hookTemplates
 	device := *s.Device
 	device.Amnezia = base.amnezia
 	s.Device = &device
-	s.hookConfig, s.downConfig = "", ""
-	s, err := s.forGeneration(name, base)
-	if err != nil {
+	if _, err := s.setGeneration(name, base); err != nil {
 		return s, nil, err
 	}
-	if s.config != export {
-		s.hookConfig = s.config
+	if s.Hooks != (hooks.Commands{}) {
+		s.startupConfig = s.renderConfig()
 	}
-	s.config = export
 	routes, err := s.desiredRoutes(base.table, &base.defaults, nil)
 	return s, routes, err
 }

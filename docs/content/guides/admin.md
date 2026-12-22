@@ -106,9 +106,15 @@ Inside the wg-easy container, run `ip -4 rule show` or `ip -6 rule show`. In the
 
 ### When a change needs attention
 
-**Restart required** means a saved setting needs a restart or the last restart failed. **Retrying saved changes** means live work remains. Both notices can appear together. For example, wg-easy can retry a conflicting site route on the current network while a new subnet waits for **Restart Interface**. If a failed live change requires recreating the tunnel, wg-easy first uses its previous network settings with current client permissions.
+**Restart required** means a saved setting needs a restart or the last restart failed. **Retrying saved changes** means live work remains. Both notices can appear together, even if you made no further edits.
 
-Maintenance leaves a healthy tunnel running with its current settings. To cancel a pending edit, enter the active value and save again. This clears the notice for that change. Unrelated failures still need attention.
+If a busy port, conflicting route or unavailable routing rule blocks a restart before shutdown, wg-easy keeps the original interface when it can verify that the network is safe. It immediately enforces current client permissions, including revocations and firewall rules. Unrelated changes to the server key, endpoints, transport, MTU and routes wait.
+
+After refreshing access on a retained or restored tunnel, wg-easy schedules one live update even if you tried the restart several times. Maintenance reads the latest saved settings and applies compatible changes on the current network. A successful live save can do this sooner. Removing a client normally needs no extra update.
+
+If the live update fails, maintenance retries it. If wg-easy needs to recreate the tunnel, it first tries the previous network with current client permissions. A successful live update leaves the original restart reason and any independent warnings visible.
+
+Correct the reported problem and select **Restart Interface** to apply pending settings such as a new port or subnet. To cancel a pending edit, save the active value again. This clears the notice for that change.
 
 After a rejected restart, check the reason under **Interface** and the response from `GET /api/health`. A ready tunnel returns 204. A 503 means wg-easy cannot report it ready, even if Linux still shows the link as up.
 
@@ -137,6 +143,12 @@ When wg-easy restores an interface with active peers, it blocks traffic until it
 A restored interface needs fresh handshakes. If the previous network is ready and an enabled client still has its assigned address and keys but cannot pass traffic, reconnect that client with its existing profile. After a successful retry, update any profiles whose addresses changed.
 
 If you see **Live access removal is pending**, wg-easy saved the change but could not verify removal of every affected key or confirm that the tunnel is gone. Check the running peers and resolve the reported problem. Maintenance retries the removal. If the application restarts, it reads the pending keys from SQLite and retries before starting a new tunnel. An unrelated routing error can remain after a successful revocation.
+
+### Repair invalid peer settings
+
+If **Interface** reports an invalid endpoint or allowed IP, edit the affected client. Check [Configured peer endpoint](./clients.md#address) and [Server Allowed IPs](./clients.md#server-allowed-ips). Correct or remove invalid entries and save. You can repair one client at a time while the tunnel is down. Check **Interface** again for remaining errors before retrying a restart.
+
+During recovery or access removal, wg-easy can keep a peer's valid addresses and sites while omitting a malformed endpoint or individual invalid site prefixes from newly generated server and hook files. The original values stay in SQLite for repair. Invalid settings can still block startup. A valid hostname stays in the server export during a DNS outage. Maintenance retries the lookup.
 
 ### Per-Client Firewall
 
@@ -180,11 +192,14 @@ Both WireGuard and AmneziaWG server hooks use Bash quoting. For example, `echo o
 | `{{ipv4Cidr}}`, `{{ipv6Cidr}}` | VPN subnets in CIDR notation. For example, `10.8.0.15/24` expands to `10.8.0.0/24`. |
 | `{{port}}`, `{{uiPort}}`       | VPN listen port and web UI port, respectively                                       |
 
-wg-easy saves shutdown hooks when the tunnel starts. The next shutdown uses those commands and the original routing table and configured MTU for cleanup, even after a live edit. With automatic MTU, `$MTU` stays empty. Edits to the commands take effect on the next tunnel.
+Each new tunnel with server hooks gets a private configuration file named after the interface, such as `wg0.conf`. Read it using `"$CONFIG_FILE"` in all four hooks. Use explicit paths for other files in `/etc/wireguard`. Never infer the public directory from the parent of `$CONFIG_FILE`.
 
-Read `$CONFIG_FILE` inside a hook. When wg-easy writes the public server file, the server address and hook placeholders reflect the saved pools, port and device, even while a restart is pending. Client addresses in that file and in downloads stay at their saved values until wg-easy verifies the replacement and publishes the new assignments together.
+- `PreUp` and `PostUp` see the proposed network, including any new client addresses.
+- `PreDown` and `PostDown` use the commands, routing table and configured MTU saved at startup. With automatic MTU, `$MTU` stays empty. wg-easy refreshes the file with verified peer changes, including those that succeeded during a partial update. Edits to the commands take effect on the next tunnel.
 
-The shutdown file keeps the original cleanup settings and includes verified peer changes. After a partial update, wg-easy checks which peer addresses, routes and endpoints took effect. If it cannot verify them, the last saved shutdown file may still be in use.
+The private file contains keys and has mode `0600`. wg-easy removes it when hooks and recovery no longer need it. Leave it intact. If `PreDown` deletes it, `PostDown` still receives the private path on retry, even when the public export exists.
+
+The public server export can already reflect saved pools, port and device while a restart is pending. Client addresses in that file and in downloads stay at their saved values until wg-easy verifies the replacement and publishes the new assignments together.
 
 Existing `wg-quick` hooks can still use `%i`, `$INTERFACE`, `$TABLE`, `$MTU`, `$CONFIG_FILE`, `cmd`, `get_fwmark` and Bash extended globs. For new hooks, use the placeholders above. To read the active firewall mark, run `wg show {{interface}} fwmark` or `awg show {{interface}} fwmark` for AmneziaWG.
 

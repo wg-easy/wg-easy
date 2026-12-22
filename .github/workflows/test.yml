@@ -62,7 +62,8 @@ jobs:
       - name: Test tunnel recovery, application and upgrades
         if: matrix.suite == 'network'
         run: |
-          node ../scripts/test-tunnel.mjs --go-only
+          node ../scripts/test-tunnel.mjs --go-only --full
+          bash ../scripts/test-simulator.sh
           pnpm test:unit
           pnpm test:upgrade
           pnpm test:e2e:typecheck

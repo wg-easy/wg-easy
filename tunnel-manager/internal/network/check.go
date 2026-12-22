@@ -8,7 +8,6 @@ import (
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -113,9 +112,9 @@ func (m *Manager) admitColdStart(name, kind string, plan *startPlan) error {
 	return check.validate()
 }
 
-// PrepareRestart checks a proposal against the serving link. The caller
-// owns the proposal for the duration of this teardown only.
-func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error) {
+// The caller owns the proposal for the duration of this teardown only.
+func (m *Manager) prepareRestart(request reconciliation, input Startup) (*startPlan, error) {
+	name := request.Name
 	r, err := m.recordForCheck(name)
 	if err != nil {
 		return nil, err
@@ -127,7 +126,6 @@ func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error)
 	if err != nil {
 		return nil, err
 	}
-	request := reconciliation{Name: name}
 	u, err := m.planUpdate(request, saved, true)
 	if err != nil {
 		return nil, err
@@ -136,8 +134,8 @@ func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error)
 		return nil, m.rejectSettings(name, u, u.routeErr)
 	}
 	// Explicit restart uses the saved port, addresses and hook expansion.
-	if input.ReplacementClients != nil {
-		input.Clients = input.ReplacementClients
+	if len(input.AddressChanges) > 0 {
+		input = input.proposed()
 		saved, err = input.parseConfig()
 		if err != nil {
 			return nil, m.rejectSettings(name, u, err)
@@ -153,10 +151,7 @@ func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error)
 	}
 	candidate := proposalPlan(next, nextPlan, input)
 	if err := m.admitReplacement(r, &candidate); err != nil {
-		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
-			return nil, m.rejectSettings(name, u, err)
-		}
-		return nil, m.reconcileServing(request, u, update, err)
+		return nil, m.rejectSettings(name, u, err)
 	}
 	return &candidate, nil
 }

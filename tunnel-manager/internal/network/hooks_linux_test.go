@@ -39,6 +39,10 @@ func hookPath(t *testing.T, name, path string) string {
 	return `"$` + key + `"`
 }
 
+func hookConfigPath(dir, name string) string {
+	return filepath.Join(dir, ".wg-easy", "down-configs", name+".conf")
+}
+
 func TestMain(m *testing.M) {
 	hooks.MaybeRunSupervisor()
 	if os.Getenv("WG_TEST_DENY_MOUNT") == "1" {
@@ -131,12 +135,11 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			port := s.Device.ListenPort
 			s.AddressPlan = strings.Repeat("a", 64)
 			s.Network = &network.NetworkSettings{IPv4CIDR: "10.91.0.0/24", IPv6CIDR: "fd08::/64"}
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.91.0.2")}}
 			s.Device.ListenPort = tc.port
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
 			_, err = m.RestartTunnel(name, "wireguard", s)
-			generation, next := network.Retained, network.Maintain
+			generation, next := network.Retained, network.Sync
 			if tc.phase == "PostDown" {
 				generation = network.Restored
 				if port == tc.port {
@@ -147,7 +150,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 				t.Fatalf("port acquired during %s: %v", tc.phase, err)
 			}
 			if o := m.Outcome(name); o.Operation != "prepare" || o.Generation != generation ||
-				o.Ready != (generation == network.Restored) || !o.AccessConfirmed || o.SyncPending || !o.RestartRequired || o.InspectionHold || o.Next != next {
+				o.Ready != (generation == network.Restored) || !o.AccessConfirmed || o.SyncPending != (next == network.Sync) || !o.RestartRequired || o.InspectionHold || o.Next != next {
 				t.Fatalf("outcome after %s acquired %d = %+v", tc.phase, tc.port, o)
 			}
 			if plan, planErr := m.StartedPlan(name); planErr != nil || plan != nil {
@@ -184,7 +187,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatal("second rejection:", err)
 			}
-			if o := m.Outcome(name); o.Generation != network.Retained || o.Ready != (tc.phase == "PostDown") || o.Next != network.Maintain {
+			if o := m.Outcome(name); o.Generation != network.Retained || o.Ready != (tc.phase == "PostDown") || o.Next != network.Sync {
 				t.Fatalf("second rejection = %+v", o)
 			}
 			runCommand(t, "wg", "set", "wg-port-owner", "listen-port", "0")
@@ -342,7 +345,7 @@ func TestInterruptedServerHook(t *testing.T) {
 		runtime.LockOSThread()
 		t.Setenv("WG_TEST_MANAGER", strconv.Itoa(os.Getpid()))
 		cmd := func(hook string) string {
-			body := "echo " + hook + ` >> "${CONFIG_FILE%/*}/effects"`
+			body := "echo " + hook + ` >> "$WG_TEST_LOG"`
 			if hook == phase {
 				body += `; test ! -e "${WG_TEST_LOG%/*}/.wg-easy/failed-post-up" || exit 1`
 				body += `; grep -q '"phase":"` + phase + `"' "${WG_TEST_LOG%/*}/.wg-easy/go-hooks-wg-hook" || exit 1`
@@ -371,6 +374,7 @@ func TestInterruptedServerHook(t *testing.T) {
 			enterNetworkNamespace(t)
 			dir := t.TempDir()
 			log := filepath.Join(dir, "effects")
+			t.Setenv("WG_TEST_LOG", log)
 			// A supervisor still reaping children inherits stderr. A pipe
 			// would make Wait depend on that supervisor exiting too.
 			output, err := os.CreateTemp(dir, "manager-output-*")
@@ -380,7 +384,7 @@ func TestInterruptedServerHook(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInterruptedServerHook$")
-			child.Env = append(os.Environ(), "WG_TEST_CRASH_HOOK="+tc.phase, "WG_TEST_LOG="+log)
+			child.Env = append(os.Environ(), "WG_TEST_CRASH_HOOK="+tc.phase)
 			child.Stdout, child.Stderr = output, output
 			err = child.Run()
 			closeTestResource(t, output)
@@ -518,7 +522,7 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 				public := downConfig
 				if staged {
 					public = "replacement config"
-					if err := j.WriteDownConfig(name, downConfig); err != nil {
+					if err := j.WriteHookConfig(name, downConfig); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -642,7 +646,7 @@ func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if data, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(data) != "cleanup\n" {
+			if data, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(data) != "cleanup\n" {
 				t.Fatalf("%s effects: %q, %v", phase, data, err)
 			}
 		})
@@ -679,7 +683,7 @@ func TestCloseBoundsShutdownHooks(t *testing.T) {
 	if err := m.Close(); !errors.Is(err, network.ErrHookHold) || time.Since(start) > 9*time.Second {
 		t.Fatalf("shutdown took %v; inspection hold: %v", time.Since(start), err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
+	data, err := os.ReadFile(hookConfigPath(dir, name) + ".pid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +721,7 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 				defer writer.Close()
 				output = writer
 			}
-			pidFile := filepath.Join(dir, name+".conf.pid")
+			pidFile := hookConfigPath(dir, name) + ".pid"
 			sent := make(chan error, 1)
 			go func() {
 				// Booting a renamed interface must recover the previous journal first.
@@ -903,7 +907,7 @@ func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 	// The fixture deliberately outlives its supervisor. Clean it up even
 	// when a containment assertion fails before the explicit kill.
 	killOrphan := sync.OnceValue(func() error {
-		data, err := os.ReadFile(filepath.Join(dir, name+".conf.pid"))
+		data, err := os.ReadFile(hookConfigPath(dir, name) + ".pid")
 		if err != nil {
 			return err
 		}
@@ -954,7 +958,7 @@ func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 		if link, err := m.Status(name); err != nil || (link == nil) != control.Userspace || (link != nil && link.Up) {
 			t.Fatalf("unexpected held generation after recovery: %v %v", link, err)
 		}
-		if _, err := os.Stat(filepath.Join(dir, name+".conf.log")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(hookConfigPath(dir, name) + ".log"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("PostDown ran: %v", err)
 		}
 	}
@@ -975,7 +979,7 @@ func testLostSupervisorBlocksTeardown(t *testing.T, kind string) {
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "cleaned\n" {
+	if got, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(got) != "cleaned\n" {
 		t.Fatalf("PostDown after acknowledgement: %q, %v", got, err)
 	}
 }
@@ -1012,7 +1016,7 @@ func TestUnstartedUpHooksAllowAutomaticRecovery(t *testing.T) {
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
-			if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "started\n" {
+			if got, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(got) != "started\n" {
 				t.Fatalf("hook effects: %q (%v)", got, err)
 			}
 		})
@@ -1032,7 +1036,7 @@ func TestFailedPreUpRequiresInspection(t *testing.T) {
 	if err := m.Recover(name, false); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreUp failed") {
 		t.Fatalf("automatic recovery lost the known PreUp failure: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "partial\n" {
+	if got, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(got) != "partial\n" {
 		t.Fatalf("PreUp effects: %q (%v)", got, err)
 	}
 	if err := m.Recover(name, true); err != nil {
@@ -1076,7 +1080,7 @@ func TestStartupFailureAfterPreUpRequiresInspection(t *testing.T) {
 			if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
 				t.Fatalf("startup bypassed inspection: %v", err)
 			}
-			if got, err := os.ReadFile(filepath.Join(dir, name+".conf.log")); err != nil || string(got) != "PreUp\n" {
+			if got, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(got) != "PreUp\n" {
 				t.Fatalf("hook effects before acknowledgement: %q (%v)", got, err)
 			}
 			if err := m.Recover(name, true); err != nil {
@@ -1161,7 +1165,7 @@ cmd echo pre >> "$CONFIG_FILE.log"`,
 	if err := m.Stop(name); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(filepath.Join(dir, name+".conf.log"))
+	got, err := os.ReadFile(hookConfigPath(dir, name) + ".log")
 	if err != nil || string(got) != "pre\nup\ndown\nremoved\n" {
 		t.Fatalf("hook effects: %q (%v)", got, err)
 	}
@@ -1222,7 +1226,7 @@ func TestLegacyHookHold(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
 		t.Fatalf("direct startup bypassed a legacy hold: %v", err)
 	}
-	if err := m.SaveHeldConfig(name, s); err != nil {
+	if err := m.SaveHeldConfig(name, s.Settings); err != nil {
 		t.Fatal(err)
 	}
 	runCommand(t, "ip", "link", "add", name, "type", "dummy")
@@ -1250,11 +1254,12 @@ func TestSuccessfulHookCheckpointRetry(t *testing.T) {
 			enterNetworkNamespace(t)
 			dir := t.TempDir()
 			const name = "wg-checkpoint"
+			t.Setenv("WG_TEST_ROOT", dir)
 			m := testManager(t, dir)
 			s := testStartup(t)
 			hook := `set -e
 echo done >> "$CONFIG_FILE.log"
-record="${CONFIG_FILE%/*}/.wg-easy/go-hooks-$INTERFACE"
+record="$WG_TEST_ROOT/.wg-easy/go-hooks-$INTERFACE"
 mv "$record" "$record.previous"
 mkdir "$record"`
 			want := "done"
@@ -1300,7 +1305,7 @@ mkdir "$record"`
 			if err != nil {
 				t.Fatalf("retrying hook checkpoint: %v", err)
 			}
-			if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != want {
+			if got := runCommand(t, "cat", hookConfigPath(dir, name)+".log"); got != want {
 				t.Fatalf("hook effects: %q", got)
 			}
 		})
@@ -1320,7 +1325,7 @@ func testPostDownCleanup(t *testing.T, held bool) {
 	s := testStartup(t)
 	s.Hooks.PostDown = `echo done >> "$CONFIG_FILE.log"
 umask 077
-mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstacle"`
+rm "$CONFIG_FILE" && mkdir -p "$CONFIG_FILE/obstacle"`
 	if held {
 		s.Hooks.PostDown += "\nexit 1"
 	}
@@ -1345,7 +1350,7 @@ mkdir -p "$(dirname "$CONFIG_FILE")/.wg-easy/down-configs/$INTERFACE.conf/obstac
 			t.Fatalf("manual acknowledgement: %v", err)
 		}
 	}
-	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "done" {
+	if got := runCommand(t, "cat", hookConfigPath(dir, name)+".log"); got != "done" {
 		t.Fatal("PostDown ran more than once:", got)
 	}
 }
@@ -1391,7 +1396,7 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "cat", filepath.Join(dir, name+".conf.log")); got != "pre\npost" {
+	if got := runCommand(t, "cat", hookConfigPath(dir, name)+".log"); got != "pre\npost" {
 		t.Fatalf("down hook effects after shutdown: %q", got)
 	}
 	if rules := runCommand(t, "iptables", "-S"); strings.Contains(rules, chain) || strings.Contains(rules, "WG_OWNER_") {

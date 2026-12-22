@@ -7,28 +7,23 @@ import (
 
 var ErrStaleSnapshot = errors.New("tunnel settings changed or a peer expired. Retry with current settings")
 
-// A proposal identifies the source rows and the deterministic allocation.
-// A fingerprint is required even if no addresses will change.
 type coldProposal struct {
 	savedSettings
-	Fingerprint          string `json:"fingerprint"`
-	AddressPlan          string `json:"addressPlan"`
-	PublishedFingerprint string `json:"publishedFingerprint"`
+	activationSnapshot
 }
 
-// Keep the source, allocation and expected post-commit fingerprint together
-// across both snapshot reads. Withdrawal never reuses a saved peer grant.
+// Every start must confirm its source snapshot. Only an allocation has
+// an expected post-commit snapshot and uses the source as its plan ID.
 type activationSnapshot struct {
-	fingerprint          string
-	addressPlan          string
-	publishedFingerprint string
+	Fingerprint          string `json:"fingerprint"`
+	PublishedFingerprint string `json:"publishedFingerprint,omitempty"`
 }
 
-func (v coldProposal) snapshot() activationSnapshot {
-	return activationSnapshot{
-		fingerprint: v.Fingerprint, addressPlan: v.AddressPlan,
-		publishedFingerprint: v.PublishedFingerprint,
+func (s activationSnapshot) addressPlan() string {
+	if s.PublishedFingerprint == "" {
+		return ""
 	}
+	return s.Fingerprint
 }
 
 type preparedActivation struct {
@@ -62,11 +57,6 @@ func validFingerprint(s string) bool {
 	return true
 }
 
-func validPlan(id, addressPlan, published string) bool {
-	return validFingerprint(id) && (addressPlan == "" || addressPlan == id) &&
-		(published == "" || addressPlan != "" && validFingerprint(published))
-}
-
 // A cold start without allocation or filtering can start directly. Every
 // prepared plan remains with this reconciliation until its snapshot reply.
 func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
@@ -75,31 +65,30 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 		v = &r.Replacement.coldProposal
 	}
 	p.kind = v.Kind
-	s := v.startup()
-	s.AddressPlan = v.AddressPlan
+	s := Startup{Settings: v.Settings, AddressPlan: v.addressPlan()}
 	warm := r.Replacement != nil
 	if warm {
-		s.ReplacementClients = r.Replacement.ReplacementClients
-	} else if v.AddressPlan == "" && !*s.Firewall.Enabled {
+		s.AddressChanges = r.Replacement.AddressChanges
+	} else if s.AddressPlan == "" && !*s.Firewall.Enabled {
 		plan, err := s.startPlan(p.Name)
 		if err != nil {
 			m.begin(p.reconciliation, start, s.Clients).finish(&err)
 			return err
 		}
-		return m.startActivation(p, start, &preparedActivation{plan: *plan, activationSnapshot: v.snapshot()})
+		return m.startActivation(p, start, &preparedActivation{plan: *plan, activationSnapshot: v.activationSnapshot})
 	}
 	plan, err := m.prepareStart(p.reconciliation, v.Kind, warm, s)
 	if err != nil {
 		return err
 	}
-	p.prepared = &preparedActivation{plan: *plan, activationSnapshot: v.snapshot()}
+	p.prepared = &preparedActivation{plan: *plan, activationSnapshot: v.activationSnapshot}
 	return nil
 }
 
 func (m *Manager) resumeActivation(p *continuation, response *dataResponse) error {
 	a := p.prepared
 	p.prepared = nil
-	if response.Snapshot != a.fingerprint {
+	if response.Snapshot != a.Fingerprint {
 		err := ErrStaleSnapshot
 		if response.Failure != "" {
 			err = fmt.Errorf("read tunnel settings: %s", response.Failure)
@@ -140,12 +129,12 @@ func (m *Manager) verifyStart(p *continuation, link *Status, op Operation, snaps
 	// before running shutdown hooks, even for an unchanged allocation.
 	runtime.unpublished = &snapshot
 	if link == nil || !link.Owned || !link.Up || link.Name != p.Name || link.Kind != p.kind ||
-		link.AddressPlan != snapshot.addressPlan {
+		link.Index <= 0 || link.MTU < 0 || link.AddressPlan != snapshot.addressPlan() {
 		return errors.New("could not verify the newly started tunnel")
 	}
 	a := &verifiedActivation{link: link, operation: op, activationSnapshot: snapshot}
 	r := runtime.record
-	if r == nil || r.AddressPlan != snapshot.addressPlan || r.AddressProof == "" {
+	if r == nil || r.AddressPlan != snapshot.addressPlan() || r.AddressProof == "" {
 		return errors.New("missing journal proof for the started tunnel")
 	}
 	a.plan = &StartedPlan{AddressPlan: link.AddressPlan, Managed: true, proof: r.AddressProof, grantsExpireAt: r.GrantsExpireAt}
@@ -161,7 +150,7 @@ func (a *verifiedActivation) requestPublication(m *Manager, p *continuation) any
 		request.Kind, request.AddressPlan = requestPublish, a.plan.AddressPlan
 	}
 	if a.operation == recoverOperation {
-		request.PublishedFingerprint = a.publishedFingerprint
+		request.PublishedFingerprint = a.PublishedFingerprint
 		return m.requestData(p, request)
 	}
 	return verifiedLink{Status: a.link, Request: m.requestData(p, request)}
@@ -189,7 +178,7 @@ func (m *Manager) acknowledge(name string, a *verifiedActivation, response *data
 		if response.Publication.Status != "committed" {
 			return nil, nil
 		}
-	} else if response.Snapshot != a.fingerprint {
+	} else if response.Snapshot != a.Fingerprint {
 		return nil, nil
 	}
 	if grantsExpired(a.plan.grantsExpireAt) {

@@ -31,11 +31,25 @@ pnpm test:e2e
 The tests build the app and clean up their containers and data afterward. To rerun tests against the same image after a test-only edit, use `E2E_SKIP_BUILD=1 pnpm test:e2e`. Rebuild after changing application or tunnel manager code. CI runs four Playwright shards with one worker each so Docker network changes in another test cannot interrupt a browser session.
 To inspect a failure, run `pnpm exec playwright show-report` from `src`.
 
-Before pushing a tunnel change, run the portable checks from the repository root. The command vets both Linux builds, runs Go and application tests, and simulates failures during startup and live access removal. It also compiles temporary versions of the Go code with known regressions and verifies that the tests catch each one. Your working tree stays unchanged.
+For local tunnel changes, run the portable checks from the repository root. This vets both Linux builds, runs the Go tests with and without a simulated host, and runs all application unit tests with four workers.
 
 ```sh
 node scripts/test-tunnel.mjs
 ```
+
+To focus on one simulator case, pass its file and test name to Vitest. Each invocation that uses the simulator builds it once from the current Go sources. Workers share the executable and keep separate hosts, databases and manager processes. You can run this command on its own.
+
+```sh
+(cd src && pnpm test:unit --coverage.enabled=false test/unit/portAdmission.spec.ts -t 'rejects a busy port twice')
+```
+
+Before pushing, add the mutation checks required in CI. The full command uses temporary Go overlays to inject known regressions. Each selected test must pass on the original code and fail at the intended assertion with the regression.
+
+```sh
+node scripts/test-tunnel.mjs --full
+```
+
+To reproduce a seeded failure, use the [lifecycle replay commands](#replaying-tunnel-lifecycle-failures) below. To check build sharing, failure recovery and cleanup across concurrent runs, use `bash scripts/test-simulator.sh` from the repository root.
 
 For the Linux network tests, run `bash scripts/test-network.sh` from the repository root after `pnpm test:e2e` builds the image. Set `E2E_IMAGE` to use another local build. The script compiles the current network tests for the image architecture. It requires a Linux Docker host with WireGuard, `/dev/net/tun` and seccomp support. The containers use `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` to create isolated VPN interfaces. Only the group that needs private mounts runs with mount access. CI repeats selected cases on a host with both kernel drivers disabled.
 
@@ -59,7 +73,9 @@ The gateway traffic tests exercise WireGuard with a PreDown conflict and Amnezia
 
 Both the simulated host and packaged Linux tests run restart sequences through the application queue and the Go controller. The two adapters share the `listener` and `gateway` cases. Each down hook can occupy the proposed UDP port or install a competing IPv4 default in table 600. A separate `early` case occupies the port before PreDown. The model requires two rejections before releasing the resource. Seed 12 retries in the same process and seed 13 retries after a process exit.
 
-After each action the model checks both client addresses through a separate SQLite connection, the number of committed IPv4 assignments, the downloaded profile, the serving interface identity, gateway prefixes, peer grants, port, health and hook count. If PreDown blocks the replacement, the original interface must survive. If PostDown blocks only the replacement, the previous network must return on a new generation. A missing resource shared by both networks can leave the tunnel down. The model checks for an absent link in that case. The second rejection must preserve the state left by the first.
+After each action the model checks both client addresses through a separate SQLite connection, the number of committed IPv4 assignments, the downloaded profile, the serving interface identity, gateway prefixes, peer grants, port, health and hook count. If PreDown blocks the replacement, the original interface must survive. If PostDown blocks only the replacement, the previous network must return on a new generation. A missing resource shared by both networks can leave the tunnel down. The model checks for an absent link in that case.
+
+Check [rejected restarts](../guides/admin.md#when-a-change-needs-attention) before running maintenance. Test a busy port, a conflicting route in a numbered table and a conflict with automatic routing before shutdown. Verify that wg-easy enforces current permissions and defers unrelated edits in each case. Two rejections on a retained or restored network need just one successful live update, even with no edits. Run maintenance again to catch redundant writes. An ordinary successful withdrawal alone should leave no live work.
 
 The simulator runs all eight resources with both seeds at `early`, `preDown` and `postDown`. Each history mixes the restart with a second proposal, key rotation, expiry and maintenance. After every action it compares the key and enabled flag in SQLite with the expected grants, even while the device has no peer.
 
@@ -102,6 +118,8 @@ Both adapters support `save`, `restart`, `release` and `interrupt`. Listener rep
 | `armCheckpoint,restart,checkpoint,maintain` or `armCheckpoint,restart,checkpoint,restart` | A later generation runs PreDown once. Maintenance or an explicit restart retries the failed journal write without repeating the hook.                            |
 
 Keep a reduced regression with the seed and actions. Replay the corresponding scenario on Linux with the packaged application for driver, kernel and ownership checks.
+
+For [hook changes](../guides/admin.md#hooks), capture the path and contents of `"$CONFIG_FILE"` in each hook. Compare proposed startup addresses and verified shutdown peers with the public export and downloads. Retry teardown with a fresh worker and a missing private file. For [legacy peer repairs](../guides/admin.md#repair-invalid-peer-settings), check that SQLite keeps the original fields, generated files omit only malformed entries and a valid hostname survives a DNS failure.
 
 ## Documentation
 

@@ -30,12 +30,33 @@ func simulatedTunnel(t *testing.T) (*Manager, Startup) {
 			t.Error(err)
 		}
 	})
-	input := Startup{
+	input := Startup{Settings: Settings{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
-	}
+	}}
 	return m, input
+}
+
+func TestRecoveryFinishesPrivateCleanupAfterPostDown(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	input.Hooks.PostDown = `echo down >> "$WG_TEST_HOST/runs"; rm "$CONFIG_FILE"; mkdir -p "$CONFIG_FILE/obstacle"`
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	if err := m.Close(); !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("expected blocked cleanup: %v", err)
+	}
+	private := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
+	if err := os.Remove(filepath.Join(private, "obstacle")); err != nil {
+		t.Fatal(err)
+	}
+	recoverAfterPublisherLoss(t)
+	if _, err := os.Stat(private); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private input after recovery: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(simhost.Dir, "runs")); err != nil || string(data) != "down\n" {
+		t.Fatalf("unexpected PostDown effects: %q, %v", data, err)
+	}
 }
 
 func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *startPlan) {
@@ -125,7 +146,7 @@ func TestReconciliationPinsRemovalTargets(t *testing.T) {
 		ID: 1, PublicKey: retired, IPv4Address: "10.8.0.2", IPv6Address: "fd08::2",
 	}}}
 	answer := ReconcileRequest{Name: name, Intent: maintain, Resume: &dataResponse{
-		Token: request.Token, Serving: &savedSettings{desiredConfig: input.desired(), Kind: vpn.WireGuard},
+		Token: request.Token, Serving: &savedSettings{Settings: input.Settings, Kind: vpn.WireGuard},
 	}}
 	replacement := answer
 	replacement.RevokedKeys = keys

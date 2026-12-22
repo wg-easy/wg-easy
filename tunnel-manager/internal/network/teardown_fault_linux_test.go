@@ -59,20 +59,19 @@ func testDeletionBlocker(t *testing.T, dir, name string, blocked error, block, c
 			t.Error(err)
 		}
 	})
-	input := Startup{
+	input := Startup{Settings: Settings{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off",
 		Clients: []ClientSettings{{ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", IPv4Address: "10.8.0.2", IPv6Address: "fd08::2"}},
-	}
+	}}
 	original, err := m.StartTunnel(name, vpn.WireGuard, input)
 	if err != nil {
 		t.Fatal(err)
 	}
 	input.Hooks.PreUp = "{{mtu}}"
 	input.AddressPlan = strings.Repeat("b", 64)
-	input.ReplacementClients = []ClientSettings{input.Clients[0]}
-	input.ReplacementClients[0].IPv4Address = "10.8.0.42"
+	input.AddressChanges = []AddressChange{{ID: 1, IPv4Address: new("10.8.0.42")}}
 	proposal, err := m.PrepareRestart(name, input)
 	if err != nil {
 		t.Fatal(err)
@@ -149,13 +148,13 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 		m = NewManager(dir)
 	}
 	cmd := func(phase string) string { return fmt.Sprintf(`echo %s >> "$WG_TEST_HOOK_LOG"`, phase) }
-	input := Startup{
+	input := Startup{Settings: Settings{
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall: &firewall.Config{Enabled: new(true)}, RoutingTable: "off",
 		Clients: []ClientSettings{{ID: 1, PublicKey: key, IPv4Address: "10.8.0.42", IPv6Address: "fd08::2"}},
 		Hooks:   hooks.Commands{PreUp: cmd("PreUp"), PostUp: cmd("PostUp"), PreDown: cmd("PreDown"), PostDown: cmd("PostDown")},
-	}
+	}}
 	original, err := m.StartTunnel(name, vpn.WireGuard, input)
 	if err != nil || !m.Ready(t.Context(), name) {
 		t.Fatalf("failed to start original: %v", err)

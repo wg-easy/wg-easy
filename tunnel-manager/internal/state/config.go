@@ -39,6 +39,25 @@ func (o *Owner) configWriteError(name string, err error) error {
 
 const downConfigs = "down-configs"
 
+// CheckHookConfigTarget checks the private directory and replacement
+// without creating either. A missing directory needs a writable journal.
+func (o *Owner) CheckHookConfigTarget(name string) error {
+	j, err := o.openJournal()
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return checkFileTarget(j.File, j.Name(), downConfigs)
+	}
+	if err != nil {
+		return err
+	}
+	defer closeDirectory(dir)
+	return checkFileTarget(dir, j.HookConfigDir(), name+".conf")
+}
+
 // Retrying a snapshot or retirement must keep the original file and finish
 // a rename whose directory sync failed, even after removing the last peer.
 func durableSnapshot(dir *os.File, file string) (bool, error) {
@@ -64,9 +83,13 @@ func (j *HookJournal) openDownConfigs() (*os.File, error) {
 	return openPrivate(path, true)
 }
 
-// WriteDownConfig publishes the running settings when the public export
-// advertises a port or uplink staged for the next explicit restart.
-func (j *HookJournal) WriteDownConfig(name, contents string) error {
+// HookConfigDir keeps the usual interface basename for wg-quick strip.
+func (j *HookJournal) HookConfigDir() string {
+	return filepath.Join(j.Name(), downConfigs)
+}
+
+// WriteHookConfig publishes the generation's private hook input.
+func (j *HookJournal) WriteHookConfig(name, contents string) error {
 	dir, err := j.openDownConfigs()
 	if err != nil {
 		return err
@@ -75,16 +98,19 @@ func (j *HookJournal) WriteDownConfig(name, contents string) error {
 	return writeAtomic(dir, j.owner, name+".conf", io.NopCloser(strings.NewReader(contents)))
 }
 
-// Once PreDown has started, even the absence of its private input must
-// survive retries. The public file can belong to a different generation.
-func (r *HookRecord) pinnedDownConfig() bool {
-	return r.PrivateDownConfig && r.Phase != HookReady
+// RefreshPostDownConfig keeps an intentional unlink by PreDown while
+// refreshing an existing snapshot on a retained link.
+func (j *HookJournal) RefreshPostDownConfig(name, contents string) error {
+	if saved, err := j.hasHookConfig(name); err != nil || !saved {
+		return err
+	}
+	return j.WriteHookConfig(name, contents)
 }
 
-// PreserveDownConfig saves the export that was in place before the first
-// deferred restart. Later saves can replace the public file any number of times.
-func (j *HookJournal) PreserveDownConfig(record *HookRecord) error {
-	if record.pinnedDownConfig() {
+// PreserveLegacyDownConfig protects an older journal's public input before
+// replacing the export. Never recreate a missing private input from it.
+func (j *HookJournal) PreserveLegacyDownConfig(record *HookRecord) error {
+	if record.PrivateHookConfig {
 		return nil
 	}
 	name := record.Name
@@ -160,7 +186,7 @@ func (j *HookJournal) RetainDownPeers(r *HookRecord, keep func(string) bool) err
 	if len(filtered) == len(data) {
 		return nil
 	}
-	return j.WriteDownConfig(r.Name, string(filtered))
+	return j.WriteHookConfig(r.Name, string(filtered))
 }
 
 // Keep the original interface and each retained block verbatim, including
@@ -188,39 +214,37 @@ func filterDownPeers(data []byte, keep func(string) bool) []byte {
 	return out
 }
 
-func (j *HookJournal) downConfigDir(r *HookRecord) (string, error) {
-	dir, err := j.DownConfigDir(r.Name)
-	if err == nil && r.pinnedDownConfig() {
-		return filepath.Join(j.Name(), downConfigs), nil
-	}
-	return dir, err
-}
-
-// SelectDownConfig records the choice at the checkpoint for the first
-// down command. A retained generation can refresh its file anew.
+// SelectDownConfig also pins an older journal's private input at its first
+// down checkpoint. PreDown may remove it before PostDown is retried.
 func (j *HookJournal) SelectDownConfig(r *HookRecord) (string, error) {
 	dir, err := j.downConfigDir(r)
-	if err == nil && r.Phase == HookReady {
-		r.PrivateDownConfig = dir != filepath.Dir(j.Name())
+	if err == nil && r.Phase == HookReady && dir == j.HookConfigDir() {
+		r.PrivateHookConfig = true
 	}
 	return dir, err
 }
 
-// DownConfigDir keeps the original basename for commands such as wg-quick strip.
-func (j *HookJournal) DownConfigDir(name string) (string, error) {
-	public := filepath.Dir(j.Name())
-	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
-	if errors.Is(err, fs.ErrNotExist) {
-		return public, nil
-	}
+func (j *HookJournal) downConfigDir(r *HookRecord) (string, error) {
+	saved, err := j.hasHookConfig(r.Name)
 	if err != nil {
 		return "", err
 	}
-	defer closeDirectory(dir)
-	if saved, err := durableSnapshot(dir, name+".conf"); !saved || err != nil {
-		return public, err
+	if saved || r.PrivateHookConfig {
+		return j.HookConfigDir(), nil
 	}
-	return filepath.Join(j.Name(), downConfigs), nil
+	return filepath.Dir(j.Name()), nil
+}
+
+func (j *HookJournal) hasHookConfig(name string) (bool, error) {
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer closeDirectory(dir)
+	return durableSnapshot(dir, name+".conf")
 }
 
 func (j *HookJournal) ClearDownConfig(name string) error {

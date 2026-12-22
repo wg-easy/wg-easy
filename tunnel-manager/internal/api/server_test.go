@@ -16,23 +16,23 @@ import (
 )
 
 func TestServeContinuesAfterInvalidRequest(t *testing.T) {
-	input := strings.Join([]string{
-		`{"id":1,"method":"ping"}`,
+	input := []string{
+		`{"id":1,"method":"tunnel.ready","params":{"name":"wg0"}}`,
 		`{`,
-		`{"id":2,"method":"unknown"}`,
+		`{"id":2,"method":"ping"}`,
 		`{"id":4,"method":"tunnel.reconcile","params":{"name":"../other","intent":"boot"}}`,
 		`{"id":5,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"invalid"}}`,
 		`{"id":6,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"save","serving":{}}}`,
-		`{"id":3,"method":"ping"}`,
-	}, "\n")
+		`{"id":3,"method":"tunnel.ready","params":{"name":"wg0"}}`,
+	}
 	want := strings.Join([]string{
-		`{"id":1,"result":"pong"}`,
+		`{"id":1,"result":false}`,
 		`{"error":"invalid request"}`,
 		`{"id":2,"error":"unknown method"}`,
 		`{"id":4,"error":"invalid or stale tunnel reconciliation request"}`,
 		`{"id":5,"error":"invalid or stale tunnel reconciliation request"}`,
 		`{"id":6,"error":"invalid or stale tunnel reconciliation request"}`,
-		`{"id":3,"result":"pong"}`,
+		`{"id":3,"result":false}`,
 		"",
 	}, "\n")
 
@@ -42,12 +42,12 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 	manager := network.NewManager(t.TempDir())
 	finished := make(chan error, 1)
 	go func() { finished <- api.Serve(server, server, manager) }()
-	if _, err := io.WriteString(client, input+"\n"); err != nil {
-		t.Fatal(err)
-	}
 	var diagnostics bytes.Buffer
 	decoder := json.NewDecoder(client)
-	for range strings.Count(input, "\n") + 1 {
+	for _, line := range input {
+		if _, err := io.WriteString(client, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
 		var reply struct {
 			ID      uint64           `json:"id,omitempty"`
 			Result  any              `json:"result,omitempty"`
@@ -103,7 +103,7 @@ func TestServeClosesInputOnWriteFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		input, sender := io.Pipe()
 		go func() {
-			if _, err := io.WriteString(sender, "{\"id\":1,\"method\":\"ping\"}\n"); err != nil {
+			if _, err := io.WriteString(sender, `{"id":1,"method":"tunnel.ready","params":{"name":"wg0"}}`+"\n"); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -123,7 +123,7 @@ func TestServeAbandonsStalledReplyOnEOF(t *testing.T) {
 		defer reader.Close()
 		finished := make(chan error, 1)
 		go func() { finished <- api.Serve(input, output, manager) }()
-		if _, err := io.WriteString(sender, "{\"id\":1,\"method\":\"ping\"}\n"); err != nil {
+		if _, err := io.WriteString(sender, `{"id":1,"method":"tunnel.ready","params":{"name":"wg0"}}`+"\n"); err != nil {
 			t.Fatal(err)
 		}
 		// Read one byte and leave the rest of the response blocked.

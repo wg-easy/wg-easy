@@ -126,7 +126,7 @@ test("checks a global endpoint's zone against the selected replacement driver", 
   await expect(driver.step('restart')).resolves.toMatchObject({
     ...serving,
     rejected: true,
-    syncPending: false,
+    syncPending: true,
   });
   await control('driver', 'userspace');
   await restartAndVerify(driver);

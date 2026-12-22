@@ -41,29 +41,40 @@ export class InvalidSnapshot extends Error {
   }
 }
 
-type Proposal = Pick<Answer<'cold'>, 'kind' | 'addressPlan'>;
+type Proposal = Pick<
+  Answer<'cold'>,
+  'kind' | 'fingerprint' | 'publishedFingerprint'
+>;
 
 async function answer(
   name: string,
   source: Snapshots,
   proposal: Proposal | undefined,
   request: Request,
-  outcome: LifecycleOutcome
+  outcome: LifecycleOutcome,
+  expected: 'start' | 'activate'
 ): Promise<DataResponse> {
   const { operation } = outcome;
   if ('request' in request) {
     const link = request;
+    const addressPlan = proposal?.publishedFingerprint
+      ? proposal.fingerprint
+      : undefined;
     const { token } = link.request;
     if (
-      (operation !== 'activate' && operation !== 'start') ||
+      operation !== expected ||
       outcome.generation !== 'started' ||
+      outcome.inspectionHold ||
+      outcome.restorePending ||
+      outcome.restartRequired ||
+      outcome.next !== (outcome.syncPending ? 'sync' : 'routes') ||
       !outcome.ready ||
       !outcome.accessConfirmed ||
       !proposal ||
-      link.addressPlan !== proposal.addressPlan ||
+      link.addressPlan !== addressPlan ||
       (link.request.kind === 'publish'
-        ? link.request.addressPlan !== proposal.addressPlan
-        : !!proposal.addressPlan) ||
+        ? operation !== 'activate' || link.request.addressPlan !== addressPlan
+        : !!addressPlan) ||
       link.name !== name ||
       link.kind !== proposal.kind ||
       !link.owned ||
@@ -89,7 +100,15 @@ async function answer(
   const { token, kind } = request;
   switch (kind) {
     case 'publish':
-      if (operation !== 'recover') {
+      if (
+        proposal ||
+        operation !== 'recover' ||
+        outcome.inspectionHold ||
+        outcome.next !== 'recover' ||
+        outcome.ready ||
+        outcome.accessConfirmed ||
+        (outcome.generation !== 'unknown' && outcome.generation !== 'retained')
+      ) {
         throw createError({
           status: 409,
           message: 'Could not verify the recovered allocation.',
@@ -125,12 +144,11 @@ async function answer(
 
 function failedAnswer(
   request: Request,
-  outcome: LifecycleOutcome,
+  operation: 'start' | 'activate',
   invalid: boolean
 ): Extract<DataResponse, { failure: string }> {
   if ('request' in request || request.kind === 'publish') {
     const started = 'request' in request;
-    const operation = outcome.operation === 'start' ? 'start' : 'activate';
     return {
       token: started ? request.request.token : request.token,
       operation: started ? operation : 'recover',
@@ -179,13 +197,24 @@ export async function reconcileTunnel(
       if (result === true) {
         return { outcome: terminalOutcome.parse(outcome) };
       }
+      // A prepared startup must answer the snapshot before activation.
+      // Even a negative reply must use our operation, never an untrusted echo.
+      const expected =
+        'resume' in next && 'snapshot' in next.resume ? 'activate' : 'start';
       let resume: DataResponse;
       try {
-        resume = await answer(name, source, proposal, result, outcome);
+        resume = await answer(
+          name,
+          source,
+          proposal,
+          result,
+          outcome,
+          expected
+        );
       } catch (error) {
         source.assertOpen();
         const invalid = error instanceof InvalidSnapshot;
-        resume = failedAnswer(result, outcome, invalid);
+        resume = failedAnswer(result, expected, invalid);
         if ('request' in result || !['grants', 'held'].includes(result.kind)) {
           localFailure = {
             cause: invalid ? error.cause : error,

@@ -60,14 +60,14 @@ func TestAccessRetryUsesServingConfig(t *testing.T) {
 					}
 				}
 				checkDevice(oldKey, "192.0.2.1:51820")
-				if change == "unchanged" {
+				if path == "withdraw" && change == "unchanged" {
 					if r.Outcome.SyncPending || r.Outcome.Next != network.Maintain {
-						t.Fatalf("unchanged configuration scheduled a sync: %+v", r)
+						t.Fatalf("ordinary withdrawal scheduled a sync: %+v", r)
 					}
 					return
 				}
 				if !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
-					t.Fatalf("access update lost an unapplied device edit: %+v", r)
+					t.Fatalf("access update lost pending live work: %+v", r)
 				}
 				token := begin(t, call, "maintain", "serving")
 				r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
@@ -76,26 +76,38 @@ func TestAccessRetryUsesServingConfig(t *testing.T) {
 					t.Fatalf("maintenance failed or activated the staged network: %+v", r)
 				}
 				checkDevice(device["privateKey"].(string), endpoint)
-				if r = applyAccessSnapshot(t, call, s, path); r.Outcome.SyncPending {
-					t.Fatalf("the applied edit scheduled another retry: %+v", r)
+				r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain"})
+				if r.Error != "" || r.Outcome.SyncPending || r.Outcome.Terminal == nil || r.Outcome.Terminal.Scope != "routes" {
+					t.Fatalf("maintenance repeated the live sync: %+v", r)
+				}
+				if path == "withdraw" && applyAccessSnapshot(t, call, s, path).Outcome.SyncPending {
+					t.Fatal("withdrawal repeated an applied device edit")
 				}
 			})
 		}
 	}
 }
 
-// A hook or previous grant write can remove a peer even when neither
-// its saved key nor the endpoint in the next request has changed.
+// A hook or previous grant write can remove a peer or its endpoint
+// even when neither setting changed in SQLite.
 func TestAccessAfterPeerLoss(t *testing.T) {
-	for _, path := range []string{"boot", "withdraw"} {
-		t.Run(path, func(t *testing.T) {
+	const endpoint = "192.0.2.1:51820"
+	for _, test := range []struct {
+		name, path, endpoint string
+		loseEndpointOnly     bool
+	}{
+		{name: "boot", path: "boot", endpoint: endpoint},
+		{name: "withdraw", path: "withdraw"},
+		{name: "lost-endpoint", path: "withdraw", endpoint: endpoint, loseEndpointOnly: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			call, _ := session(t, simulatedManager(t))
 			s := servingSettings()
 			client := s["clients"].([]message)[0]
-			const endpoint = "192.0.2.1:51820"
-			if path == "boot" {
-				client["serverEndpoint"] = endpoint
-			} else {
+			if test.endpoint != "" {
+				client["serverEndpoint"] = test.endpoint
+			}
+			if test.path == "withdraw" {
 				other := pendingPeer()
 				delete(other, "serverEndpoint")
 				s["clients"] = []message{client, other}
@@ -105,14 +117,18 @@ func TestAccessAfterPeerLoss(t *testing.T) {
 			if err != nil || link == nil || len(link.Device.Peers) == 0 {
 				t.Fatalf("missing original peer: %v", err)
 			}
-			link.Device.Peers = link.Device.Peers[1:]
+			if test.loseEndpointOnly {
+				link.Device.Peers[0].Endpoint = nil
+			} else {
+				link.Device.Peers = link.Device.Peers[1:]
+			}
 			if err := link.Write(); err != nil {
 				t.Fatal(err)
 			}
 			delete(s, "name")
 			s["clients"] = []message{client}
 			s["device"].(message)["listenPort"] = 51901
-			r := applyAccessSnapshot(t, call, s, path)
+			r := applyAccessSnapshot(t, call, s, test.path)
 			if !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
 				t.Fatalf("peer loss did not schedule a full sync: %+v", r)
 			}
@@ -122,7 +138,7 @@ func TestAccessAfterPeerLoss(t *testing.T) {
 			link, err = simhost.Read()
 			if r.Error != "" || r.Outcome.SyncPending || err != nil || link == nil || len(link.Device.Peers) != 1 ||
 				link.Device.Peers[0].PublicKey.String() != client["publicKey"] ||
-				path == "boot" && link.Device.Peers[0].Endpoint.String() != endpoint {
+				test.endpoint != "" && link.Device.Peers[0].Endpoint.String() != test.endpoint {
 				t.Fatalf("maintenance missed the peer or endpoint: %+v (%v)", r, err)
 			}
 		})

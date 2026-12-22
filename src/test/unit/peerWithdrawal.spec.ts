@@ -76,6 +76,100 @@ test.each(['disable', 'delete', 'expire'] as const)(
   }
 );
 
+test('a numeric route rejection cannot confirm a lost withdrawal or transfer a rotated key', async () => {
+  const { store, manager } = await fixture();
+  await vpn.commit((tx) => tx.interfaces.update({ firewallEnabled: true }));
+  const id = await clients.create(admin, {
+    name: 'Gateway',
+    publicKey: testKey(32),
+    expiresAt: null,
+  });
+  manager.servingReply.mockRejectedValueOnce(new Error('Lost rotation reply'));
+  await expect(clients.apply(admin, 1, 'rotateKeyPair')).rejects.toThrow(
+    'Lost rotation reply'
+  );
+  manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
+    expect(outcome.accessProof?.kind).toBe('removed');
+    outcome.accessProof = undefined;
+  });
+  await expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
+    status: 503,
+    data: { committed: true },
+  });
+  const pending = [
+    { id: 1, publicKey: keyPair.publicKey },
+    { id: 1, publicKey: testKey(31) },
+  ];
+  expect(await store.peerWithdrawals.list()).toEqual(
+    expect.arrayContaining(pending)
+  );
+  const original = await manager.readDevice();
+  expect(original.peers).toEqual([expect.stringContaining(testKey(32))]);
+  await store.interfaces.update({ routingTable: '600', mtu: 1360 });
+  await store.clients.update(id, {
+    serverAllowedIps: ['0.0.0.0/0', '192.0.2.0/24'],
+  });
+  await manager.control('default-table', '600');
+  await manager.control('fault', 'before:peers');
+  try {
+    await expect(vpn.restart()).rejects.toThrow(
+      /table 600.*conflicting route.*before:peers/s
+    );
+    expect(await vpn.tunnelReady()).toBe(false);
+    expect(await manager.readDevice()).toEqual(original);
+    expect(await readFile(join(manager.dir, 'iptables'), 'utf8')).toContain(
+      'wg-easy rebuild wg0'
+    );
+  } finally {
+    await manager.control('fault');
+  }
+  await expect(vpn.restart()).rejects.toThrow('table 600');
+  expect(await vpn.tunnelReady()).toBe(true);
+  expect(await manager.readDevice()).toEqual({
+    ...original,
+    peers: [
+      `${testKey(32)} 10.8.0.3/32 192.0.2.0/24 fdcc:ad94:bacf:61a4::cafe:3/128`,
+    ],
+  });
+  expect((await settings.get(admin)).syncReason).toContain(
+    'removal is pending'
+  );
+  // A new SQLite owner cannot use the old key until the targeted proof arrives.
+  await store.clients.update(id, { publicKey: testKey(31) });
+  await expect(vpn.restart()).rejects.toThrow('key pending removal');
+  expect((await manager.live()).peers).toEqual([]);
+  await manager.crashBeforeReply('"accessProof"', () =>
+    expect(vpn.maintain()).rejects.toThrow()
+  );
+  expect(await store.peerWithdrawals.list()).toEqual(
+    expect.arrayContaining(pending)
+  );
+  expect((await manager.live()).peers).toEqual([]);
+  await manager.control('default-table');
+  await vpn.maintain();
+  expect(await store.peerWithdrawals.list()).toEqual([]);
+  expect((await manager.observeDevice()).generation).toBeNull();
+  await vpn.maintain();
+  expect((await manager.live()).peers).toEqual([
+    expect.stringContaining(testKey(31)),
+  ]);
+});
+
+test('a contradictory terminal report cannot confirm an exact withdrawal', async () => {
+  const { store, manager } = await fixture();
+  manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
+    expect(outcome.accessProof?.kind).toBe('removed');
+    outcome.terminal = { scope: 'idle', state: 'unpublished' };
+  });
+  await expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
+    status: 503,
+    data: { committed: true },
+  });
+  expect(await store.peerWithdrawals.list()).toHaveLength(1);
+  await vpn.maintain();
+  expect(await store.peerWithdrawals.list()).toEqual([]);
+});
+
 test('a mismatched recovery proof cannot release a deleted key to another owner', async () => {
   const { store, reopen, manager } = await fixture();
   manager.servingReply.mockRejectedValueOnce(new Error('Lost deletion reply'));
@@ -137,6 +231,9 @@ test('a failed acknowledgement keeps the withdrawal pending until a verified ret
   expect((await manager.live()).peers).toEqual([]);
   expect((await settings.get(admin)).syncReason).toContain(
     'removal is pending'
+  );
+  expect((await settings.get(admin)).syncReason).toContain(
+    'Could not record peer access verification.'
   );
   await observer.execute('DROP TRIGGER reject_ack');
   expect(await reopen()).toMatchObject([

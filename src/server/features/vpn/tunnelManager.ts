@@ -4,12 +4,14 @@ import { createInterface } from 'node:readline';
 import { createError } from 'nuxt/server';
 import { z } from 'zod';
 
-import type { peerAccessSettings, tunnelSettings } from './tunnelSettings';
+import type { tunnelSettings } from './tunnelSettings';
 
 type SavedSettings = ReturnType<typeof tunnelSettings>;
 export type PeerGrant = SavedSettings['clients'][number] & {
   previousPublicKeys?: string[];
 };
+type AddressChange = Pick<PeerGrant, 'id'> &
+  Partial<Pick<PeerGrant, 'ipv4Address' | 'ipv6Address'>>;
 type Settings = Omit<SavedSettings, 'clients'> & { clients: PeerGrant[] };
 const intent = z.enum(['boot', 'save', 'revoke', 'restart', 'maintain']);
 export type Intent = z.infer<typeof intent>;
@@ -22,6 +24,7 @@ const requestTimeoutMs = 5 * 60 * 1000;
 
 const id = z.int().positive();
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
+const restartCause = z.enum(['routing', 'transport']);
 const terminal = z.strictObject({
   scope: z.enum(['startup', 'live', 'access', 'routes', 'idle']),
   state: z.enum([
@@ -41,6 +44,8 @@ const terminal = z.strictObject({
       ipv6Cidr: z.string(),
     })
     .optional(),
+  rejection: z.enum(['network', 'serving', ...restartCause.options]).optional(),
+  pending: z.array(restartCause).optional(),
   restartReason: z.string().optional(),
   pendingRoutes: z.string().optional(),
 });
@@ -66,19 +71,42 @@ const lifecycleOutcome = z.object({
     .optional(),
   syncPending: z.boolean(),
   restartRequired: z.boolean(),
-  restartCause: z.enum(['routing', 'transport']).optional(),
+  restartCause: restartCause.optional(),
   stagedOnly: z.boolean().optional(),
   restorePending: z.boolean().optional(),
   inspectionHold: z.boolean(),
   next: z.enum(['routes', 'sync', 'rebuild', 'recover', 'hold']),
 });
 export type LifecycleOutcome = z.infer<typeof lifecycleOutcome>;
-export const terminalOutcome = lifecycleOutcome.extend({ terminal });
+// Reject contradictory evidence before accepting a serving baseline or
+// consuming an access proof. A held or absent link can still prove removal.
+export const terminalOutcome = lifecycleOutcome
+  .extend({ terminal })
+  .refine((outcome) => {
+    const { scope, state } = outcome.terminal;
+    const serving =
+      state === 'previous' || state === 'updated' || state === 'published';
+    return (
+      outcome.inspectionHold === (state === 'held') &&
+      outcome.inspectionHold === (outcome.next === 'hold') &&
+      (!outcome.ready ||
+        (serving &&
+          outcome.generation !== 'absent' &&
+          outcome.generation !== 'unknown')) &&
+      (state !== 'updated' || scope === 'live') &&
+      (state !== 'published' || scope === 'startup' || scope === 'live') &&
+      (!outcome.accessProof ||
+        (outcome.accessConfirmed &&
+          outcome.generation !== 'unknown' &&
+          scope !== 'idle' &&
+          scope !== 'routes'))
+    );
+  }, 'Inconsistent terminal lifecycle report');
 export type TerminalOutcome = z.infer<typeof terminalOutcome>;
 const intentOutcome = lifecycleOutcome.extend({ intent });
 const reply = z.union([
-  z.object({ id, result: z.json(), outcome: intentOutcome.optional() }),
-  z.object({
+  z.strictObject({ id, result: z.json(), outcome: intentOutcome.optional() }),
+  z.strictObject({
     id,
     error: z.string(),
     outcome: intentOutcome.optional(),
@@ -88,7 +116,6 @@ const reply = z.union([
 const token = z.string().min(1);
 type Proposal = Omit<Settings, 'name'> & {
   fingerprint: string;
-  addressPlan?: string;
   publishedFingerprint?: string;
 };
 // Live data cannot authorize an allocation or publish a generation.
@@ -96,18 +123,15 @@ type LiveSettings = Omit<Settings, 'name'> & {
   fingerprint?: never;
   publishedFingerprint?: never;
   addressPlan?: never;
-  replacementClients?: never;
+  addressChanges?: never;
   token?: never;
   publication?: never;
 };
 export type DataResponse = { token: string } & (
   | { cold: Proposal }
-  | { replacement: Proposal & { replacementClients?: Settings['clients'] } }
+  | { replacement: Proposal & { addressChanges?: AddressChange[] } }
   | { serving: LiveSettings }
-  | {
-      grants: LiveSettings &
-        Pick<ReturnType<typeof peerAccessSettings>, 'exportFields'>;
-    }
+  | { grants: LiveSettings }
   | { operation: 'start' | 'activate'; snapshot: string }
   | {
       operation: 'start' | 'activate' | 'recover';
@@ -127,18 +151,16 @@ const publicationRequest = z.strictObject({
   token,
   addressPlan: fingerprint,
 });
-const interfaceStatus = z.object({
+const interfaceStatus = z.strictObject({
   request: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('confirm'), token }),
     publicationRequest,
   ]),
   name: z.string(),
   kind: z.string(),
-  index: id,
-  mtu: z.int().nonnegative(),
   up: z.boolean(),
   owned: z.boolean(),
-  addressPlan: z.string().optional(),
+  addressPlan: fingerprint.optional(),
 });
 const reconcileReply = z.object({
   result: z.union([
@@ -155,7 +177,9 @@ const reconcileReply = z.object({
       ]),
       token,
     }),
-    publicationRequest.extend({ publishedFingerprint: fingerprint.optional() }),
+    publicationRequest
+      .extend({ publishedFingerprint: fingerprint.optional() })
+      .refine((p) => p.publishedFingerprint !== p.addressPlan),
     interfaceStatus,
   ]),
   outcome: lifecycleOutcome,
@@ -344,9 +368,6 @@ export function startTunnelManager(executable: string) {
 
   return {
     exited,
-    ping() {
-      return call('ping', {}, z.literal('pong'));
-    },
     async ready(name: string) {
       ensureOpen();
       return pendingProbes.read(name, () =>

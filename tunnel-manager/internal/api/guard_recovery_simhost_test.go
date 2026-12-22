@@ -63,12 +63,6 @@ func TestRestorationLiveChange(t *testing.T) {
 			if !strings.Contains(r.Error, "listen port") || r.Outcome.Generation != network.Restored || !r.Outcome.AccessConfirmed {
 				t.Fatalf("lost the original rejection or fresh grants: %+v", r)
 			}
-			if change == "unmanaged" || change == "unchanged" {
-				if !r.Outcome.Ready || r.Outcome.SyncPending || r.Outcome.Next != network.Maintain {
-					t.Fatalf("unnecessary sync after refresh: %+v", r)
-				}
-				return
-			}
 			if !r.Outcome.Ready || !r.Outcome.SyncPending || r.Outcome.Next != network.Sync {
 				t.Fatalf("restore ignored pending live work: %+v", r)
 			}
@@ -163,12 +157,6 @@ func TestRetainedLiveChange(t *testing.T) {
 			if !strings.Contains(r.Error, "listen port") || o.Generation != network.Retained || !o.AccessConfirmed || o.Ready || !o.RestartRequired {
 				t.Fatalf("lost the PreDown rejection: %+v", r)
 			}
-			if change == "unchanged" {
-				if o.SyncPending || o.Next != network.Maintain {
-					t.Fatalf("staging a port scheduled a live change: %+v", r)
-				}
-				return
-			}
 			if !o.SyncPending || o.Next != network.Sync {
 				t.Fatalf("retained link lost a PreDown edit: %+v", r)
 			}
@@ -217,19 +205,27 @@ func TestRebuildAfterFailedGuardRelease(t *testing.T) {
 				"resume": message{"token": token, "serving": grants}})
 			token = requestToken(t, r, "grants")
 			checkGrantGuards(t, true)
-			// A fresh snapshot can withdraw a peer and stage a port while
-			// the rebuild runs. Neither change requires another live write.
+			// The refresh withdraws the peer immediately. The live retry
+			// must leave the new port staged.
 			grants["device"].(message)["listenPort"] = 51901
 			grants["clients"] = []message{}
 			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
 				"resume": message{"token": token, "grants": grants}})
 			up, err := simhost.Read()
 			if err != nil || up == nil || !up.Up || up.Group == down.Group || up.Device.ListenPort != 51820 || len(up.Device.Peers) != 0 ||
-				r.Error != "" || !r.Outcome.RestartRequired || !r.Outcome.StagedOnly || r.Outcome.SyncPending ||
+				r.Error != "" || !r.Outcome.RestartRequired || !r.Outcome.StagedOnly || !r.Outcome.SyncPending ||
 				!r.Outcome.Ready || !r.Outcome.AccessConfirmed || !m.ServingReady(t.Context(), "wg0") {
 				t.Fatalf("maintenance failed to restore the previous listener with current grants: %+v (%v)", r, err)
 			}
 			checkGrantGuards(t, false)
+			token = begin(t, call, "maintain", "serving")
+			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain",
+				"resume": message{"token": token, "serving": grants}})
+			current, err := simhost.Read()
+			if err != nil || current == nil || current.Group != up.Group || current.Device.ListenPort != 51820 || len(current.Device.Peers) != 0 ||
+				r.Error != "" || !r.Outcome.Ready || !r.Outcome.StagedOnly || r.Outcome.SyncPending {
+				t.Fatalf("rebuild retry did not settle on the serving network: %+v (%v)", r, err)
+			}
 		})
 	}
 }

@@ -1,11 +1,10 @@
 package network
 
 import (
-	"cmp"
 	"crypto/sha256"
 	"errors"
 	"net/netip"
-	"strings"
+	"slices"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -22,9 +21,9 @@ var (
 // Crash recovery gets a new baseline from SQLite after teardown.
 type configuredTunnel struct {
 	kind             string
-	preUpFile        hookConfigFile
+	preUpDigest      [sha256.Size]byte
 	preUpMark        uint32
-	postUp           string
+	armedHooks       hooks.Commands
 	addresses        []netip.Prefix
 	table            tableSetting
 	network          *NetworkSettings
@@ -42,15 +41,16 @@ var ErrAutomaticMTU = errors.New("automatic MTU")
 
 // The saved export can advance while down hooks still need their generation's
 // table, port and MTU. Publish their file before replacing the public export.
-func (m *Manager) exportUpdate(name string, s tunnelConfig, verified bool) error {
+func (m *Manager) exportUpdate(name string, s tunnelConfig, down string) error {
 	// Device, route and hook snapshot checks can outlive a peer. Explicit
 	// removals were already attempted and still require their own proof.
 	if err := m.checkServingGrants(name, s, nil); err != nil {
 		return err
 	}
-	r := m.generation(name).runtime.record
+	g := m.generation(name)
+	r := g.runtime.record
 	if r != nil && !r.HasDownHooks() {
-		return m.owner.WriteConfig(name, s.config)
+		return m.owner.WriteConfig(name, s.publicConfig)
 	}
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
@@ -64,45 +64,41 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, verified bool) error
 			return err
 		}
 		if !r.HasDownHooks() {
-			return m.owner.WriteConfig(name, s.config)
+			return m.owner.WriteConfig(name, s.publicConfig)
 		}
-		verified = false
 	}
-	if !verified {
-		if err := j.PreserveDownConfig(r); err != nil {
-			return err
-		}
-	} else if private := cmp.Or(s.downConfig, s.hookConfig); private != "" {
-		if err := j.WriteDownConfig(name, private); err != nil {
-			return err
-		}
-	} else {
-		// Recovery prefers the private file until its removal is durable.
-		if err := j.WriteDownConfig(name, s.config); err != nil {
-			return err
-		}
-		if err := m.owner.WriteConfig(name, s.config); err != nil {
-			return err
-		}
-		return j.ClearDownConfig(name)
+	switch {
+	case down == "":
+		err = j.PreserveLegacyDownConfig(r)
+	case g.runtime.preDownCompleted:
+		err = j.RefreshPostDownConfig(name, down)
+	default:
+		err = j.WriteHookConfig(name, down)
 	}
-	return m.owner.WriteConfig(name, s.config)
+	if err != nil {
+		return err
+	}
+	return m.owner.WriteConfig(name, s.publicConfig)
 }
 
 // A partial apply can change both peer ownership and a subset of the routes.
 // Only publish prefixes that the running peer and routing table both confirm.
 func (m *Manager) exportLiveUpdate(name string, s tunnelConfig, plan *routePlan, partial bool) error {
-	r := m.generation(name).runtime.record
-	// A verified snapshot already checked each prefix against the actual
-	// routes, including a partially completed table move.
-	if partial && r.HasDownHooks() {
-		if err := m.captureDownConfig(r, &s, plan); err != nil {
-			return errors.Join(err, m.exportUpdate(name, s, false))
-		}
-		return m.exportUpdate(name, s, true)
+	g := m.generation(name)
+	r := g.runtime.record
+	if !r.HasDownHooks() {
+		return m.exportUpdate(name, s, "")
 	}
-	base := m.generation(name).base
-	return m.exportUpdate(name, s, plan != nil && plan.table == base.table && plan.defaults == base.defaults)
+	if partial {
+		// Check each prefix against the actual routes, including a
+		// partially completed table move.
+		if err := m.captureDownConfig(r, &s, plan); err != nil {
+			return errors.Join(err, m.exportUpdate(name, s, ""))
+		}
+	} else if plan == nil || plan.table != g.base.table || plan.defaults != g.base.defaults {
+		return m.exportUpdate(name, s, "")
+	}
+	return m.exportUpdate(name, s, s.renderDownConfig(g.base, r))
 }
 
 func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *routePlan) error {
@@ -132,27 +128,16 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 		return err
 	}
 	endpoints := endpointPlan.observeConfiguredEndpoints(live.Peers)
-	var peers strings.Builder
-	for i, peer := range s.peers {
+	s.detachPeers()
+	for i := range s.peers {
+		peer := &s.peers[i]
 		owns := verified.ForPeer(peer.PublicKey)
-		var allowed []string
-		for _, prefix := range peer.AllowedIPs {
-			if owns(prefix) {
-				allowed = append(allowed, prefix.String())
-			}
-		}
-		if len(allowed) > 0 {
-			client := s.Clients[i]
-			key, _ := wgtypes.ParseKey(peer.PublicKey) // VerifiedSources validated each key.
-			client.ServerEndpoint = endpoints[key]
-			writePeer(&peers, client, allowed)
-		}
+		peer.AllowedIPs = slices.DeleteFunc(peer.AllowedIPs, func(p netip.Prefix) bool { return !owns(p) })
+		key, _ := wgtypes.ParseKey(peer.PublicKey) // VerifiedSources validated each key.
+		peer.Endpoint = endpoints[key]
 	}
 	// Read the device settings from the same observation as the retained peers.
 	s.Device = new(live.Settings())
-	// Keep the table and MTU that the matching up hooks used for setup.
-	s.cleanupSettings(base, r)
-	s.downConfig = s.renderInterface() + peers.String()
 	return nil
 }
 
@@ -163,12 +148,12 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind || g.restore != nil {
 		return ErrInvalidReconcile
 	}
-	a := m.beginUpdate(r, apply, input.desiredConfig)
+	a := m.beginUpdate(r, apply, input.Settings)
 	defer a.finish(&err)
 	if g.base.rebuild || g.runtime.record == nil {
 		return ErrRebuildRequired
 	}
-	u, err := a.planSave(input.grants())
+	u, err := a.planSave(input)
 	if err != nil {
 		return err
 	}
@@ -180,7 +165,7 @@ func (m *Manager) applyServing(r reconciliation, input savedSettings, step work)
 }
 
 // All writes to the serving generation use the same deadline, including
-// fallback grants and a live save during a rejected replacement.
+// fallback grants and access updates during a rejected replacement.
 func (m *Manager) reconcileServing(r reconciliation, u savePlan, step work, cause error) error {
 	if u.routeErr != nil && step != restrict {
 		step, cause = restrict, u.routeErr
@@ -195,7 +180,7 @@ func (m *Manager) reconcileServing(r reconciliation, u savePlan, step work, caus
 	case withdraw:
 		return m.reconcileWithdrawal(record, u)
 	case update:
-		return m.reconcileLive(record, u, cause, r.current)
+		return m.reconcileLive(record, u, r.current)
 	default:
 		return ErrInvalidReconcile
 	}
@@ -217,16 +202,16 @@ func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 	// even on a successful withdrawal. The public file keeps saved settings.
 	exportErr := m.exportLiveUpdate(r.Name, s, nil, true)
 	if err != nil || exportErr != nil {
-		return liveUpdateFailure{errors.Join(u.pending, err, exportErr)}
+		return errors.Join(u.pending, err, exportErr)
 	}
 	return u.pending
 }
 
 // recoverServing resumes a fail-closed stop with the current grants. The
 // serving plan cannot carry a replacement address plan.
-func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err error) {
+func (m *Manager) recoverServing(r reconciliation, input savedSettings) (err error) {
 	name := r.Name
-	a := m.beginUpdate(r, rebuild, input.desiredConfig)
+	a := m.beginUpdate(r, rebuild, input.Settings)
 	defer a.finish(&err)
 	g := m.generation(name)
 	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
@@ -259,7 +244,6 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 	}
 	// Planning can refresh default owners on a suspended device.
 	base := g.base
-	a.retryLive = u.retryAfterRebuild(base)
 	s, routes, err := u.live.forServingStart(name, base, hooks.Environment{})
 	if err != nil {
 		return err
@@ -282,25 +266,13 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 	return u.pending
 }
 
-// A failed live apply inside restart admission needs a retry even when
-// the outer operation reports a routing conflict.
-type liveUpdateFailure struct{ error }
-
-func (e liveUpdateFailure) Unwrap() error { return e.error }
-
-// A routing conflict can reject a replacement while still allowing a live
-// save. Both paths publish the same verified down-hook snapshot.
-func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error, e *event) error {
+func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, e *event) error {
 	serving, routeErr, applyErr := m.applyLive(r, &u, e)
-	if conflict != nil && applyErr != nil {
-		applyErr = m.reconcileRejectedUpdate(r.Name, m.generation(r.Name).accessPolicy(u.live), applyErr)
-	}
-	pending := cmp.Or(conflict, u.pending)
 	exportErr := m.exportLiveUpdate(r.Name, u.live, serving, errors.Is(u.pending, ErrPendingTransport) || applyErr != nil || routeErr != nil)
 	if applyErr != nil || routeErr != nil || exportErr != nil {
-		return liveUpdateFailure{errors.Join(pending, applyErr, routeErr, exportErr)}
+		return errors.Join(u.pending, applyErr, routeErr, exportErr)
 	}
-	return pending
+	return u.pending
 }
 
 // A failed teardown can leave its original link up after clearing the live

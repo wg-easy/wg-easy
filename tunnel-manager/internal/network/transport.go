@@ -60,8 +60,8 @@ func (a *admission) endpoints() error {
 			return err
 		}
 		// A live observation wins over the journal, then the cached hint.
-		// Admission can reject the replacement and reconcile the serving
-		// routes. That write must include fresher hints for silent peers.
+		// Keep fresher hints for silent peers on the serving link if
+		// admission rejects the replacement.
 		link := &m.generation(name).link
 		inheritEndpoints(live, a.routes.learned)
 		inheritEndpoints(live, link.learned)

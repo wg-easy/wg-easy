@@ -164,7 +164,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := m.stop(name, automaticTeardown); !errors.Is(err, ErrForeignLink) || m.generation(name).runtime.record != nil {
 		t.Fatalf("expected unfinished teardown: %v", err)
 	}
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+	if err := m.ReconcileAccess(name, Startup{}); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("changed policy on a replacement link: %v", err)
 	}
 	// Restore the tracked marker with an unreadable userspace control socket.
@@ -187,16 +187,16 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	// A saved record belonging to another generation or namespace cannot
 	// authorize altering the local filter, even if its anchor is present.
 	r.Namespace = "another namespace"
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+	if err := m.ReconcileAccess(name, Startup{}); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("retry with a foreign namespace: %v", err)
 	}
 	r.Namespace = ns
 	m.generation(name).link = managedLink{index: r.Index, group: r.LinkGroup + 1}
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+	if err := m.ReconcileAccess(name, Startup{}); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 		t.Fatalf("retry with a foreign generation: %v", err)
 	}
 	m.generation(name).link = generation
-	if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, unix.ELOOP) {
+	if err := m.ReconcileAccess(name, Startup{}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("access retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)
@@ -205,8 +205,8 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	}
 	// Exercise the filter on the synthetic TUN without a serving generation.
 	m.generation(name).base = configuredTunnel{kind: "wireguard", rebuild: true}
-	input := Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}
-	if err := m.recoverServing(reconciliation{Name: name}, grantSnapshot{desiredConfig: input.desired()}); !errors.Is(err, unix.ELOOP) {
+	input := Settings{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}
+	if err := m.recoverServing(reconciliation{Name: name}, savedSettings{Settings: input}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)
@@ -243,7 +243,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		if err := netlink.LinkSetUp(replacement); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.ReconcileAccess(name, Startup{}, nil); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
+		if err := m.ReconcileAccess(name, Startup{}); !errors.Is(err, ErrForeignLink) || !firewall.Matches(ctx, name, true, owner, &cfg) {
 			t.Fatalf("changed the filter after a rename (reused=%t): %v", reused, err)
 		}
 		if l, err := lookupIndex(r.Index); err != nil || l == nil || l.Name != renamed || l.Up {

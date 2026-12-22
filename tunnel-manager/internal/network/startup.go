@@ -42,7 +42,6 @@ type startup struct {
 	cancel          context.CancelFunc
 	journal         *state.HookJournal
 	record          *state.HookRecord
-	configDir       string
 	preUpMark       uint32
 	deferred        []netip.Prefix
 	finishBroadcast func()
@@ -87,27 +86,26 @@ func (a *admission) export() error {
 	if err := a.m.owner.CheckConfigTarget(a.name); err != nil {
 		return prerequisiteFailure{cause: err, shared: true}
 	}
+	if a.next.Hooks != (hooks.Commands{}) {
+		if err := a.m.owner.CheckHookConfigTarget(a.name); err != nil {
+			return prerequisiteFailure{cause: err, shared: true}
+		}
+	}
 	return nil
 }
 
 func (x *startup) export() error {
 	s := x.next
-	x.configDir = x.m.owner.Dir
-	if s.hookConfig != "" && s.Hooks != (hooks.Commands{}) {
-		if err := x.journal.WriteDownConfig(x.name, s.hookConfig); err != nil {
+	if s.Hooks != (hooks.Commands{}) {
+		if err := x.journal.WriteHookConfig(x.name, s.startupConfig); err != nil {
 			return err
 		}
-		dir, err := x.journal.DownConfigDir(x.name)
-		if err != nil {
-			return err
-		}
-		x.configDir = dir
 	}
 	if x.addressPlan != "" {
 		// Only hooks may see a proposal until SQLite commits it.
 		return x.m.owner.CheckConfigTarget(x.name)
 	}
-	return x.m.owner.WriteConfig(x.name, s.config)
+	return x.m.owner.WriteConfig(x.name, s.publicConfig)
 }
 
 func (x *startup) restoreEndpoints() error {
@@ -136,8 +134,10 @@ func (x *startup) restoreEndpoints() error {
 			DisableIPv6: s.DisableIPv6,
 		},
 		Filtering: *s.Firewall.Enabled,
-		PreDown:   s.Hooks.PreDown,
-		PostDown:  s.Hooks.PostDown,
+		// Pin the input even if a hook removes it before teardown.
+		PrivateHookConfig: s.Hooks != (hooks.Commands{}),
+		PreDown:           s.Hooks.PreDown,
+		PostDown:          s.Hooks.PostDown,
 	}
 
 	if record.Filtering || record.GrantGuard && s.Hooks.PostUp != "" {
@@ -160,7 +160,7 @@ func (x *startup) preUp() error {
 	if s.Hooks.PreUp == "" {
 		return nil
 	}
-	if err := x.m.journalHook(x.ctx, x.journal, x.record, state.HookPreUp, s.Hooks.PreUp, x.configDir); err != nil {
+	if err := x.m.journalHook(x.ctx, x.journal, x.record, state.HookPreUp, s.Hooks.PreUp, x.journal.HookConfigDir()); err != nil {
 		return err
 	}
 	if err := x.ctx.Err(); err != nil {
@@ -212,7 +212,7 @@ func (x *startup) postUp() error {
 		}
 		x.mtuBeforeHook = link.MTU
 	}
-	return x.m.journalHook(x.m.lifetime(x.name), x.journal, x.record, state.HookPostUp, x.next.Hooks.PostUp, x.configDir)
+	return x.m.journalHook(x.m.lifetime(x.name), x.journal, x.record, state.HookPostUp, x.next.Hooks.PostUp, x.journal.HookConfigDir())
 }
 
 func (x *startup) verify() error {
@@ -264,24 +264,30 @@ func (x *startup) publish() error {
 	}
 	link.PendingRoutes = x.pendingRoutes
 	base := configuredTunnel{
-		kind:      x.kind,
-		network:   s.Network,
-		addresses: s.addresses,
-		table:     x.routes.table,
-		port:      s.Device.ListenPort,
-		keyDigest: s.keyDigest(),
-		amnezia:   s.Device.Amnezia,
-		mtu:       s.MTU,
-		autoMTU:   x.autoMTU,
-		defaults:  x.routes.defaults,
-		preUpMark: x.preUpMark,
-		postUp:    s.Hooks.PostUp,
+		kind:       x.kind,
+		network:    s.Network,
+		addresses:  s.addresses,
+		table:      x.routes.table,
+		port:       s.Device.ListenPort,
+		keyDigest:  s.keyDigest(),
+		amnezia:    s.Device.Amnezia,
+		mtu:        s.MTU,
+		autoMTU:    x.autoMTU,
+		defaults:   x.routes.defaults,
+		preUpMark:  x.preUpMark,
+		armedHooks: s.Hooks,
 	}
 	if s.Hooks.PreUp != "" {
-		base.preUpFile = s.preUpFile()
+		base.preUpDigest = s.preUpDigest()
 	}
 	if err := saveLearned(x.journal, x.record, g.link.savedLearned); err != nil {
 		return err
+	}
+	// Renumbering keeps its proposal until the publication checkpoint.
+	if x.addressPlan == "" && x.record.PrivateHookConfig && !x.record.HasDownHooks() {
+		if err := x.journal.ClearDownConfig(x.name); err != nil {
+			return err
+		}
 	}
 	// A hook can invalidate the gateways or grants. Verify both before
 	// releasing the raw guard, even when no allocation needs publication.
@@ -300,7 +306,7 @@ func (x *startup) publish() error {
 		return err
 	}
 	if x.addressPlan != "" {
-		g.runtime.pendingExport = s.config
+		g.runtime.pendingExport = s.publicConfig
 	}
 	link.AddressPlan = x.record.AddressPlan
 	g.base, g.restore = base, nil

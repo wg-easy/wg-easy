@@ -2,13 +2,16 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 
 const root = resolve(import.meta.dirname, '..');
 const cwd = join(root, 'tunnel-manager');
-const args = process.argv.slice(2);
-if (args.length && (args.length !== 1 || args[0] !== '--go-only')) {
-  throw new Error('Usage: node scripts/test-tunnel.mjs [--go-only]');
-}
+const { values } = parseArgs({
+  options: {
+    full: { type: 'boolean' },
+    'go-only': { type: 'boolean' },
+  },
+});
 
 // A macOS run otherwise never even compiles the netlink implementation.
 for (const tags of [[], ['-tags=simhost']]) {
@@ -71,51 +74,51 @@ const mutations = [
     diagnostic: 'unexpected IPv4 default grant',
   },
   {
-    file: 'network/planner.go',
-    from: '!reflect.DeepEqual(u.routes.entries, running.entries)',
-    to: 'false',
-    test: 'api/TestRestorationLiveChange/remove-host',
+    file: 'network/decision.go',
+    from: 'e.step.input() == requestGrants',
+    to: 'e.step == fallbackGrants || e.step == restrict',
+    test: 'api/TestRestorationLiveChange/unchanged',
     diagnostic: 'restore ignored pending live work',
   },
   {
-    file: 'network/planner.go',
-    from: 'u.live.MTU != base.mtu || ',
-    to: '',
-    test: 'api/TestRetainedLiveChange/mtu',
-    diagnostic: 'retained link lost a PreDown edit',
+    file: 'network/decision.go',
+    from: 'e.step.input() == requestGrants',
+    to: 'e.step.input() == requestGrants && e.step != fallbackGrants',
+    test: 'api/TestAccessRetryUsesServingConfig/fallback-unchanged',
+    diagnostic: 'access update lost pending live work',
   },
   {
-    file: 'network/planner.go',
-    from: '(u.pending != nil) != m.controller(name).defaultsPending',
-    to: 'false',
-    test: 'api/TestRestorationLiveChange/default-after-restore',
-    diagnostic: 'restore ignored pending live work',
+    file: 'network/apply.go',
+    from: 'a.retryLive = u.needsDeviceUpdate(g)',
+    to: 'a.retryLive = true',
+    test: 'api/TestAccessRetryUsesServingConfig/withdraw-unchanged',
+    diagnostic: 'ordinary withdrawal scheduled a sync',
   },
   {
     file: 'network/planner.go',
     from: ' || u.live.keyDigest() != g.base.keyDigest',
     to: '',
-    test: 'api/TestAccessRetryUsesServingConfig/boot-key',
-    diagnostic: 'access update lost an unapplied device edit',
+    test: 'api/TestAccessRetryUsesServingConfig/withdraw-key',
+    diagnostic: 'access update lost pending live work',
   },
   {
     file: 'network/planner.go',
     from: '!ok || previous != endpoint',
     to: '!ok || (false && previous != endpoint)',
-    test: 'api/TestAccessRetryUsesServingConfig/fallback-endpoint',
-    diagnostic: 'access update lost an unapplied device edit',
+    test: 'api/TestAccessRetryUsesServingConfig/withdraw-endpoint',
+    diagnostic: 'access update lost pending live work',
   },
   {
     file: 'network/filtering.go',
     from: 'm.generation(name).link.routePlan.retainEndpointPolicy(device.Peers)',
     to: '',
-    test: 'api/TestAccessAfterPeerLoss/boot',
+    test: 'api/TestAccessAfterPeerLoss/lost-endpoint',
     diagnostic: 'peer loss did not schedule a full sync',
   },
   {
-    file: 'network/filtering.go',
-    from: 'if m.retryAfterAccess(name, u) {',
-    to: 'if false {',
+    file: 'network/decision.go',
+    from: 'rejected := e.step == replace && failedAttempt',
+    to: 'rejected := false',
     test: 'api/TestWithdrawalRouteRetry/occupied',
     diagnostic: 'withdrawal left a stale route plan',
   },
@@ -261,7 +264,7 @@ const mutations = [
   },
   {
     file: 'network/activation.go',
-    from: '\tif response.Snapshot != a.fingerprint {',
+    from: '\tif response.Snapshot != a.Fingerprint {',
     to: '\tif false {',
     test: 'api/TestPreparedSnapshot/confirmed',
     diagnostic: 'stale snapshot:',
@@ -330,35 +333,37 @@ function checkMutation({ test, diagnostic }, overlay) {
   }
 }
 
-const dir = mkdtempSync(join(tmpdir(), 'wg-mutations-'));
-try {
-  for (const change of mutations) {
-    const file = join(cwd, 'internal', change.file);
-    const source = readFileSync(file, 'utf8');
-    if (source.split(change.from).length !== 2) {
-      throw new Error(
-        `Update the mutation for ${change.test}. Expected one match in ${change.file}`
+if (values.full) {
+  const dir = mkdtempSync(join(tmpdir(), 'wg-mutations-'));
+  try {
+    for (const change of mutations) {
+      const file = join(cwd, 'internal', change.file);
+      const source = readFileSync(file, 'utf8');
+      if (source.split(change.from).length !== 2) {
+        throw new Error(
+          `Update the mutation for ${change.test}. Expected one match in ${change.file}`
+        );
+      }
+      const replacement = join(dir, 'mutant.go');
+      const overlay = join(dir, 'overlay.json');
+      writeFileSync(replacement, source.replace(change.from, change.to));
+      writeFileSync(
+        overlay,
+        JSON.stringify({ Replace: { [file]: replacement } })
       );
+      if (!passed.has(change.test)) {
+        throw new Error(`${change.test} must pass on the original code`);
+      }
+      checkMutation(change, overlay);
+      console.log(`Detected mutation in ${change.file} with ${change.test}`);
     }
-    const replacement = join(dir, 'mutant.go');
-    const overlay = join(dir, 'overlay.json');
-    writeFileSync(replacement, source.replace(change.from, change.to));
-    writeFileSync(
-      overlay,
-      JSON.stringify({ Replace: { [file]: replacement } })
-    );
-    if (!passed.has(change.test)) {
-      throw new Error(`${change.test} must pass on the original code`);
-    }
-    checkMutation(change, overlay);
-    console.log(`Detected mutation in ${change.file} with ${change.test}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-} finally {
-  rmSync(dir, { recursive: true, force: true });
 }
 
 // CI runs the entire unit suite separately, including these scenarios.
-if (!args.length) {
+if (!values['go-only']) {
   execFileSync(
     'pnpm',
     ['test:unit', '--coverage.enabled=false', '--maxWorkers=4'],

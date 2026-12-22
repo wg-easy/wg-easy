@@ -74,10 +74,12 @@ func (p *continuation) accepts(r *dataResponse) bool {
 		pub := r.Publication
 		return pub != nil && pub.AddressPlan == p.request.AddressPlan && (pub.Status == "committed" || pub.Status == "stale")
 	case requestCold:
-		return r.Cold != nil && r.Cold.valid() && protocol(r.Cold.Kind)
+		return r.Cold != nil && r.Cold.valid() && protocol(r.Cold.Kind) && r.Cold.validAddresses(nil)
 	case requestReplacement:
 		v := r.Replacement
-		return v != nil && v.valid() && protocol(v.Kind) && (v.AddressPlan != "") == (v.ReplacementClients != nil)
+		// An empty list reserves publication for changes to inactive clients alone.
+		return v != nil && v.valid() && protocol(v.Kind) &&
+			(v.PublishedFingerprint != "") == (v.AddressChanges != nil) && v.validAddresses(v.AddressChanges)
 	case requestServing, requestHeld, requestRebuild:
 		return r.Serving != nil && r.Serving.complete() && protocol(r.Serving.Kind)
 	case requestGrants:
@@ -87,7 +89,8 @@ func (p *continuation) accepts(r *dataResponse) bool {
 }
 
 func (v coldProposal) valid() bool {
-	return v.complete() && validPlan(v.Fingerprint, v.AddressPlan, v.PublishedFingerprint)
+	return v.complete() && validFingerprint(v.Fingerprint) && v.Fingerprint != v.PublishedFingerprint &&
+		(v.PublishedFingerprint == "" || validFingerprint(v.PublishedFingerprint))
 }
 
 // Reconcile runs immediate commands until one needs fresh application data.
@@ -197,7 +200,7 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 		if r.Failure != "" {
 			return errors.New(r.Failure)
 		}
-		return m.SaveHeldConfig(name, r.Serving.startup())
+		return m.SaveHeldConfig(name, r.Serving.Settings)
 	case inspectJournal:
 		return m.recoverPublication(p)
 	case publishRecovered, confirmStart:
@@ -231,7 +234,7 @@ func (m *Manager) run(p *continuation, r *dataResponse) error {
 	case update, withdraw:
 		return m.applyServing(p.reconciliation, *r.Serving, p.step)
 	case restore:
-		return m.recoverServing(p.reconciliation, r.Serving.grants())
+		return m.recoverServing(p.reconciliation, *r.Serving)
 	case replace, cold:
 		return m.prepareActivation(p, r)
 	}

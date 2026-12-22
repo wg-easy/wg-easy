@@ -42,8 +42,7 @@ func TestPostDownRestoresOperatorFilter(t *testing.T) {
 	pool := *s.Network
 	pool.IPv4CIDR = "10.19.0.0/24"
 	s.Network = &pool
-	s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-	s.ReplacementClients[0].IPv4Address = "10.19.0.2"
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.19.0.2")}}
 	// Startup checks ownership before it can run even a PreUp that removes the chain.
 	s.Hooks = hooks.Commands{PreUp: "iptables -F " + chain + " && iptables -X " + chain}
 	_, err := m.RestartTunnel(name, "wireguard", s)
@@ -61,15 +60,25 @@ func TestPostDownRestoresOperatorFilter(t *testing.T) {
 	}
 	runCommand(t, "iptables", "-F", chain)
 	runCommand(t, "iptables", "-X", chain)
-	s.Clients = s.ReplacementClients
 	s.Hooks = hooks.Commands{}
 	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
+	// Boot resumes the pending restoration with the original grants. Only
+	// an explicit restart can publish the staged pool and its addresses.
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.19.0.2/32") {
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.8.0.2/32") || strings.Contains(got, "10.19.0.2/32") {
+		t.Fatal("restoration changed the serving grants:", got)
+	}
+	if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCommand(t, "ip", "-4", "addr", "show", "dev", name); !strings.Contains(got, "10.19.0.1/24") {
+		t.Fatal("replacement pool was not installed:", got)
+	}
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.19.0.2/32") || strings.Contains(got, "10.8.0.2/32") {
 		t.Fatal("replacement peer was not renumbered:", got)
 	}
 }
@@ -139,8 +148,7 @@ func TestDownHookChangesBash(t *testing.T) {
 			pool.IPv4CIDR = "10.19.0.0/24"
 			pool.Uplink = "true"
 			s.Network = &pool
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address = "10.19.0.2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.19.0.2")}}
 			s.Hooks = hooks.Commands{PreUp: "{{mtu}}", PostUp: "{{mtu}}", PostDown: "true"}
 			if tc.nextUp {
 				s.Hooks.PostUp = "{{device}}"

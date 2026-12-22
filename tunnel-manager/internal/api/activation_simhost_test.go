@@ -21,12 +21,13 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	m := simulatedManager(t)
 	call, closeSession := session(t, m)
 	id := strings.Repeat("a", 64)
+	published := strings.Repeat("b", 64)
 	proposal := message{"kind": "wireguard",
 		"device":       message{"privateKey": "Hx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8=", "listenPort": 51901},
 		"network":      message{"ipv4Cidr": "10.91.0.0/24", "ipv6Cidr": "fd08::/64"},
 		"routingTable": "off", "firewall": message{"enabled": false},
 		"clients":     []message{{"id": 1, "publicKey": "Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4=", "ipv4Address": "10.91.0.2", "ipv6Address": "fd08::2"}},
-		"fingerprint": id, "addressPlan": id,
+		"fingerprint": id, "publishedFingerprint": published,
 	}
 	wait := func() string {
 		t.Helper()
@@ -67,7 +68,7 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	token = wait()
 	update := maps.Clone(proposal)
 	delete(update, "fingerprint")
-	delete(update, "addressPlan")
+	delete(update, "publishedFingerprint")
 
 	answer := message{"token": token, "operation": "activate", "snapshot": id}
 	for _, bad := range []message{
@@ -98,6 +99,15 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	}
 	if err := json.Unmarshal(verified.Result, &link); err != nil || link.Request.Kind != "publish" || link.Request.Token == "" || link.Request.Token == token || link.Request.AddressPlan != id || !verified.Outcome.AccessConfirmed {
 		t.Fatalf("expected publication of verified activation, got %s (%s)", verified.Result, verified.Error)
+	}
+	var fields message
+	if err := json.Unmarshal(verified.Result, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"index", "mtu"} {
+		if _, ok := fields[field]; ok {
+			t.Errorf("published internal device field %s in %s", field, verified.Result)
+		}
 	}
 	verify := func(token string) {
 		t.Helper()
@@ -146,9 +156,9 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 			return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot"})
 		}
 		recovered := recover()
-		var request struct{ Kind, Token, AddressPlan string }
+		var request struct{ Kind, Token, AddressPlan, PublishedFingerprint string }
 		if err := json.Unmarshal(recovered.Result, &request); err != nil || request.Kind != "publish" ||
-			request.AddressPlan != id || request.Token == "" || request.Token == link.Request.Token ||
+			request.AddressPlan != id || request.PublishedFingerprint != published || request.Token == "" || request.Token == link.Request.Token ||
 			recovered.Outcome.Operation != "recover" || recovered.Outcome.Ready || recovered.Outcome.Generation != network.Retained {
 			t.Fatalf("recovery did not request verified publication: %s (%+v)", recovered.Result, recovered)
 		}
@@ -194,12 +204,82 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 
 	}
 	health("true")
-	// A warm renumber needs both the serving and proposed grants, even
-	// when the proposed grant set is empty.
+	// A warm allocation must explicitly account for active address changes,
+	// even when only inactive clients move.
 	if r := call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": begin(t, call, "restart", "replacement"), "replacement": proposal}}); r.Error == "" {
-		t.Fatal("warm renumber accepted without replacement grants")
+		t.Fatal("warm renumber accepted without address changes")
 	}
 	if l, err := simhost.Read(); err != nil || l == nil || !l.Up || len(l.Device.Peers) != 1 {
 		t.Fatalf("incomplete proposal affected the verified generation: %v", err)
 	}
+}
+
+func TestColdAddressAssignment(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	base := servingSettings()
+	delete(base, "name")
+	base["fingerprint"] = strings.Repeat("c", 64)
+	base["publishedFingerprint"] = strings.Repeat("d", 64)
+	base["clients"].([]message)[0]["ipv4Address"] = "10.8.0.1"
+	token := begin(t, call, "boot", "cold")
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": token, "cold": base}})
+	if r.Error != network.ErrInvalidReconcile.Error() {
+		t.Fatalf("accepted gateway as client address: %s (%s)", r.Result, r.Error)
+	}
+}
+
+func TestWarmAddressChanges(t *testing.T) {
+	m := simulatedManager(t)
+	call, _ := session(t, m)
+	base := servingSettings()
+	startServing(t, call, base)
+	delete(base, "name")
+	base["fingerprint"] = strings.Repeat("c", 64)
+	base["publishedFingerprint"] = strings.Repeat("d", 64)
+	token := begin(t, call, "restart", "replacement")
+	send := func(proposal message) reply {
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": "restart", "resume": message{"token": token, "replacement": proposal}})
+	}
+	change := message{"id": 1, "ipv4Address": "10.8.0.3"}
+	current := base["clients"].([]message)[0]
+	other := message{"id": 2, "publicKey": "ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA=", "ipv4Address": "10.8.0.3", "ipv6Address": "fd08::3"}
+	for _, addr := range []string{"10.9.0.2", "10.8.0.1", "10.8.0.0", "10.8.0.255"} {
+		proposal, peer := maps.Clone(base), maps.Clone(current)
+		delete(proposal, "publishedFingerprint")
+		peer["ipv4Address"] = addr
+		proposal["clients"] = []message{peer}
+		if r := send(proposal); r.Error != network.ErrInvalidReconcile.Error() {
+			t.Fatalf("accepted unchanged address %s: %s (%s)", addr, r.Result, r.Error)
+		}
+	}
+	for _, bad := range []message{
+		{"addressChanges": []message{{"id": 2, "ipv4Address": "10.8.0.3"}}},
+		{"addressChanges": []message{change, change}},
+		{"addressChanges": []message{{"id": 1}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.8.0.3", "publicKey": "other"}}},
+		{"addressChanges": []message{change}, "publishedFingerprint": ""},
+		{"addressChanges": []message{change}, "replacementClients": base["clients"]},
+		{"addressChanges": []message{change}, "clients": []message{current, current}},
+		{"addressChanges": []message{change}, "clients": []message{current, other}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.8.0.42"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.8.0.0"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.8.0.1"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.8.0.255"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "10.9.0.42"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": "fd08::3"}}},
+		{"addressChanges": []message{{"id": 1, "ipv4Address": ""}}},
+		{"addressChanges": []message{{"id": 1, "ipv6Address": "fd08::02"}}},
+		{"addressChanges": []message{{"id": 1, "ipv6Address": "fd08::3%eth0"}}, "disableIpv6": true},
+	} {
+		proposal := maps.Clone(base)
+		maps.Copy(proposal, bad)
+		if r := send(proposal); r.Error != network.ErrInvalidReconcile.Error() {
+			t.Fatalf("accepted malformed changes %v: %s (%s)", bad, r.Result, r.Error)
+		}
+	}
+	if l, err := simhost.Read(); err != nil || l == nil || !l.Up || len(l.Device.Peers) != 1 || l.Device.Peers[0].AllowedIPs[0].String() != "10.8.0.42/32" {
+		t.Fatalf("malformed proposal affected serving access: %v", err)
+	}
+	base["addressChanges"] = []message{change}
+	requestToken(t, send(base), "snapshot")
 }

@@ -51,14 +51,34 @@ for (const backend of ['wg', 'awg'] as const) {
   });
 }
 
-for (const [field, invalid, message] of [
-  ['server_endpoint', 'missing-port', 'invalid endpoint'],
-  [
-    'server_allowed_ips',
-    JSON.stringify(['invalid-prefix']),
-    'invalid allowed IP',
-  ],
-  ['server_endpoint', 'unresolvable.invalid:51820', 'resolve endpoint'],
+for (const {
+  serverEndpoint,
+  serverAllowedIps,
+  message,
+  validSites,
+  dnsFailure,
+} of [
+  {
+    serverEndpoint: 'missing-port',
+    serverAllowedIps: [],
+    message: 'invalid endpoint',
+    validSites: [],
+    dnsFailure: false,
+  },
+  {
+    serverEndpoint: 'missing-port',
+    serverAllowedIps: ['192.0.2.0/24', 'invalid-prefix'],
+    message: 'invalid allowed IP',
+    validSites: ['192.0.2.0/24'],
+    dnsFailure: false,
+  },
+  {
+    serverEndpoint: 'unresolvable.invalid:51820',
+    serverAllowedIps: [],
+    message: 'resolve endpoint',
+    validSites: [],
+    dnsFailure: true,
+  },
 ] as const) {
   test(`revokes a peer and updates the export after a peer error (${message})`, async ({
     request,
@@ -79,11 +99,11 @@ for (const [field, invalid, message] of [
     const syncReason = async () =>
       (await json('/api/admin/interface')).syncReason;
     let pending;
-    if (message === 'resolve endpoint') {
+    if (dnsFailure) {
       // Only a live save resolves DNS. Withdrawal must retain its failure.
       const failed = await request.post(broken, {
         headers,
-        data: { ...saved, serverEndpoint: invalid },
+        data: { ...saved, serverEndpoint },
       });
       expect(failed.status()).toBe(500);
       pending = await syncReason();
@@ -91,8 +111,9 @@ for (const [field, invalid, message] of [
     } else {
       // Simulate malformed legacy data that the current API rejects.
       await app.sqlite(
-        `db.prepare('UPDATE clients_table SET ${field} = ? WHERE id = ?').run(...process.argv.slice(1));`,
-        invalid,
+        `db.prepare('UPDATE clients_table SET server_endpoint = ?, server_allowed_ips = ? WHERE id = ?').run(...process.argv.slice(1));`,
+        serverEndpoint,
+        JSON.stringify(serverAllowedIps),
         String(saved.id)
       );
     }
@@ -100,30 +121,36 @@ for (const [field, invalid, message] of [
     expect(await result.json()).toMatchObject({ success: true });
     expect(result.ok()).toBe(true);
     expect((await json(revoke)).enabled).toBe(false);
-    expect(await app.peers()).not.toContain((await json(revoke)).publicKey);
+    const connected = await json(witness);
+    const expectedKeys = [saved.publicKey, connected.publicKey].sort();
+    expect((await app.peers()).sort()).toEqual(expectedKeys);
     expect(await app.pingFromClient('10.8.0.1', 2)).toBe(false);
     expect(await app.pingFromClient('10.8.0.1')).toBe(true);
     expect(await app.read('/sys/class/net/wg0/ifindex')).toBe(ifindex);
-    const expectedKeys = [
-      saved.publicKey,
-      (await json(witness)).publicKey,
-    ].sort();
+    expect(await json(broken)).toMatchObject({
+      serverEndpoint,
+      serverAllowedIps,
+    });
+    const allowed = [saved.ipv4Address + '/32', ...validSites];
     const file = await app.read('/etc/wireguard/wg0.conf');
-    const exportedKeys = [...file.matchAll(/^PublicKey = (.+)$/gm)].map(
-      ([, key]) => key
-    );
-    expect(exportedKeys.sort()).toEqual(expectedKeys);
-    if (field === 'server_endpoint') {
-      const endpoints = file
-        .split('\n')
-        .filter((line) => line.startsWith('Endpoint = '));
-      expect(endpoints).toEqual([`Endpoint = ${invalid}`]);
-    }
+    expect(file.match(/^(PublicKey|Endpoint|AllowedIPs) = .*$/gm)).toEqual([
+      'PublicKey = ' + saved.publicKey,
+      'AllowedIPs = ' + allowed.join(', '),
+      ...(dnsFailure ? ['Endpoint = ' + serverEndpoint] : []),
+      'PublicKey = ' + connected.publicKey,
+      'AllowedIPs = ' + connected.ipv4Address + '/32',
+    ]);
+    const peer = (await app.show('allowed-ips'))
+      .split('\n')
+      .find((line) => line.startsWith(saved.publicKey));
+    const prefixes = peer?.split(/[\s,]+/).slice(1);
+    expect(prefixes?.sort()).toEqual(allowed.sort());
     expect(await syncReason()).toEqual(
       pending ?? expect.stringContaining(message)
     );
 
     await post(broken, saved);
+    expect(await syncReason()).toBeUndefined();
     expect((await app.peers()).sort()).toEqual(expectedKeys);
   });
 }

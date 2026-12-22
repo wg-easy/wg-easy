@@ -27,7 +27,8 @@ func (s tunnelConfig) hasRestartHooks(r *state.HookRecord) bool {
 
 func (s tunnelConfig) samePreUp(base configuredTunnel, r *state.HookRecord) bool {
 	return r.Env.MTU == s.MTU && r.Env.Table == s.RoutingTable &&
-		r.Env.DisableIPv6 == s.DisableIPv6 && base.preUpFile == s.preUpFile()
+		r.Env.DisableIPv6 == s.DisableIPv6 && base.armedHooks.PreUp == s.Hooks.PreUp &&
+		base.preUpDigest == s.preUpDigest()
 }
 
 func (s tunnelConfig) checkHookCommands(r *state.HookRecord) error {
@@ -1159,7 +1160,7 @@ func joinFailure(previous, hook string) string {
 
 // SaveHeldConfig updates the exported file during hook repair without executing
 // hooks or replacing a surviving interface.
-func (m *Manager) SaveHeldConfig(name string, input Startup) error {
+func (m *Manager) SaveHeldConfig(name string, input Settings) error {
 	if !validName(name) {
 		return errors.New("invalid held configuration")
 	}
@@ -1181,9 +1182,9 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 	// A failed PreDown can leave PostDown waiting for firewall cleanup.
 	// Keep its generation's configuration before advancing the public file.
 	if r.HasDownHooks() {
-		if err := j.PreserveDownConfig(r); err != nil {
+		if err := j.PreserveLegacyDownConfig(r); err != nil {
 			return err
 		}
 	}
-	return m.owner.WriteConfig(name, s.config)
+	return m.owner.WriteConfig(name, s.publicConfig)
 }

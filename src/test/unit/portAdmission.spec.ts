@@ -23,6 +23,46 @@ test('rejects a busy port twice before PreDown and publishes once on retry', asy
   });
 });
 
+test('coalesces repeated busy-port rejections into one live sync on the original network', async () => {
+  const { driver, control, store, dir } = await simulatedHost();
+  const staged = await driver.step('save');
+  await control('occupied', '51901');
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  await store.clients.update(1, { serverEndpoint: '198.51.100.1:51820' });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await driver.step('restart')).toEqual({
+      ...staged,
+      rejected: true,
+      syncPending: true,
+    });
+  }
+  const { restartReason } = await status();
+  expect(restartReason).toContain('listen port');
+  await control('fault', 'before:peers');
+  await expect(lifecycle.maintain()).rejects.toThrow('before:peers');
+  expect(await status()).toMatchObject({
+    restartReason,
+    syncPending: true,
+    syncReason: expect.stringContaining('before:peers'),
+  });
+  await control('fault');
+  await control('attempts');
+  // The retry reads the current settings, including edits made after rejection.
+  const endpoint = '198.51.100.2:51820';
+  await store.clients.update(1, { serverEndpoint: endpoint });
+  for (let pass = 0; pass < 2; pass++) {
+    expect(await driver.step('maintain')).toEqual({ ...staged, endpoint });
+    expect(await status()).toMatchObject({
+      restartReason,
+      syncReason: undefined,
+    });
+  }
+  expect(
+    (await readFile(join(dir, 'attempts'), 'utf8')).match(/^peers .+$/gm)
+  ).toEqual(['peers wg0']);
+});
+
 test('rechecks a changed port after deletion even with no PostDown and a pending PreUp', async () => {
   // The conflict after deletion requires a fresh identity, followed by
   // a second rejection on that same generation and a corrected retry.
@@ -53,7 +93,7 @@ test('rechecks a changed port after deletion even with no PostDown and a pending
 });
 
 test.each([
-  { fault: 'probe', generation: 'retained', ready: true, next: 'routes' },
+  { fault: 'probe', generation: 'retained', ready: true, next: 'sync' },
   {
     fault: 'lookup-after-probe',
     generation: 'unknown',
@@ -338,10 +378,8 @@ test.each(['keep', 'disable', 'expire'])(
           ready: false,
           accessConfirmed: true,
           restartRequired: true,
-          // A grant refresh removes the key immediately. Its host routes
-          // still need a live sync, even after another rejected restart.
-          syncPending: change !== 'keep',
-          next: change === 'keep' ? 'routes' : 'sync',
+          syncPending: true,
+          next: 'sync',
         },
       });
       expect(await live()).toEqual({
@@ -351,7 +389,7 @@ test.each(['keep', 'disable', 'expire'])(
       });
       expect(await observe()).toMatchObject({
         ready: false,
-        syncPending: change !== 'keep',
+        syncPending: true,
         address: '10.8.0.42',
         profile: [`Address = 10.8.0.42/32, ${driver.ipv6}/128`],
         publications: 0,
@@ -364,15 +402,21 @@ test.each(['keep', 'disable', 'expire'])(
       expect(restartReason).toContain('listen port');
       expect(restartReason).toContain('PreDown');
     }
-    if (change === 'disable') {
+    if (change === 'expire') {
+      // The expiry sweep handles removal first, preserving the live retry.
       await lifecycle.maintain();
-      expect(await observe()).toMatchObject({
-        syncPending: false,
-        restartRequired: true,
-        ready: false,
-        hookRuns: 1,
+      expect(await observe(true)).toMatchObject({
+        enabled: false,
+        syncPending: true,
       });
     }
+    await lifecycle.maintain();
+    expect(await observe()).toMatchObject({
+      syncPending: false,
+      restartRequired: true,
+      ready: false,
+      hookRuns: 1,
+    });
     await driver.step('release');
     await restartAndVerify(driver, grants('10.91.0.2'));
   }

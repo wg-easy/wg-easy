@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [Server hooks](docs/content/guides/admin.md#hooks) now receive a private `$CONFIG_FILE` for each new tunnel. Use the supplied path and specify other files explicitly. The public export can already contain pending settings.
 - The experimental [Per-Client Firewall](docs/content/guides/admin.md#per-client-firewall) now requires conntrack to match established replies for IPv4 and, when enabled, IPv6. wg-easy checks this before enabling filtering and on each filtered startup, even without clients or routed sites.
 - wg-easy now manages the VPN directly. Restart the interface after changing its listen port. If you route all server traffic through a VPN peer, check your custom routing rules before updating. [Upgrade from 15.5 to 15.6](docs/content/advanced/migrate/from-15.5-to-15.6.md)
 - [Rolling back to a development image](docs/content/advanced/migrate/from-15.5-to-15.6.md#rolling-back-to-a-development-image) requires the matching backup of the stopped volume from before the upgrade. The Go manager no longer writes the old hook failure marker. Review later revocations and key changes before restoring access.
@@ -20,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a route conflict or busy port [blocks a restart before shutdown](docs/content/guides/admin.md#when-a-change-needs-attention), wg-easy enforces client permissions immediately and defers unrelated edits. **Retrying saved changes** can appear alongside **Restart required** until one live update succeeds.
+- Server configurations generated during recovery omit malformed peer endpoints and site prefixes. The original values remain available for [repair in the client editor](docs/content/guides/admin.md#repair-invalid-peer-settings).
 - With automatic routing, a site subnet inside another managed site route now keeps its own route. Traffic for the narrower site stays in the tunnel when the uplink learns an intermediate prefix.
 - Automatic MTU detection now uses the network interface specified in an IPv6 endpoint such as `[fe80::1%eth1]:51820`.
 

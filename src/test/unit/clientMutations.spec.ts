@@ -581,6 +581,64 @@ describe('client mutation sequencing', () => {
     }
   );
 
+  test('preserves a valid hostname through fallback and retries it after DNS recovers', async () => {
+    const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
+    const setEndpoint = async (serverEndpoint: string) =>
+      updateClient(
+        clientEvent(1, { ...(await clients.get(1)), serverEndpoint })
+      );
+    await setEndpoint('198.51.100.1:51820');
+    await manager.control('dns');
+    await expect(setEndpoint('peer.test:51820')).rejects.toThrow(
+      'no such host'
+    );
+    expect((await status()).syncReason).toContain('no such host');
+
+    // A malformed legacy site forces a fallback grant read during withdrawal.
+    await clients.update(1, {
+      serverAllowedIps: ['bad-site', '2001:db8::/64'],
+    });
+    await disableClient(clientEvent(2));
+    const exported = await readFile(join(manager.dir, 'wg0.conf'), 'utf8');
+    expect(exported.match(/^(Endpoint|AllowedIPs) = .+$/gm)).toEqual([
+      'AllowedIPs = 10.8.0.2/32, fdcc:ad94:bacf:61a4::cafe:2/128, 2001:db8::/64',
+      'Endpoint = peer.test:51820',
+      'AllowedIPs = 10.8.0.4/32, fdcc:ad94:bacf:61a4::cafe:4/128',
+    ]);
+    const peers = [
+      testKey(31) +
+        ' 10.8.0.2/32 2001:db8::/64 fdcc:ad94:bacf:61a4::cafe:2/128',
+      testKey(33) + ' 10.8.0.4/32 fdcc:ad94:bacf:61a4::cafe:4/128',
+    ];
+    expect(await manager.readDevice()).toMatchObject({
+      endpoint: '198.51.100.1:51820',
+      peers,
+    });
+    await clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
+    await expect(maintain()).rejects.toThrow('no such host');
+    await manager.control('dns', '198.51.100.2');
+    await maintain();
+    expect(await manager.readDevice()).toMatchObject({
+      endpoint: '198.51.100.2:51820',
+      peers,
+    });
+    expect((await status()).syncReason).toBeUndefined();
+  });
+
+  test('grants no fallback access when a peer shares the server key', async () => {
+    const { publicKey } = await getDatabase().interfaces.get();
+    await clients.update(1, { publicKey });
+    await disableClient(clientEvent(2));
+    expect((await clients.get(2))?.enabled).toBe(false);
+    expect((await manager.live()).peers).toEqual([]);
+    expect(await readFile(join(manager.dir, 'wg0.conf'), 'utf8')).not.toContain(
+      '[Peer]'
+    );
+    const status = await vpnInterface.get({ id: 1, role: roles.ADMIN });
+    expect(status.syncReason).toContain('client 1 shares a public key');
+    expect((await clients.get(1))?.publicKey).toBe(publicKey);
+  });
+
   test('withdraws deleted and expired peers without applying stale fallback grants', async () => {
     await getDatabase().interfaces.update({ firewallEnabled: true });
     await restart();
@@ -661,6 +719,29 @@ describe('client mutation sequencing', () => {
     }
   );
 
+  test('a grant refresh during withdrawal still allows the gateway proposal to be withdrawn', async () => {
+    const admin = { id: 1, role: roles.ADMIN };
+    await commitClient(admin, (tx) =>
+      tx.clients.update(3, { serverAllowedIps: ['0.0.0.0/0'] })
+    );
+    expect((await vpnInterface.get(admin)).restartReason).toContain(
+      'default routes'
+    );
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await disableClient(clientEvent(2));
+    expect((await vpnInterface.get(admin)).syncReason).toContain(
+      'invalid endpoint'
+    );
+    await clients.update(1, { serverEndpoint: null });
+    await disableClient(clientEvent(3));
+    await maintain();
+    expect(await vpnInterface.get(admin)).toMatchObject({
+      restartRequired: false,
+      restartReason: undefined,
+      syncPending: false,
+    });
+  });
+
   test('a saved re-enable replaces the pending removal even if live synchronization still fails', async () => {
     manager.servingReply.mockRejectedValueOnce(
       new Error('Lost peer update reply')
@@ -712,7 +793,10 @@ describe('client mutation sequencing', () => {
     manager.servingReply.mockImplementationOnce(async ({ outcome }) => {
       outcome.generation = 'unknown';
     });
-    await rotateKeyPair(clientEvent());
+    await expect(rotateKeyPair(clientEvent())).rejects.toMatchObject({
+      data: { committed: true },
+    });
+    expect(await tunnelReady()).toBe(false);
     await disableClient(clientEvent());
     expect(manager.begin.mock.lastCall?.[0].revokedKeys).toEqual([
       keyPair.publicKey,

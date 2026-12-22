@@ -220,8 +220,9 @@ func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error
 // with any attempt to recreate the previous network. A probe identifies
 // this dependency without deciding which generation can safely serve.
 type prerequisiteFailure struct {
-	cause  error
-	shared bool
+	cause     error
+	shared    bool
+	rejection Rejection
 }
 
 func (e prerequisiteFailure) Error() string { return e.cause.Error() }

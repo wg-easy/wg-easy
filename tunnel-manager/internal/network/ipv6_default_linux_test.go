@@ -59,7 +59,6 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 		} {
 			s.DisableIPv6, s.Hooks.PreUp, s.Hooks.PostUp = tc.ipv4Only, tc.preUp, tc.postUp
 			// Require the prepared cold path even when no peers need renumbering.
-			s.AddressPlan = strings.Repeat("a", 64)
 			type response struct {
 				Error  string
 				Result struct{ Kind, Token string }
@@ -86,10 +85,11 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 					return
 				}
 				params["resume"] = map[string]any{"token": cold.Result.Token, "cold": struct {
-					network.Startup
-					Kind        string `json:"kind"`
-					Fingerprint string `json:"fingerprint"`
-				}{s, "wireguard", s.AddressPlan}}
+					network.Settings
+					Kind                 string `json:"kind"`
+					Fingerprint          string `json:"fingerprint"`
+					PublishedFingerprint string `json:"publishedFingerprint"`
+				}{s.Settings, "wireguard", strings.Repeat("a", 64), strings.Repeat("b", 64)}}
 				result <- send(&reply)
 			}()
 			if err := api.Serve(server, server, m); err != nil {
@@ -133,8 +133,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			pools := *s.Network
 			pools.IPv6CIDR = "fd09::/64"
 			s.Network = &pools
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv6Address = "fd09::2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv6Address: new("fd09::2")}}
 			if phase == "prepare" {
 				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
 			}
@@ -180,10 +179,6 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			}
 			checkRejected()
 			if phase == "PreDown" || phase == "PostDown" {
-				warm := phase == "PreDown"
-				if !warm {
-					s.Clients = s.ReplacementClients
-				}
 				if _, err := m.RestartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
 					t.Fatalf("second rejection after %s: %v", phase, err)
 				}

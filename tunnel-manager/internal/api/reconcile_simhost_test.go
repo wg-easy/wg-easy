@@ -187,7 +187,7 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		}
 		checkPeers(1)
 	}
-	for _, field := range []string{"addressPlan", "ticket", "replacementClients"} {
+	for _, field := range []string{"addressPlan", "ticket", "addressChanges"} {
 		base[field] = "unexpected"
 		if r := call("tunnel.reconcile", resume("wg0", token, base)); r.Error == "" {
 			t.Fatalf("accepted %s in grants", field)

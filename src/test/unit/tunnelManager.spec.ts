@@ -7,10 +7,12 @@ import { createClient } from '@libsql/client';
 import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { testKey } from '../helpers/wireguardKeys';
+import { watchAssignments } from '../helpers/database';
 import { vpnFixture } from '../helpers/vpn';
 
 import * as clients from '#server/features/vpn/clients';
 import * as lifecycle from '#server/features/vpn/lifecycle';
+import { download } from '#server/features/vpn/provisioning';
 import * as interfaces from '#server/features/vpn/interface';
 import * as ipc from '#server/features/vpn/tunnelManager';
 import { WG_ENV } from '#server/utils/config';
@@ -353,13 +355,13 @@ test('a stalled request rejects pending calls and exits the failed manager', asy
   const manager = await fixtureManager(`
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method } = JSON.parse(line);
-  if (method === 'ping') console.log(JSON.stringify({ id, result: 'pong' }));
+  if (method === 'tunnel.ready') console.log(JSON.stringify({ id, result: true }));
 }
 `);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  await expect(manager.ping()).resolves.toBe('pong');
+  await expect(manager.ready('wg0')).resolves.toBe(true);
   vi.runAllTimers();
-  await expect(manager.ping()).resolves.toBe('pong');
+  await expect(manager.ready('wg0')).resolves.toBe(true);
   const exchangeFailed = vi.fn();
   const readFailed = vi.fn();
   const exchange = manager
@@ -375,7 +377,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   expect(exchangeFailed).toHaveBeenCalledExactlyOnceWith(timeout);
   expect(readFailed).toHaveBeenCalledExactlyOnceWith(timeout);
   await Promise.all([exchange, read]);
-  await expect(manager.ping()).rejects.toThrow('timed out');
+  await expect(manager.ready('wg0')).rejects.toThrow('timed out');
   expect(await manager.exited).toMatchObject({
     message: 'Tunnel manager request timed out (tunnel.reconcile)',
   });
@@ -390,9 +392,9 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (method === 'tunnel.reconcile') {
     restarting = true;
     held.push({ id, result: true, outcome: { ...${JSON.stringify(wireOutcome)}, intent: params.intent } });
-  } else if (method === 'ping') {
+  } else if (method === 'tunnel.check') {
     for (const reply of held.splice(0)) console.log(JSON.stringify(reply));
-    console.log(JSON.stringify({ id, result: 'pong' }));
+    console.log(JSON.stringify({ id, result: true }));
   } else {
     held.push({ id, result: method === 'tunnel.ready' ? !restarting :
       restarting ? [] : [{publicKey:'key',endpoint:null,latestHandshakeAt:null,transferRx:1,transferTx:0}] });
@@ -404,7 +406,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const restarting = manager.exchange('wg0', { intent: 'restart' });
   const during = manager.ready('wg0');
   const stats = manager.peerStats('wg0');
-  await manager.ping();
+  await manager.check('wg0', {});
   await restarting;
   expect(await ready).toBe(true);
   expect(await peers).toHaveLength(1);
@@ -438,13 +440,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   } else if (method === 'tunnel.reconcile') {
     console.log(JSON.stringify({id, result:true, outcome:{...${JSON.stringify(wireOutcome)}, intent:params.intent}}));
-  } else if (method === 'tunnel.check') {
+  } else if (method === 'tunnel.check' && params.name === 'wg0') {
     const first = polls.shift();
     reply(first, stats(first));
     reply(probes.shift(), false);
     reply(id, true);
-  } else {
-    reply(id, 'pong');
+  } else if (method === 'tunnel.check') {
+    reply(id, true);
     for (const id of polls.splice(0)) reply(id, stats(id));
     for (const id of probes.splice(0)) reply(id, true);
   }
@@ -465,7 +467,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   );
   await expect(manager.ready('wg9')).rejects.toMatchObject({ status: 503 });
   const duplicate = manager.ready('wg1');
-  await expect(manager.ping()).resolves.toBe('pong');
+  await expect(manager.check('wg-all', {})).resolves.toBe(true);
   await expect(Promise.all([...probes, duplicate])).resolves.toEqual(
     Array(9).fill(true)
   );
@@ -489,7 +491,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const sameGeneration = manager.peerStats('wg0');
   const repeatedProbe = manager.ready('wg1');
   const lastProbe = manager.ready('wg8').catch((error: unknown) => error);
-  await manager.ping();
+  await manager.check('wg-all', {});
   await Promise.all(extra);
   expect(await overflow).toMatchObject({ status: 503 });
   expect(await lastProbe).toBe(true);
@@ -506,7 +508,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     Array(2).fill({ status: 'rejected', reason: new Error('Peer dump failed') })
   );
   const retried = manager.peerStats('wg-retry');
-  await manager.ping();
+  await manager.check('wg-all', {});
   await expect(retried).resolves.toHaveLength(1);
   await manager.close();
 });
@@ -562,16 +564,32 @@ test.each(['cold', 'warm'])(
 );
 
 test.each([
-  { operation: 'apply', generation: 'retained' },
-  { operation: 'access', generation: 'retained' },
-  { operation: 'prepare', generation: 'restored' },
-  { operation: 'activate', generation: 'unknown', ready: false },
-  { operation: 'activate', generation: 'started', accessConfirmed: false },
+  { warm: true, operation: 'start', generation: 'started' },
+  {
+    warm: true,
+    operation: 'activate',
+    generation: 'started',
+    inspectionHold: true,
+    next: 'hold',
+  },
+  { warm: false, operation: 'apply', generation: 'retained' },
+  { warm: false, operation: 'access', generation: 'retained' },
+  { warm: false, operation: 'prepare', generation: 'restored' },
+  { warm: false, operation: 'activate', generation: 'unknown', ready: false },
+  {
+    warm: false,
+    operation: 'activate',
+    generation: 'started',
+    accessConfirmed: false,
+  },
 ] as const)(
-  'withholds publication for a matching plan from $operation/$generation',
-  async (result) => {
+  'withholds publication for a matching plan from $operation/$generation (warm=$warm)',
+  async ({ warm, ...result }) => {
     const { store, manager, addresses } = await fileBackedVpn();
     await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+    if (warm) {
+      await lifecycle.start();
+    }
     await store.interfaces.update({ ipv4Cidr: '10.9.0.0/24' });
     manager.reply.mockImplementation(async (reply) => {
       if (reply.result !== true && 'request' in reply.result) {
@@ -771,7 +789,7 @@ test.each(["ABORT, 'second address blocked'", 'IGNORE'])(
     await lifecycle.stop();
     await lifecycle.restart();
     expect(await addresses()).toEqual(['10.9.0.2', '10.9.0.3']);
-    expect(manager.cold.mock.lastCall![0].addressPlan).toBeUndefined();
+    expect(manager.cold.mock.lastCall![0].publishedFingerprint).toBeUndefined();
     expect(await lifecycle.tunnelReady()).toBe(true);
   }
 );
@@ -817,6 +835,26 @@ test.each([
 
 test.each([
   cancelled,
+  { id: 42, result: true, outcome: { ...wireOutcome, intent: 'boot' } },
+  {
+    result: true,
+    error: 'conflicting result',
+    outcome: { ...wireOutcome, intent: 'boot' },
+  },
+  {
+    result: {
+      kind: 'publish',
+      token: 'ambiguous',
+      addressPlan: 'a'.repeat(64),
+      publishedFingerprint: 'a'.repeat(64),
+    },
+    outcome: {
+      ...wireOutcome,
+      intent: 'boot',
+      operation: 'recover',
+      terminal: undefined,
+    },
+  },
   { result: true, outcome: { ...wireOutcome, intent: 'save' } },
   {
     result: true,
@@ -828,7 +866,7 @@ test.each([
   },
   { error: 'inspect hooks', status: 503 },
 ])(
-  'treats a recovery reply without the matching outcome as a lost reply',
+  'treats a malformed or mismatched recovery reply as a lost reply',
   async (reply) => {
     const manager = await fixtureManager(`
 for await (const line of createInterface({ input: process.stdin })) {
@@ -882,9 +920,10 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
   });
   for (const field of [
     'addressPlan',
-    'replacementClients',
+    'addressChanges',
     'token',
     'fingerprint',
+    'publishedFingerprint',
   ]) {
     expect(serving).not.toHaveProperty(field);
   }
@@ -894,10 +933,13 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
   manager.reply.mockClear();
   await lifecycle.maintain();
   const cold = manager.cold.mock.lastCall![0];
-  const { addressPlan } = cold;
+  expect(cold).not.toHaveProperty('addressPlan');
+  expect(cold).not.toHaveProperty('addressChanges');
+  const { fingerprint: addressPlan, publishedFingerprint } = cold;
   expect(addressPlan).toMatch(/^[a-f0-9]{64}$/);
+  expect(publishedFingerprint).toMatch(/^[a-f0-9]{64}$/);
+  expect(publishedFingerprint).not.toBe(addressPlan);
   expect(cold).toMatchObject({
-    fingerprint: addressPlan,
     kind: 'wireguard',
     device: { listenPort: 51900 },
     firewall: { enabled: true },
@@ -981,8 +1023,13 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
   await manager.control('fault');
   expect(await manager.live()).toEqual(original);
+  const saved = await store.interfaces.get();
+  expect(lifecycle.interfaceStatus(saved).syncPending).toBe(true);
   await lifecycle.maintain();
-  expect(manager.serving).not.toHaveBeenCalled();
+  expect(await manager.live()).toEqual(original);
+  expect(lifecycle.interfaceStatus(saved).syncPending).toBe(false);
+  await lifecycle.maintain();
+  expect(manager.serving).toHaveBeenCalledOnce();
   await store.clients.update(1, { expiresAt: new Date(0).toISOString() });
   await lifecycle.maintain();
   expect(manager.replacement).toHaveBeenCalledOnce();
@@ -994,9 +1041,80 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   await lifecycle.restart();
   expect(manager.replacement.mock.lastCall?.[0]).toMatchObject({
     network: { ipv4Cidr: '10.9.0.1/24' },
-    replacementClients: [{ publicKey: testKey(32), ipv4Address: '10.9.0.3' }],
+    clients: [{ id: 2, publicKey: testKey(32), ipv4Address: '10.8.0.3' }],
+    addressChanges: [{ id: 2, ipv4Address: '10.9.0.3' }],
   });
   expect((await store.clients.get(2))?.ipv4Address).toBe('10.9.0.3');
+});
+
+test('warm subnet changes publish only moved rows and preserve inactive reservations', async () => {
+  const { store, manager, observer } = await fileBackedVpn();
+  const first = (await store.clients.get(1))!;
+  for (const [id, address, enabled] of [
+    [2, 42, false],
+    [3, 8, true],
+  ] as const) {
+    await store.clients.insert({
+      ...first,
+      id,
+      enabled,
+      publicKey: testKey(30 + id),
+      ipv4Address: '10.8.0.' + address,
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:' + (id + 1),
+    });
+  }
+  await lifecycle.start();
+  const rows = await watchAssignments(observer);
+  const { ipv6Cidr } = await store.interfaces.get();
+  const restart = async (ipv4Cidr: string) => {
+    await lifecycle.stageCidrs({ ipv4Cidr, ipv6Cidr });
+    await lifecycle.restart();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+    return manager.replacement.mock.lastCall![0];
+  };
+
+  const disabled = await restart('10.8.0.1/28');
+  expect(disabled.clients.map(({ id }) => id)).toEqual([1, 3]);
+  expect(disabled.addressChanges).toEqual([]);
+  expect(disabled.publishedFingerprint).toMatch(/^[a-f0-9]{64}$/);
+  expect(await rows()).toMatchObject([
+    { ipv4: '10.8.0.2', writes: 0 },
+    { ipv4: '10.8.0.3', enabled: 0, writes: 1 },
+    { ipv4: '10.8.0.8', writes: 0 },
+  ]);
+
+  const expiresAt = new Date(Date.now() + 3600000);
+  await store.clients.update(3, {
+    publicKey: testKey(36),
+    expiresAt: expiresAt.toISOString(),
+  });
+  const active = await restart('10.8.0.1/29');
+  expect(active.clients).toMatchObject([
+    { id: 1, ipv4Address: '10.8.0.2' },
+    {
+      id: 3,
+      ipv4Address: '10.8.0.8',
+      publicKey: testKey(36),
+      previousPublicKeys: [testKey(33)],
+      grantExpiresAt: expiresAt.getTime(),
+    },
+  ]);
+  expect(active.addressChanges).toEqual([{ id: 3, ipv4Address: '10.8.0.4' }]);
+  expect((await manager.live()).peers.sort()).toEqual(
+    [
+      testKey(31) + ' 10.8.0.2/32 fdcc:ad94:bacf:61a4::cafe:2/128',
+      testKey(36) + ' 10.8.0.4/32 fdcc:ad94:bacf:61a4::cafe:4/128',
+    ].sort()
+  );
+
+  const unchanged = await restart('10.8.0.1/29');
+  expect(unchanged).not.toHaveProperty('addressChanges');
+  expect(unchanged.publishedFingerprint).toBeUndefined();
+  expect(await rows()).toMatchObject([
+    { ipv4: '10.8.0.2', writes: 0 },
+    { ipv4: '10.8.0.3', enabled: 0, writes: 1 },
+    { ipv4: '10.8.0.4', writes: 1 },
+  ]);
 });
 
 test('preserves the serving grants when a staged address would expose a site', async () => {
@@ -1010,13 +1128,21 @@ test('preserves the serving grants when a staged address would expose a site', a
     ipv6Cidr: (await store.interfaces.get()).ipv6Cidr,
   });
   const original = await manager.live();
+  const profile = await download(admin, 1);
   await manager.control('fault', 'iptables-restore');
   await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
   await manager.control('fault');
   expect(await manager.live()).toEqual(original);
-  const { clients, replacementClients } = manager.replacement.mock.lastCall![0];
-  expect(clients[0]?.ipv4Address).toBe('10.8.0.2');
-  expect(replacementClients?.[0]?.ipv4Address).toBe('10.9.0.2');
+  expect(await download(admin, 1)).toEqual(profile);
+  const exported = await readFile(join(manager.dir, 'wg0.conf'), 'utf8');
+  expect(exported).toContain('AllowedIPs = 10.8.0.2/32');
+  expect(exported).not.toContain('10.9.0.2/32');
+  const proposal = manager.replacement.mock.lastCall![0];
+  expect(proposal.clients).toMatchObject([
+    { id: 1, ipv4Address: '10.8.0.2', serverAllowedIps: ['10.8.0.2/32'] },
+  ]);
+  expect(proposal.addressChanges).toEqual([{ id: 1, ipv4Address: '10.9.0.2' }]);
+  expect(proposal).not.toHaveProperty('replacementClients');
   expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
   await lifecycle.restart();
   expect((await store.clients.get(1))?.ipv4Address).toBe('10.9.0.2');
@@ -1047,7 +1173,7 @@ test('ordinary cold startup uses the saved settings repaired during recovery', a
   expect(await lifecycle.tunnelReady()).toBe(true);
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     mtu: 1400,
-    addressPlan: undefined,
+    publishedFingerprint: undefined,
   });
 });
 
@@ -1270,7 +1396,9 @@ test('a grant expiring after preparation invalidates an unchanged allocation', a
     outcome: { operation: 'activate', generation: 'absent', ready: false },
   });
   expect(manager.replacement.mock.lastCall?.[0].clients).toHaveLength(1);
-  expect(manager.replacement.mock.lastCall?.[0].addressPlan).toBeUndefined();
+  expect(
+    manager.replacement.mock.lastCall?.[0].publishedFingerprint
+  ).toBeUndefined();
   expect(Date.now()).toBe(now + 61000);
   expect(await store.clients.get(1)).toEqual(saved);
   expect(await lifecycle.tunnelReady()).toBe(false);
@@ -1306,7 +1434,7 @@ test('rolls back invalid settings before any host preflight or apply', async () 
   expect(manager.grants).not.toHaveBeenCalled();
 });
 
-test('rejects a corrupt saved peer before restart and reconciles only IPv4 access on an IPv4-only server', async () => {
+test('withdraws a peer with only valid IPv4 grants while a saved row needs repair', async () => {
   const previous = WG_ENV.DISABLE_IPV6;
   WG_ENV.DISABLE_IPV6 = true;
   onTestFinished(() => {
@@ -1320,35 +1448,69 @@ test('rejects a corrupt saved peer before restart and reconciles only IPv4 acces
     ipv4Address: '10.8.0.3',
     ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
     publicKey: testKey(32),
+    serverAllowedIps: ['192.0.2.0/24'],
+  });
+  await store.interfaces.update({ firewallEnabled: true });
+  await store.hooks.update({
+    postDown: 'cp "$CONFIG_FILE" "$WG_TEST_HOST/served.conf"',
   });
   await lifecycle.start();
-  await store.clients.update(1, {
+  const original = await manager.live();
+  const legacy = {
     serverEndpoint: 'broken',
-    serverAllowedIps: ['192.0.2.1:443', '192.0.2.0/24', 'fe80::1%eth0'],
-  });
-  await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
-  await lifecycle.commitClientAccess(
-    admin,
-    async (tx) => ({
-      result: await tx.clients.setEnabled([2], false),
-      peers: [{ id: 2, publicKey: testKey(32) }],
-    }),
-    'revoke'
-  );
-  expect(manager.grants.mock.lastCall?.[0]).toMatchObject({
-    clients: [
-      { id: 1, serverEndpoint: null, serverAllowedIps: ['192.0.2.0/24'] },
+    serverAllowedIps: [
+      '192.0.2.1:443',
+      '192.0.2.0/24',
+      'fe80::1%eth0',
+      '2001:db8::/64',
     ],
-    exportFields: {
-      1: {
-        endpoint: 'broken',
-        invalidSites: ['192.0.2.1:443', 'fe80::1%eth0'],
-      },
-    },
-  });
-  expect(manager.replacement).not.toHaveBeenCalled();
-  expect(manager.serving).not.toHaveBeenCalled();
+  };
+  await store.clients.update(1, legacy);
+  await expect(lifecycle.restart()).rejects.toMatchObject({ status: 422 });
+  // Client 2 still owns the overlapping site until its grant is withdrawn.
+  expect(await manager.live()).toEqual(original);
+  await clients.apply(admin, 2, 'disable');
   expect((await store.clients.get(2))?.enabled).toBe(false);
+  expect(await store.clients.get(1)).toMatchObject(legacy);
+  expect(await manager.live()).toEqual({
+    ...original,
+    peers: [client.publicKey + ' 10.8.0.2/32 192.0.2.0/24'],
+  });
+  const peerLines = async (file: string) =>
+    (await readFile(join(manager.dir, file), 'utf8')).match(
+      /^(PublicKey|Endpoint|AllowedIPs) = .*$/gm
+    );
+  const sanitized = [
+    'PublicKey = ' + client.publicKey,
+    'AllowedIPs = 10.8.0.2/32, 192.0.2.0/24',
+  ];
+  expect(await peerLines('wg0.conf')).toEqual(sanitized);
+  expect(await readFile(join(manager.dir, 'iptables'), 'utf8')).toContain(
+    '-s 192.0.2.0/24 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT'
+  );
+  const status = async () =>
+    lifecycle.interfaceStatus(await store.interfaces.get());
+  expect((await status()).syncReason).toContain(
+    'client 1 has an invalid allowed IP'
+  );
+
+  // Do not refresh the down hook input with a live save before observing it.
+  await store.clients.update(1, {
+    serverEndpoint: '198.51.100.1:51820',
+    serverAllowedIps: ['203.0.113.0/24'],
+  });
+  await lifecycle.restart();
+  expect(await peerLines('served.conf')).toEqual(sanitized);
+  expect(await peerLines('wg0.conf')).toEqual([
+    'PublicKey = ' + client.publicKey,
+    'AllowedIPs = 10.8.0.2/32, 203.0.113.0/24',
+    'Endpoint = 198.51.100.1:51820',
+  ]);
+  expect(await manager.readDevice()).toMatchObject({
+    peers: [client.publicKey + ' 10.8.0.2/32 203.0.113.0/24'],
+    endpoint: '198.51.100.1:51820',
+  });
+  expect((await status()).syncReason).toBeUndefined();
 });
 
 test('keeps invalid saved peer keys out of a cold start until repaired', async () => {
@@ -1471,7 +1633,7 @@ test('cold filtering uses the prepared hook sequence without a renumber', async 
   await lifecycle.start();
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     hooks: { preUp: 'true' },
-    addressPlan: undefined,
+    publishedFingerprint: undefined,
   });
   expect(
     manager.sent.mock.calls.some(

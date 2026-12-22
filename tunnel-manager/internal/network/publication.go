@@ -56,8 +56,8 @@ func (m *Manager) inspectPublication(p *continuation, j *state.HookJournal, r *s
 	if plan != nil {
 		p.verified = &verifiedActivation{operation: recoverOperation, plan: plan}
 		// Only the creator can recognize a commit whose reply was lost.
-		if plan.Managed && a != nil && a.fingerprint == plan.AddressPlan {
-			p.verified.publishedFingerprint = a.publishedFingerprint
+		if plan.Managed && a != nil && a.addressPlan() == plan.AddressPlan {
+			p.verified.PublishedFingerprint = a.PublishedFingerprint
 		}
 	}
 	return nil

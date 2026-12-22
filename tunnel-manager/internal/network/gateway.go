@@ -9,14 +9,16 @@ import (
 // firewall extensions. The socket mark still feeds route and MTU prediction.
 // PostUp can change the verified rules and table.
 func gatewayResource() prerequisite {
+	probe := func(a *admission, due bool) error {
+		if err := a.probeGateway(due); err != nil {
+			return prerequisiteFailure{cause: err, rejection: rejectRouting}
+		}
+		return nil
+	}
 	return prerequisite{
-		handoff: throughPreUp,
-		check: func(a *admission) error {
-			return proposalBlocker(a.probeGateway(true))
-		},
-		deferred: func(a *admission) error {
-			return proposalBlocker(a.probeGateway(false))
-		},
+		handoff:  throughPreUp,
+		check:    func(a *admission) error { return probe(a, true) },
+		deferred: func(a *admission) error { return probe(a, false) },
 	}
 }
 

@@ -861,24 +861,51 @@ func TestRestartPoolWithHookManagedHostRoute(t *testing.T) {
 	}
 }
 
-func TestPrepareRestartRejectsDuplicateReplacementPeer(t *testing.T) {
+func TestRestartRejectsDuplicateReplacementAddress(t *testing.T) {
+	enterNetworkNamespace(t)
+	m := testManager(t, t.TempDir())
+	const name = "wg-dup-addr"
+	s := testStartup(t)
+	s.Clients = testClients(testKey(t))
+	s.Clients = append(s.Clients, network.ClientSettings{
+		ID: 2, PublicKey: testKey(t).PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3",
+	})
+	link, err := m.StartTunnel(name, "wireguard", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := runCommand(t, "wg", "show", name, "allowed-ips")
+	s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.8.0.3")}}
+	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrInvalidReconcile) {
+		t.Fatalf("replacement claimed another peer's address: %v", err)
+	}
+	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.ServingReady(t.Context(), name) {
+		t.Fatalf("invalid replacement disturbed the serving link: %+v (%v)", current, err)
+	}
+	if got := runCommand(t, "wg", "show", name, "allowed-ips"); got != grants {
+		t.Fatalf("invalid replacement changed serving grants from %q to %q", grants, got)
+	}
+}
+
+func TestRestartRejectsDuplicateServingKey(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
 	const name = "wg-dup-key"
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
-	link, err := m.StartTunnel(name, "wireguard", s)
-	if err != nil {
+	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
+	// The single peer list also authorizes serving access. A duplicate key
+	// makes those grants unverifiable on a device without packet guards.
 	duplicate := s.Clients[0]
 	duplicate.ID, duplicate.IPv4Address, duplicate.IPv6Address = 2, "10.8.0.3", "fd08::3"
-	s.ReplacementClients = []network.ClientSettings{s.Clients[0], duplicate}
-	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "duplicate public key") {
-		t.Fatalf("invalid replacement accepted: %v", err)
+	s.Clients = append(s.Clients, duplicate)
+	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRebuildRequired) || !strings.Contains(err.Error(), "duplicate public key") {
+		t.Fatalf("unverifiable serving grants did not require a rebuild: %v", err)
 	}
-	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
-		t.Fatalf("invalid replacement disturbed the serving link: %+v (%v)", current, err)
+	if current, err := m.Status(name); err != nil || current != nil || m.Ready(t.Context(), name) {
+		t.Fatalf("unverifiable serving grants left the link active: %+v (%v)", current, err)
 	}
 }
 
@@ -912,8 +939,7 @@ func TestStagedPoolLosesUplinkDuringTeardown(t *testing.T) {
 			next := *s.Network
 			next.IPv4CIDR = "198.51.100.0/24"
 			s.Network = &next
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("198.51.100.2")}}
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
 			if _, err := m.RestartTunnel(name, "wireguard", s); (m.Outcome(name).Generation == network.Restored) != (hook == "PostDown") || !errors.Is(err, network.ErrRouteConflict) {
 				t.Fatalf("restart after %s removed the uplink route: %v", hook, err)
@@ -1077,8 +1103,17 @@ func TestPoolLocalRoutes(t *testing.T) {
 			if err := m.Stop(name); err != nil {
 				t.Fatal(err)
 			}
+			start := m.StartTunnel
+			switch tc.pool {
+			case "198.51.100.0/24":
+				s.Clients[0].IPv4Address = "198.51.100.2"
+			case "2001:db8:5::/64":
+				s.Clients[0].IPv6Address = "2001:db8:5::2"
+			default:
+				start = m.StartForPoolRouteTest
+			}
 			check(m.CheckStart(name, "wireguard", s))
-			_, err = m.StartTunnel(name, "wireguard", s)
+			_, err = start(name, "wireguard", s)
 			check(err)
 			if !tc.captured {
 				return
@@ -1088,7 +1123,7 @@ func TestPoolLocalRoutes(t *testing.T) {
 			runCommand(t, "ip", family, "rule", "add", "pref", "110", "table", "local")
 			runCommand(t, "ip", family, "rule", "del", "pref", "0", "table", "local")
 			runCommand(t, "ip", family, "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", "100")
-			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+			if _, err := start(name, "wireguard", s); err != nil {
 				t.Fatalf("startup with policy before local: %v", err)
 			}
 			if _, err := m.PrepareRestart(name, s); err != nil {

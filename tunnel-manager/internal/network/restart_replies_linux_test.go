@@ -72,8 +72,7 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 			pool := *s.Network
 			pool.IPv4CIDR, pool.IPv6CIDR = "10.19.0.0/24", "fd19::/64"
 			s.Network = &pool
-			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
-			s.ReplacementClients[0].IPv4Address, s.ReplacementClients[0].IPv6Address = "10.19.0.2", "fd19::2"
+			s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.19.0.2"), IPv6Address: new("fd19::2")}}
 			proposal, err := m.PrepareRestart(name, s)
 			if err != nil || proposal == nil {
 				t.Fatalf("missing prepared restart: %v", err)
