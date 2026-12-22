@@ -14,6 +14,14 @@
       class="sm:w-48"
       @update:model-value="clientsStore.updateQuery({ expiry: $event })"
     />
+    <ClientsSelect
+      v-if="tagOptions.length > 1 || clientsStore.query.tagId !== undefined"
+      :model-value="selectedTag"
+      :label="$t('clients.filters.tag.label')"
+      :options="tagOptions"
+      class="col-span-2 sm:w-44"
+      @update:model-value="selectTag"
+    />
     <ClientsSort class="col-span-2 sm:ml-auto sm:w-56" />
   </div>
 </template>
@@ -25,6 +33,7 @@ import {
 } from '#shared/utils/clientList';
 
 const clientsStore = useClientsStore();
+const tagsStore = useTagsStore();
 const { t } = useI18n();
 const statusOptions = computed(() =>
   clientStatusFilters.map((value) => ({
@@ -38,4 +47,23 @@ const expiryOptions = computed(() =>
     label: t(`clients.filters.expiry.options.${value}`),
   }))
 );
+// Select values are strings, so tag IDs are converted at this boundary.
+const tagOptions = computed(() => [
+  { value: 'all', label: t('clients.filters.tag.options.all') },
+  ...(tagsStore.tags ?? []).map((tag) => ({
+    value: String(tag.id),
+    label: tag.name,
+  })),
+]);
+const selectedTag = computed(() =>
+  clientsStore.query.tagId === undefined
+    ? 'all'
+    : String(clientsStore.query.tagId)
+);
+
+function selectTag(value: string) {
+  clientsStore.updateQuery({
+    tagId: value === 'all' ? undefined : Number(value),
+  });
+}
 </script>
