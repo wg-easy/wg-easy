@@ -7,7 +7,6 @@ type ApiClient = TypedInternalResponse<
   'get'
 >['clients'][number];
 type TrafficSeries = { name: string; data: number[] }[];
-type TrafficSampleOptions = { updateCharts: boolean; elapsedSeconds: number };
 
 export type LocalClient = ApiClient & {
   avatar?: string;
@@ -17,37 +16,16 @@ export type LocalClient = ApiClient & {
   transferTxSeries: TrafficSeries;
 };
 
-function trafficBaseline(client: ApiClient, previous?: LocalClient) {
-  if (
-    !previous ||
-    previous.transferRx === null ||
-    previous.transferTx === null
-  ) {
-    return;
-  }
-  // WireGuard resets both counters when it recreates a peer.
-  if (
-    client.publicKey !== previous.publicKey ||
-    (client.transferRx !== null && client.transferRx < previous.transferRx) ||
-    (client.transferTx !== null && client.transferTx < previous.transferTx)
-  ) {
-    return { transferRx: 0, transferTx: 0 };
-  }
-  return { transferRx: previous.transferRx, transferTx: previous.transferTx };
-}
-
 function sampleTraffic(
   name: string,
   total: number | null,
-  previousTotal: number | undefined,
+  previousTotal: number | null | undefined,
   previousSeries: TrafficSeries = [],
-  { updateCharts, elapsedSeconds }: TrafficSampleOptions
+  updateCharts: boolean
 ) {
   const current =
-    total === null || previousTotal === undefined || elapsedSeconds <= 0
-      ? 0
-      : (total - previousTotal) / elapsedSeconds;
-  if (!updateCharts) {
+    previousTotal === undefined ? 0 : (total ?? 0) - (previousTotal ?? 0);
+  if (!updateCharts || total === null) {
     return { current, series: previousSeries };
   }
 
@@ -58,7 +36,8 @@ function sampleTraffic(
 export function toLocalClients(
   clients: ApiClient[],
   previousClients: LocalClient[] | null,
-  options: TrafficSampleOptions
+  updateCharts: boolean,
+  hasTrafficBaseline: boolean
 ): LocalClient[] {
   // Only the displayed page supplies baselines; returning to a page starts fresh.
   const previousById = new Map(
@@ -66,20 +45,32 @@ export function toLocalClients(
   );
   return clients.map((client) => {
     const previous = previousById.get(client.id);
-    const baseline = trafficBaseline(client, previous);
+    // A decrease in either counter signals a reset of the whole peer.
+    const baseline =
+      hasTrafficBaseline &&
+      previous &&
+      previous.publicKey === client.publicKey &&
+      previous.transferRx !== null &&
+      previous.transferTx !== null &&
+      client.transferRx !== null &&
+      client.transferTx !== null &&
+      client.transferRx >= previous.transferRx &&
+      client.transferTx >= previous.transferTx
+        ? previous
+        : undefined;
     const rx = sampleTraffic(
       'Rx',
       client.transferRx,
       baseline?.transferRx,
       previous?.transferRxSeries,
-      options
+      updateCharts
     );
     const tx = sampleTraffic(
       'Tx',
       client.transferTx,
       baseline?.transferTx,
       previous?.transferTxSeries,
-      options
+      updateCharts
     );
     const avatar =
       client.name.includes('@') && client.name.includes('.')

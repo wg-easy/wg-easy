@@ -93,7 +93,6 @@ export async function restartAndVerify(
   return next;
 }
 
-let running = false;
 export async function simulatedHost(
   preDown = '',
   {
@@ -110,13 +109,7 @@ export async function simulatedHost(
     dns = '',
   } = {}
 ) {
-  // Shrinking a mismatch can create another fixture within this test.
-  if (running) {
-    await lifecycle.stop();
-    running = false;
-  }
   onTestFinished(() => {
-    running = false;
     config.WG_KIND = 'wireguard';
   });
   config.WG_KIND = protocol;
@@ -193,15 +186,8 @@ export async function simulatedHost(
       { mode: 0o600 }
     );
   }
-  try {
-    await lifecycle.start();
-    expect(await lifecycle.tunnelReady()).toBe(true);
-  } catch (error) {
-    // A replay can replace the active database before fixture teardown.
-    await lifecycle.stop().catch(() => {});
-    throw error;
-  }
-  running = true;
+  await lifecycle.start();
+  expect(await lifecycle.tunnelReady()).toBe(true);
   const { generation: original } = await live();
   await lifecycle.commit(
     (tx) => tx.hooks.update({ preDown: '', postDown: '' }),

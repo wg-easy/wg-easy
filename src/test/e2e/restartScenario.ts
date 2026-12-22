@@ -209,7 +209,6 @@ export async function restartScenario(
     command: string,
     { postDown = '', preUp = '' } = {}
   ) {
-    clientEdits = 0;
     downHook = command && `echo ran >> /tmp/runs && ${command}`;
     await app.sqlite('db.exec(process.argv[1])', watchPublications(peer.id));
     await app.shell(': > /tmp/runs');

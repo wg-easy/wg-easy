@@ -121,7 +121,7 @@ function toggleBulkMode() {
 // TODO?: use hover card to show more detailed info without leaving the page
 // or do something like a accordion
 
-const initialRefresh = clientsStore.refresh({ resetTrafficBaseline: true });
+const initialRefresh = clientsStore.refresh();
 let pageMounted = false;
 
 const { resume: resumePolling } = useTimeoutPoll(

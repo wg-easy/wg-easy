@@ -9,65 +9,66 @@ import {
   type Scenario,
 } from '../helpers/lifecycleModel';
 
-// Each reduction starts a fresh driver. Corrupt only its observations and
-// keep the diagnostic tied to the same violation as the original history.
 function checkReplay(
   scenario: Scenario,
   actions: readonly Action[],
   corrupt: (
     observation: Awaited<ReturnType<ModelDriver['step']>>,
-    context: { action: Action; key: string; rotated: boolean }
-  ) => void,
-  budget?: number
+    context: { action: Action; key: string }
+  ) => void
 ) {
-  return checkSequence(
-    scenario.seed,
-    actions,
-    async () => {
-      const driver = await admissionFault(scenario);
-      let rotated = false;
-      return {
-        ...driver,
-        async step(action) {
-          const observation = await driver.step(action);
-          rotated ||= action === 'rotate';
-          corrupt(observation, { action, key: driver.key, rotated });
-          return observation;
-        },
-      };
-    },
-    budget
-  );
+  return checkSequence(scenario.seed, actions, async () => {
+    const driver = await admissionFault(scenario);
+    return {
+      ...driver,
+      async step(action) {
+        const observation = await driver.step(action);
+        corrupt(observation, { action, key: driver.key });
+        return observation;
+      },
+    };
+  });
 }
 
-test(
-  'reports the first inconsistent observation with a minimal replay',
+test.each(['original sequence', 'manual replay'])(
+  'stops at the first mismatch in the %s',
   { timeout: 30_000 },
-  async () => {
-    const actions = [
+  async (mode) => {
+    const prefix = [
       'save',
       'maintain',
       'restart',
       'restart',
       'disable',
-      'release',
-      'restart',
     ] as const;
     const scenario = {
       phase: 'preDown',
       resource: 'listener',
       seed: 42,
     } as const;
-    await checkSequence(scenario.seed, actions, () => admissionFault(scenario));
-    const run = checkReplay(scenario, actions, (observation, { action }) => {
+    let actions: readonly Action[] = [...prefix, 'release', 'restart'];
+    if (mode === 'manual replay') {
+      try {
+        vi.stubEnv('WG_LIFECYCLE_REPLAY', prefix.join(','));
+        actions = sequence(scenario, 'long');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+    const executed: Action[] = [];
+    const result = checkReplay(scenario, actions, (observation, { action }) => {
+      executed.push(action);
       if (action === 'disable' && !observation.ready) {
         observation.address = '10.91.0.2';
         observation.ready = true;
       }
     });
-    await expect(run).rejects.toThrow(
-      /seed=42.*address.*expected=.*10\.8\.0\.42.*actual=.*10\.91\.0\.2.*replay=save,restart,disable$/
+    await expect(result).rejects.toThrow(
+      new Error(
+        `seed=42 guarantee=address phase=preDown resource=listener expected=10.8.0.42 actual=10.91.0.2 replay=${prefix.join(',')}`
+      )
     );
+    expect(executed).toEqual(prefix);
   }
 );
 
@@ -95,10 +96,27 @@ test.each(['beforeWrite', 'lostAck'] as const)(
   }
 );
 
+test.each([
+  ['assert', 'failed'],
+  ['observe', 'unknown'],
+])('redacts setup failures before any action (%s)', async (kind, actual) => {
+  const run = checkSequence(12, ['save'], async () => {
+    if (kind === 'assert') {
+      expect(false, 'PrivateKey = do-not-log').toBe(true);
+    }
+    throw new Error('Command failed: PrivateKey = do-not-log');
+  });
+  await expect(run).rejects.toThrow(
+    new Error(
+      `seed=12 guarantee=${kind} setup expected=passed actual=${actual}`
+    )
+  );
+  await expect(run).rejects.not.toHaveProperty('cause');
+});
+
 test('reports an unreadable device separately from absence without leaking the error', async () => {
   const actions = ['save', 'maintain', 'restart', 'release'] as const;
   const scenario = { phase: 'postDown', resource: 'export', seed: 12 } as const;
-  await checkSequence(scenario.seed, actions, () => admissionFault(scenario));
   let injections = 0;
   const run = checkReplay(scenario, actions, (observation, { action }) => {
     if (action === 'restart' && observation.generation === null) {
@@ -107,7 +125,7 @@ test('reports an unreadable device separately from absence without leaking the e
     }
   });
   await expect(run).rejects.toThrow(
-    /seed=12 guarantee=observe restart phase=postDown resource=export .*actual=unknown replay=save,maintain,restart$/
+    /seed=12 guarantee=observe restart phase=postDown resource=export expected=absent actual=unknown replay=save,maintain,restart$/
   );
   expect(injections).toBe(1);
   await expect(run).rejects.not.toThrow('do-not-log');
@@ -135,14 +153,14 @@ test.each(['generation', 'profile', 'publications'])(
     );
     await expect(run).rejects.toThrow(
       new RegExp(
-        `seed=13 guarantee=${guarantee} phase=postDown resource=listener expected=.*actual=.*replay=save,restart$`
+        `seed=13 guarantee=${guarantee} phase=postDown resource=listener expected=.*actual=.*replay=save,disable,restart$`
       )
     );
   }
 );
 
 test(
-  'keeps the gateway conflict and cold retry when reducing a failing replay',
+  'detects the wrong gateway on a cold retry after two rejections',
   { timeout: 30_000 },
   async () => {
     const run = checkReplay(
@@ -155,13 +173,13 @@ test(
       }
     );
     await expect(run).rejects.toThrow(
-      /seed=13 guarantee=gateways phase=preDown resource=gateway .*replay=save,restart,release,interrupt$/
+      /seed=13 guarantee=gateways phase=preDown resource=gateway .*replay=save,restart,restart,release,interrupt$/
     );
   }
 );
 
 test(
-  'reduces a stale gateway grant to rotation and restaging around the conflict',
+  'detects a stale gateway grant after rotation and restaging',
   { timeout: 30_000 },
   async () => {
     const run = checkReplay(
@@ -186,7 +204,7 @@ test(
       }
     );
     await expect(run).rejects.toThrow(
-      /seed=12 guarantee=peers phase=postDown resource=gateway .*replay=save,rotate,restage,restart,release,restart$/
+      /seed=12 guarantee=peers phase=postDown resource=gateway expected=1 entry actual=1 entry replay=save,rotate,restart,maintain,restage,restart,release,restart$/
     );
   }
 );
@@ -216,8 +234,7 @@ test.each([
         if (action === 'rotate' && guarantee === 'savedKey') {
           observed.savedKey = key;
         }
-      },
-      0
+      }
     );
     await expect(run).rejects.toThrow('guarantee=' + guarantee);
     await expect(run).rejects.toThrow(failure);
@@ -230,7 +247,7 @@ test(
   async () => {
     const run = checkReplay(
       { phase: 'preDown', resource: 'gateway', seed: 12 },
-      ['save', 'rotate', 'failSync', 'restart', 'maintain'],
+      ['save', 'restart', 'maintain'],
       (observed, { action }) => {
         if (action === 'restart') {
           observed.syncPending = false;
@@ -243,20 +260,15 @@ test(
   }
 );
 
-test('a reduced listener replay still checks the initial endpoint', async () => {
-  const run = (actions: readonly Action[]) =>
-    checkReplay(
-      { phase: 'preDown', resource: 'listener', seed: 12 },
-      actions,
-      (observed) => {
-        observed.endpoint = '198.51.100.1:51820';
-      }
-    );
-  const error = /guarantee=endpoint .*replay=save$/;
-  await expect(
-    run(['save', 'restart', 'release', 'restart', 'beforeWrite', 'maintain'])
-  ).rejects.toThrow(error);
-  await expect(run(['save'])).rejects.toThrow(error);
+test('checks the initial listener endpoint', async () => {
+  const run = checkReplay(
+    { phase: 'preDown', resource: 'listener', seed: 12 },
+    ['save'],
+    (observed) => {
+      observed.endpoint = '198.51.100.1:51820';
+    }
+  );
+  await expect(run).rejects.toThrow(/guarantee=endpoint .*replay=save$/);
 });
 
 test.each([
@@ -292,44 +304,39 @@ test.each([
 );
 
 test(
-  'reducing a failure preserves the direction of the readiness mismatch',
+  'reports missing readiness after the corrected retry',
   { timeout: 30_000 },
   async () => {
     const run = checkReplay(
       { phase: 'preDown', resource: 'listener', seed: 12 },
-      ['save', 'rotate', 'maintain', 'restart', 'release', 'restart'],
-      (result, { action, rotated }) => {
-        if (action === 'restart' && (!rotated || !result.rejected)) {
-          result.ready = !result.ready;
+      ['save', 'restart', 'release', 'restart'],
+      (result, { action }) => {
+        if (action === 'restart' && !result.rejected) {
+          result.ready = false;
         }
       }
     );
     await expect(run).rejects.toThrow(
-      /guarantee=ready .*expected=true actual=false replay=save,rotate,restart,release,restart$/
+      /guarantee=ready .*expected=true actual=false replay=save,restart,release,restart$/
     );
   }
 );
 
 test(
-  'reducing a socket assertion cannot substitute a shorter link assertion',
+  'reports an adapter assertion without leaking its message or stack',
   { timeout: 30_000 },
   async () => {
     const run = checkReplay(
       { phase: 'preDown', resource: 'gateway', seed: 13 },
       ['save', 'rotate', 'maintain', 'restart'],
-      (_, { action, rotated }) => {
-        if (action !== 'restart') {
-          return;
-        }
-        if (rotated) {
+      (_, { action }) => {
+        if (action === 'restart') {
           expect(false, 'socket PrivateKey = do-not-log').toBe(true);
-        } else {
-          expect(false, 'link').toBe(true);
         }
       }
     );
     await expect(run).rejects.toThrow(
-      /seed=13 guarantee=assert .*actual=failed replay=save,rotate,restart$/
+      /^seed=13 guarantee=assert restart phase=preDown resource=gateway expected=passed actual=failed replay=save,rotate,maintain,restart$/
     );
     await expect(run).rejects.not.toThrow('do-not-log');
   }

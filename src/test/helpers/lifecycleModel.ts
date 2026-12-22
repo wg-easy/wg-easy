@@ -290,14 +290,12 @@ export function profileAddresses(contents: string) {
 }
 
 // Count committed writes even if the same assignment is published twice.
-// Each replay begins after setting up the manual address.
 export function watchPublications(clientId: number) {
   if (!Number.isSafeInteger(clientId)) {
     throw new Error('Invalid client ID');
   }
-  return `CREATE TABLE IF NOT EXISTS publications (address TEXT);
-    DELETE FROM publications;
-    CREATE TRIGGER IF NOT EXISTS record_publication
+  return `CREATE TABLE publications (address TEXT);
+    CREATE TRIGGER record_publication
       AFTER UPDATE OF ipv4_address ON clients_table
       WHEN NEW.id = ${clientId}
       BEGIN INSERT INTO publications VALUES (NEW.ipv4_address); END;`;
@@ -317,25 +315,30 @@ function compareGeneration(previous: Generation, current: Generation | null) {
     : 'mismatch';
 }
 
-// Vitest and Playwright failures can contain profiles or command output.
-// Identify the failed assertion by its test source location, never its text.
-function assertionSite(error: unknown) {
-  if (
-    !(error instanceof Error) ||
-    (error.name !== 'AssertionError' && !('matcherResult' in error))
-  ) {
-    return;
-  }
+function isAssertion(error: unknown) {
   return (
-    error.stack?.match(
-      /^ +at .*[/\\]test[/\\]((?:helpers|unit|e2e)[/\\](?:(?:lifecycleModel(?:Replay)?|driverAdmission|pathAdmission|portAdmission)\.spec|simulatedHost|simulatedManager|admissionFaults|restartScenario|fixtures)\.ts:\d+:\d+)\)?$/m
-    )?.[1] ?? null
+    error instanceof Error &&
+    (error.name === 'AssertionError' || 'matcherResult' in error)
   );
 }
 
 // Only activation may publish the manual address's replacement. A resource
 // shared with the old network can prevent restoration after link deletion.
-async function replay(actions: readonly Action[], driver: ModelDriver) {
+export async function checkSequence(
+  seed: number,
+  actions: readonly Action[],
+  setup: () => Promise<ModelDriver>
+) {
+  let driver;
+  try {
+    driver = await setup();
+  } catch (error) {
+    const detail = isAssertion(error)
+      ? 'assert setup expected=passed actual=failed'
+      : 'observe setup expected=passed actual=unknown';
+    // eslint-disable-next-line preserve-caught-error -- The cause may contain keys or commands.
+    throw new Error(`seed=${seed} guarantee=${detail}`);
+  }
   let previous = driver.original;
   const { resource, conflict } = driver;
   const ipv4Only = resource === 'mtu';
@@ -351,8 +354,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
   let enabled = true;
   let key = driver.key;
   let rotations = 0;
-  // Named simulator scenarios have a known initial endpoint. Keep this
-  // check independent of which later actions survive replay reduction.
+  // Named simulator scenarios have a known initial endpoint.
   const checkEndpoint = driver.simulated && resource !== undefined;
   let endpoint =
     resource === 'dns' || ipv4Only ? '198.51.100.77:51821' : undefined;
@@ -523,30 +525,22 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
       hookRuns: Number(ran && !earlyWithoutHook) + checkpointRuns,
       rejected: blocked || failed || lostRemoval || action === 'checkpoint',
     };
+    function failure(guarantee: string, expected: unknown, actual: unknown) {
+      const prefix = actions.slice(0, index + 1).join(',');
+      const fault = resource ? ` resource=${resource}` : '';
+      return new Error(
+        `seed=${seed} guarantee=${guarantee} phase=${conflict}${fault} expected=${diagnostic(expected)} actual=${diagnostic(actual)} replay=${prefix}`
+      );
+    }
     let observation;
     try {
       observation = await driver.step(action);
     } catch (error) {
-      const site = assertionSite(error);
-      if (site !== undefined) {
-        return {
-          guarantee: 'assert ' + (site ?? action),
-          expected: 'passed',
-          actual: 'failed',
-          // Without a location a shorter run cannot prove it hit the same check.
-          unlabelled: site === null,
-          actions: actions.slice(0, index + 1),
-        };
+      // A failed read cannot establish absence.
+      if (isAssertion(error)) {
+        throw failure('assert ' + action, 'passed', 'failed');
       }
-      // Failed reads cannot establish absence. Adapter errors may include a
-      // profile, command or raw device dump.
-      return {
-        guarantee: 'observe ' + action,
-        expected: expected.generation,
-        actual: 'unknown',
-        unlabelled: true,
-        actions: actions.slice(0, index + 1),
-      };
+      throw failure('observe ' + action, expected.generation, 'unknown');
     }
     const current = observation.generation;
     const generation = compareGeneration(previous, current);
@@ -554,12 +548,7 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
     const guarantees = Object.keys(expected) as (keyof typeof expected)[];
     for (const guarantee of guarantees) {
       if (!isDeepStrictEqual(expected[guarantee], actual[guarantee])) {
-        return {
-          guarantee,
-          expected: expected[guarantee],
-          actual: actual[guarantee],
-          actions: actions.slice(0, index + 1),
-        };
+        throw failure(guarantee, expected[guarantee], actual[guarantee]);
       }
     }
     if (current) {
@@ -570,9 +559,9 @@ async function replay(actions: readonly Action[], driver: ModelDriver) {
 
 function valid(
   actions: readonly Action[],
-  resource?: Scenario['resource'],
-  revokeInHook = false,
-  length: 'short' | 'long' = 'long'
+  resource: Scenario['resource'],
+  revokeInHook: boolean,
+  length: 'short' | 'long'
 ) {
   const release = actions.indexOf('release');
   const hookWithdrawal = revokeInHook ? actions.indexOf('restart') : -1;
@@ -681,56 +670,4 @@ function diagnostic(value: unknown) {
   return Array.isArray(value)
     ? `${value.length} ${value.length === 1 ? 'entry' : 'entries'}`
     : 'redacted';
-}
-
-export async function checkSequence(
-  seed: number,
-  actions: readonly Action[],
-  setup: () => Promise<ModelDriver>,
-  budget = 64
-) {
-  const driver = await setup();
-  const first = await replay(actions, driver);
-  if (!first) {
-    return;
-  }
-  if (first.unlabelled) {
-    budget = 0;
-  }
-  let failure = first;
-  // Keep the triggering action. Removing a suffix only reruns a prefix
-  // that already passed. Each other candidate gets a fresh fixture.
-  for (
-    let size = Math.floor(failure.actions.length / 2);
-    size;
-    size = Math.floor(size / 2)
-  ) {
-    for (let i = 1; i + size < failure.actions.length && budget > 0; i++) {
-      const candidate: Action[] = failure.actions.toSpliced(i, size);
-      if (!valid(candidate, driver.resource, driver.revokeInHook)) {
-        continue;
-      }
-      budget--;
-      // A broken deployment may prevent another setup. Keep the last
-      // confirmed reproducer in that case.
-      const shorter = await setup()
-        .then((fresh) => replay(candidate, fresh))
-        .catch(() => undefined);
-      if (
-        shorter &&
-        shorter.guarantee === first.guarantee &&
-        shorter.actions.at(-1) === first.actions.at(-1) &&
-        isDeepStrictEqual(shorter.expected, first.expected) &&
-        isDeepStrictEqual(shorter.actual, first.actual)
-      ) {
-        failure = shorter;
-        i = 0;
-      }
-    }
-  }
-  const { guarantee, expected, actual } = failure;
-  const resource = driver.resource ? ` resource=${driver.resource}` : '';
-  throw new Error(
-    `seed=${seed} guarantee=${guarantee} phase=${driver.conflict}${resource} expected=${diagnostic(expected)} actual=${diagnostic(actual)} replay=${failure.actions.join(',')}`
-  );
 }

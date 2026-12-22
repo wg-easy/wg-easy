@@ -25,10 +25,9 @@ test('distinguishes a rejected endpoint write from the successful retry', async 
   expect((await driver.step('maintain')).endpoint).toBe('198.51.100.1:51820');
 });
 
-// Allow for fresh SQLite fixtures while shrinking a failing seed.
 test.each(scenarios('long'))(
   'lifecycle sequence seed=$seed $resource $phase',
-  { timeout: 180_000 },
+  { timeout: 30_000 },
   async (scenario) => {
     await checkSequence(scenario.seed, sequence(scenario, 'long'), () =>
       admissionFault(scenario)

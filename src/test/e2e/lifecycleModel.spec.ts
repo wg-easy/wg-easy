@@ -34,54 +34,15 @@ for (const model of scenarios('short')) {
       await startPortHolder(app);
     }
     const scenario = await restartScenario(app, api, request);
-    const saved = await api.json(iface);
     const occupy = gateway
       ? 'ip -4 route add default dev lo table 600'
       : 'wg set wg-holder listen-port 51901';
-    const release = () =>
-      gateway
-        ? app.shell('ip -4 route del default dev lo table 600')
-        : app.shell(releasePort);
-    const defaults = async () =>
-      (await app.shell('ip -4 route show table all exact default'))
-        .split('\n')
-        .filter((route) => /\btable 600\b/.test(route));
-    // A reduced replay can end before the armed hook runs. Resetting the
-    // original network can then run that hook for the first time.
-    async function resetConflict() {
-      if (
-        !gateway ||
-        (await defaults()).some((route) => /\bdev lo\b/.test(route))
-      ) {
-        await release();
-      }
-    }
+    const release = gateway
+      ? 'ip -4 route del default dev lo table 600'
+      : releasePort;
 
-    let first = true;
     async function setup(): Promise<Driver> {
       const { client, peer } = scenario;
-      if (!first) {
-        await resetConflict();
-        if (gateway) {
-          await api.post(client, {
-            ...(await api.json(client)),
-            serverAllowedIps: [],
-          });
-        }
-        await api.post(iface, saved);
-        await api.post(iface + '/cidr', {
-          ipv4Cidr: saved.ipv4Cidr,
-          ipv6Cidr: saved.ipv6Cidr,
-        });
-        await api.post(iface + '/restart');
-        await api.post(client + '/enable');
-        await api.post(client, {
-          ...(await api.json(client)),
-          ipv4Address: '10.8.0.42',
-        });
-        await resetConflict();
-      }
-      first = false;
       const original = await scenario.arm(
         phase === 'early' ? 'preDown' : phase,
         phase === 'early' ? 'true' : occupy
@@ -112,7 +73,7 @@ for (const model of scenarios('short')) {
               await api.post(client + '/' + action);
               break;
             case 'release':
-              await release();
+              await app.shell(release);
               break;
             case 'restart': {
               const reply = await request.post(iface + '/restart', {
@@ -134,7 +95,11 @@ for (const model of scenarios('short')) {
           const status = await api.json(iface);
           const health = (await request.get('/api/health')).status();
           expect([204, 503]).toContain(health);
-          const routes = gateway ? await defaults() : [];
+          const routes = gateway
+            ? (await app.shell('ip -4 route show table all exact default'))
+                .split('\n')
+                .filter((route) => /\btable 600\b/.test(route))
+            : [];
           expect(routes.length).toBeLessThanOrEqual(1);
           if (routes.length) {
             expect(routes[0]).toMatch(/\bdev (?:lo|wg0)\b/);
@@ -169,6 +134,6 @@ for (const model of scenarios('short')) {
         },
       };
     }
-    await checkSequence(seed, sequence(model, 'short'), setup, 6);
+    await checkSequence(seed, sequence(model, 'short'), setup);
   });
 }

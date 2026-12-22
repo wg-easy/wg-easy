@@ -1,6 +1,6 @@
 import { createPinia, disposePinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { computed, ref, toRaw, type ComputedRef } from 'vue';
+import { computed, ref, type ComputedRef } from 'vue';
 
 import { useClientsStore } from '../../app/stores/clients';
 import type { LocalClient } from '../../app/utils/client';
@@ -32,11 +32,6 @@ const bulkFetch = vi.fn();
 let params: ComputedRef<Query>;
 let pinia: ReturnType<typeof createPinia>;
 
-function chartHistory(client: LocalClient) {
-  const { transferRxSeries, transferTxSeries } = toRaw(client);
-  return structuredClone({ transferRxSeries, transferTxSeries });
-}
-
 function page(pageNumber = 1, total = 51, pageSize = 25): Page {
   const start = (pageNumber - 1) * pageSize;
   return {
@@ -58,15 +53,12 @@ function page(pageNumber = 1, total = 51, pageSize = 25): Page {
 }
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['Date'] });
   pinia = createPinia();
   setActivePinia(pinia);
   data.value = page();
   error.value = null;
   refresh.mockReset();
-  refresh.mockImplementation(async () => {
-    vi.setSystemTime(Date.now() + 1000);
-  });
+  refresh.mockResolvedValue(undefined);
   bulkFetch.mockReset();
   bulkFetch.mockResolvedValue({ success: true });
   vi.stubGlobal('$fetch', bulkFetch);
@@ -83,7 +75,6 @@ beforeEach(() => {
 
 afterEach(() => {
   disposePinia(pinia);
-  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -241,20 +232,32 @@ describe('client list pagination', () => {
 
     data.value = page(2);
     data.value.clients[0]!.transferRx = 150;
+    data.value.clients[0]!.transferTx = 280;
     await store.refresh({ updateCharts: true });
     expect(params.value.page).toBe(2);
     expect(store.pagination.page).toBe(2);
     expect(store.clients?.[0]?.transferRxCurrent).toBe(50);
+    expect(store.clients?.[0]?.transferTxCurrent).toBe(80);
 
     data.value = page();
     data.value.clients[0]!.transferRx = 10000;
+    data.value.clients[0]!.transferTx = 20000;
     await store.setPage(1);
-    expect(store.clients?.[0]?.transferRxCurrent).toBe(0);
+    expect(store.clients?.[0]).toMatchObject({
+      transferRxCurrent: 0,
+      transferTxCurrent: 0,
+      transferRxSeries: [],
+      transferTxSeries: [],
+    });
     expect(store.clients).toHaveLength(25);
   });
 
   test('retains traffic baselines by client ID when sorting changes their order', async () => {
     const store = useClientsStore();
+    data.value = page(1, 2);
+    Object.assign(data.value.clients[0]!, { transferRx: 90, transferTx: 180 });
+    Object.assign(data.value.clients[1]!, { transferRx: 70, transferTx: 160 });
+    await store.refresh();
     data.value = page(1, 2);
     await store.refresh({ updateCharts: true });
 
@@ -275,6 +278,15 @@ describe('client list pagination', () => {
       [2, 80, 40],
       [1, 30, 70],
     ]);
+    expect(
+      store.clients?.map((client) => [
+        client.transferRxSeries[0]!.data.at(-1),
+        client.transferTxSeries[0]!.data.at(-1),
+      ])
+    ).toEqual([
+      [30, 40],
+      [10, 20],
+    ]);
   });
 
   test('keeps 50 chart samples and resumes from the latest totals after charts are paused', async () => {
@@ -287,8 +299,8 @@ describe('client list pagination', () => {
       data.value.clients[0]!.transferTx = 200 + sample * 3;
       await store.refresh({ updateCharts: true });
     }
-    const history = chartHistory(store.clients![0]!);
-    expect(history.transferRxSeries).toEqual([
+    const history = store.clients![0]!.transferRxSeries;
+    expect(history).toEqual([
       { name: 'Rx', data: Array.from({ length: 50 }, (_, i) => 11 + i * 2) },
     ]);
     expect(store.clients![0]!.transferTxSeries).toEqual([
@@ -296,13 +308,9 @@ describe('client list pagination', () => {
     ]);
 
     data.value!.clients[0]!.transferRx! += 100;
-    data.value!.clients[0]!.transferTx! += 50;
     await store.refresh();
     expect(store.clients![0]!.transferRxCurrent).toBe(100);
-    expect(store.clients![0]!).toMatchObject({
-      ...history,
-      transferTxCurrent: 50,
-    });
+    expect(store.clients![0]!.transferRxSeries).toEqual(history);
 
     data.value!.clients[0]!.transferRx! += 20;
     await store.refresh({ updateCharts: true });
@@ -311,103 +319,33 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(20);
   });
 
-  test('uses the time between observations for delayed polls and manual refreshes', async () => {
+  test.each([
+    ['Rx decreases', { transferRx: 12, transferTx: 250 }],
+    ['Tx decreases', { transferRx: 130, transferTx: 0 }],
+    [
+      'the peer key changes',
+      { publicKey: 'replacement', transferRx: 110, transferTx: 280 },
+    ],
+  ] as const)('starts both counters fresh when %s', async (_, next) => {
     const store = useClientsStore();
     data.value = page(1, 1);
     await store.refresh();
     const peer = data.value.clients[0]!;
-
-    vi.setSystemTime(Date.now() + 59_000);
-    Object.assign(peer, { transferRx: 130, transferTx: 800 });
+    Object.assign(peer, next);
     await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!).toMatchObject({
-      transferRxCurrent: 0.5,
-      transferTxCurrent: 10,
-    });
-    const history = chartHistory(store.clients![0]!);
-    expect(history.transferRxSeries[0]?.data.at(-1)).toBe(0.5);
-
-    refresh.mockImplementationOnce(async () => {
-      vi.setSystemTime(Date.now() + 250);
-    });
-    Object.assign(peer, { transferRx: 135, transferTx: 810 });
-    await store.refresh();
-    expect(store.clients![0]!).toMatchObject({
-      transferRxCurrent: 20,
-      transferTxCurrent: 40,
-      ...history,
-    });
-  });
-
-  test('keeps chart history when a manual refresh supersedes the first request after navigation', async () => {
-    const store = useClientsStore();
-    data.value = page(1, 1);
-    await store.refresh();
-    const peer = data.value.clients[0]!;
-    Object.assign(peer, { transferRx: 120, transferTx: 270 });
-    await store.refresh({ updateCharts: true });
-
-    const request = Promise.withResolvers<undefined>();
-    refresh.mockReturnValueOnce(request.promise);
-    const entering = store.refresh({ resetTrafficBaseline: true });
-    Object.assign(peer, { transferRx: 600, transferTx: 900 });
-    await store.refresh();
     expect(store.clients![0]!).toMatchObject({
       transferRxCurrent: 0,
       transferTxCurrent: 0,
     });
-    expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(20);
-
-    data.value = page(1, 1);
-    request.resolve(undefined);
-    await entering;
-    expect(store.clients![0]!).toMatchObject({
-      transferRx: 600,
-      transferTx: 900,
-    });
-    Object.assign(data.value.clients[0]!, { transferRx: 630, transferTx: 940 });
+    peer.transferRx! += 10;
+    peer.transferTx! += 20;
     await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxSeries[0]?.data.slice(-2)).toEqual([
-      20, 30,
+    expect(store.clients![0]!.transferRxSeries[0]!.data.slice(-2)).toEqual([
+      0, 10,
     ]);
-    expect(store.clients![0]!.transferTxSeries[0]?.data.slice(-2)).toEqual([
-      70, 40,
+    expect(store.clients![0]!.transferTxSeries[0]!.data.slice(-2)).toEqual([
+      0, 20,
     ]);
-  });
-
-  test('samples the new counters when a peer restarts between polls', async () => {
-    const store = useClientsStore();
-    data.value = page(1, 1);
-    await store.refresh();
-    data.value.clients[0]!.transferRx = 12;
-    data.value.clients[0]!.transferTx = 250;
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(12);
-    expect(store.clients![0]!.transferTxCurrent).toBe(250);
-    data.value.clients[0]!.transferRx = 19;
-    data.value.clients[0]!.transferTx = 0;
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(19);
-    expect(store.clients![0]!.transferTxCurrent).toBe(0);
-  });
-
-  test('samples both new counters after a key rotation even when both increased', async () => {
-    const store = useClientsStore();
-    data.value = page(1, 1);
-    await store.refresh();
-    Object.assign(data.value.clients[0]!, {
-      publicKey: 'replacement',
-      transferRx: 110,
-      transferTx: 280,
-    });
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(110);
-    expect(store.clients![0]!.transferTxSeries[0]?.data.at(-1)).toBe(280);
-    data.value.clients[0]!.transferRx = 120;
-    data.value.clients[0]!.transferTx = 300;
-    await store.refresh({ updateCharts: true });
-    expect(store.clients![0]!.transferRxCurrent).toBe(10);
-    expect(store.clients![0]!.transferTxCurrent).toBe(20);
   });
 
   test('starts counting traffic when a new peer has reported zero counters', async () => {
@@ -429,27 +367,35 @@ describe('client list pagination', () => {
     async (statsAvailable) => {
       const store = useClientsStore();
       data.value = page(1, 1);
-      await store.refresh();
-      Object.assign(data.value.clients[0]!, {
-        statsAvailable,
-        transferRx: null,
-        transferTx: null,
-      });
-      await store.refresh({ updateCharts: true });
-      expect(store.clients![0]!.transferRxCurrent).toBe(0);
-      data.value = page(1, 1);
-      Object.assign(data.value.clients[0]!, {
-        transferRx: 115,
-        transferTx: 230,
-      });
-      await store.refresh({ updateCharts: true });
-      expect(store.clients![0]!.transferRxCurrent).toBe(0);
-      expect(store.clients![0]!.transferTxCurrent).toBe(0);
-      data.value.clients[0]!.transferRx = 125;
-      data.value.clients[0]!.transferTx = 260;
-      await store.refresh({ updateCharts: true });
-      expect(store.clients![0]!.transferRxCurrent).toBe(10);
-      expect(store.clients![0]!.transferTxCurrent).toBe(30);
+      const peer = data.value.clients[0]!;
+      for (const [total, delta, lastSample] of [
+        [100, 0, 0],
+        [110, 10, 10],
+        [null, null, 10],
+        [900, 0, 0],
+        [905, 5, 5],
+      ] as const) {
+        peer.statsAvailable = total !== null || statsAvailable;
+        peer.transferRx = total;
+        peer.transferTx = total;
+        await store.refresh({ updateCharts: true });
+        const client = store.clients![0]!;
+        if (delta === null) {
+          expect(client).toMatchObject({
+            statsAvailable,
+            transferRx: null,
+            transferTx: null,
+          });
+        } else {
+          expect(client).toMatchObject({
+            statsAvailable: true,
+            transferRxCurrent: delta,
+            transferTxCurrent: delta,
+          });
+        }
+        expect(client.transferRxSeries[0]!.data.at(-1)).toBe(lastSample);
+        expect(client.transferTxSeries[0]!.data.at(-1)).toBe(lastSample);
+      }
     }
   );
 
@@ -467,23 +413,20 @@ describe('client list pagination', () => {
 
       if (failure === 'throw') {
         refresh.mockRejectedValueOnce(new Error('Network failure'));
-        await expect(store.refresh({ updateCharts: true })).rejects.toThrow(
-          'Network failure'
-        );
+        await expect(store.refresh()).rejects.toThrow('Network failure');
       } else {
         error.value = new Error('Network failure');
-        await store.refresh({ updateCharts: true });
+        await store.refresh();
+        error.value = null;
       }
       expect(store.clients).toBe(displayed);
       expect(store.selectedIds).toEqual([peer.id]);
       expect(store.pagination).toMatchObject({ page: 1, total: 1 });
 
-      error.value = null;
       Object.assign(peer, { transferRx: 500, transferTx: 800 });
       await store.refresh({ updateCharts: true });
       const recovered = store.clients![0]!;
       expect(recovered).toMatchObject({
-        id: peer.id,
         transferRxCurrent: 0,
         transferTxCurrent: 0,
       });
@@ -493,7 +436,6 @@ describe('client list pagination', () => {
       Object.assign(peer, { transferRx: 510, transferTx: 820 });
       await store.refresh({ updateCharts: true });
       expect(store.clients![0]!).toMatchObject({
-        id: peer.id,
         transferRxCurrent: 10,
         transferTxCurrent: 20,
       });
@@ -505,13 +447,12 @@ describe('client list pagination', () => {
     async (failure) => {
       const store = useClientsStore();
       data.value = page(1, 1);
-      await store.refresh();
+      const peer = data.value.clients[0]!;
       const request = Promise.withResolvers<undefined>();
       refresh.mockReturnValueOnce(request.promise);
       const oldPoll = store.refresh();
-      const peer = data.value.clients[0]!;
-      Object.assign(peer, { transferRx: 130, transferTx: 270 });
       await store.refresh();
+
       if (failure === 'throw') {
         request.reject(new Error('Network failure'));
         await expect(oldPoll).rejects.toThrow('Network failure');
@@ -521,10 +462,10 @@ describe('client list pagination', () => {
         await oldPoll;
         error.value = null;
       }
-      Object.assign(peer, { transferRx: 170, transferTx: 320 });
+
+      Object.assign(peer, { transferRx: 140, transferTx: 250 });
       await store.refresh({ updateCharts: true });
       expect(store.clients![0]!).toMatchObject({
-        id: peer.id,
         transferRxCurrent: 40,
         transferTxCurrent: 50,
       });

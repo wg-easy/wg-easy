@@ -1,59 +1,6 @@
 import { expect, test } from './fixtures';
 import { clientCard, login } from './helpers';
 
-test('starts a new traffic sample when returning from the client editor', async ({
-  api,
-  page,
-}) => {
-  const name = 'Traffic client';
-  await api.create(name);
-  const list = await api.json('/api/client');
-  const peer = list.clients[0];
-  Object.assign(peer, { transferRx: 100, transferTx: 200 });
-  const initial = structuredClone(list);
-  const nextPoll = Promise.withResolvers<undefined>();
-  const checked = Promise.withResolvers<undefined>();
-  let samples = 0;
-  await page.route(/\/api\/client\?/, async (route) => {
-    if (route.request().headers()['x-wg-sample'] !== 'return') {
-      await route.fulfill({ json: initial });
-      return;
-    }
-    // Serve the navigation baseline and next sample exactly once each.
-    const sample = samples++;
-    if (sample === 1) {
-      await nextPoll.promise;
-    } else if (sample > 1) {
-      await checked.promise;
-    }
-    await route.fulfill({ json: list });
-  });
-  await page.clock.setFixedTime(new Date('2030-01-01T00:00:00Z'));
-  await login(page);
-  const card = clientCard(page, name);
-  await expect(card.getByText('100 B', { exact: true })).toBeVisible();
-  await card.getByRole('link', { name, exact: true }).click();
-  await expect(page.getByLabel('Name', { exact: true })).toHaveValue(name);
-  await page.clock.setFixedTime(new Date('2030-01-01T00:05:00Z'));
-  // A delayed poll from the previous page has no return marker.
-  await page.setExtraHTTPHeaders({ 'x-wg-sample': 'return' });
-  Object.assign(peer, { transferRx: 900, transferTx: 800 });
-  try {
-    await page.getByRole('main').getByRole('link', { name: 'Clients' }).click();
-    await expect(card.getByText('900 B', { exact: true })).toBeVisible();
-    const rates = card.getByText(/ B\/s/);
-    await expect(rates).toHaveText(['0 B/s', '0 B/s']);
-
-    Object.assign(peer, { transferRx: 901, transferTx: 870 });
-    await page.clock.setFixedTime(new Date('2030-01-01T00:05:02Z'));
-    nextPoll.resolve(undefined);
-    await expect(rates).toHaveText(['35 B/s', '0.5 B/s']);
-  } finally {
-    nextPoll.resolve(undefined);
-    checked.resolve(undefined);
-  }
-});
-
 test('shows unavailable statistics for a saved peer waiting for endpoint resolution', async ({
   api: { create, headers, json, post },
   page,
