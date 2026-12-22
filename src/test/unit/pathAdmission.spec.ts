@@ -5,6 +5,7 @@ import { expect, onTestFinished, test } from 'vitest';
 
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
 import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
+import { testKey } from '../helpers/wireguardKeys';
 
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { WG_ENV } from '#server/utils/config';
@@ -20,6 +21,68 @@ function ipv4Only() {
 async function readLink(dir: string) {
   return JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
 }
+
+test.each(['warm restart', 'cold start', 'cold start with PreUp'])(
+  '%s uses one DNS answer for both peer ports and the route MTU',
+  async (scenario) => {
+    const warm = scenario === 'warm restart';
+    const { dir, driver, control, store, observe } = await simulatedHost(
+      warm ? 'test "$(cat "$WG_TEST_HOST/dns")" = 10.91.0.77' : '',
+      { automaticMTU: true }
+    );
+    await driver.step('save');
+    if (!warm) {
+      await lifecycle.stop();
+    }
+    await store.clients.update(1, { serverEndpoint: 'peer.test:51821' });
+    await store.clients.insert({
+      ...(await store.clients.get(1))!,
+      id: 2,
+      name: 'B',
+      publicKey: testKey(79),
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+      serverEndpoint: 'peer.test:51822',
+    });
+    // Only the second peer uses this narrow uplink. A second lookup would
+    // send either peer into the replacement tunnel's connected pool.
+    await control(
+      'uplink',
+      JSON.stringify({ prefix: '198.51.100.77/32', peerPort: 51822, mtu: 1450 })
+    );
+    await control('next-dns', '10.91.0.77');
+    if (scenario === 'cold start with PreUp') {
+      await control('dns');
+      await store.hooks.update({
+        preUp:
+          'test ! -s "$WG_TEST_HOST/dns" && echo 198.51.100.77 > "$WG_TEST_HOST/dns"',
+      });
+    } else {
+      await control('dns', '198.51.100.77');
+    }
+    if (warm) {
+      await lifecycle.restart();
+    } else {
+      await lifecycle.start();
+    }
+    expect(await readFile(join(dir, 'dns'), 'utf8')).toBe('10.91.0.77');
+    expect(await observe()).toMatchObject({
+      ready: true,
+      publications: 1,
+      hookRuns: 1,
+    });
+    const link = await readLink(dir);
+    expect(link.Addresses).toContain('10.91.0.1/24');
+    expect(link.Device.Peers).toMatchObject([
+      { Endpoint: { IP: '198.51.100.77', Port: 51821 } },
+      { Endpoint: { IP: '198.51.100.77', Port: 51822 } },
+    ]);
+    expect(link.MTU).toBe(1390);
+    expect(
+      (await readFile(join(dir, 'wg0.conf'), 'utf8')).match(/^Endpoint = .+$/gm)
+    ).toEqual(['Endpoint = peer.test:51821', 'Endpoint = peer.test:51822']);
+  }
+);
 
 test("checks a global endpoint's zone against the selected replacement driver", async () => {
   // A primary interface name cannot occupy all 16 bytes of IFNAMSIZ.

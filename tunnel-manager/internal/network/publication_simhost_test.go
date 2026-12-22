@@ -3,6 +3,7 @@
 package network
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -287,7 +288,6 @@ func TestGrantDeadline(t *testing.T) {
 					t.Fatal(err)
 				}
 				plan := servingPlan(config, routes)
-				plan.awaitRefresh = true
 				if _, err := m.executeStart("wg0", vpn.WireGuard, plan); err != nil {
 					t.Fatal(err)
 				}
@@ -309,6 +309,29 @@ func TestGrantDeadline(t *testing.T) {
 			})
 		})
 	}
+	// A grant can expire after SQLite reads the fingerprint but before the
+	// worker receives it. Reject before exporting the proposed listener.
+	t.Run("activate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			m, s := simulatedTunnel(t)
+			peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
+			deadline := time.Now().Add(time.Hour)
+			peer.GrantExpiresAt = deadline.UnixMilli()
+			s.Clients = []ClientSettings{peer}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			reply := preparedRestartReply(t, m, s)
+			<-time.After(time.Until(deadline))
+			if _, err := m.Reconcile(reply); !errors.Is(err, ErrStaleSnapshot) {
+				t.Fatalf("expired activation: %v", err)
+			}
+			if cfg, err := os.ReadFile(filepath.Join(simhost.Dir, "wg0.conf")); err != nil || !strings.Contains(string(cfg), "ListenPort = 51820") {
+				t.Fatalf("expired proposal replaced the previous export: %v", err)
+			}
+			if _, err := m.Reconcile(reply); !errors.Is(err, ErrInvalidReconcile) {
+				t.Fatalf("replayed expired activation: %v", err)
+			}
+		})
+	})
 	t.Run("acknowledge", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			m, s := simulatedTunnel(t)
@@ -367,11 +390,20 @@ func TestGrantDeadline(t *testing.T) {
 	t.Run("rebuild", func(t *testing.T) {
 		m, s := simulatedTunnel(t)
 		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
-		m.generation("wg0").base.rebuild = true
 		peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
 		peer.GrantExpiresAt = time.Now().UnixMilli()
 		s.Clients = []ClientSettings{peer}
-		if err := m.RecoverServing("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
+		fault := filepath.Join(simhost.Dir, "fault")
+		if err := os.WriteFile(fault, []byte("read-device"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.ApplySettings("wg0", s); !errors.Is(err, ErrAccessPending) || !strings.Contains(err.Error(), "read-device") || m.Outcome("wg0").Next != Rebuild {
+			t.Fatalf("failed grant check did not suspend the tunnel: %v", err)
+		}
+		if err := os.Remove(fault); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Maintain("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
 			t.Fatalf("restored expired peer: %v", err)
 		}
 	})
@@ -408,7 +440,7 @@ func TestUnfilteredGuardAdmission(t *testing.T) {
 	if err := os.WriteFile(fault, []byte("ip6tables"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PrepareRestart("wg0", nil, s); err == nil || !strings.Contains(err.Error(), "ip6tables") {
+	if _, err := m.PrepareRestart("wg0", s); err == nil || !strings.Contains(err.Error(), "ip6tables") {
 		t.Fatalf("missing guard listing escaped admission: %v", err)
 	}
 	if err := os.Remove(fault); err != nil {
@@ -440,5 +472,32 @@ func TestFailedStartupConfirmation(t *testing.T) {
 	current, err := simhost.Read()
 	if err != nil || current != nil && current.Up && len(current.Device.Peers) > 0 {
 		t.Fatalf("unconfirmed grants remained usable: %v", err)
+	}
+}
+
+// A restart without renumbering still waits for a new snapshot after teardown.
+func preparedRestartReply(t *testing.T, m *Manager, s Startup) ReconcileRequest {
+	t.Helper()
+	restartRequest := ReconcileRequest{Name: "wg0", Intent: restart}
+	s.Device.ListenPort++
+	if _, err := m.runFixture(&restartRequest, vpn.WireGuard, s, requestSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	return restartRequest
+}
+
+// Disconnect can cancel a session while the worker still has a reply queued.
+func TestCancelledPreparedRestart(t *testing.T) {
+	m, s := simulatedTunnel(t)
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+	_, disconnect, end := m.OpenSession()
+	defer end()
+	restartRequest := preparedRestartReply(t, m, s)
+	disconnect()
+	if _, err := m.Reconcile(restartRequest); !errors.Is(err, context.Canceled) || m.AwaitingResponse() || m.Outcome("wg0").Operation == activate {
+		t.Fatalf("accepted snapshot after cancellation: %v (%+v)", err, m.Outcome("wg0"))
+	}
+	if link, err := simhost.Read(); err != nil || link != nil {
+		t.Fatalf("started cancelled proposal: %v (%v)", link != nil, err)
 	}
 }

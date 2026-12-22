@@ -73,7 +73,7 @@ func TestAmneziaCapabilityPreflight(t *testing.T) {
 	} {
 		s.Device.Amnezia = &tc.settings
 		saveErr := manager.Check(deviceProbe(name, s))
-		_, restartErr := manager.PrepareRestart(name, nil, s)
+		_, restartErr := manager.PrepareRestart(name, s)
 		for _, err := range []error{saveErr, restartErr} {
 			if version >= tc.minimum && err != nil || version < tc.minimum && !errors.Is(err, vpn.ErrAmneziaSettings) {
 				t.Fatalf("backend %v, minimum %v: preflight returned %v", version, tc.minimum, err)
@@ -118,7 +118,7 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	}
 	fresh := read()
 	s.Device.Amnezia = &vpn.AmneziaSettings{I3: new("<b 0x1>")}
-	_, restartErr := manager.PrepareRestart(name, nil, s)
+	_, restartErr := manager.PrepareRestart(name, s)
 	for _, err := range []error{restartErr, manager.Check(deviceProbe(name, s))} {
 		if err == nil || !strings.Contains(err.Error(), "I3") {
 			t.Fatalf("preflight accepted invalid I3: %v", err)
@@ -178,7 +178,7 @@ func TestClearSavedAmneziaSettings(t *testing.T) {
 	}
 	s.Device.Amnezia = &vpn.AmneziaSettings{}
 	s.Device.ListenPort++
-	if err := manager.ApplySettings(name, s); errors.Is(err, network.ErrPendingTransport) {
+	if err := manager.ApplySettings(name, s); err == nil && manager.Outcome(name).Terminal.RestartReason == network.ErrPendingTransport.Error() {
 		if o := manager.Outcome(name); o.RestartCause != network.Transport || !o.RestartRequired || o.SyncPending || o.Next != network.Maintain {
 			t.Fatalf("staged transport reset: %+v", o)
 		}
@@ -261,9 +261,7 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	s.Clients[1].ServerEndpoint = s.Clients[0].ServerEndpoint
 	check(1376) // Both peers now use the same known IPv4 path.
 	s.Device.Amnezia.S4 = new(160)
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingTransport) {
-		t.Fatalf("expected staged padding: %v", err)
-	}
+	m.ExpectStagedSave(t, name, s, network.ErrPendingTransport)
 	if err := replace(m, name, vpn.AmneziaWG, s); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +269,7 @@ func TestAmneziaAutomaticMTU(t *testing.T) {
 	// Check a passive peer on restart (its learned IPv4 address will be lost),
 	// a peer without an underlay route, and a known IPv6 path on the same WAN.
 	s.Clients[1].ServerEndpoint = nil
-	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
+	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "below the IPv6 minimum of 1280") {
 		t.Fatalf("restart with an unknown path: %v", err)
 	}
 	for _, endpoint := range []string{"[2001:db8:2::2]:51820", "[2001:db8:1::2]:51820"} {
@@ -310,7 +308,7 @@ func TestColdAmneziaMTUMatchesStartup(t *testing.T) {
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
 	check := func(label string, wantMTU int) {
 		t.Helper()
-		checkErr := m.CheckStart(name, "amneziawg", nil, s)
+		checkErr := m.CheckStart(name, "amneziawg", s)
 		link, err := m.StartTunnel(name, "amneziawg", s)
 		if wantMTU == 0 {
 			if !errors.Is(checkErr, network.ErrAutomaticMTU) || !errors.Is(err, network.ErrAutomaticMTU) {
@@ -336,7 +334,7 @@ func TestColdAmneziaMTUMatchesStartup(t *testing.T) {
 	check("wide host route", 1376)
 	s.Clients[0].ServerEndpoint = new("localhost:51821")
 	// Local delivery uses loopback. DNS must not imply a roaming peer.
-	if err := m.CheckStart(name, "amneziawg", nil, s); err != nil {
+	if err := m.CheckStart(name, "amneziawg", s); err != nil {
 		t.Fatalf("DNS peer was constrained by the narrow default: %v", err)
 	}
 	if _, err := m.StartTunnel(name, "amneziawg", s); err != nil {
@@ -447,12 +445,12 @@ func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The global destination can use the narrow default after the down hook.
-	if _, err := m.PrepareRestart(name, nil, s); (control.Userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!control.Userspace && err != nil) {
+	if _, err := m.PrepareRestart(name, s); (control.Userspace && !errors.Is(err, network.ErrAutomaticMTU)) || (!control.Userspace && err != nil) {
 		t.Fatalf("global endpoint MTU fallback: %v", err)
 	}
 	s.Clients[0].ServerEndpoint = new("[fe80::2%wide]:51820")
 	if control.Userspace {
-		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "interface zone") {
+		if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "interface zone") {
 			t.Fatalf("restart accepted a scoped endpoint: %v", err)
 		}
 		if err := m.Stop(name); err != nil {
@@ -463,18 +461,18 @@ func TestAmneziaMTUPreflightUsesScopedDefaults(t *testing.T) {
 		}
 		return
 	}
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("an unrelated default blocked the scoped endpoint: %v", err)
 	}
 	second := testClients(testKey(t))[0]
 	second.ID, second.IPv4Address, second.IPv6Address = 2, "10.8.0.3", "fd08::3"
 	s.Clients = append(s.Clients, second)
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("unknown endpoint did not consider the narrow default: %v", err)
 	}
 	s.Clients = s.Clients[:1]
 	runCommand(t, "ip", "-6", "route", "add", "default", "dev", "wide", "metric", "200", "mtu", "1300")
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("scoped endpoint did not consider the default on its own interface: %v", err)
 	}
 }
@@ -552,10 +550,8 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	if err := saveCheck(); err != nil {
 		t.Fatalf("padding save dropped the learned IPv4 path: %v", err)
 	}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingTransport) {
-		t.Fatal(err)
-	}
-	_, err := m.PrepareRestart(name, nil, s)
+	m.ExpectStagedSave(t, name, s, network.ErrPendingTransport)
+	_, err := m.PrepareRestart(name, s)
 	assertRejected(err)
 
 	// The old path can carry S4=120. The proposed replacement endpoint cannot.
@@ -572,17 +568,15 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	if err := saveCheck(); err != nil {
 		t.Fatalf("padding save used the staged port: %v", err)
 	}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingTransport) {
-		t.Fatal(err)
-	}
-	_, err = m.PrepareRestart(name, nil, s)
+	m.ExpectStagedSave(t, name, s, network.ErrPendingTransport)
+	_, err = m.PrepareRestart(name, s)
 	assertRejected(err)
 
 	// A blocked restart must not apply the proposed padding or MTU.
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "602")
 	s.Device.Amnezia.S4 = new(100)
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, policy.ErrPriorities) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, policy.ErrPriorities) {
 		t.Fatalf("expected occupied routing priority, got %v", err)
 	}
 	if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || current.MTU != 1376 {
@@ -635,14 +629,14 @@ func TestBlockedRestartExportsServingAmneziaSettings(t *testing.T) {
 		if operation == "apply" {
 			err = m.ApplySettings(name, s)
 		} else {
-			_, err = m.PrepareRestart(name, nil, s)
+			_, err = m.PrepareRestart(name, s)
 		}
-		var want error = policy.ErrMark
 		if operation == "apply" {
-			want = network.ErrPendingDefaultRoutes
-		}
-		if !errors.Is(err, want) {
-			t.Fatalf("%s: expected %v, got %v", operation, want, err)
+			if err != nil || !strings.Contains(m.Outcome(name).Terminal.RestartReason, network.ErrPendingDefaultRoutes.Error()) {
+				t.Fatalf("gateway not staged: %v (%+v)", err, m.Outcome(name))
+			}
+		} else if !errors.Is(err, policy.ErrMark) {
+			t.Fatalf("expected conflicting mark: %v", err)
 		}
 		live, err := vpn.OpenDevice(t.Context(), m, name)
 		if err != nil {
@@ -677,16 +671,16 @@ func TestRestartMTUBehindDepartingPool(t *testing.T) {
 	s.Network.IPv4CIDR = "10.9.0.0/24"
 	s.Clients[0].IPv4Address = "10.9.0.2"
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("missed narrow uplink route behind the serving pool: %v", err)
 	}
 	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "dev", "wan", "mtu", "1400")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("rejected usable surviving uplink: %v", err)
 	}
 	runCommand(t, "ip", "route", "del", "default", "dev", "wan")
 	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "nexthop", "dev", name, "nexthop", "dev", "wan")
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("counted an inline IPv4 route removed with the serving device: %v", err)
 	}
 }
@@ -712,7 +706,7 @@ func TestRestartMTUBeforePostUpRule(t *testing.T) {
 	}
 	requireAmneziaS4(t, m, name)
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(100)}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("preflight accepted padding that only fits after PostUp: %v", err)
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
@@ -738,24 +732,24 @@ func TestRestartMTUWithUnknownHookMark(t *testing.T) {
 	requireAmneziaS4(t, m, name)
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(40)}
 	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "table", "600")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("unmarked replacement unexpectedly used table 600: %v", err)
 	}
 	s.Hooks.PreUp = "awg set %i fwmark 77"
 	for _, endpoint := range []*string{nil, new("192.0.2.2:51821")} {
 		s.Clients[0].ServerEndpoint = endpoint
-		if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+		if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 			t.Fatalf("preflight missed the hook-selected default: %v", err)
 		}
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "ipproto", "tcp", "table", "600")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("a TCP rule constrained the UDP endpoint: %v", err)
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "fwmark", "77", "ipproto", "udp", "to", "198.51.100.0/24", "table", "600")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("a marked rule for another destination constrained the endpoint: %v", err)
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
@@ -763,18 +757,14 @@ func TestRestartMTUWithUnknownHookMark(t *testing.T) {
 	// A wide host route currently wins, but the hook could leave the
 	// replacement using the narrower eligible default.
 	runCommand(t, "ip", "route", "add", "192.0.2.2/32", "dev", "wan", "table", "600")
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) || !strings.Contains(err.Error(), "explicit MTU") {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) || !strings.Contains(err.Error(), "explicit MTU") {
 		t.Fatalf("expected advice to set an explicit MTU: %v", err)
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || got.MTU != link.MTU || !m.Ready(t.Context(), name) {
 		t.Fatalf("preflight disturbed the serving tunnel: %+v (%v)", got, err)
 	}
 	s.MTU = 1280
-	ticket, err := m.PrepareStart(name, "amneziawg", true, true, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := m.Activate(name, "amneziawg", ticket); err != nil || got.MTU != 1280 || !m.Ready(t.Context(), name) {
+	if got, err := m.RestartTunnel(name, "amneziawg", s); err != nil || got.MTU != 1280 || !m.Ready(t.Context(), name) {
 		t.Fatalf("explicit MTU retry: %+v (%v)", got, err)
 	}
 }
@@ -799,11 +789,7 @@ func TestRestartMTUWithChangedHooks(t *testing.T) {
 	s.Hooks.PreUp = "awg set %i fwmark 77"
 	s.Hooks.PostUp = "ip route replace default dev wan mtu 1450 table 601"
 	s.Hooks.PostDown = "true"
-	ticket, err := m.PrepareStart(name, "amneziawg", true, true, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	link, err := m.Activate(name, "amneziawg", ticket)
+	link, err := m.RestartTunnel(name, "amneziawg", s)
 	if err != nil || link.MTU != 1374 || !m.Ready(t.Context(), name) {
 		t.Fatalf("marked path after PostUp: got %+v (%v), want MTU 1374", link, err)
 	}
@@ -812,16 +798,16 @@ func TestRestartMTUWithChangedHooks(t *testing.T) {
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "1300", "table", "600")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "to", "203.0.113.0/24", "table", "600")
 	s.Device.Amnezia.S4 = new(64)
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("unrelated destination constrained MTU: %v", err)
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "ipproto", "udp", "dport", "443", "table", "600")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("unrelated UDP destination port constrained MTU: %v", err)
 	}
 	s.Clients[0].ServerEndpoint = new("192.0.2.2:443")
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("missed matching UDP port: %v", err)
 	}
 }
@@ -846,7 +832,7 @@ func TestRestartMTUAfterHookRemovesHostRoute(t *testing.T) {
 	}
 	requireAmneziaS4(t, m, name)
 	s.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrAutomaticMTU) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("accepted MTU based on a hook-owned route: %v", err)
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index {
@@ -854,7 +840,7 @@ func TestRestartMTUAfterHookRemovesHostRoute(t *testing.T) {
 	}
 	runCommand(t, "ip", "link", "set", "narrow", "mtu", "1500")
 	s.Device.Amnezia.S4 = new(160) // A known IPv4 endpoint leaves exactly 1280 bytes.
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("rejected a usable surviving route: %v", err)
 	}
 }
@@ -893,14 +879,14 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 		s.Device.Amnezia.I1 = &spec
 		s.Device.Amnezia.PacketFormats = map[string][]string{"I1": tc.formats}
 		saveErr := m.Check(deviceProbe(name, s))
-		_, restartErr := m.PrepareRestart(name, nil, s)
+		_, restartErr := m.PrepareRestart(name, s)
 		// Ask the actual daemon after both checks have finished.
 		writeErr := client.ConfigureDevice(name, wgtypes.Config{I1: &spec})
 		cold := s
 		device := *s.Device
 		device.ListenPort++
 		cold.Device = &device
-		if err := m.CheckStart(name+"-c", "amneziawg", nil, cold); (err == nil) != (writeErr == nil) {
+		if err := m.CheckStart(name+"-c", "amneziawg", cold); (err == nil) != (writeErr == nil) {
 			t.Fatalf("%q: cold preflight %v, daemon %v", spec, err, writeErr)
 		}
 		if writeErr == nil {
@@ -911,7 +897,7 @@ func TestAmneziaSignaturePreflight(t *testing.T) {
 			t.Fatalf("%q: expected signature rejection, got save %v, restart %v, daemon %v", spec, saveErr, restartErr, writeErr)
 		}
 		if writeErr == nil {
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatalf("keeping the existing signature %q: %v", spec, err)
 			}
 		}
@@ -944,11 +930,11 @@ func TestRollbackVerifiesPostUpMTUOnRetainedEndpoint(t *testing.T) {
 				if got := m.Outcome(name); !errors.Is(err, network.ErrRebuildRequired) || !errors.Is(err, network.ErrAutomaticMTU) || got.Ready || got.Next != network.Rebuild {
 					t.Fatalf("unsafe override was not rejected: %+v (%v)", got, err)
 				}
-				if err := m.RecoverServing(name, s); !errors.Is(err, network.ErrAutomaticMTU) || m.Ready(t.Context(), name) {
+				if err := m.Maintain(name, s); !errors.Is(err, network.ErrAutomaticMTU) || m.Ready(t.Context(), name) {
 					t.Fatalf("rebuild reinstated an unsafe PostUp override: %v", err)
 				}
 				runCommand(t, "ip", "route", "replace", "198.51.100.2/32", "dev", "wan", "mtu", "1500")
-				if err := m.RecoverServing(name, s); err != nil || !m.Ready(t.Context(), name) {
+				if err := m.Maintain(name, s); err != nil || !m.Ready(t.Context(), name) {
 					t.Fatalf("rebuild after restoring the route: %v", err)
 				}
 				return
@@ -1061,7 +1047,7 @@ func TestFailedMTURollbackRebuildsPreviousTransport(t *testing.T) {
 			t.Errorf("forced shutdown did not see %s", line)
 		}
 	}
-	if err := m.RecoverServing(name, s); err != nil {
+	if err := m.Maintain(name, s); err != nil {
 		t.Fatal(err)
 	}
 	check := func(mtu, padding int, next network.Action) {

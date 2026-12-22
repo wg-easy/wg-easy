@@ -21,7 +21,6 @@ type Startup struct {
 	AddressPlan        string              `json:"addressPlan,omitempty"`
 	ReplacementClients []ClientSettings    `json:"replacementClients,omitempty"` // Explicit restart after renumbering.
 	Clients            []ClientSettings    `json:"clients"`
-	ResolveEndpoints   bool                `json:"resolveEndpoints,omitempty"` // Cold check before committing new addresses.
 	Network            *NetworkSettings    `json:"network"`
 	Device             *vpn.DeviceSettings `json:"device"`
 	Firewall           *firewall.Config    `json:"firewall"`
@@ -31,7 +30,7 @@ type Startup struct {
 	DisableIPv6        bool                `json:"disableIpv6"`
 }
 
-// Only a requested start can authorize a client renumber. Drop the ticket
+// Only a requested start can authorize a client renumber. Drop the allocation
 // inputs when projecting settings for a live update or a restoration.
 type desiredConfig struct {
 	Clients      []ClientSettings    `json:"clients"`
@@ -62,7 +61,6 @@ func (s Startup) desired() desiredConfig {
 type tunnelConfig struct {
 	desiredConfig
 	driver        *restartDriver
-	replyFamilies []string // Families to recheck through teardown before this generation starts.
 	peerConfig    string
 	exportPeers   string // Public copy when rejected peer fields must stay out of hooks.
 	peers         []vpn.Peer

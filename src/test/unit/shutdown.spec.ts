@@ -39,6 +39,17 @@ test('a blocked restart reports its committed edit, cancels the queued save and 
   await expect(readFile(join(dir, 'link.json'))).rejects.toMatchObject({
     code: 'ENOENT',
   });
+  const journal = join(dir, '.wg-easy/go-hooks-wg0');
+  const held = await readFile(journal, 'utf8');
+  expect(JSON.parse(held)).toMatchObject({
+    phase: 'held',
+    failed: expect.stringContaining('PreDown'),
+  });
+  await expect(
+    readFile(join(dir, '.wg-easy/failed-post-up'))
+  ).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     await lifecycle.start();
@@ -56,6 +67,7 @@ test('a blocked restart reports its committed edit, cancels the queued save and 
     profile: [`Address = 10.8.0.42/32, ${driver.ipv6}/128`],
     hookRuns: 1,
   });
+  expect(await readFile(journal, 'utf8')).toBe(held);
   await restartAndVerify(driver);
   expect(await readFile(join(dir, 'post'), 'utf8')).toBe('finished\n');
 }, 15_000);
@@ -70,11 +82,11 @@ test.each(['peer', 'revoke'] as const)(
       transaction((tx) => {
         store.transaction = transaction;
         if (mode === 'peer') {
-          const get = tx.interfaces.get.bind(tx.interfaces);
-          tx.interfaces.get = async () => {
-            const network = await get();
+          const get = tx.users.get.bind(tx.users);
+          tx.users.get = async (id) => {
+            const user = await get(id);
             stopped = lifecycle.stop();
-            return network;
+            return user;
           };
         } else {
           stopped = lifecycle.stop();

@@ -175,7 +175,7 @@ type readResult struct {
 }
 
 // The reconciliation envelope has its own strict schema. A permissive Startup
-// decode could silently drop a ticket or address plan from a grant response.
+// decode could silently drop a token or address plan from a grant response.
 func decodeRequest(line []byte) *request {
 	req := new(request)
 	if json.Unmarshal(line, req) != nil {

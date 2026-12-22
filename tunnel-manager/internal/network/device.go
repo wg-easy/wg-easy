@@ -58,7 +58,7 @@ func (a *admission) selectDriver() error {
 	if a.old != nil {
 		s.driver, err = a.m.checkReplacementDriver(a.ctx, a.old, s.Device.Amnezia)
 	} else {
-		s.driver, err = newLinkDriver(a.ctx, a.kind, s.Device.Amnezia)
+		s.driver, err = a.m.coldDriver(a.ctx, a.kind, s.Device.Amnezia)
 	}
 	return err
 }

@@ -7,7 +7,6 @@ import (
 	"net/netip"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -19,22 +18,17 @@ func (m *Manager) lifetime(name string) context.Context {
 	return context.Background()
 }
 
-func (m *Manager) startTunnel(r reconciliation, kind string, input Startup) (link *Status, err error) {
-	name := r.Name
-	defer m.begin(r, start, input.Clients).finish(&err)
-	m.generation(name).replacement.clear()
-	if input.AddressPlan != "" {
-		return nil, errors.New("an address plan requires a prepared startup ticket")
-	}
-	s, err := input.startConfig(name)
+func (s Startup) startPlan(name string) (*startPlan, error) {
+	next, err := s.startConfig(name)
 	if err != nil {
 		return nil, err
 	}
-	routes, err := s.routePlan()
+	routes, err := next.routePlan()
 	if err != nil {
 		return nil, err
 	}
-	return m.executeStart(name, kind, startPlan{next: s, routes: routes, awaitPublication: r.current != nil})
+	plan := proposalPlan(next, routes, s)
+	return &plan, nil
 }
 
 // A startup owns all transient resources between create and publication.
@@ -109,7 +103,7 @@ func (x *startup) export() error {
 		}
 		x.configDir = dir
 	}
-	if x.addressPlan != "" && x.awaitPublication {
+	if x.addressPlan != "" {
 		// Only hooks may see a proposal until SQLite commits it.
 		return x.m.owner.CheckConfigTarget(x.name)
 	}
@@ -129,7 +123,7 @@ func (x *startup) restoreEndpoints() error {
 	record := &state.HookRecord{
 		// PostUp can add peers even if the initial set was empty. Down
 		// hooks need verified grants independently of the packet guards.
-		Unpublished: x.awaitPublication || x.awaitRefresh,
+		Unpublished: true,
 		GrantGuard:  x.needsGrantGuard(),
 		Name:        name,
 		Index:       m.generation(name).link.index,
@@ -158,12 +152,6 @@ func (x *startup) preUp() error {
 	s := x.next
 	if err := x.journal.Save(x.record, state.HookStarting); err != nil {
 		return err
-	}
-	if x.record.Filtering || x.record.GrantGuard || x.routes.defaults.automatic() != (policy.Families{}) || s.Hooks != (hooks.Commands{}) {
-		// The previous manager cannot recover host rules if this link disappears.
-		if err := x.journal.MarkLegacyHook(x.record); err != nil {
-			return err
-		}
 	}
 
 	if err := x.guardStartingLink(); err != nil {
@@ -311,14 +299,14 @@ func (x *startup) publish() error {
 	if err := x.checkGrants(); err != nil {
 		return err
 	}
-	if x.addressPlan != "" && x.awaitPublication {
+	if x.addressPlan != "" {
 		g.runtime.pendingExport = s.config
 	}
 	link.AddressPlan = x.record.AddressPlan
 	g.base, g.restore = base, nil
 	g.runtime.pendingRoutes = x.pendingRoutes != nil
 	// Even an empty restoration needs the post-hook grant snapshot.
-	x.m.setReady(x.name, !x.awaitRefresh)
+	x.m.setReady(x.name, !x.restoring)
 	x.link = link
 	return nil
 }

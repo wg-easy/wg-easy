@@ -1,12 +1,10 @@
 package network
 
 import (
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
-	"slices"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -20,13 +18,12 @@ var ErrRoutedReply = errors.New("routed reply firewall check failed")
 // SaveProbe can check host capabilities before a SQLite commit. Only a
 // restart proposal carries the network and grants needed to replace a link.
 type SaveProbe struct {
-	Name          string        `json:"name"`
-	FilterTables  bool          `json:"filterTables"`
-	ReplyFamilies []string      `json:"replyFamilies"`
-	DisableIPv6   bool          `json:"disableIpv6"`
-	MTU           int           `json:"mtu"`
-	Device        *ProbeDevice  `json:"device"`
-	Clients       []ProbeClient `json:"clients"`
+	Name         string        `json:"name"`
+	FilterTables bool          `json:"filterTables"`
+	DisableIPv6  bool          `json:"disableIpv6"`
+	MTU          int           `json:"mtu"`
+	Device       *ProbeDevice  `json:"device"`
+	Clients      []ProbeClient `json:"clients"`
 }
 
 type ProbeDevice struct {
@@ -65,7 +62,7 @@ func (m *Manager) Check(p SaveProbe) error {
 			return err
 		}
 	}
-	if err := m.checkReplyFamilies(ctx, p.ReplyFamilies); err != nil {
+	if err := m.checkReplies(ctx, p.FilterTables, !p.DisableIPv6); err != nil {
 		return err
 	}
 	if r == nil || p.Device == nil {
@@ -95,48 +92,36 @@ func withMTUGuidance(err error) error {
 	return err
 }
 
-// CheckStart checks a cold renumber or routed replies after recovery. PreUp can
-// establish DNS and routes, but startup needs a link and export before PreUp.
-func (m *Manager) CheckStart(name, kind string, families []string, input Startup) error {
-	m.generation(name).replacement.clear()
-	s, err := input.startConfig(name)
+// PreUp can establish DNS and routes, but startup needs a link and export
+// before PreUp. Check these before requesting a fresh snapshot from SQLite.
+func (m *Manager) prepareColdStart(name, kind string, input Startup) (*startPlan, error) {
+	plan, err := input.startPlan(name)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	routes, err := s.routePlan()
-	if err != nil {
-		return err
+	if err := m.admitColdStart(name, kind, plan); err != nil {
+		return nil, err
 	}
-	s.replyFamilies = slices.Clone(families)
-	plan := proposalPlan(s, routes, input)
-	if err := m.admitColdStart(name, kind, &plan, input.ResolveEndpoints); err != nil {
-		return err
-	}
-	m.generation(name).replacement.stage(&preparedRestart{Ticket: rand.Text(), startPlan: plan})
-	return nil
+	return plan, nil
 }
 
 // Restoration needs the same first-consumer checks as a cold replacement.
-// Only CheckStart may stage a proposal and issue its ticket.
-func (m *Manager) admitColdStart(name, kind string, plan *startPlan, resolve bool) error {
+func (m *Manager) admitColdStart(name, kind string, plan *startPlan) error {
 	ctx, cancel := m.operationContext(m.lifetime(name))
 	defer cancel()
-	check := admission{m: m, ctx: ctx, name: name, kind: kind, phase: coldStart, startPlan: plan, resolve: resolve}
+	check := admission{m: m, ctx: ctx, name: name, kind: kind, phase: coldStart, startPlan: plan}
 	return check.validate()
 }
 
-// PrepareRestart pins a proposal on the current generation. Its ticket
-// becomes valid only after Recover finishes teardown and all hook checks.
-func (m *Manager) PrepareRestart(name string, families []string, input Startup) (*preparedRestart, error) {
-	m.generation(name).replacement.clear()
+// PrepareRestart checks a proposal against the serving link. The caller
+// owns the proposal for the duration of this teardown only.
+func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error) {
 	r, err := m.recordForCheck(name)
 	if err != nil {
 		return nil, err
 	}
 	if r == nil {
-		ctx, cancel := m.operationContext(m.lifetime(name))
-		defer cancel()
-		return nil, m.checkReplyFamilies(ctx, families)
+		return nil, nil
 	}
 	saved, err := input.parseConfig()
 	if err != nil {
@@ -162,16 +147,10 @@ func (m *Manager) PrepareRestart(name string, families []string, input Startup) 
 	if err != nil {
 		return nil, m.rejectSettings(name, u, err)
 	}
-	if err := vpn.ValidatePeers(next.peers); err != nil {
-		return nil, m.rejectSettings(name, u, err)
-	}
 	nextPlan, err := next.routePlan()
 	if err != nil {
 		return nil, m.rejectSettings(name, u, err)
 	}
-	// Masked sites can become active after expiry. Use the families the
-	// caller computed against the proposed addresses throughout admission.
-	next.replyFamilies = slices.Clone(families)
 	candidate := proposalPlan(next, nextPlan, input)
 	if err := m.admitReplacement(r, &candidate); err != nil {
 		if _, conflict := errors.AsType[policy.AllocationError](err); !conflict && !errors.Is(err, ErrRouteConflict) {
@@ -179,9 +158,7 @@ func (m *Manager) PrepareRestart(name string, families []string, input Startup) 
 		}
 		return nil, m.reconcileServing(request, u, update, err)
 	}
-	proposal := &preparedRestart{Ticket: rand.Text(), running: u, startPlan: candidate}
-	m.generation(name).replacement.prepare(proposal)
-	return proposal, nil
+	return &candidate, nil
 }
 
 func (link *managedLink) hintsSaved(peers map[wgtypes.Key]netip.AddrPort) bool {

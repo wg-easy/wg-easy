@@ -69,9 +69,7 @@ describe('VPN operations', () => {
           expect(manager.cold.mock.lastCall?.[0].clients).toHaveLength(
             expired ? 0 : 1
           );
-          expect(manager.cold.mock.lastCall?.[0].replyFamilies).toEqual(
-            expired ? [] : ['IPv4']
-          );
+          expect((await manager.live()).peers).toHaveLength(expired ? 0 : 1);
           expect(manager.check).not.toHaveBeenCalled();
 
           for (const expiry of ['expired', 'expiring'] as const) {

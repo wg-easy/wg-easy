@@ -145,9 +145,9 @@ func TestWithdrawalPreservesIndependentWork(t *testing.T) {
 func TestDecidePublication(t *testing.T) {
 	r := reconciliation{Intent: restart}
 	c := controller{serving: true}
-	c, next := c.decide(r, event{step: replace, prepared: &preparedActivation{ticket: "ticket"}})
+	c, next := c.decide(r, event{step: replace, prepared: true})
 	if next != activatePrepared || c.serving {
-		t.Fatal("prepared ticket bypassed snapshot confirmation")
+		t.Fatal("prepared plan bypassed snapshot confirmation")
 	}
 	c, next = c.decide(r, event{
 		step: activatePrepared, verified: &verifiedActivation{operation: activate},

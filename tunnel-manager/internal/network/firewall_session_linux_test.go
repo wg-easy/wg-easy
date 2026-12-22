@@ -45,7 +45,7 @@ func TestReplyProbeRetriesAcrossManagerExit(t *testing.T) {
 	}
 	const foreign = "WG_CT_ABCDEFGHIJKLMNOP"
 	runCommand(t, iptables, "-N", foreign)
-	probe := func() error { return m.Check(network.SaveProbe{Name: "wg0", ReplyFamilies: []string{"IPv4"}}) }
+	probe := func() error { return m.Check(network.SaveProbe{Name: "wg0", FilterTables: true, DisableIPv6: true}) }
 	for range 2 {
 		if err := probe(); !errors.Is(err, network.ErrRoutedReply) {
 			t.Fatalf("locked probe: %v", err)
@@ -139,21 +139,35 @@ func (w *sessionOutput) send(input io.Writer, name, operation, kind string, s ne
 	}
 	params := map[string]any{"name": name, "intent": intent}
 	enc := json.NewEncoder(input)
-	if err := enc.Encode(map[string]any{"id": 2, "method": "tunnel.reconcile", "params": params}); err != nil {
+	request := func() (string, error) {
+		if err := enc.Encode(map[string]any{"id": 2, "method": "tunnel.reconcile", "params": params}); err != nil {
+			return "", err
+		}
+		select {
+		case token := <-w.token:
+			if token == "" {
+				return "", fmt.Errorf("no %s request", operation)
+			}
+			return token, nil
+		case <-w.stopped:
+			return "", fmt.Errorf("session exited before %s request", operation)
+		case <-time.After(5 * time.Second):
+			return "", fmt.Errorf("timed out waiting for %s request", operation)
+		}
+	}
+	token, err := request()
+	if err != nil {
 		return err
 	}
-	var token string
-	select {
-	case token = <-w.token:
-	case <-w.stopped:
-		return fmt.Errorf("session exited before %s request", operation)
-	case <-time.After(5 * time.Second):
-		return fmt.Errorf("timed out waiting for %s request", operation)
-	}
-	if token == "" {
-		return fmt.Errorf("no %s request", operation)
-	}
 	params["resume"] = map[string]any{"token": token, operation: data}
+	if operation == "cold" && *s.Firewall.Enabled {
+		// Filtered startup requests a fresh snapshot before the live write.
+		token, err = request()
+		if err != nil {
+			return err
+		}
+		params["resume"] = map[string]any{"token": token, "operation": "activate", "snapshot": strings.Repeat("a", 64)}
+	}
 	return enc.Encode(map[string]any{"id": 1, "method": "tunnel.reconcile", "params": params})
 }
 
@@ -171,7 +185,6 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 			s.Hooks.PostDown = "echo post >> " + hookOutput
 			binary, match := "iptables", "-S"
 			method := "tunnel.check"
-			var families []string
 			switch step {
 			case "start":
 				s.Firewall.Enabled = new(true)
@@ -181,7 +194,6 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 				s.Firewall.Enabled = new(true)
 				method = "tunnel.reconcile"
 			case "probe cleanup":
-				families = []string{"IPv4"}
 				binary, match = "iptables-restore", "--noflush"
 			case "gateway teardown":
 				s.RoutingTable = "auto"
@@ -189,12 +201,8 @@ func TestSessionEndInterruptsFirewallCommands(t *testing.T) {
 				binary, match = "ip6tables", "-D"
 				method = "tunnel.reconcile"
 			}
-			if step == "apply" {
+			if step != "start" {
 				network.StartPublishedForTest(t, m, name, "wireguard", s)
-			} else if step != "start" {
-				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-					t.Fatal(err)
-				}
 			}
 			realTool, err := exec.LookPath(binary)
 			if err != nil {
@@ -220,11 +228,9 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 			}
 			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 			params := map[string]any{"name": name}
-			if step == "check" {
+			if step == "check" || step == "probe cleanup" {
 				params["filterTables"] = true
 				params["disableIpv6"] = s.DisableIPv6
-			} else if step == "probe cleanup" {
-				params["replyFamilies"] = families
 			}
 			output := sessionOutput{token: make(chan string, 1), stopped: make(chan struct{})}
 			data, err := json.Marshal(params)
@@ -240,7 +246,7 @@ exec "$REAL_FIREWALL_TOOL" "$@"
 					eof <- sent
 				}()
 				if method == "tunnel.reconcile" {
-					operation := map[string]string{"start": "cold", "apply": "serving", "gateway teardown": "recover"}[step]
+					operation := map[string]string{"start": "cold", "apply": "serving", "gateway teardown": "replacement"}[step]
 					if err := output.send(sender, name, operation, "wireguard", s); err != nil {
 						t.Error(err)
 						return

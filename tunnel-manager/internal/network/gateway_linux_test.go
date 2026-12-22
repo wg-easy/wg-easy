@@ -97,16 +97,9 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 					s.Clients = testClients(key, gateway.site)
 					s.ReplacementClients = testClients(key, gateway.site)
 					s.ReplacementClients[0].IPv4Address = "10.19.0.2"
-					prepare := func() {
-						t.Helper()
-						if _, err := m.PrepareRestart(name, nil, s); err != nil {
-							t.Fatal(err)
-						}
-					}
-					prepare()
-					err = m.Recover(name, true)
+					_, err = m.RestartTunnel(name, "wireguard", s)
 					if !repair {
-						if !errors.Is(err, network.ErrRestartRejected) ||
+						if err == nil || (m.Outcome(name).Generation == network.Restored) != (phase == "PostDown") ||
 							(gateway.conflict != nil && !errors.Is(err, gateway.conflict)) ||
 							(gateway.name == "automatic tables" && !strings.Contains(err.Error(), "-t mangle")) ||
 							(gateway.name == "gateway match" && !strings.Contains(err.Error(), "addrtype")) {
@@ -127,7 +120,7 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 						}
 						// No hook remains to release the resource. Recheck before
 						// touching either the retained or the restored generation.
-						if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); err == nil ||
+						if _, err := m.RestartTunnel(name, "wireguard", s); err == nil ||
 							(gateway.conflict != nil && !errors.Is(err, gateway.conflict)) {
 							t.Fatalf("second gateway rejection: %v", err)
 						}
@@ -142,14 +135,9 @@ func TestReplacementGatewayAfterDownHooks(t *testing.T) {
 							t.Fatalf("wrong serving grants after second rejection: %v", grants)
 						}
 						runCommand(t, "bash", "-ec", gateway.free)
-						prepare()
-						err = m.Recover(name, true)
+						_, err = m.RestartTunnel(name, "wireguard", s)
 					}
 					if err != nil {
-						t.Fatal(err)
-					}
-					s.Clients = s.ReplacementClients
-					if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 						t.Fatal(err)
 					}
 					if got := runCommand(t, "ip", "-4", "addr", "show", "dev", name); !strings.Contains(got, "10.19.0.1/24") {
@@ -292,13 +280,13 @@ func testGatewayExtension(t *testing.T, module, site string) {
 	if err := m.Stop(name); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), " -C ") {
+	if err := m.CheckStart(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), " -C ") {
 		t.Fatalf("cold gateway without %s: %v", module, err)
 	}
 	if module == "MARK" {
 		// Only the IPv4 gateway marks unsolicited listener traffic.
 		s.Clients[0].ServerAllowedIPs = []string{"::/0"}
-		if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+		if err := m.CheckStart(name, "wireguard", s); err != nil {
 			t.Fatal("IPv6 gateway without the IPv4 listener target:", err)
 		}
 		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -323,7 +311,7 @@ func TestWithdrawPreviouslyRemovedGatewayRule(t *testing.T) {
 	if err := os.Remove(private); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "connmark") {
+	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "connmark") {
 		t.Fatalf("withdrawing a live rule without its match: %v", err)
 	}
 	if live, err := m.Status(name); err != nil || live == nil || live.Index != original.Index || !m.Ready(t.Context(), name) {
@@ -424,11 +412,11 @@ func TestRestartChecksGatewaySourceMark(t *testing.T) {
 	s := testStartup(t)
 	s.RoutingTable = "auto"
 	s.Clients = testClients(testKey(t), "0.0.0.0/0")
-	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
+	if err := m.CheckStart(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
 		t.Fatalf("cold IPv4 gateway preflight with a read-only source mark: %v", err)
 	}
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatalf("cold IPv6 gateway needed the IPv4 source mark: %v", err)
 	}
 	s.Clients[0].ServerAllowedIPs = nil
@@ -437,11 +425,11 @@ func TestRestartChecksGatewaySourceMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Clients[0].ServerAllowedIPs = []string{"::/0"}
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("IPv6 gateway needed the IPv4 source mark: %v", err)
 	}
 	s.Clients[0].ServerAllowedIPs = []string{"0.0.0.0/0"}
-	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
+	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "src_valid_mark") {
 		t.Fatalf("IPv4 gateway preflight with a read-only source mark: %v", err)
 	}
 	if serving, err := m.Status(name); err != nil || serving == nil || serving.Index != link.Index || !m.Ready(t.Context(), name) {
@@ -479,7 +467,7 @@ func testGatewayRestartTables(t *testing.T, withdraw bool) {
 	} else {
 		s.Clients[0].ServerAllowedIPs = []string{"::/0"}
 	}
-	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
 		t.Fatalf("preflight with missing IPv6 mangle table: %v", err)
 	}
 	if err := replace(m, name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
@@ -492,7 +480,7 @@ func testGatewayRestartTables(t *testing.T, withdraw bool) {
 		if err := m.Stop(name); err != nil {
 			t.Fatal(err)
 		}
-		if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
+		if err := m.CheckStart(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "-t mangle") {
 			t.Fatalf("cold gateway preflight with missing IPv6 mangle table: %v", err)
 		}
 	}
@@ -509,17 +497,17 @@ func TestColdGatewayPriorities(t *testing.T) {
 	// skip the operator's policy between the jump and the new rule.
 	for _, target := range []string{"32764", "32765"} {
 		runCommand(t, "ip", "-6", "rule", "add", "pref", "100", "goto", target)
-		if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, policy.ErrPriorities) || !strings.Contains(err.Error(), target) {
+		if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, policy.ErrPriorities) || !strings.Contains(err.Error(), target) {
 			t.Errorf("cold gateway accepted a jump to %s: %v", target, err)
 		}
 		runCommand(t, "ip", "-6", "rule", "del", "pref", "100")
 	}
 	runCommand(t, "ip", "-6", "rule", "add", "pref", "32765", "lookup", "100")
-	if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "priorit") {
+	if err := m.CheckStart(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "priorit") {
 		t.Fatalf("cold gateway accepted an occupied priority: %v", err)
 	}
 	s.Hooks.PreUp = "ip -6 rule del pref 32765"
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal("PreUp can free the gateway priority:", err)
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -544,7 +532,7 @@ func TestAutomaticGatewayRecovery(t *testing.T) {
 		s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
 		// With no proposed PreUp hook, priorities must be free now.
 		s.Hooks.PreUp = ""
-		if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "priorities") {
+		if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "priorities") {
 			t.Fatalf("expected a priority conflict: %v", err)
 		}
 		if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index {
@@ -687,19 +675,19 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 			} else {
 				changed := s
 				changed.Hooks.PreUp = strings.ReplaceAll(s.Hooks.PreUp, "\n", " ")
-				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark after a command became a comment: %v", err)
 				}
 				changed = s
 				changed.MTU = 1400
-				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark with different MTU: %v", err)
 				}
 				// The same hook text and environment can choose a different mark
 				// after reading a changed peer list in $CONFIG_FILE.
 				changed = s
 				changed.Clients = testClients(key, "::/0", "2001:db8:9::/64")
-				if _, err := m.PrepareRestart(name, nil, changed); !errors.Is(err, policy.ErrMark) {
+				if _, err := m.PrepareRestart(name, changed); !errors.Is(err, policy.ErrMark) {
 					t.Fatalf("reused old PreUp mark with different config file: %v", err)
 				}
 			}
@@ -714,7 +702,7 @@ func TestRestartPreflightsAutomaticMark(t *testing.T) {
 			// An old, manager-installed 'not fwmark' rule must not pin the
 			// next generation to a mark a new host rule now occupies.
 			runCommand(t, "ip", "rule", "add", "pref", "99", "fwmark", mark, "table", "602")
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatalf("check against the old generation's rules: %v", err)
 			}
 		})
@@ -877,7 +865,7 @@ func testGatewayInstallAfterPreparation(t *testing.T, fault string) {
 	s.RoutingTable = "auto"
 	s.Firewall.Enabled = new(true)
 	s.Clients = testClients(testKey(t), "::/0")
-	ticket, err := m.PrepareStart(name, "wireguard", false, false, []string{"IPv6"}, s)
+	prepared, err := m.PrepareStart(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -903,7 +891,7 @@ exec "$REAL_IP6TABLES" "$@"
 	}
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", dir+":"+path)
-	if _, err := m.Activate(name, "wireguard", ticket); err == nil || !strings.Contains(err.Error(), fault) {
+	if _, err := prepared(); err == nil || !strings.Contains(err.Error(), fault) {
 		t.Fatalf("gateway activation: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil || m.Ready(t.Context(), name) {
@@ -916,7 +904,7 @@ exec "$REAL_IP6TABLES" "$@"
 	}
 	runCommand(t, "ip6tables", "-t", "mangle", "-C", "PREROUTING", "-i", "other0", "-j", "RETURN")
 	t.Setenv("PATH", path)
-	if err := replace(m, name, "wireguard", s, "IPv6"); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "ip", "-6", "route", "get", "2001:db8:20::1"); !strings.Contains(got, "dev "+name) {

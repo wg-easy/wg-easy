@@ -254,39 +254,45 @@ for (const source of baselines) {
   }
 }
 
-test('requires native teardown in the original namespace even after a rename and explicit restart', async () => {
-  const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
-    await upgrade('native');
-  const before = await assignments();
-  const path = join(dir, '.wg-easy');
-  await mkdir(path, { mode: 0o700 });
-  const file = join(path, 'wg-old.json');
-  const record = JSON.stringify({
-    version: 1,
-    name: 'wg-old',
-    phase: 'deleting',
-  });
-  await writeFile(file, record, { mode: 0o600 });
-  const reason =
-    /unfinished Node tunnel teardown for wg-old.*original network namespace/;
-  await blockedStart(reason);
-  expect(await readFile(file, 'utf8')).toBe(record);
-  expect(await assignments()).toEqual(before);
-  await expect(vpn.restart()).rejects.toThrow(reason);
-  await expectOffline();
-  expect(await readFile(file, 'utf8')).toBe(record);
-  expect(await assignments()).toEqual(before);
+test.each(['wg0', 'wg-old'])(
+  'requires native teardown of %s in the original namespace even on explicit restart',
+  async (name) => {
+    const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
+      await upgrade('native');
+    const before = await assignments();
+    const path = join(dir, '.wg-easy');
+    await mkdir(path, { mode: 0o700 });
+    const file = join(path, name + '.json');
+    const record = JSON.stringify({
+      version: 1,
+      name,
+      phase: 'deleting',
+    });
+    await writeFile(file, record, { mode: 0o600 });
+    const reason = new RegExp(
+      'unfinished Node tunnel teardown for ' +
+        name +
+        '.*originating build.*original network namespace'
+    );
+    await blockedStart(reason);
+    expect(await readFile(file, 'utf8')).toBe(record);
+    expect(await assignments()).toEqual(before);
+    await expect(vpn.restart()).rejects.toThrow(reason);
+    await expectOffline();
+    expect(await readFile(file, 'utf8')).toBe(record);
+    expect(await assignments()).toEqual(before);
 
-  // The old manager removes the record only after finishing teardown.
-  await unlink(file);
-  await vpn.restart();
-  expect(await vpn.tunnelReady()).toBe(true);
-  expect((await readDevice()).peers).toEqual(peers());
-  expect(await assignments()).toEqual(before);
-});
+    // The old manager removes the record only after finishing teardown.
+    await unlink(file);
+    await vpn.restart();
+    expect(await vpn.tunnelReady()).toBe(true);
+    expect((await readDevice()).peers).toEqual(peers());
+    expect(await assignments()).toEqual(before);
+  }
+);
 
 test.each(['cleared', 'failed'])(
-  'respects a %s native inspection marker and protects rollback until clean teardown',
+  'respects a %s native inspection marker without writing another',
   async (state) => {
     const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
       await upgrade('native');
@@ -317,12 +323,16 @@ test.each(['cleared', 'failed'])(
     expect(await vpn.tunnelReady()).toBe(true);
     expect((await readDevice()).peers).toEqual(peers());
     expect(await assignments()).toEqual(before);
-    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
-      name: 'wg0',
-      generation: expect.stringMatching(/^wg-easy-[\da-f-]{36}$/),
-    });
+    const checkMarker = async () => {
+      if (state === 'cleared') {
+        expect(await readFile(file, 'utf8')).toBe('');
+      } else {
+        await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    };
+    await checkMarker();
     await vpn.stop();
-    await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    await checkMarker();
   }
 );
 

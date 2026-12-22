@@ -516,6 +516,70 @@ test('preserves a manual address while the server configuration export is blocke
   expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
 });
 
+test.describe('filtered restart without sites', () => {
+  const extension = '/usr/lib/xtables/libxt_conntrack.so';
+  const remove = `mv ${extension} /tmp/match.so`;
+  const repair = `mv /tmp/match.so ${extension} && echo repaired >> /tmp/repairs`;
+
+  test.beforeEach(async ({ api }) => {
+    await api.post(iface, {
+      ...(await api.json(iface)),
+      firewallEnabled: true,
+    });
+  });
+
+  for (const when of ['before restart', 'in PreDown']) {
+    test(`retains the serving generation when conntrack disappears ${when}`, async ({
+      app,
+      api,
+      request,
+    }) => {
+      const early = when === 'before restart';
+      const scenario = await restartScenario(app, api, request);
+      const original = await scenario.stage('preDown', early ? '' : remove);
+      if (early) {
+        await app.shell(remove);
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await scenario.expectRejected({ ready: early, hookRan: !early });
+        await app.shell(`test ! -e ${extension} && test -e /tmp/match.so`);
+        expect((await api.json(iface)).restartReason).toContain(
+          'IPv4 conntrack'
+        );
+        expect(await scenario.expectPreviousNetwork()).toEqual(original);
+      }
+      await app.shell(repair);
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(original);
+    });
+  }
+
+  for (const hook of ['preDown', 'postDown', 'preUp'] as const) {
+    test(`accepts a conntrack repair by ${hook}`, async ({
+      app,
+      api,
+      request,
+    }) => {
+      const scenario = await restartScenario(app, api, request);
+      const original = await scenario.stage(
+        hook === 'preUp' ? 'postDown' : 'preDown',
+        hook === 'preDown' ? repair : remove,
+        {
+          postDown: hook === 'postDown' ? repair : '',
+          preUp: hook === 'preUp' ? repair : '',
+        }
+      );
+      if (hook === 'preDown') {
+        await app.shell(remove);
+      }
+      await api.post(iface + '/restart');
+      await scenario.expectReplacement(original);
+      expect(await app.read('/tmp/repairs')).toBe('repaired');
+      await app.shell(`test -e ${extension} && test ! -e /tmp/match.so`);
+    });
+  }
+});
+
 for (const [feature, match] of [
   ['routed replies', 'conntrack'],
   ['an automatic gateway', 'addrtype'],
@@ -526,40 +590,39 @@ for (const [feature, match] of [
     request,
   }) => {
     const filtering = match === 'conntrack';
-    // The old host becomes a routed site on the replacement. The gateway
-    // needs its match on both generations, independently of client filtering.
-    const site = filtering ? '10.8.0.42/32' : '0.0.0.0/0';
+    // The filter must check conntrack with no sites on either generation.
+    const sites = filtering ? [] : ['0.0.0.0/0'];
     const extension = '/usr/lib/xtables/libxt_' + match + '.so';
     await api.post(iface, {
       ...(await api.json(iface)),
       firewallEnabled: filtering,
     });
     const scenario = await restartScenario(app, api, request, 51820);
-    await api.post(scenario.client, {
-      ...(await api.json(scenario.client)),
-      serverAllowedIps: [site],
-    });
+    if (!filtering) {
+      await api.post(scenario.client, {
+        ...(await api.json(scenario.client)),
+        serverAllowedIps: sites,
+      });
+    }
     const original = await scenario.arm(
       'postDown',
       `mv ${extension} /tmp/match.so`
     );
     await scenario.stageNetwork();
-    let previous = original;
-    if (filtering) {
-      previous = await scenario.expectRejectedTwice(
-        'postDown',
-        original,
-        scenario.expectPreviousNetwork
-      );
-    } else {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await scenario.expectRejected({ ready: false });
-        await app.shell('test ! -e /sys/class/net/wg0');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await scenario.expectRejected({ ready: false });
+      await app.shell('test ! -e /sys/class/net/wg0 && test -e /tmp/match.so');
+      if (filtering) {
+        const { restartReason } = await api.json(iface);
+        expect(restartReason).toContain('IPv4 conntrack');
+        if (attempt === 0) {
+          expect(restartReason).toContain('restore serving tunnel');
+        }
       }
     }
     await app.execServer(['mv', '/tmp/match.so', extension]);
     await api.post(iface + '/restart');
-    await scenario.expectReplacement(previous, [site]);
+    await scenario.expectReplacement(original, sites);
   });
 }
 

@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -67,47 +66,6 @@ func denyTestMounts() {
 	if tid != 0 {
 		fmt.Fprintln(os.Stderr, "could not synchronize the mount filter on thread", tid)
 		os.Exit(1)
-	}
-}
-
-func TestRestoreWaitsForCurrentGrants(t *testing.T) {
-	enterNetworkNamespace(t)
-	const name = "wg-grants"
-	m := testManager(t, t.TempDir())
-	s := testStartup(t)
-	s.Clients = testClients(testKey(t))
-	s.Hooks.PostDown = "wg set wg-owner listen-port 51901"
-	holder := testManager(t, t.TempDir())
-	other := testStartup(t)
-	other.Device.ListenPort = 51900
-	other.Network.IPv4CIDR = "192.0.2.0/24"
-	other.Network.IPv6CIDR = "fd90::/64"
-	if _, err := holder.StartTunnel("wg-owner", "wireguard", other); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-		t.Fatal(err)
-	}
-	s.Device.ListenPort = 51901
-	s.Hooks.PostDown = ""
-	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, syscall.EADDRINUSE) {
-		t.Fatalf("PostDown did not block the replacement: %v", err)
-	}
-	if live, err := m.Status(name); err != nil || live != nil || m.Outcome(name).Next != network.Rebuild {
-		t.Fatalf("restored stale grants before SQLite refresh: %+v (%v)", live, err)
-	}
-	s.Clients = []network.ClientSettings{}
-	if err := m.RecoverServing(name, s); err != nil {
-		t.Fatal(err)
-	}
-	if o := m.Outcome(name); o.Generation != network.Restored || !o.Ready || !o.AccessConfirmed || !o.RestartRequired {
-		t.Fatalf("restoration with fresh grants = %+v", o)
-	}
-	if peers := runCommand(t, "wg", "show", name, "peers"); peers != "" {
-		t.Fatalf("restored stale key: %s", peers)
-	}
-	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
-		t.Fatalf("restored wrong port: %s", port)
 	}
 }
 
@@ -177,7 +135,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
 			s.Device.ListenPort = tc.port
 			s.Hooks.PreDown, s.Hooks.PostDown = "", ""
-			_, err = m.PrepareStart(name, "wireguard", true, true, nil, s)
+			_, err = m.RestartTunnel(name, "wireguard", s)
 			generation, next := network.Retained, network.Maintain
 			if tc.phase == "PostDown" {
 				generation = network.Restored
@@ -188,17 +146,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatalf("port acquired during %s: %v", tc.phase, err)
 			}
-			operation := network.Operation("prepare")
-			if generation == network.Restored {
-				if o := m.Outcome(name); !o.RestorePending || o.Generation != network.Absent || o.Next != network.Rebuild {
-					t.Fatalf("unexpected recovery request: %+v", o)
-				}
-				if err := m.RecoverServing(name, s); err != nil {
-					t.Fatal(err)
-				}
-				operation = "rebuild"
-			}
-			if o := m.Outcome(name); o.Operation != operation || o.Generation != generation ||
+			if o := m.Outcome(name); o.Operation != "prepare" || o.Generation != generation ||
 				o.Ready != (generation == network.Restored) || !o.AccessConfirmed || o.SyncPending || !o.RestartRequired || o.InspectionHold || o.Next != next {
 				t.Fatalf("outcome after %s acquired %d = %+v", tc.phase, tc.port, o)
 			}
@@ -233,7 +181,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("completed hook = %q (%v)", data, err)
 			}
-			if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, syscall.EADDRINUSE) {
+			if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, syscall.EADDRINUSE) {
 				t.Fatal("second rejection:", err)
 			}
 			if o := m.Outcome(name); o.Generation != network.Retained || o.Ready != (tc.phase == "PostDown") || o.Next != network.Maintain {
@@ -250,7 +198,7 @@ func TestReplacementPortOccupiedDuringDownHook(t *testing.T) {
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("retry replayed %s: %q (%v)", tc.phase, data, err)
 			}
-			if plan, err := m.StartedPlan(name); err != nil || plan == nil || !plan.Managed || plan.AddressPlan != s.AddressPlan {
+			if plan, err := m.StartedPlan(name); err != nil || plan != nil || !m.ServingReady(t.Context(), name) {
 				t.Fatalf("retry plan: %+v (%v)", plan, err)
 			}
 			if got := runCommand(t, "wg", "show", name, "allowed-ips"); !strings.Contains(got, "10.91.0.2/32") {
@@ -274,11 +222,11 @@ func TestColdStartUsesExpandedUpHooks(t *testing.T) {
 	}
 	defer closeTestResource(t, listener)
 	s.Hooks.PreUp = "{{mtu}}"
-	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, syscall.EADDRINUSE) {
+	if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, syscall.EADDRINUSE) {
 		t.Fatalf("occupied port with empty expanded PreUp: %v", err)
 	}
 	s.Hooks.PreUp = "true"
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatalf("PreUp can free the port: %v", err)
 	}
 	s.Device.ListenPort++
@@ -289,12 +237,12 @@ func TestColdStartUsesExpandedUpHooks(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	for _, commands := range []hooks.Commands{{PreUp: "true"}, {PostUp: "true"}} {
 		s.Hooks = commands
-		if err := m.CheckStart(name, "wireguard", nil, s); err == nil || !strings.Contains(err.Error(), "bash") {
+		if err := m.CheckStart(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "bash") {
 			t.Fatalf("startup hooks %+v with missing interpreter: %v", commands, err)
 		}
 	}
 	s.Hooks = hooks.Commands{PreUp: "{{mtu}}", PostUp: "{{mtu}}", PreDown: "true", PostDown: "true"}
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatalf("only down hooks require Bash: %v", err)
 	}
 }
@@ -316,7 +264,7 @@ func TestRestartRequiresHookShell(t *testing.T) {
 			if !currentHook {
 				s.Hooks.PreUp = "true"
 			}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatal(err)
 			}
 			// Keep the daemon available on userspace-only hosts.
@@ -327,10 +275,7 @@ func TestRestartRequiresHookShell(t *testing.T) {
 				}
 			}
 			t.Setenv("PATH", dir)
-			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !strings.Contains(err.Error(), "bash") {
-				t.Fatalf("recovery with missing hook interpreter: %v", err)
-			}
-			if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "bash") {
+			if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "bash") {
 				t.Fatalf("preparing restart with missing hook interpreter: %v", err)
 			}
 			if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !m.Ready(t.Context(), name) {
@@ -338,7 +283,7 @@ func TestRestartRequiresHookShell(t *testing.T) {
 			}
 			if !currentHook {
 				s.Hooks.PreUp = ""
-				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				if _, err := m.PrepareRestart(name, s); err != nil {
 					t.Fatalf("restart with no hooks: %v", err)
 				}
 			}
@@ -399,7 +344,8 @@ func TestInterruptedServerHook(t *testing.T) {
 		cmd := func(hook string) string {
 			body := "echo " + hook + ` >> "${CONFIG_FILE%/*}/effects"`
 			if hook == phase {
-				body += `; test -s "${CONFIG_FILE%/*}/.wg-easy/failed-post-up" || exit 1`
+				body += `; test ! -e "${WG_TEST_LOG%/*}/.wg-easy/failed-post-up" || exit 1`
+				body += `; grep -q '"phase":"` + phase + `"' "${WG_TEST_LOG%/*}/.wg-easy/go-hooks-wg-hook" || exit 1`
 				// Leave Bash waiting on a separate foreground process when Go dies.
 				body += `; set -m; sh -c 'echo $$ > "$WG_TEST_LOG.child"; kill -KILL "$WG_TEST_MANAGER"; exec sleep 60'; :`
 			}
@@ -486,23 +432,20 @@ func TestInterruptedServerHook(t *testing.T) {
 				t.Fatal("startup bypassed the hold")
 			}
 			marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
-			data, err := os.ReadFile(marker)
-			var legacy struct{ Name, Generation, FailedDownHook string }
-			if err != nil || json.Unmarshal(data, &legacy) != nil || legacy.Name != "wg-hook" ||
-				!regexp.MustCompile(`^wg-easy-[a-f0-9-]{36}$`).MatchString(legacy.Generation) {
-				t.Fatalf("missing Node-compatible hold for %s: %s (%v)", tc.phase, data, err)
-			}
-			if strings.HasSuffix(tc.phase, "Down") && legacy.FailedDownHook != tc.phase {
-				t.Fatalf("rollback would lose the failed down hook: %s", data)
-			}
-			if err := m.Recover("wg-new", true); err != nil {
-				t.Fatal(err)
-			}
 			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("acknowledged hold left a rollback marker: %v", err)
+				t.Fatalf("interrupted %s left a legacy marker: %v", tc.phase, err)
 			}
-			if _, err := m.StartTunnel("wg-hook", "wireguard", testStartup(t)); err != nil {
+			journal := filepath.Join(dir, ".wg-easy", "go-hooks-wg-hook")
+			data, err := os.ReadFile(journal)
+			var held state.HookRecord
+			if err != nil || json.Unmarshal(data, &held) != nil || held.Phase != state.HookHeld || held.Failed != tc.phase+" outcome unknown" {
+				t.Fatalf("missing durable hold for %s: %s (%v)", tc.phase, data, err)
+			}
+			if _, err := m.RestartTunnel("wg-new", "wireguard", testStartup(t)); err != nil {
 				t.Fatal(err)
+			}
+			if _, err := os.Stat(journal); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("acknowledged hold left a journal: %v", err)
 			}
 			got, err := os.ReadFile(log)
 			if err != nil || string(got) != tc.want {
@@ -617,67 +560,34 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			if err != nil || len(archives) != 1 {
 				t.Fatalf("retired records: %v (%v)", archives, err)
 			}
-			if data, err := os.ReadFile(archives[0]); err != nil || string(data) != downConfig {
-				t.Fatalf("original teardown config was lost: %s (%v)", data, err)
-			}
-			if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
-				t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
-			}
 			marker := filepath.Join(dir, ".wg-easy", "failed-post-up")
-			readMarker := func() (generation string, retired bool) {
+			checkArchive := func() {
 				t.Helper()
-				var r struct {
-					Name, Generation string
-					Retired          bool
+				if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected legacy marker: %v", err)
 				}
-				data, err := os.ReadFile(marker)
-				if err != nil || json.Unmarshal(data, &r) != nil || r.Name != name {
-					t.Fatalf("unreadable rollback marker: %s (%v)", data, err)
+				if data, err := os.ReadFile(archives[0]); err != nil || string(data) != downConfig {
+					t.Fatalf("original teardown config was lost: %s (%v)", data, err)
 				}
-				return r.Generation, r.Retired
+				if data, err := os.ReadFile(strings.TrimSuffix(archives[0], ".conf")); err != nil || string(data) != string(before) {
+					t.Fatalf("original teardown instructions were lost: %s (%v)", data, err)
+				}
 			}
-			oldGeneration, retired := readMarker()
-			if !retired || filepath.Base(archives[0]) != "retired-"+oldGeneration+".conf" {
-				t.Fatal("retirement cleared the rollback hold")
-			}
-			// A volume from the preceding Go version can already have an
-			// archive with no marker. Repair it even on a hookless recovery.
-			if err := os.Remove(marker); err != nil {
-				t.Fatal(err)
-			}
+			checkArchive()
 			if err := m.Recover("wg-new", false); err != nil {
 				t.Fatal(err)
 			}
-			if gen, retired := readMarker(); !retired || gen != oldGeneration {
-				t.Fatal("existing archive did not regain its rollback hold")
-			}
-			// A new generation can use the same name. Node must see its marker
-			// while it runs and the retired marker again after a clean stop.
+			// A new generation can use the same name without changing the archive.
 			s := testStartup(t)
 			s.Hooks.PreDown = "true"
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
-			if gen, retired := readMarker(); retired || gen == oldGeneration {
-				t.Fatal("active generation did not publish its own marker")
-			}
+			checkArchive()
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if gen, retired := readMarker(); !retired || gen != oldGeneration {
-				t.Fatal("clean stop lost the retired generation's rollback hold")
-			}
-			for _, file := range []string{archives[0], strings.TrimSuffix(archives[0], ".conf")} {
-				if err := os.Remove(file); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("cleaned archive still holds rollback: %v", err)
-			}
+			checkArchive()
 		})
 	}
 }
@@ -810,7 +720,8 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			pidFile := filepath.Join(dir, name+".conf.pid")
 			sent := make(chan error, 1)
 			go func() {
-				if _, err := fmt.Fprintln(sender, `{"id":1,"method":"tunnel.reconcile","params":{"name":"wg-session","intent":"boot"}}`); err != nil {
+				// Booting a renamed interface must recover the previous journal first.
+				if _, err := fmt.Fprintln(sender, `{"id":1,"method":"tunnel.reconcile","params":{"name":"wg-new","intent":"boot"}}`); err != nil {
 					sent <- err
 					return
 				}
@@ -1212,7 +1123,7 @@ func TestInvalidSavedHookRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Hooks.PreUp = invalid
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, hooks.ErrInvalidCommand) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, hooks.ErrInvalidCommand) {
 		t.Fatalf("preparing invalid replacement hook: %v", err)
 	}
 	if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !m.Ready(t.Context(), name) {
@@ -1443,9 +1354,15 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	const name, unrelated = "wg-close", "wg-other"
+	journal := filepath.Join(dir, ".wg-easy", "go-hooks-"+unrelated)
+	pending := filepath.Join(dir, "pending")
 	withTestJournal(t, dir, func(j *state.HookJournal) {
 		r := &state.HookRecord{Name: unrelated, Namespace: "other namespace", Index: 42, LinkGroup: 17, PostDown: "exit 1"}
 		if err := j.Save(r, state.HookDeleting); err != nil {
+			t.Fatal(err)
+		}
+		// Startup must not consume this volume's unrelated journal.
+		if err := os.Rename(journal, pending); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -1456,6 +1373,9 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 	s.Hooks.PreDown = `echo pre >> "$CONFIG_FILE.log"`
 	s.Hooks.PostDown = `echo post >> "$CONFIG_FILE.log"`
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(pending, journal); err != nil {
 		t.Fatal(err)
 	}
 	const chain = "WG_CLIENTS_" + name
@@ -1481,8 +1401,8 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 		if r, err := j.Read(name); err != nil || r != nil {
 			t.Errorf("journal after shutdown: %+v (%v)", r, err)
 		}
-		if pending, err := j.PendingRollback(); err != nil || pending != nil {
-			t.Errorf("rollback marker after shutdown: %v (%v)", pending, err)
+		if pending, err := j.PendingLegacyHook(); err != nil || pending != nil {
+			t.Errorf("legacy marker after shutdown: %v (%v)", pending, err)
 		}
 		if r, err := j.Read(unrelated); err != nil || r == nil || r.Phase != state.HookDeleting {
 			t.Errorf("unrelated journal changed during shutdown: %+v (%v)", r, err)

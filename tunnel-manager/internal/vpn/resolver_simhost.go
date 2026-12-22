@@ -4,6 +4,7 @@ package vpn
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -19,8 +20,13 @@ func lookupEndpointIP(ctx context.Context, network, host string) ([]netip.Addr, 
 	if host != "peer.test" {
 		return net.DefaultResolver.LookupNetIP(ctx, network, host)
 	}
-	data, err := os.ReadFile(filepath.Join(simhost.Dir, "dns"))
+	path := filepath.Join(simhost.Dir, "dns")
+	data, err := os.ReadFile(path)
 	if err != nil {
+		return nil, err
+	}
+	// A fixture can change the record as soon as the first query reads it.
+	if err := os.Rename(filepath.Join(simhost.Dir, "next-dns"), path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	address := strings.TrimSpace(string(data))

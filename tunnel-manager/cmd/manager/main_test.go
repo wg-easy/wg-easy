@@ -59,6 +59,18 @@ func TestManagerReportsBrokenStdout(t *testing.T) {
 	}
 }
 
+// Emulate the successful modinfo executable with the already built test
+// program, so launching a new script cannot consume the probe deadline.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "modinfo" {
+		if len(os.Args) == 2 && os.Args[1] == "amneziawg" {
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
 func TestDetectTunnelKind(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -67,7 +79,7 @@ func TestDetectTunnelKind(t *testing.T) {
 		want    string
 	}{
 		{"loaded without module tree", true, "", "amneziawg"},
-		{"installed", false, `[ "$#" -eq 1 ] && [ "$1" = amneziawg ]`, "amneziawg"},
+		{"installed", false, "installed", "amneziawg"},
 		{"missing module", false, "exit 1", "wireguard"},
 		{"missing modinfo", false, "", "wireguard"},
 		{"stalled probe", false, "exec /bin/sleep 8", "wireguard"},
@@ -81,7 +93,15 @@ func TestDetectTunnelKind(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.modinfo != "" {
+			if tc.modinfo == "installed" {
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(exe, filepath.Join(dir, "modinfo")); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.modinfo != "" {
 				if err := os.WriteFile(filepath.Join(dir, "modinfo"), []byte("#!/bin/sh\n"+tc.modinfo+"\n"), 0755); err != nil {
 					t.Fatal(err)
 				}

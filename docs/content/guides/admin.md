@@ -148,7 +148,13 @@ Test access from a client after changing its rules. If wg-easy cannot safely app
 
 ///
 
-The host must support `iptables` and, when IPv6 is enabled, `ip6tables`. Custom images also need the matching `iptables-restore` and `ip6tables-restore` tools for the address families in use.
+The host and container must support `iptables` and `iptables-restore` for IPv4, plus `ip6tables` and `ip6tables-restore` when IPv6 is enabled. Each enabled family must support the conntrack match `-m conntrack --ctstate ESTABLISHED --ctdir REPLY`, even with no clients or routed sites. Only eligible routed sites receive a reply rule.
+
+wg-easy checks these prerequisites before saving a change that enables filtering. If the check fails, the saved and running settings stay unchanged. Restore support for the reported address family and save again.
+
+If an interface or client edit reports **Change saved**, wg-easy committed the edit but could not apply it to the running tunnel. Correct the reported problem. Maintenance retries the saved rules while unsafe traffic stays blocked.
+
+wg-easy also checks each time it starts a filtered tunnel. If a shutdown hook removes support, both the proposed and previous filtered tunnels can fail to start. Restore the reported family's conntrack support and select **Restart Interface**. You can still disable filtering or revoke a client without passing this check. Disabling filtering removes the server-side destination restrictions.
 
 ## Hooks
 
@@ -192,12 +198,16 @@ The app waits up to five minutes for each tunnel-manager request, including time
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. An inspection hold survives container restarts and upgrades from older hook failure records. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
 
-If `/etc/wireguard/.wg-easy/failed-post-up` exceeds 4096 bytes, wg-easy cannot verify whether a shutdown hook changed it. If the hold remains after teardown, inspect the hook effects again and select **Restart Interface**. Completed shutdown hooks will not run again.
+The Go manager records hook progress and failures in `/etc/wireguard/.wg-easy/go-hooks-<interface>`. Leave this journal intact. Only **Restart Interface** can acknowledge an inspection hold. A completed shutdown command or one with an unknown outcome will not run again for that generation.
+
+An older development image may have left `.wg-easy/failed-post-up`. A missing or empty file is clear. If wg-easy cannot match a nonempty marker to a Go journal or archive, inspect the hook effects before acknowledging it. If a shutdown hook changed the marker, or the file exceeds 4096 bytes and wg-easy cannot verify it after teardown, inspect again before selecting **Restart Interface** a second time.
 
 If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
 
 If recovery reports a different network namespace, return wg-easy to the original namespace so it can finish teardown. If that namespace is gone, or you have removed its remaining interface, routes, firewall rules and hook effects yourself, select **Restart Interface** to start in the current namespace. wg-easy saves the original teardown record under `/etc/wireguard/.wg-easy/retired-wg-easy-*` for inspection. When the generation still has down-hook configuration, the matching `.conf` file preserves it. A generation already held for inspection can have just the retired record.
 
-The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. A rollback to the previous Node manager will report unfinished work. Once you finish cleaning up the old generation, delete its retired record and matching `.conf`, select **Restart Interface**, and stop the container cleanly before rolling back.
+The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. Keep the retired record and matching `.conf` until you have verified cleanup in the old namespace. After you remove the archive, an older marker may need inspection.
+
+For [rollback to a development image](../advanced/migrate/from-15.5-to-15.6.md#rolling-back-to-a-development-image), stop wg-easy cleanly and verify that the interface, routes, firewall rules and hook effects are gone. Restore the matching image and complete backup taken with the old instance stopped. Keep access blocked until you have checked and reapplied later revocations and key changes.
 
 If recovery reports that the interface is not the expected VPN tunnel, inspect it with `ip -d link show dev <interface>`. A saved recovery record must match the interface. An untracked userspace daemon, another device type or a different interface group can also block startup. Have the other service release the name or [choose a different one](../advanced/config/optional-config.md#wireguard-interface). Reserve the name even when the previous instance has stopped. wg-easy can recreate a kernel VPN in the default group without a recovery record.

@@ -65,7 +65,7 @@ test.each([
       expect(await readFile(join(dir, 'retired'), 'utf8')).toBe('[]');
       await store.hooks.update({ postUp: '', preDown: '' });
     } else {
-      // The prepared startup ticket must never be spent.
+      // Reject the proposal before creating the next link.
       expect(await readFile(join(dir, 'effects'), 'utf8')).toBe(before);
     }
     const address = renumber ? '10.91.0.2' : '10.8.0.42';

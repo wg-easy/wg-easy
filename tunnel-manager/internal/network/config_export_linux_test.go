@@ -54,7 +54,7 @@ func TestColdConfigExportTarget(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, want) {
+			if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, want) {
 				t.Fatalf("check before renumbering: %v, want %v", err, want)
 			}
 			if target == "symlink to directory" {
@@ -107,25 +107,21 @@ func TestDownHookChangesConfigExport(t *testing.T) {
 			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
 			s.ReplacementClients[0].IPv4Address = "10.19.0.2"
 			s.Hooks = hooks.Commands{PreUp: "true"}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatal(err)
 			}
 			if phase == "after preparation" {
 				runCommand(t, "sh", "-ec", block)
 			}
-			err = m.Recover(name, true)
+			_, err = m.RestartTunnel(name, "wireguard", s)
 			if strings.HasSuffix(phase, "repairs") {
 				if err != nil {
-					t.Fatal(err)
-				}
-				s.Clients = s.ReplacementClients
-				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
 			retained := phase != "PostDown blocks"
-			if !errors.Is(err, unix.EISDIR) || errors.Is(err, network.ErrRestartRejected) != retained {
+			if !errors.Is(err, unix.EISDIR) || errors.Is(err, network.ErrRestartRejected) != (phase == "PreDown blocks") {
 				t.Fatalf("restart after %s: %v", phase, err)
 			}
 			link, err := m.Status(name)
@@ -164,7 +160,11 @@ func TestExportCanFailAfterAdmission(t *testing.T) {
 			log := filepath.Join(dir, "pre-up")
 			s.Hooks.PreUp = "echo ran >> " + hookPath(t, "HOOK_LOG", log)
 			s.AddressPlan = strings.Repeat("c", 64)
-			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
+			if warm {
+				s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
+				s.ReplacementClients[0].IPv4Address = "10.8.0.42"
+			}
+			prepared, err := m.PrepareStart(name, "wireguard", s)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,7 +176,7 @@ func TestExportCanFailAfterAdmission(t *testing.T) {
 			if err := os.Mkdir(path, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
+			if _, err := prepared(); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
 				t.Fatalf("atomic export should fail: %v", err)
 			}
 			if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
@@ -191,17 +191,13 @@ func TestExportCanFailAfterAdmission(t *testing.T) {
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
 			}
-			ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+			if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			if data, err := os.ReadFile(log); err != nil || string(data) != "ran\n" {
 				t.Fatalf("PreUp after repair: %q, %v", data, err)
 			}
-			if plan, err := m.StartedPlan(name); err != nil || plan == nil || plan.AddressPlan != s.AddressPlan || !m.Ready(t.Context(), name) {
+			if plan, err := m.StartedPlan(name); err != nil || plan != nil || !m.ServingReady(t.Context(), name) {
 				t.Fatalf("unconfirmed corrected retry: %+v (%v)", plan, err)
 			}
 		})

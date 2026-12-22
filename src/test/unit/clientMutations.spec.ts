@@ -948,50 +948,23 @@ describe('client mutation sequencing', () => {
 });
 
 describe('client creation and settings', () => {
-  test('checks a site on save even when a permanent peer owns its address', async () => {
+  test('grants site replies only after the masking owner is disabled', async () => {
     await stop();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
     await start();
-    const sites = ['10.8.0.3/32', 'fdcc:ad94:bacf:61a4::cafe:3/128'];
-    const edit = () =>
-      clients
-        .get(1)
-        .then((client) =>
-          updateClient(clientEvent(1, { ...client, serverAllowedIps: sites }))
-        );
-    manager.check.mockRejectedValueOnce(
-      new Error('Routed replies unavailable')
-    );
-    await expect(edit()).rejects.toThrow('Routed replies unavailable');
-    expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
-    await edit();
-    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
-      replyFamilies: ['IPv4', 'IPv6'],
-    });
-    manager.check.mockClear();
-    await request('disable', [2]);
-    expect(manager.check).not.toHaveBeenCalled();
-  });
-
-  test('keeps routed-reply checks consistent with live peer expiry on an unrelated edit', async () => {
-    await stop();
-    await db.update(schema.wgInterface).set({ firewallEnabled: true });
-    await clients.update(1, {
-      expiresAt: '2099-01-01T00:00:00+15:00',
-      serverAllowedIps: ['192.0.2.0/24'],
-    });
-    await start();
-    expect(manager.cold.mock.lastCall?.[0].replyFamilies).toEqual(['IPv4']);
-    manager.cold.mockClear();
-    manager.check.mockClear();
-    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
-
+    const rules = () => readFile(join(manager.dir, 'iptables'), 'utf8');
     await updateClient(
-      clientEvent(2, { ...(await clients.get(2)), name: 'Renamed' })
+      clientEvent(1, {
+        ...(await clients.get(1)),
+        serverAllowedIps: ['10.8.0.3/32'],
+      })
     );
-    expect((await clients.get(2))?.name).toBe('Renamed');
+    expect(await rules()).not.toContain('--ctdir REPLY');
+    await request('disable', [2]);
+    expect(await rules()).toContain(
+      '-s 10.8.0.3/32 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT'
+    );
     expect(manager.check).not.toHaveBeenCalled();
-    expect(manager.cold).not.toHaveBeenCalled();
   });
 
   test('lets an admin repair malformed saved site lists across separate client saves', async () => {
@@ -1021,40 +994,26 @@ describe('client creation and settings', () => {
     expect(manager.check).not.toHaveBeenCalled();
 
     await saveSites(2, ['192.0.2.0/24']);
-    expect(manager.check).toHaveBeenCalledWith('wg0', {
-      replyFamilies: ['IPv4'],
-    });
+    expect(manager.check).not.toHaveBeenCalled();
     expect(manager.cold.mock.lastCall?.[0].clients).toContainEqual(
       expect.objectContaining({ id: 2, serverAllowedIps: ['192.0.2.0/24'] })
     );
   });
 
-  test('skips a client’s own redundant host routes', async () => {
+  test('a client’s own host routes do not grant any routed replies', async () => {
     await stop();
-    manager.check.mockClear();
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
-    const sites = ['10.8.0.2/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:2/128'];
-    await clients.update(1, { serverAllowedIps: sites });
-    manager.check.mockRejectedValue(new Error('Routed replies unavailable'));
-    manager.cold.mockClear();
-
-    await start();
-    expect(manager.cold).toHaveBeenCalledOnce();
-    await restart();
-    expect(manager.replacement.mock.lastCall?.[0].replyFamilies).toEqual([]);
-
-    const form = await clients.get(1);
-    const saveSites = (serverAllowedIps: string[]) =>
-      updateClient(clientEvent(1, { ...form, serverAllowedIps }));
-    await saveSites([]);
-    await saveSites(sites);
-    expect(manager.check).not.toHaveBeenCalled();
-    await expect(saveSites([...sites, '10.8.0.3/31'])).rejects.toThrow(
-      'Routed replies unavailable'
-    );
-    expect(manager.check).toHaveBeenLastCalledWith('wg0', {
-      replyFamilies: ['IPv4'],
+    await clients.update(1, {
+      serverAllowedIps: ['10.8.0.2/32', 'FDCC:AD94:BACF:61A4:0:0:CAFE:2/128'],
     });
+    await start();
+    await restart();
+    expect(await tunnelReady()).toBe(true);
+    for (const tool of ['iptables', 'ip6tables']) {
+      expect(await readFile(join(manager.dir, tool), 'utf8')).not.toContain(
+        '--ctdir REPLY'
+      );
+    }
   });
 
   test('starts after the last endpoint repair when startup can replace another peer address', async () => {

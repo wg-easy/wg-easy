@@ -41,9 +41,9 @@ func (m *Manager) journalHook(ctx context.Context, j *state.HookJournal, r *stat
 		return err
 	}
 	// Startup must not publish over a new hold left by a hook. Down hooks
-	// are checked together at release, once cleanup has finished.
-	marker, err := j.PendingRollback()
-	if marker != nil && !marker.Matches(r) {
+	// are checked together once recovery finishes teardown.
+	marker, err := j.PendingLegacyHook()
+	if marker != nil {
 		return legacyHookHold
 	}
 	return err

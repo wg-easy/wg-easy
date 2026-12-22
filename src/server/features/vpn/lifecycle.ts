@@ -32,16 +32,8 @@ import {
   type InterfaceCidrUpdateType,
   type InterfaceUpdateType,
 } from '#shared/contracts/interface';
-import {
-  AllowedIpEntrySchema,
-  MtuSchema,
-  RoutingTableSchema,
-} from '#shared/contracts/validation';
-import {
-  assertSubnetCapacity,
-  normalizePrefix,
-  normalizeStoredAddress,
-} from '#server/utils/ip';
+import { MtuSchema, RoutingTableSchema } from '#shared/contracts/validation';
+import { assertSubnetCapacity } from '#server/utils/ip';
 import { wg } from '#server/utils/wgHelper';
 import { WG_ENV } from '#server/utils/config';
 import { hasPermissions } from '#shared/utils/permissions';
@@ -245,52 +237,6 @@ function options(): Parameters<typeof tunnelSettings>[1] {
   };
 }
 
-function replyFamilies(
-  clients: Pick<
-    Saved['clients'][number],
-    'ipv4Address' | 'ipv6Address' | 'serverAllowedIps'
-  >[]
-) {
-  const families = new Set<string>();
-  for (const client of clients) {
-    if (!Array.isArray(client.serverAllowedIps)) {
-      continue;
-    }
-    for (const prefix of client.serverAllowedIps) {
-      // A corrupt saved site grants no route. It must not block a revocation.
-      if (!AllowedIpEntrySchema.safeParse(prefix).success) {
-        continue;
-      }
-      const ipv6 = prefix.includes(':');
-      const address = ipv6 ? client.ipv6Address : client.ipv4Address;
-      const host = normalizeStoredAddress(address);
-      if (
-        host &&
-        !(ipv6 && WG_ENV.DISABLE_IPV6) &&
-        normalizePrefix(prefix) !== host + (ipv6 ? '/128' : '/32')
-      ) {
-        families.add(ipv6 ? 'IPv6' : 'IPv4');
-      }
-    }
-  }
-  return families;
-}
-
-async function checkReplies(
-  manager: Manager,
-  name: string,
-  families: Set<string>
-) {
-  try {
-    await manager.check(name, { replyFamilies: [...families] });
-  } catch (cause) {
-    if (cause instanceof Error && 'status' in cause) {
-      throw cause;
-    }
-    throw createError({ status: 422, message: String(cause), cause });
-  }
-}
-
 // A failed transfer can leave an earlier key assigned to a different
 // client in SQLite. A rebuild must not silently activate that assignment.
 // An explicit re-enable of the same client is a new grant.
@@ -374,7 +320,7 @@ function planId(
   now = Date.now()
 ) {
   // Allocation is independent of eligibility. Bind the proposal to both so
-  // a clock crossing an expiry invalidates the ticket without any row edit.
+  // a clock crossing an expiry invalidates the plan without any row edit.
   const grants = activeClients(saved.clients, now).map(({ id }) => id);
   return createHash('sha256')
     .update(
@@ -489,10 +435,7 @@ function snapshots(
         });
       }
       const now = Date.now();
-      const { changes, next, ...fingerprints } = planStartupAddresses(
-        saved,
-        now
-      );
+      const { changes, next, ...plan } = planStartupAddresses(saved, now);
       const proposed = currentSettings(host, next, { now });
       candidate = next;
       return {
@@ -500,10 +443,7 @@ function snapshots(
         now,
         changes,
         proposed,
-        plan: {
-          ...fingerprints,
-          replyFamilies: [...savedReplyFamilies(next, now)],
-        },
+        plan,
       };
     } catch (error) {
       throw new InvalidSnapshot(error);
@@ -799,7 +739,7 @@ function validateChange(
   now: number
 ) {
   // A recovered generation can request a live sync during this save. Only
-  // validation and reply checks may use uncommitted startup addresses.
+  // validation may use uncommitted startup addresses.
   let preview = saved;
   if (previous) {
     const next = repairState(saved, now);
@@ -813,17 +753,10 @@ function validateChange(
         (next.savedProblems.size < previous.savedProblems.size &&
           next.savedProblems.isSubsetOf(previous.savedProblems)))
     ) {
-      return { saved, preview, remainingProblems: [...next.blockers] };
+      return { saved, remainingProblems: [...next.blockers] };
     }
   }
-  return { saved, preview, settings: tunnelSettings(preview, options(), now) };
-}
-
-function savedReplyFamilies(saved: Saved, now: number) {
-  if (!saved.network.firewallEnabled) {
-    return new Set<string>();
-  }
-  return replyFamilies(activeClients(saved.clients, now));
+  return { saved, settings: tunnelSettings(preview, options(), now) };
 }
 
 export const unchanged = Symbol('unchanged');
@@ -860,20 +793,19 @@ function savedChangeFailure(cause: unknown, detailed: boolean) {
   return error;
 }
 
-// Throwing this request rolls back the preview, releasing the SQLite writer
-// before the manager runs the routed-reply checks.
-class ReplyCheck extends Error {
-  constructor(
-    readonly source: Saved,
-    readonly proposed: Saved,
-    readonly families: Set<string>
-  ) {
-    super('Check routed replies before committing');
+async function assertCurrentActor(
+  database: DatabaseStore,
+  tx: Repositories,
+  actor: Actor
+) {
+  const user = await tx.users.get(actor.id);
+  assertOpen(database);
+  if (!user?.enabled || user.role !== actor.role) {
+    throw createError({ status: 403, statusText: 'Permission denied' });
   }
 }
 
-// A change must only validate input/authorization and edit the supplied
-// repositories. A new reply family runs it again after a rolled-back preview.
+// Validate the change and its permissions once, inside the write transaction.
 // Generate keys and perform other external effects outside this callback.
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
@@ -888,43 +820,23 @@ export function commit<T>(
     let remainingProblems: string[] | undefined;
     const host = hosts.get(database);
     let remainingWithdrawals: PeerIdentity[] | undefined;
-    const edit = async (tx: Repositories, checked?: ReplyCheck) => {
+    const result = await database.transaction(async (tx) => {
       const now = Date.now();
-      const source = await readSettings(tx);
-      if (checked) {
-        assertSameSnapshot(checked.source, source);
-        if (actor) {
-          const user = await tx.users.get(actor.id);
-          if (!user?.enabled || user.role !== actor.role) {
-            throw createError({ status: 403, statusText: 'Permission denied' });
-          }
-        }
-      }
       const previous = isRepairingSavedSettings()
-        ? repairState(source, now)
+        ? repairState(await readSettings(tx), now)
         : undefined;
-      const before = savedReplyFamilies(previous?.preview ?? source, now);
       assertOpen(database);
       phase = 'change';
+      if (actor) {
+        await assertCurrentActor(database, tx, actor);
+      }
       const value = await change(tx);
       phase = 'validation';
       if (value === unchanged) {
-        if (checked) {
-          throw staleEdit();
-        }
         return value;
       }
       assertOpen(database);
       const next = validateChange(await readSettings(tx), previous, now);
-      const added = savedReplyFamilies(next.preview, now).difference(before);
-      if (checked) {
-        assertSameSnapshot(checked.proposed, next.saved);
-        if (!isDeepStrictEqual(checked.families, added)) {
-          throw staleEdit();
-        }
-      } else if (added.size) {
-        throw new ReplyCheck(source, next.saved, added);
-      }
       if (host?.access.removalPending) {
         remainingWithdrawals = await host.access.regrant(
           tx,
@@ -935,21 +847,7 @@ export function commit<T>(
       remainingProblems = next.remainingProblems;
       assertOpen(database);
       return value;
-    };
-    const result = await database
-      .transaction(edit)
-      .catch(async (error: unknown) => {
-        if (!(error instanceof ReplyCheck)) {
-          throw error;
-        }
-        await checkReplies(
-          connection(database).manager,
-          error.proposed.network.name,
-          error.families
-        );
-        assertOpen(database);
-        return database.transaction((tx) => edit(tx, error));
-      });
+    });
     changed = result !== unchanged;
     if (remainingWithdrawals) {
       host?.access.load(remainingWithdrawals);
@@ -1017,7 +915,13 @@ export function commitClientAccess<T>(
   // Removing access must succeed even if a different saved row needs repair.
   return enqueue(async () => {
     const database = getDatabase();
-    const { result, peers } = await withdrawalTransaction(database, change);
+    const { result, peers } = await withdrawalTransaction(
+      database,
+      async (tx) => {
+        await assertCurrentActor(database, tx, actor);
+        return change(tx);
+      }
+    );
     await applyRevocation(database, result, peers, actor);
     return result;
   });
@@ -1159,15 +1063,12 @@ export function commitInterface(
         serverEndpoint,
       }));
     }
-    if (next.saved.network.firewallEnabled) {
+    if (
+      !previous.network.firewallEnabled &&
+      next.saved.network.firewallEnabled
+    ) {
       check.filterTables = true;
       check.disableIpv6 = WG_ENV.DISABLE_IPV6;
-      const added = savedReplyFamilies(next.preview, now).difference(
-        savedReplyFamilies(repair?.preview ?? previous, now)
-      );
-      if (added.size) {
-        check.replyFamilies = [...added];
-      }
     }
     if (check.device || check.filterTables) {
       await connection(database).manager.check(next.saved.network.name, check);

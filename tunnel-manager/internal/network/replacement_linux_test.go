@@ -13,21 +13,8 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
-func replace(m *network.Manager, name, kind string, s network.Startup, families ...string) error {
-	ticket, err := m.PrepareStart(name, kind, true, true, families, s)
-	if err != nil {
-		return err
-	}
-	if ticket == "" {
-		if s.ReplacementClients != nil {
-			s.Clients = s.ReplacementClients
-		}
-		ticket, err = m.PrepareStart(name, kind, false, false, families, s)
-		if err != nil {
-			return err
-		}
-	}
-	link, err := m.Activate(name, kind, ticket)
+func replace(m *network.Manager, name, kind string, s network.Startup) error {
+	link, err := m.RestartTunnel(name, kind, s)
 	if err != nil {
 		return err
 	}
@@ -53,9 +40,7 @@ func TestSaveStagesGatewayWithoutTeardown(t *testing.T) {
 	// A changed key still revokes the old key, even with a pending gateway.
 	s.Clients = testClients(testKey(t), "0.0.0.0/0", "192.0.2.0/24")
 	for range 2 {
-		if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
-			t.Fatalf("save: %v", err)
-		}
+		m.ExpectStagedSave(t, name, s, network.ErrPendingDefaultRoutes)
 		if o := m.Outcome(name); o.RestartCause != network.Routing || !o.RestartRequired || !o.AccessConfirmed || o.SyncPending || o.Next != network.Maintain {
 			t.Fatalf("staged gateway with a verified key change: %+v", o)
 		}
@@ -83,9 +68,7 @@ func TestSaveStagesGatewayWithoutTeardown(t *testing.T) {
 		t.Fatalf("hook history %q (%v)", data, err)
 	}
 	s.Clients = []network.ClientSettings{}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
-		t.Fatalf("withdrawal: %v", err)
-	}
+	m.ExpectStagedSave(t, name, s, network.ErrPendingDefaultRoutes)
 	if got := runCommand(t, "wg", "show", name, "peers"); got != "" {
 		t.Fatal("gateway key still present:", got)
 	}
@@ -100,20 +83,21 @@ func TestRevocationAfterTeardown(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); err != nil {
+	_, _, end := m.OpenSession()
+	if _, err := m.PrepareStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	keys := []string{s.Clients[0].PublicKey}
-	s.Clients = []network.ClientSettings{}
-	if err := m.ReconcileAccess(name, s, nil, keys...); err != nil {
-		t.Fatal(err)
+	end() // The caller lost its snapshot request after teardown.
+	remove := network.ReconcileRequest{Name: name, Intent: "revoke", RevokedKeys: []string{s.Clients[0].PublicKey}}
+	if result, err := m.Reconcile(remove); err != nil || result != true {
+		t.Fatalf("revocation after teardown: %v (%v)", result, err)
 	}
 	if o := m.Outcome(name); !o.AccessConfirmed || o.Generation != network.Absent || o.Next != network.Recover {
 		t.Fatalf("previous generation gone: %+v", o)
 	}
 	runCommand(t, "ip", "link", "add", name, "type", "dummy")
 	runCommand(t, "ip", "link", "set", name, "up")
-	if err := m.ReconcileAccess(name, s, nil, keys...); !errors.Is(err, network.ErrAccessPending) || !errors.Is(err, network.ErrForeignLink) {
+	if _, err := m.Reconcile(remove); !errors.Is(err, network.ErrAccessPending) || !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("foreign replacement: %v", err)
 	}
 	if o := m.Outcome(name); o.AccessConfirmed || o.Generation != network.Unknown {
@@ -124,63 +108,31 @@ func TestRevocationAfterTeardown(t *testing.T) {
 	}
 }
 
-func TestPreparedStartIsSingleUse(t *testing.T) {
+func TestPreparedStartChecksInterfaceAtCreation(t *testing.T) {
 	enterNetworkNamespace(t)
 	m := testManager(t, t.TempDir())
 	const name, kind = "wg-attempt", "wireguard"
 	s := testStartup(t)
-	prepare := func() string {
-		t.Helper()
-		ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
-		if err != nil || ticket == "" {
-			t.Fatalf("prepare: %v", err)
-		}
-		return ticket
-	}
-	reject := func(n, k, ticket string) {
-		t.Helper()
-		if _, err := m.Activate(n, k, ticket); err == nil || !strings.Contains(err.Error(), "stale") {
-			t.Fatalf("accepted stale ticket for %s/%s: %v", n, k, err)
-		}
-	}
-	end := m.BeginSession(t.Context())
-	disconnected := prepare()
-	end()
-	defer m.BeginSession(t.Context())()
-	reject(name, kind, disconnected)
-	s.Clients = testClients(testKey(t))
-	beforeRevocation := prepare()
-	s.Clients = []network.ClientSettings{}
-	if err := m.ReconcileAccess(name, s, nil); err != nil {
+	first, err := m.PrepareStart(name, kind, s)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reject(name, kind, beforeRevocation)
-	first := prepare()
-	second := prepare()
-	reject(name, kind, first)
-	reject("wg-other", kind, second)
-	reject(name, "amneziawg", second)
 	runCommand(t, "ip", "link", "add", name, "type", "dummy")
-	if _, err := m.Activate(name, kind, second); !errors.Is(err, network.ErrLinkExists) {
+	if _, err := first(); !errors.Is(err, network.ErrLinkExists) {
 		t.Fatal(err)
 	}
 	runCommand(t, "ip", "link", "del", name)
-	reject(name, kind, second)
-	last := prepare()
+	second, err := m.PrepareStart(name, kind, s)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.Device.ListenPort = 51909
-	if _, err := m.Activate(name, kind, last); err != nil {
+	if _, err := second(); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCommand(t, "wg", "show", name, "listen-port"); got != "51820" {
 		t.Fatal("proposal changed:", got)
 	}
-	if got := runCommand(t, "wg", "show", name, "peers"); got != "" {
-		t.Fatal("revoked peer started:", got)
-	}
-	if err := m.Stop(name); err != nil {
-		t.Fatal(err)
-	}
-	reject(name, kind, last)
 }
 
 func TestStartVerifiesUnfilteredDevice(t *testing.T) {
@@ -231,11 +183,7 @@ func TestActivationRequiresPlannedPeerAddresses(t *testing.T) {
 	s.Hooks.PostUp = "wg set " + name + " peer " + s.Clients[0].PublicKey + " allowed-ips 10.8.0.42/32,fd08::2/128"
 	activate := func() error {
 		t.Helper()
-		ticket, err := m.PrepareStart(name, "wireguard", false, false, nil, s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = m.Activate(name, "wireguard", ticket)
+		_, err := m.StartForPublication(name, "wireguard", s)
 		return err
 	}
 	if err := activate(); err == nil || !strings.Contains(err.Error(), "peer grants differ") {
@@ -254,7 +202,7 @@ func TestActivationRequiresPlannedPeerAddresses(t *testing.T) {
 }
 
 func TestStartedPlanRejectsChangedGrants(t *testing.T) {
-	for _, change := range []string{"apply", "access", "device", "gateway"} {
+	for _, change := range []string{"remove peer", "device", "gateway"} {
 		t.Run(change, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			m := testManager(t, t.TempDir())
@@ -262,32 +210,20 @@ func TestStartedPlanRejectsChangedGrants(t *testing.T) {
 			s := testStartup(t)
 			s.AddressPlan = strings.Repeat("c", 64)
 			s.Clients = testClients(testKey(t))
-			ticket, err := m.PrepareStart(name, "wireguard", false, false, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			link, err := m.Activate(name, "wireguard", ticket)
+			link, err := m.StartForPublication(name, "wireguard", s)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if plan, err := m.StartedPlan(name); err != nil || plan == nil || plan.AddressPlan != s.AddressPlan {
 				t.Fatalf("started plan = %+v (%v)", plan, err)
 			}
-			s.AddressPlan = strings.Repeat("d", 64)
 			switch change {
-			case "apply":
-				s.Clients[0].IPv4Address = "10.8.0.42"
-				err = m.ApplySettings(name, s)
-			case "access":
-				s.Clients = []network.ClientSettings{}
-				err = m.ReconcileAccess(name, s, nil)
+			case "remove peer":
+				runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "remove")
 			case "gateway":
 				runCommand(t, "ip", "-4", "addr", "flush", "dev", name)
 			case "device":
 				runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "allowed-ips", "10.8.0.43/32,fd08::2/128")
-			}
-			if err != nil {
-				t.Fatal(err)
 			}
 			if plan, err := m.StartedPlan(name); err != nil || plan != nil {
 				t.Fatalf("changed grants confirmed plan = %+v (%v)", plan, err)
@@ -316,7 +252,7 @@ func TestRestartCannotObservePreviousGeneration(t *testing.T) {
 	if err := netlink.LinkSetGroup(link, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, network.ErrForeignLink) {
+	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrForeignLink) {
 		t.Fatalf("expected foreign link: %v", err)
 	}
 	if o := m.Outcome(name); o.Generation != network.Unknown || o.Ready || o.AccessConfirmed || o.Next != network.Recover {
@@ -341,7 +277,7 @@ func TestServingSaveInvalidatesInterruptedPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Device.ListenPort = 51901
-	proposal, err := m.PrepareRestart(name, nil, s)
+	_, err = m.PrepareRestart(name, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +292,7 @@ func TestServingSaveInvalidatesInterruptedPreflight(t *testing.T) {
 	if err := m.Recover(name, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Activate(name, kind, proposal.Ticket); err == nil || !strings.Contains(err.Error(), "stale") {
-		t.Fatalf("recovery made the superseded preflight eligible for activation: %v", err)
+	if link, err := m.Status(name); err != nil || link != nil {
+		t.Fatalf("recovery started the superseded proposal: %+v (%v)", link, err)
 	}
 }

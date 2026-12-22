@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The experimental [Per-Client Firewall](docs/content/guides/admin.md#per-client-firewall) now requires conntrack to match established replies for IPv4 and, when enabled, IPv6. wg-easy checks this before enabling filtering and on each filtered startup, even without clients or routed sites.
 - wg-easy now manages the VPN directly. Restart the interface after changing its listen port. If you route all server traffic through a VPN peer, check your custom routing rules before updating. [Upgrade from 15.5 to 15.6](docs/content/advanced/migrate/from-15.5-to-15.6.md)
+- [Rolling back to a development image](docs/content/advanced/migrate/from-15.5-to-15.6.md#rolling-back-to-a-development-image) requires the matching backup of the stopped volume from before the upgrade. The Go manager no longer writes the old hook failure marker. Review later revocations and key changes before restoring access.
 
 ### Deprecated
 

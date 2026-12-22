@@ -53,7 +53,7 @@ func TestColdPoolWithMultipathUplinks(t *testing.T) {
 				s.MTU = 1400
 				s.Clients = testClients(testKey(t))
 				s.Clients[0].ServerEndpoint = new(netip.AddrPortFrom(addr, 51821).String())
-				if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+				if err := m.CheckStart(name, "wireguard", s); err != nil {
 					t.Errorf("cold check with external nexthops: %v", err)
 				}
 				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -65,7 +65,7 @@ func TestColdPoolWithMultipathUplinks(t *testing.T) {
 				if family.flag == "-4" && mode == "inline" {
 					// Linux removes the entire IPv4 route when either link departs.
 					runCommand(t, "ip", "route", "replace", host, "nexthop", "dev", name, "nexthop", "dev", "wan2")
-					if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
+					if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
 						t.Fatalf("restart with an ECMP route using the departing link: %v", err)
 					}
 				}
@@ -82,7 +82,7 @@ func TestColdPoolWithMultipathUplinks(t *testing.T) {
 					runCommand(t, "ip", append(args, "nexthop", "via", family.via1, "dev", "wan1",
 						"nexthop", "via", family.via2, "dev", "wan2")...)
 				}
-				if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
+				if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), family.endpoint) {
 					t.Fatalf("cold check without an unconditional uplink route: %v", err)
 				}
 			})
@@ -141,14 +141,7 @@ func TestRestartSiteWithSurvivingIPv6Nexthop(t *testing.T) {
 	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("mixed live route protected the endpoint: %v", err)
 	}
-	proposal, err := m.PrepareRestart(name, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
-	}
-	link, err := m.Activate(name, "wireguard", proposal.Ticket)
+	link, err := m.RestartTunnel(name, "wireguard", s)
 	if err != nil || link.PendingRoutes != nil {
 		t.Fatalf("site behind surviving nexthop: %+v (%v)", link, err)
 	}
@@ -180,10 +173,7 @@ func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
 	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
 	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 	s.Hooks.PostDown = ""
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, true); err != nil {
+	if _, err := m.PrepareStart(name, "wireguard", s); err != nil {
 		t.Fatalf("recheck after PostDown installed external nexthops: %v", err)
 	}
 	if err := m.Close(); err != nil {
@@ -195,11 +185,11 @@ func TestPostDownMultipathProtectsRememberedEndpoint(t *testing.T) {
 		t.Fatalf("PostDown did not install the multipath route: %s", got)
 	}
 	runCommand(t, "ip", "route", "del", endpoint+"/32")
-	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
+	if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
 		t.Fatalf("cold check lost the remembered endpoint: %v", err)
 	}
 	runCommand(t, "ip", "route", "add", endpoint+"/32", "nexthop", "via", "192.0.2.2", "dev", "wan", "nexthop", "via", "192.0.2.3", "dev", "wan")
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {

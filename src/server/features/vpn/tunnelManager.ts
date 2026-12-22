@@ -90,15 +90,13 @@ type Proposal = Omit<Settings, 'name'> & {
   fingerprint: string;
   addressPlan?: string;
   publishedFingerprint?: string;
-  replyFamilies: string[];
 };
-// Live data has no authority to allocate addresses or spend a startup ticket.
+// Live data cannot authorize an allocation or publish a generation.
 type LiveSettings = Omit<Settings, 'name'> & {
   fingerprint?: never;
   publishedFingerprint?: never;
   addressPlan?: never;
   replacementClients?: never;
-  ticket?: never;
   token?: never;
   publication?: never;
 };
@@ -384,7 +382,6 @@ export function startTunnelManager(executable: string) {
       options: {
         filterTables?: boolean;
         disableIpv6?: boolean;
-        replyFamilies?: string[];
         device?: Pick<Settings['device'], 'amnezia'>;
         mtu?: Settings['mtu'];
         clients?: Pick<

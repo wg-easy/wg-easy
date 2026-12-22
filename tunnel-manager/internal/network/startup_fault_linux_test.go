@@ -86,11 +86,7 @@ func TestStartupStepFailures(t *testing.T) {
 					if err := m.Recover(name, false); err != nil {
 						t.Fatal(err)
 					}
-					ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, input)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := m.Activate(name, vpn.WireGuard, ticket); err != nil {
+					if _, err := m.StartForPublication(name, vpn.WireGuard, input); err != nil {
 						t.Fatal(err)
 					}
 				}

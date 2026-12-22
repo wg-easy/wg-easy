@@ -97,11 +97,6 @@ func (g *generation) retire(keys removalTargets) {
 func (m *Manager) recoverJournal(r reconciliation, manual bool) (err error) {
 	name := r.Name
 	a := m.begin(r, recoverOperation, nil)
-	if r.revoked != nil {
-		// A prepared replacement predates this access change. In particular,
-		// its restoration path could still include the retired key.
-		m.generation(name).replacement.clear()
-	}
 	defer a.finish(&err)
 	return m.recover(name, manual, nil)
 }
@@ -120,8 +115,8 @@ func (m *Manager) containInterruptedPreDown(cause error) error {
 	return errors.Join(cause, err)
 }
 
-func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err error) {
-	beforeTeardown := m.generation(name).replacement.resume() != nil
+func (m *Manager) recover(name string, manual bool, fresh *startPlan) (err error) {
+	beforeTeardown := fresh != nil
 	defer func() {
 		if beforeTeardown && err != nil {
 			err = errors.Join(ErrRestartRejected, err)
@@ -143,7 +138,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if _, err := m.recoverReplyProbe(m.sessionContext); err != nil {
 		slog.Warn("retry routed reply probe cleanup", "error", err)
 	}
-	marker, err := j.PendingRollback()
+	marker, err := j.PendingLegacyHook()
 	if err != nil {
 		return err
 	}
@@ -159,7 +154,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 			}
 		}
 	}
-	if marker != nil && !manual {
+	if !manual {
 		ownedMarker := false
 		for _, old := range names {
 			r, err := j.Read(old)
@@ -167,11 +162,11 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 				return err
 			}
 			if r != nil {
-				matches := marker.Matches(r)
+				matches := marker.MatchesActive(r)
 				if r.Phase == state.HookHeld {
 					// Release saves the hold before removing the private copy.
 					// Retry only that cleanup, never acknowledge the hold.
-					if matches {
+					if marker == nil || matches {
 						err = j.ClearDownConfig(r.Name)
 						if err == nil {
 							m.generation(r.Name).cleanup = nil
@@ -182,8 +177,8 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 				ownedMarker = ownedMarker || matches
 			}
 		}
-		if !ownedMarker {
-			// A missing journal can leave both a rollback marker and a foreign
+		if marker != nil && !ownedMarker {
+			// A missing journal can leave both a legacy marker and a foreign
 			// interface. The operator needs to address both before restarting.
 			link, err := m.Status(name)
 			if err != nil {
@@ -199,46 +194,16 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if manual {
 		currentMode, otherMode = manualTeardown, manualOtherNameTeardown
 	}
-	// A resumed proposal can outlive a peer roam or a host policy change.
-	// A proposal admitted in this same request already checked both.
-	for _, old := range names {
-		g := m.generation(old)
-		if old != name {
-			// A ticket can only prepare its own name. Re-admitting the
-			// old proposal would consolidate and retire the destination
-			// snapshot before the two sets of hints have been merged.
-			g.replacement.clear()
-			continue
-		}
-		proposal := g.replacement.resume()
-		if g.runtime.record == nil || proposal == nil || proposal == fresh {
-			continue
-		}
-		s := &proposal.next
-		routes, err := s.routePlan()
-		if err != nil {
-			return err
-		}
-		candidate := proposal.startPlan
-		candidate.routes = routes
-		if err := m.admitReplacement(g.runtime.record, &candidate); err != nil {
-			return m.rejectSettings(old, proposal.running, err)
-		}
-		proposal.startPlan = candidate
-	}
 	beforeTeardown = false
 	var teardownErr error
-	var prepared *preparedRestart
 	for _, old := range names {
 		mode := otherMode
+		var proposal *startPlan
 		if old == name {
-			mode = currentMode
+			mode, proposal = currentMode, fresh
 		}
-		proposal := m.generation(old).replacement.resume()
-		if proposal != nil && old == name {
-			prepared = proposal
-		}
-		err := m.teardown(old, mode, name, proposal)
+		x := teardown{m: m, name: old, mode: mode, replacement: name, proposal: proposal, legacy: marker}
+		err := x.execute(lifecycleSteps())
 		g := m.generation(old)
 		// An interrupted fail-closed stop still needs its previous network
 		// if a later explicit restart cannot finish the same teardown.
@@ -250,14 +215,15 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if teardownErr != nil {
 		return teardownErr
 	}
-	// Teardown may run hooks, clear a generation's marker or restore a
-	// retired one. A manual restart acknowledges only the original hold.
+	// Recovery accounts for an old Go marker with its journal. Only manual
+	// recovery can acknowledge any other hold. Neither may clear a marker
+	// that a shutdown hook created or changed during teardown.
 	if len(names) != 0 {
-		current, err := j.PendingRollback()
+		current, err := j.PendingLegacyHook()
 		if err != nil {
 			return err
 		}
-		if current != nil && (!manual || !current.SameHold(marker)) {
+		if current != nil && !current.SameHold(marker) {
 			return legacyHookHold
 		}
 		marker = current
@@ -265,7 +231,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	// Only recover an unmarked predecessor on the configured name after
 	// every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
-		if err := m.teardown(name, currentMode, name, nil); err != nil {
+		if err := m.teardown(name, currentMode, name, fresh); err != nil {
 			return err
 		}
 	}
@@ -273,9 +239,6 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 		if err := j.ClearLegacyHook(); err != nil {
 			return err
 		}
-	}
-	if prepared != nil {
-		m.generation(name).replacement.stage(prepared)
 	}
 	return nil
 }
@@ -356,7 +319,7 @@ func withRecordedDevice[T any](ctx context.Context, m *Manager, r *state.HookRec
 
 // Keep durable hints through every phase of teardown, including a retry that
 // starts with the link already gone and a different replacement name.
-func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *preparedRestart) error {
+func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) error {
 	m, j, r := x.m, x.journal, x.record
 	replacement, mode := cmp.Or(x.replacement, r.Name), x.mode
 	var peers []vpn.PeerStat
@@ -480,7 +443,6 @@ func (x *teardown) saveRenamedEndpoints(hints map[string]netip.AddrPort, canRepa
 
 func (m *Manager) Stop(name string) error {
 	g := m.generation(name)
-	g.replacement.clear()
 	if g.restore == nil {
 		g.base = configuredTunnel{}
 	}
@@ -506,7 +468,8 @@ type teardown struct {
 	name             string
 	mode             teardownMode
 	replacement      string
-	proposal         *preparedRestart
+	proposal         *startPlan
+	legacy           *state.LegacyHookMarker
 	owner            string
 	journal          *state.HookJournal
 	record           *state.HookRecord
@@ -520,10 +483,11 @@ type teardown struct {
 	hints            map[string]netip.AddrPort
 	pendingRename    map[string]netip.AddrPort
 	servingPort      int
+	previousDriver   *restartDriver
 	noLowerBroadcast bool
 }
 
-func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *preparedRestart) error {
+func (m *Manager) teardown(name string, mode teardownMode, replacement string, proposal *startPlan) error {
 	if mode == shutdownTeardown || mode == resumeRecordedTeardown {
 		replacement = cmp.Or(m.generation(name).renameTarget, replacement)
 	}
@@ -548,7 +512,6 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	if err != nil {
 		return err
 	}
-	m.generation(name).replacement.clear()
 	// A replacement must verify the old link before relinquishing its
 	// serving record. An interrupted lookup then retries full admission.
 	// Shutdown and fail-closed stops withdraw readiness immediately.
@@ -748,7 +711,7 @@ func (x *teardown) downPeers() ([]wgtypes.Peer, error) {
 }
 
 func (x *teardown) guard() error {
-	m, name, record, journal := x.m, x.name, x.record, x.journal
+	m, name, record := x.m, x.name, x.record
 	link, sameNamespace, proposal := x.link, x.sameNamespace, x.proposal
 	// A worker may have released the guards on a retained link just
 	// before dying. Its peers survive until deletion, even without a filter.
@@ -771,22 +734,12 @@ func (x *teardown) guard() error {
 	x.alreadyHeld = record.Phase == state.HookHeld
 	x.configDir = m.owner.Dir
 	if sameNamespace && record.HasDownHooks() {
+		record.PinLegacyHook(x.legacy)
 		configDir, err := x.prepareDownConfig(retired)
 		if err != nil {
 			return errors.Join(err, m.suspendGeneration(name, record))
 		}
 		x.configDir = configDir
-	}
-	// Protect image-only rollback before either a down hook or link removal
-	// can leave partial effects that the previous manager cannot recover.
-	startupHookEffects := record.Phase == state.HookPreUp || record.Phase == state.HookPreUpDone || record.Phase == state.HookPostUp
-	if !x.alreadyHeld && (!sameNamespace || record.Gateway != nil || record.Filtering || record.GrantGuard || record.HasDownHooks() || record.Failed != "" || startupHookEffects) {
-		if err := journal.MarkLegacyHook(record); err != nil {
-			if link != nil {
-				return errors.Join(err, m.suspendGeneration(name, record))
-			}
-			return err
-		}
 	}
 	x.hadPreDown = record.PreDown != "" || record.Phase == state.HookDeleting
 	if sameNamespace && proposal != nil {
@@ -802,7 +755,7 @@ func (x *teardown) guard() error {
 				previous.executable = executable
 			}
 		}
-		proposal.running.live.driver = previous
+		x.previousDriver = previous
 	}
 	return nil
 }
@@ -926,17 +879,11 @@ func (x *teardown) release() error {
 	}
 	manual, alreadyHeld := x.mode == manualTeardown || x.mode == manualOtherNameTeardown, x.alreadyHeld
 	if record.Failed == "" || (manual && alreadyHeld) {
-		if err := journal.ClearOwnedRollback(record); err != nil {
-			return err
-		}
 		if err := journal.Remove(name); err != nil {
 			return err
 		}
 		m.generation(name).cleanup = nil
 		return nil
-	}
-	if err := journal.MarkLegacyHook(record); err != nil {
-		return err
 	}
 	if !alreadyHeld {
 		record.PreDown, record.PostDown = "", ""
@@ -973,16 +920,8 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 		if err != nil || !same || link != nil {
 			return errors.Join(cause, err, ErrForeignLink)
 		}
-		restore := &restoration{driver: x.proposal.running.live.driver, env: record.Env, learned: x.proposal.routes.learned}
-		if x.proposal.refreshGrants {
-			m.generation(name).restore = restore
-			return cause
-		}
-		link, err = m.restoreAfterPostDown(name, restore, x.proposal.running.live, false)
-		if err != nil {
-			return errors.Join(cause, err)
-		}
-		return errors.Join(cause, ErrRestartRejected, link.PendingRoutes)
+		m.generation(name).restore = &restoration{driver: x.previousDriver, env: record.Env, learned: x.proposal.routes.learned}
+		return cause
 	}
 	if x.proposal == nil || record.Failed != "" || !(blocked || errors.Is(cause, ErrRouteConflict)) {
 		return errors.Join(cause, m.suspendGeneration(name, record))
@@ -994,30 +933,23 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 	// PreDown completed. Keep its effects and never run it twice.
 	// Both filtered and unfiltered links must keep their guards through
 	// the next grant check, even if that check disables filtering.
-	if x.proposal.refreshGrants {
-		record.GrantGuard = true
-	}
+	record.GrantGuard = true
 	if err := x.journal.Save(record, state.HookReady); err != nil {
 		return errors.Join(cause, err, m.suspendGeneration(name, record))
 	}
 	tunnel := &m.generation(name).runtime
 	tunnel.record, tunnel.stoppingFilter = record, nil
 	tunnel.preDownCompleted = true
-	cause = errors.Join(cause, ErrRestartRejected)
-	if x.proposal.refreshGrants {
-		// PreDown may have removed the guard along with other filter rules.
-		return errors.Join(cause, m.guardBeforeTeardown(record))
-	}
-	return m.rejectSettings(name, x.proposal.running, cause)
+	// PreDown may have removed the guard along with other filter rules.
+	return errors.Join(cause, ErrRestartRejected, m.guardBeforeTeardown(record))
 }
 
-func (m *Manager) restoreAfterPostDown(name string, restore *restoration, current tunnelConfig, refresh bool) (*Status, error) {
+func (m *Manager) restoreAfterPostDown(name string, restore *restoration, current tunnelConfig) (*Status, error) {
 	base := m.generation(name).base
 	s, routes, err := current.forServingStart(name, base, restore.env)
 	if err != nil {
 		return nil, err
 	}
-	s.replyFamilies = s.activeReplyFamilies()
 	s.driver = restore.driver
 	if s.driver == nil {
 		return nil, errors.New("cannot verify the executable of the previous serving tunnel")
@@ -1029,8 +961,7 @@ func (m *Manager) restoreAfterPostDown(name string, restore *restoration, curren
 		routes.rememberEndpoint(key, addr)
 	}
 	plan := servingPlan(s, routes)
-	plan.awaitRefresh = refresh
-	if err := m.admitColdStart(name, base.kind, &plan, true); err != nil {
+	if err := m.admitColdStart(name, base.kind, &plan); err != nil {
 		return nil, fmt.Errorf("restore serving tunnel: %w", err)
 	}
 	link, startErr := m.executeStart(name, base.kind, plan)
@@ -1241,15 +1172,8 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 	if err != nil {
 		return err
 	}
-	if r == nil || r.Phase != state.HookHeld {
-		marker, err := j.PendingRollback()
-		if err != nil {
-			return err
-		}
-		if marker == nil {
-			return errors.New("interface is not held for hook repair")
-		}
-	}
+	// The controller requests this export on inspection, which can precede
+	// the held checkpoint or refer to a generation under a former name.
 	s, err := input.startConfig(name)
 	if err != nil {
 		return err

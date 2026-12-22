@@ -30,6 +30,73 @@ async function settingsFixture() {
 }
 
 describe('interface settings', () => {
+  test.each([
+    ['IPv4', 'iptables-conntrack'],
+    ['IPv6', 'ip6tables-conntrack'],
+    ['IPv6', 'before:ip6tables-probe-create'],
+  ])(
+    'requires %s conntrack before enabling filtering without peers (%s)',
+    async (family, fault) => {
+      const { store } = await vpnDatabaseFixture();
+      const { control, readDevice } = await simulatedManager();
+      await store.hooks.update({ postUp: '', postDown: '' });
+      await store.clients.update(1, { enabled: false });
+      await vpn.start();
+      const before = await store.interfaces.get();
+      const serving = await readDevice();
+      expect(serving.peers).toEqual([]);
+      await control('fault', fault);
+      const proposal = InterfaceUpdateSchema.parse({
+        ...before,
+        mtu: 1400,
+        firewallEnabled: true,
+      });
+      await expect(settings.update(admin, proposal)).rejects.toMatchObject({
+        status: 422,
+        message: expect.stringMatching(
+          new RegExp(family + ' conntrack.*' + fault)
+        ),
+      });
+      expect(await store.interfaces.get()).toEqual(before);
+      expect(await readDevice()).toEqual(serving);
+      expect(await vpn.tunnelReady()).toBe(true);
+
+      await control('fault');
+      await settings.update(admin, proposal);
+      expect(await store.interfaces.get()).toMatchObject({
+        mtu: 1400,
+        firewallEnabled: true,
+      });
+      expect(await readDevice()).toEqual({ ...serving, mtu: 1400 });
+      expect(await vpn.tunnelReady()).toBe(true);
+    }
+  );
+
+  test('enables and starts an IPv4-only filter without IPv6 conntrack and can disable it after IPv4 support is lost', async () => {
+    const { store } = await vpnDatabaseFixture();
+    const { control, live } = await simulatedManager();
+    const previous = WG_ENV.DISABLE_IPV6;
+    WG_ENV.DISABLE_IPV6 = true;
+    onTestFinished(() => {
+      WG_ENV.DISABLE_IPV6 = previous;
+    });
+    await store.hooks.update({ postUp: '', postDown: '' });
+    await control('fault', 'ip6tables-conntrack');
+    await vpn.start();
+    const before = InterfaceUpdateSchema.parse(await store.interfaces.get());
+    await settings.update(admin, { ...before, firewallEnabled: true });
+    expect((await store.interfaces.get()).firewallEnabled).toBe(true);
+    await vpn.restart();
+    expect(await vpn.tunnelReady()).toBe(true);
+    expect((await live()).peers).toEqual([`${testKey(31)} 10.8.0.2/32`]);
+
+    await control('fault', 'iptables-conntrack');
+    await settings.update(admin, before);
+    expect((await store.interfaces.get()).firewallEnabled).toBe(false);
+    await vpn.restart();
+    expect(await vpn.tunnelReady()).toBe(true);
+  });
+
   test('reports the first failed host check before saving a filtered AmneziaWG site', async () => {
     const { store } = await vpnDatabaseFixture();
     const { control } = await simulatedManager();
@@ -49,7 +116,7 @@ describe('interface settings', () => {
     });
     for (const [fault, error] of [
       ['iptables', 'simulated failure: iptables'],
-      ['before:iptables-new-chain', 'routed reply firewall check failed'],
+      ['iptables-conntrack', 'routed reply firewall check failed'],
       ['', 'invalid AmneziaWG packet description'],
     ] as const) {
       await control('fault', fault);
@@ -165,7 +232,6 @@ describe('interface settings', () => {
       ],
       filterTables: true,
       disableIpv6: false,
-      replyFamilies: ['IPv4'],
     });
     expect(await store.interfaces.get()).toEqual(before);
     expect(manager.cold).not.toHaveBeenCalled();
@@ -467,7 +533,7 @@ describe('interface settings', () => {
     const probes: { check: unknown; enabled: boolean }[] = [];
     async function observe(check: {
       filterTables?: boolean;
-      replyFamilies?: string[];
+      filtering?: boolean;
     }) {
       const current = await store.transaction(async (tx) => {
         const network = await tx.interfaces.get();
@@ -494,7 +560,7 @@ describe('interface settings', () => {
     });
     manager.reply.mockImplementation(async (_, command) => {
       if ('resume' in command && 'cold' in command.resume) {
-        await observe({ replyFamilies: command.resume.cold.replyFamilies });
+        await observe({ filtering: command.resume.cold.firewall.enabled });
       }
     });
 
@@ -507,22 +573,21 @@ describe('interface settings', () => {
         check: {
           filterTables: true,
           disableIpv6: false,
-          replyFamilies: ['IPv4'],
         },
         enabled: false,
       },
-      { check: { replyFamilies: ['IPv4'] }, enabled: true },
+      { check: { filtering: true }, enabled: true },
     ]);
     expect(manager.cold).toHaveBeenCalledOnce();
   });
 
-  test('rejects an interface save when the required reply family changes during its probe', async () => {
+  test('rejects an interface save when a site changes during its probe', async () => {
     const { store, manager } = await settingsFixture();
     const before = await store.interfaces.get();
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
     await vpn.start();
     manager.check.mockImplementationOnce(async (_name, check) => {
-      expect(check.replyFamilies).toEqual(['IPv4']);
+      expect(check).toEqual({ filterTables: true, disableIpv6: false });
       await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
       return true;
     });
@@ -537,11 +602,11 @@ describe('interface settings', () => {
     expect(await store.interfaces.get()).toEqual(before);
     expect(manager.serving).not.toHaveBeenCalled();
     await settings.update(admin, data);
-    expect(manager.check.mock.lastCall?.[1].replyFamilies).toEqual(['IPv6']);
+    expect(manager.check).toHaveBeenCalledTimes(2);
     expect((await store.interfaces.get()).firewallEnabled).toBe(true);
   });
 
-  test('keeps the saved addresses when a peer changes during a cold-start reply probe', async () => {
+  test('keeps the saved addresses when a peer changes during a filtered cold start', async () => {
     const { store, manager } = await settingsFixture();
     await store.interfaces.update({
       firewallEnabled: true,
@@ -550,7 +615,7 @@ describe('interface settings', () => {
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
     manager.reply.mockImplementation(async (_, command) => {
       if ('resume' in command && 'cold' in command.resume) {
-        expect(command.resume.cold.replyFamilies).toEqual(['IPv4']);
+        expect(command.resume.cold.firewall.enabled).toBe(true);
         await store.clients.update(1, { enabled: false });
       }
     });

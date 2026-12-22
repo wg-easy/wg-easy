@@ -103,7 +103,6 @@ type generation struct {
 	cleanup      *state.HookRecord
 	renameTarget string // Close can resume a rename before or after link deletion.
 	checkpoint   *hookCheckpoint
-	replacement  replacement
 	// A restoration outlives rejected proposals and temporary driver probes.
 	restore *restoration
 }
@@ -123,6 +122,7 @@ func (m *Manager) generation(name string) *generation {
 
 type Manager struct {
 	writeMTU       func(*Status, int) error
+	coldDriver     func(context.Context, string, *vpn.AmneziaSettings) (*restartDriver, error)
 	grantCommit    sync.Mutex // Orders session cancellation with the final journal rename.
 	sessionContext context.Context
 	cleanupContext context.Context
@@ -138,6 +138,7 @@ type Manager struct {
 
 func NewManager(configDir string) *Manager {
 	m := &Manager{
+		coldDriver:     newLinkDriver,
 		sessionContext: context.Background(),
 		cleanupContext: context.Background(),
 		owner:          state.Owner{Dir: configDir},
@@ -172,13 +173,7 @@ func (m *Manager) OpenSession() (ctx context.Context, disconnect context.CancelF
 func (m *Manager) beginSession(ctx context.Context) func() {
 	// A reused manager retains its journal checkpoints, but a new caller
 	// must prepare its own proposal from a fresh SQLite snapshot.
-	discardProposals := func() {
-		m.pending = nil
-		for _, g := range m.generations {
-			g.replacement.clear()
-		}
-	}
-	discardProposals()
+	m.pending = nil
 	// Record disconnect while the lifecycle worker may still be busy.
 	// A new session starts with a fresh budget, even on a reused manager.
 	m.closeDeadline, m.closeFailure = time.Time{}, nil
@@ -195,7 +190,7 @@ func (m *Manager) beginSession(ctx context.Context) func() {
 			}
 		}
 		cancel()
-		discardProposals()
+		m.pending = nil
 		m.sessionContext, m.cleanupContext = parent, previousCleanup
 	}
 }
@@ -401,19 +396,32 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 		return err
 	}
 	defer journal.Release()
-	marker, err := journal.PendingRollback()
+	marker, err := journal.PendingLegacyHook()
 	if err != nil {
 		return err
 	}
 	if marker != nil {
 		return legacyHookHold
 	}
-	record, err := journal.Read(name)
+	// An inspection hold follows the volume, including across a rename.
+	names, err := journal.Names()
 	if err != nil {
 		return err
 	}
-	if record != nil {
-		return fmt.Errorf("recover interface %s before starting it", name)
+	for _, old := range names {
+		record, err := journal.Read(old)
+		if err != nil {
+			return err
+		}
+		if record == nil {
+			continue
+		}
+		if failed := teardownFailure(record); failed != "" {
+			return hookHold(old, failed)
+		}
+		if old == name {
+			return fmt.Errorf("recover interface %s before starting it", name)
+		}
 	}
 	control := socketID(owner, name)
 	if err := recoverSockets(name, control); err != nil {

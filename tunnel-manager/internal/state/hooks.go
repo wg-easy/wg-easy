@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +50,8 @@ type HookRecord struct {
 	Gateways       []netip.Prefix `json:"gateways,omitempty"`
 	// PreDown may unlink its input before PostDown is retried.
 	PrivateDownConfig bool `json:"privateDownConfig,omitempty"`
+	// Keep the pre-hook observation across an interrupted teardown.
+	LegacyHookDigest string `json:"legacyHookDigest,omitempty"`
 
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
@@ -158,20 +161,20 @@ func openPrivate(path string, directory bool) (*os.File, error) {
 // means it cleared the failure by truncating the file instead of unlinking it.
 const legacyHookMarker = "failed-post-up"
 
-var rollbackGeneration = regexp.MustCompile(`^wg-easy-[\da-f-]{36}$`)
+var legacyGeneration = regexp.MustCompile(`^wg-easy-[\da-f-]{36}$`)
 
 func failedDownHook(hook string) bool {
 	return hook == "PreDown" || hook == "PostDown" || hook == "PreDown and PostDown"
 }
 
-// RollbackMarker is one observation of the previous manager's hold.
+// LegacyHookMarker is one observation of the previous manager's hold.
 // An invalid payload can block recovery but never identifies a generation.
-type RollbackMarker struct {
-	invalid    string
+type LegacyHookMarker struct {
+	payload    string
 	Name       string `json:"name"`
 	Generation string `json:"generation"`
 	DownHook   string `json:"failedDownHook,omitempty"`
-	Retired    bool   `json:"retired,omitempty"` // The Node manager still treats this as a hold.
+	Retired    bool   `json:"retired,omitempty"`
 }
 
 // The Node manager removed its per-interface JSON file only after teardown.
@@ -200,17 +203,17 @@ func readJournalEntries(dir *os.File) ([]fs.DirEntry, error) {
 			return nil, fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
 		}
 		if record.Version == 1 && record.Name == name {
-			return nil, fmt.Errorf("unfinished Node tunnel teardown for %s: use the previous development image in its original network namespace to finish cleanup before upgrading", name)
+			return nil, fmt.Errorf("unfinished Node tunnel teardown for %s: finish cleanup with the originating build in its original network namespace before upgrading", name)
 		}
 	}
 	return entries, nil
 }
 
-const rollbackMarkerLimit = 4096
+const legacyMarkerLimit = 4096
 
 // A missing or truncated marker is clear. Any other unreadable payload
 // requires inspection and cannot authorize cleanup of a Go generation.
-func (j *HookJournal) readRollbackMarker() (*RollbackMarker, error) {
+func (j *HookJournal) readLegacyHookMarker() (*LegacyHookMarker, error) {
 	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -218,37 +221,34 @@ func (j *HookJournal) readRollbackMarker() (*RollbackMarker, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(file, rollbackMarkerLimit+1))
+	data, err := io.ReadAll(io.LimitReader(file, legacyMarkerLimit+1))
 	if err := errors.Join(err, file.Close()); err != nil {
 		return nil, err
 	}
 	if len(data) == 0 {
 		return nil, nil
 	}
-	var marker RollbackMarker
-	if len(data) > rollbackMarkerLimit || json.Unmarshal(data, &marker) != nil ||
-		marker.Name == "" || !rollbackGeneration.MatchString(marker.Generation) ||
+	var marker LegacyHookMarker
+	if len(data) > legacyMarkerLimit || jsonv2.Unmarshal(data, &marker, jsonv2.RejectUnknownMembers(true)) != nil ||
+		marker.Name == "" || !legacyGeneration.MatchString(marker.Generation) ||
 		marker.DownHook != "" && !failedDownHook(marker.DownHook) {
-		return &RollbackMarker{invalid: string(data)}, nil
+		return &LegacyHookMarker{payload: string(data)}, nil
 	}
+	marker.payload = string(data)
 	return &marker, nil
 }
 
 // SameHold cannot acknowledge an oversized marker across teardown. A hook
 // could have changed the file beyond the bytes we read.
-func (marker *RollbackMarker) SameHold(previous *RollbackMarker) bool {
-	return previous != nil && len(marker.invalid) <= rollbackMarkerLimit && *marker == *previous
+func (marker *LegacyHookMarker) SameHold(previous *LegacyHookMarker) bool {
+	return previous != nil && len(marker.payload) <= legacyMarkerLimit && marker.payload == previous.payload
 }
 
-// PendingRollback returns nil for a cleared hold or a verified archive.
-// An archive still protects rollback to Node while a new Go tunnel serves.
-func (j *HookJournal) PendingRollback() (*RollbackMarker, error) {
-	marker, err := j.readRollbackMarker()
-	if err != nil {
-		return nil, err
-	}
-	if marker == nil {
-		_, err := j.restoreRetiredMarker()
+// A retired marker from a previous Go version is accounted for only
+// while the matching teardown record is still available for inspection.
+func (j *HookJournal) PendingLegacyHook() (*LegacyHookMarker, error) {
+	marker, err := j.readLegacyHookMarker()
+	if err != nil || marker == nil {
 		return nil, err
 	}
 	if marker.Retired {
@@ -256,48 +256,17 @@ func (j *HookJournal) PendingRollback() (*RollbackMarker, error) {
 		if err != nil {
 			return nil, err
 		}
-		if r != nil && marker.Name == r.Name && marker.Generation == r.generation() {
+		if r != nil && marker.matches(r) {
 			return nil, nil
 		}
 		// After the operator removes the archive, Restart Interface
-		// can acknowledge its remaining rollback marker.
+		// can acknowledge its remaining marker.
 	}
 	return marker, nil
 }
 
 func (j *HookJournal) ClearLegacyHook() error {
-	if restored, err := j.restoreRetiredMarker(); restored || err != nil {
-		return err
-	}
 	return removeAndSync(j.File, legacyHookMarker)
-}
-
-func (j *HookJournal) restoreRetiredMarker() (bool, error) {
-	// A Go generation may finish while another generation's resources in a
-	// different namespace are still awaiting operator cleanup. Restore its
-	// rollback hold atomically in place of the completed generation's marker.
-	entries, err := os.ReadDir(j.path)
-	if err != nil {
-		return false, err
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, "retired-wg-easy-") || strings.HasSuffix(name, ".conf") {
-			continue
-		}
-		r, err := j.readRecord(name, "")
-		if err != nil {
-			return false, err
-		}
-		if r == nil {
-			continue
-		}
-		if name != "retired-"+r.generation() {
-			return false, fmt.Errorf("invalid retired generation in %s", name)
-		}
-		return true, j.writeRollbackMarker(r, true)
-	}
-	return false, nil
 }
 
 func (r *HookRecord) generation() string {
@@ -305,39 +274,32 @@ func (r *HookRecord) generation() string {
 	return fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16])
 }
 
-// Matches permits only the active generation to complete teardown.
-func (marker *RollbackMarker) Matches(r *HookRecord) bool {
-	return marker != nil && !marker.Retired && marker.Name == r.Name && marker.Generation == r.generation()
+// Older Go managers omitted "outcome unknown" from the failure in the marker.
+// A failure absent from the journal still needs inspection.
+func (marker *LegacyHookMarker) matches(r *HookRecord) bool {
+	return marker.Name == r.Name && marker.Generation == r.generation() &&
+		(marker.DownHook == "" || marker.DownHook == strings.ReplaceAll(r.Failed, " outcome unknown", ""))
 }
 
-// A down hook may have changed the marker since recovery inspected it.
-func (j *HookJournal) ClearOwnedRollback(r *HookRecord) error {
-	marker, err := j.readRollbackMarker()
-	if err != nil || !marker.Matches(r) {
-		return err
+// PinLegacyHook travels with the existing in-flight checkpoint. An empty
+// digest in an old journal means recovery has not yet observed the marker.
+func (r *HookRecord) PinLegacyHook(marker *LegacyHookMarker) {
+	if r.LegacyHookDigest == "" {
+		r.LegacyHookDigest = marker.digest()
 	}
-	return j.ClearLegacyHook()
 }
 
-// Keep the previous Node manager's volume-wide inspection hold on rollback.
-func (j *HookJournal) MarkLegacyHook(r *HookRecord) error {
-	marker, err := j.PendingRollback()
-	if err != nil || marker != nil && !marker.Matches(r) {
-		return err
+func (marker *LegacyHookMarker) digest() string {
+	if marker == nil {
+		return "absent"
 	}
-	return j.writeRollbackMarker(r, false)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(marker.payload)))
 }
 
-func (j *HookJournal) writeRollbackMarker(r *HookRecord, retired bool) error {
-	marker := RollbackMarker{Name: r.Name, Generation: r.generation(), Retired: retired}
-	if hook := strings.ReplaceAll(r.Failed, " outcome unknown", ""); failedDownHook(hook) {
-		marker.DownHook = hook
-	}
-	data, err := json.Marshal(marker)
-	if err != nil {
-		return err
-	}
-	return writeAtomic(j.File, j.owner, legacyHookMarker, io.NopCloser(bytes.NewReader(data)))
+// MatchesActive accounts for an old marker. Device ownership still requires the Go journal.
+func (marker *LegacyHookMarker) MatchesActive(r *HookRecord) bool {
+	return marker != nil && !marker.Retired && marker.matches(r) &&
+		(r.LegacyHookDigest == "" || r.LegacyHookDigest == marker.digest())
 }
 
 func (j *HookJournal) Names() ([]string, error) {
@@ -379,11 +341,11 @@ func (j *HookJournal) CompletedTeardown() (*HookRecord, bool) {
 			return nil, false
 		}
 	}
-	marker, err := j.readRollbackMarker()
+	marker, err := j.readLegacyHookMarker()
 	if held == nil {
 		return nil, err == nil && marker == nil
 	}
-	return held, err == nil && marker.Matches(held)
+	return held, err == nil && (marker == nil || marker.MatchesActive(held))
 }
 
 func (j *HookJournal) Read(name string) (*HookRecord, error) {

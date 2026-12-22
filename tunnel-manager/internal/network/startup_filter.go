@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/iputil"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
@@ -27,7 +25,8 @@ func (m *Manager) recoverReplyProbe(ctx context.Context) (string, error) {
 	return ns, m.owner.SaveProbe(ns, nil)
 }
 
-func (m *Manager) checkReplyFamilies(ctx context.Context, families []string) error {
+func (m *Manager) checkReplies(ctx context.Context, filtering, ipv6 bool) error {
+	families := firewall.ReplyFamilies(filtering, ipv6)
 	if len(families) == 0 {
 		return nil
 	}
@@ -46,31 +45,10 @@ func (m *Manager) checkReplyFamilies(ctx context.Context, families []string) err
 			return m.owner.SaveProbe(ns, &state.ReplyProbe{Family: family, Chain: chain})
 		})
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrRoutedReply, err)
+			return fmt.Errorf("%w: could not verify %s conntrack support: %w", ErrRoutedReply, family, err)
 		}
 	}
 	return nil
-}
-
-// A fail-closed rebuild installs the current filter. An explicit restart can
-// also check masked sites and future client addresses supplied by the caller.
-func (s tunnelConfig) activeReplyFamilies() []string {
-	if !*s.Firewall.Enabled {
-		return nil
-	}
-	var families []string
-	for _, client := range s.Firewall.Clients {
-		for _, site := range client.SitePrefixes {
-			family, source := "IPv4", client.IPv4Address
-			if site.Addr().Is6() {
-				family, source = "IPv6", client.IPv6Address
-			}
-			if site != iputil.HostPrefix(source, site.Addr().Is6()) && !slices.Contains(families, family) {
-				families = append(families, family)
-			}
-		}
-	}
-	return families
 }
 
 func (a *admission) servingGuards() error {
@@ -112,7 +90,7 @@ func (p startPlan) checkStartFirewall(ctx context.Context, name string, filterID
 // Renumbering needs a commit. Restoration needs a post-hook refresh.
 // Keep both directions closed until the caller confirms current grants.
 func (p startPlan) needsGrantGuard() bool {
-	return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0
+	return (p.addressPlan != "" || p.restoring) && len(p.next.peers) != 0
 }
 
 func (a *admission) guards() error {
@@ -136,7 +114,7 @@ func (x *startup) guards() error {
 
 // The first client policy is installed after PreUp and before PostUp.
 func (a *admission) clientRules() error {
-	if err := a.m.checkReplyFamilies(a.ctx, a.next.replyFamilies); err != nil {
+	if err := a.m.checkReplies(a.ctx, *a.next.Firewall.Enabled, !a.next.DisableIPv6); err != nil {
 		return proposalBlocker(err)
 	}
 	if !*a.next.Firewall.Enabled {
@@ -145,13 +123,9 @@ func (a *admission) clientRules() error {
 	return proposalBlocker(firewall.CheckRules(a.ctx, a.name, !a.next.DisableIPv6, a.next.Firewall))
 }
 
-// PreUp can change the available extensions. The generated policy alone
-// cannot verify sites masked until another peer expires.
+// Both PreUp and PostUp can change the extensions available at installation time.
 func (x *startup) clientRules() error {
-	if x.record.Filtering {
-		return x.m.checkReplyFamilies(x.ctx, x.next.replyFamilies)
-	}
-	return nil
+	return x.m.checkReplies(x.ctx, x.record.Filtering, !x.next.DisableIPv6)
 }
 
 func (x *startup) guardStartingLink() error {
@@ -174,7 +148,7 @@ func (x *startup) checkPostUpSources() error {
 	if _, reduced := verifiedClients(x.next.Firewall.Clients, verified); reduced {
 		return errors.New("PostUp changed WireGuard source ownership required by the saved firewall policy")
 	}
-	return nil
+	return x.clientRules()
 }
 
 func releasePostUpGuard(ctx context.Context, journal *state.HookJournal, record *state.HookRecord) error {

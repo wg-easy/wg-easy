@@ -203,17 +203,24 @@ export async function restartScenario(
     return serving;
   }
 
-  async function arm(phase: 'preDown' | 'postDown', command: string) {
+  let downHook = '';
+  async function arm(
+    phase: 'preDown' | 'postDown',
+    command: string,
+    { postDown = '', preUp = '' } = {}
+  ) {
     clientEdits = 0;
+    downHook = command && `echo ran >> /tmp/runs && ${command}`;
     await app.sqlite('db.exec(process.argv[1])', watchPublications(peer.id));
     await app.shell(': > /tmp/runs');
     await api.post('/api/admin/hooks', {
       ...hooks,
-      [phase]: `echo ran >> /tmp/runs && ${command}`,
+      postDown,
+      [phase]: downHook,
     });
     await api.post(iface + '/restart');
     const original = await generation(app);
-    await api.post('/api/admin/hooks', hooks);
+    await api.post('/api/admin/hooks', { ...hooks, preUp });
     return original;
   }
 
@@ -225,8 +232,12 @@ export async function restartScenario(
     });
   }
 
-  async function stage(phase: 'preDown' | 'postDown', command: string) {
-    const original = await arm(phase, command);
+  async function stage(
+    phase: 'preDown' | 'postDown',
+    command: string,
+    repair?: { postDown?: string; preUp?: string }
+  ) {
+    const original = await arm(phase, command, repair);
     await stageNetwork();
     expect((await api.json(iface)).restartRequired).toBe(true);
     await expectPublished(manual, true);
@@ -240,7 +251,7 @@ export async function restartScenario(
     expect(current.namespace).toBe(previous.namespace);
     expect(current.protocol).toBe(previous.protocol);
     expect(current.linkGroup).not.toBe(previous.linkGroup);
-    expect(await app.read('/tmp/runs')).toBe('ran');
+    expect(await app.read('/tmp/runs')).toBe(downHook ? 'ran' : '');
     return current;
   }
 

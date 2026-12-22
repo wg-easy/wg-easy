@@ -36,6 +36,9 @@ func TestStartupEffects(t *testing.T) {
 		}
 		for _, table := range []string{"iptables", "ip6tables"} {
 			rules := hostLines(t, table)
+			if strings.Contains(strings.Join(rules, "\n"), "WG_CT_") {
+				t.Fatalf("left a probe in %s after successful startup: %v", table, rules)
+			}
 			for _, chain := range []string{"INPUT", "FORWARD"} {
 				if !slices.Contains(rules, "-A "+chain+" -i wg0 -j WG_CLIENTS_wg0") {
 					t.Fatalf("missing %s %s filter after startup", table, chain)
@@ -52,14 +55,30 @@ func TestStartupEffects(t *testing.T) {
 		start(t, call)
 	})
 	prepare := func(t *testing.T, call rpcCall) func() reply {
-		return func() reply { return proposeStart(t, call, base) }
+		return func() reply {
+			r, _ := proposeStart(t, call, base)
+			return r
+		}
 	}
 	sweepWrites(t, writes, prepare, func(t *testing.T, call rpcCall, r reply) {
 		if r.Outcome.Ready || r.Outcome.AccessProof != nil {
 			t.Fatalf("confirmed failed startup: %+v", r.Outcome)
 		}
-		if link, err := simhost.Read(); err != nil || link != nil || len(hostLines(t, "iptables"))+len(hostLines(t, "ip6tables")) != 0 {
-			t.Fatalf("unpublished generation left a link or firewall rules: %v", err)
+		if link, err := simhost.Read(); err != nil || link != nil {
+			t.Fatalf("unpublished generation left a link: %v", err)
+		}
+		for _, table := range []string{"iptables", "ip6tables"} {
+			rules := hostLines(t, table)
+			if len(rules) == 0 {
+				continue
+			}
+			// A failed probe deletion may leave only its isolated chain.
+			// The next start must recover it before installing any policy.
+			chain, probe := strings.CutPrefix(rules[0], "-N WG_CT_")
+			if !strings.Contains(r.Error, "before:"+table+"-probe-delete") || !probe || len(rules) != 2 ||
+				rules[1] != "-A WG_CT_"+chain+" -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT" {
+				t.Fatalf("unpublished generation left %s rules: %v", table, rules)
+			}
 		}
 		start(t, call)
 	})

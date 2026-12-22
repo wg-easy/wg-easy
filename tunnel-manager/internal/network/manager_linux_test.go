@@ -3,20 +3,16 @@
 package network_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -26,7 +22,6 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
-	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 )
 
@@ -115,88 +110,12 @@ func TestSessionEndInterruptsEndpointLookup(t *testing.T) {
 			case "apply":
 				err = m.ApplySettings(name, s)
 			case "prepare restart":
-				_, err = m.PrepareRestart(name, nil, s)
+				_, err = m.PrepareRestart(name, s)
 			}
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("endpoint lookup did not observe session cancellation: %v", err)
 			}
 		})
-	}
-}
-
-func TestExplicitRestartUsesCheckedDNSAnswer(t *testing.T) {
-	testStartUsesCheckedDNSAnswer(t, false)
-}
-
-func TestColdAddressCommitUsesCheckedDNSAnswer(t *testing.T) {
-	testStartUsesCheckedDNSAnswer(t, true)
-}
-
-func testStartUsesCheckedDNSAnswer(t *testing.T, cold bool) {
-	t.Helper()
-	enterNetworkNamespace(t)
-	const name, endpoint = "wg-check", "peer.example.test:51821"
-	dir := t.TempDir()
-	m := testManager(t, dir)
-	s := testStartup(t)
-	if !cold {
-		if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var dnsRequests sync.WaitGroup
-	defer dnsRequests.Wait()
-	original := net.DefaultResolver
-	defer func() { net.DefaultResolver = original }()
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
-		client, server := net.Pipe()
-		dnsRequests.Go(func() {
-			defer closeTestResource(t, server)
-			var size uint16
-			if binary.Read(server, binary.BigEndian, &size) != nil {
-				return
-			}
-			packet := make([]byte, size)
-			var msg dnsmessage.Message
-			if _, err := io.ReadFull(server, packet); err != nil || msg.Unpack(packet) != nil || len(msg.Questions) != 1 {
-				return
-			}
-			q := msg.Questions[0]
-			msg.Response, msg.RecursionAvailable = true, true
-			if q.Type == dnsmessage.TypeA {
-				msg.Answers = []dnsmessage.Resource{{
-					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: q.Type, Class: q.Class},
-					Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 42}},
-				}}
-			}
-			answer, err := msg.Pack()
-			if err == nil {
-				_, _ = server.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(answer))), answer...))
-			}
-		})
-		return client, nil
-	}}
-	s.Clients = testClients(wgtypes.Key{1})
-	s.Clients[0].ServerEndpoint = new(endpoint)
-	want := netip.MustParseAddrPort("192.0.2.42:51821")
-	s.ResolveEndpoints = cold
-	ticket, err := m.PrepareStart(name, "wireguard", !cold, true, nil, s)
-	if err != nil || ticket == "" {
-		t.Fatalf("prepare: %v", err)
-	}
-	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("DNS is unavailable after preflight")
-	}}
-	if _, err := m.Activate(name, "wireguard", ticket); err != nil {
-		t.Fatal(err)
-	}
-	peers, err := m.PeerStats(t.Context(), name)
-	if err != nil || len(peers) != 1 || peers[0].Endpoint == nil || *peers[0].Endpoint != want {
-		t.Fatalf("replacement peers = %v, %v", peers, err)
-	}
-	config, err := os.ReadFile(filepath.Join(dir, name+".conf"))
-	if err != nil || !bytes.Contains(config, []byte("Endpoint = "+endpoint+"\n")) {
-		t.Fatalf("export lost the saved endpoint name: %v", err)
 	}
 }
 
@@ -232,7 +151,7 @@ func TestRecoverUnmarkedKernelWireGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := testManager(t, t.TempDir())
-	if _, err := m.StartTunnel(name, "wireguard", testStartup(t)); !errors.Is(err, network.ErrLinkExists) {
+	if err := m.CheckStart(name, "wireguard", testStartup(t)); !errors.Is(err, network.ErrLinkExists) {
 		t.Fatalf("start on occupied name: %v", err)
 	}
 	// Only recovery of the configured name may retire an unmarked kernel
@@ -392,7 +311,7 @@ func TestPrepareRestartAfterSocketCleanupFailure(t *testing.T) {
 	if err := os.Remove(obstacle); err != nil {
 		t.Fatal(err)
 	}
-	if checked, err := m.PrepareRestart(name, nil, s); err != nil || checked != nil {
+	if checked, err := m.PrepareRestart(name, s); err != nil || checked != nil {
 		t.Fatalf("preflight tried to read the deleted device: %v (%v)", checked, err)
 	}
 	if err := m.Recover(name, false); err != nil {
@@ -459,10 +378,7 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Hooks = hooks.Commands{}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
-				t.Fatal(err)
-			}
-			err = m.Recover(name, true)
+			_, err = m.RestartTunnel(name, vpn.AmneziaWG, s)
 			if !errors.Is(err, tc.want) || !errors.Is(err, network.ErrRestartRejected) {
 				t.Fatalf("recovery = %v, want retained generation and %v", err, tc.want)
 			}
@@ -476,13 +392,7 @@ func TestRestartChecksUserspaceSocketMounts(t *testing.T) {
 			if got := runCommand(t, "awg", "show", name, "peers"); got != s.Clients[0].PublicKey {
 				t.Fatalf("serving peer = %s", got)
 			}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
-				t.Fatal(err)
-			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.StartTunnel(name, vpn.AmneziaWG, s); err != nil {
+			if _, err := m.RestartTunnel(name, vpn.AmneziaWG, s); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -600,7 +510,7 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatalf("restart on the current port: %v", err)
 	}
 	for _, family := range []string{"udp4", "udp6"} {
@@ -613,7 +523,7 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 			closeTestResource(t, listener)
 			t.Fatalf("stage port: %v", err)
 		}
-		_, err = m.PrepareRestart(name, nil, s)
+		_, err = m.PrepareRestart(name, s)
 		closeTestResource(t, listener)
 		if !errors.Is(err, unix.EADDRINUSE) {
 			t.Fatalf("restart on occupied %s port: %v", family, err)
@@ -621,14 +531,11 @@ func TestRestartChecksStagedListenPort(t *testing.T) {
 		if link, err := m.Status(name); err != nil || link == nil || !link.Up || link.Index != original.Index {
 			t.Fatalf("original tunnel after blocked restart: %+v (%v)", link, err)
 		}
-		if _, err := m.PrepareRestart(name, nil, s); err != nil {
+		if _, err := m.PrepareRestart(name, s); err != nil {
 			t.Fatalf("restart after releasing %s port: %v", family, err)
 		}
 	}
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
+	if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 		t.Fatalf("start on released port: %v", err)
 	}
 }
@@ -650,8 +557,8 @@ func TestListenPortTakenAfterPreparation(t *testing.T) {
 			s.Network.IPv4CIDR = "10.91.0.0/24"
 			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
 			s.ReplacementClients[0].IPv4Address = "10.91.0.2"
-			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
-			if err != nil || ticket == "" {
+			prepared, err := m.PrepareStart(name, kind, s)
+			if err != nil || prepared == nil {
 				t.Fatalf("prepare: %v", err)
 			}
 			// Preparation has released both the old link and the probe socket.
@@ -659,7 +566,7 @@ func TestListenPortTakenAfterPreparation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = m.Activate(name, kind, ticket)
+			_, err = prepared()
 			closeTestResource(t, holder)
 			if !errors.Is(err, unix.EADDRINUSE) || !strings.Contains(err.Error(), "51901") {
 				t.Errorf("missing bind failure for the proposed port: %v", err)
@@ -674,17 +581,13 @@ func TestListenPortTakenAfterPreparation(t *testing.T) {
 				t.Fatalf("confirmed failed activation: %+v (%v)", plan, err)
 			}
 			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
-			ticket, err = m.PrepareStart(name, kind, false, true, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.Activate(name, kind, ticket); err != nil {
+			if _, err := m.RestartTunnel(name, kind, s); err != nil {
 				t.Fatal(err)
 			}
 			if o := m.Outcome(name); o.Generation != network.Started || !o.Ready || o.RestartRequired || o.Next != network.Maintain {
 				t.Fatalf("corrected retry: %+v", o)
 			}
-			if plan, err := m.StartedPlan(name); err != nil || plan == nil || !plan.Managed || plan.AddressPlan != s.AddressPlan {
+			if plan, err := m.StartedPlan(name); err != nil || plan != nil || !m.ServingReady(t.Context(), name) {
 				t.Fatalf("unconfirmed corrected retry: %+v (%v)", plan, err)
 			}
 		})

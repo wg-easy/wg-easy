@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -75,18 +76,28 @@ func command(ctx context.Context, binary, input string, args ...string) (string,
 		action, rest, _ := strings.Cut(line, " ")
 		switch action {
 		case "-A":
+			if strings.Contains(rest, " -m conntrack ") {
+				if err := simhost.Fault(tool + "-conntrack"); err != nil {
+					return "", err
+				}
+			}
 			lines = append(lines, line)
 		case "-I":
 			lines = slices.Insert(lines, 0, "-A "+rest)
 		case "-N":
 			effect = tool + "-new-chain"
+			if probeName.MatchString(rest) {
+				effect = tool + "-probe-create"
+			}
 			lines = append(lines, line)
 		case "-F":
 			lines = slices.DeleteFunc(lines, func(s string) bool { return strings.HasPrefix(s, "-A "+rest+" ") })
 		case "-D", "-X":
 			target := "-A " + rest
 			if action == "-X" {
-				if err := simhost.Fault(tool + "-delete-chain"); err != nil {
+				if probeName.MatchString(rest) {
+					effect = tool + "-probe-delete"
+				} else if err := simhost.Fault(tool + "-delete-chain"); err != nil {
 					return "", err
 				}
 				target = "-N " + rest
@@ -103,7 +114,16 @@ func command(ctx context.Context, binary, input string, args ...string) (string,
 	if slices.Contains(args, "--test") {
 		return "", nil
 	}
-	return "", simhost.Effect(effect, "commit", func() error {
-		return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600)
+	var written bool
+	err = simhost.Effect(effect, "commit", func() error {
+		err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600)
+		written = err == nil
+		return err
 	})
+	// A lost acknowledgement after a successful command is an interrupted
+	// output drain, distinct from an xtables rejection such as a name collision.
+	if written && err != nil {
+		return "", errors.Join(err, exec.ErrWaitDelay)
+	}
+	return "", err
 }

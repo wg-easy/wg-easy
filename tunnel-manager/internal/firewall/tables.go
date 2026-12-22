@@ -749,8 +749,5 @@ func CheckReply(ctx, cleanupCtx context.Context, family string, record func(stri
 	if deleteErr == nil {
 		deleteErr = record("")
 	}
-	if err := withContextError(ctx, errors.Join(matchErr, deleteErr)); err != nil {
-		return fmt.Errorf("could not verify %s conntrack support with %s: %w", family, t.binary(), err)
-	}
-	return nil
+	return withContextError(ctx, errors.Join(matchErr, deleteErr))
 }

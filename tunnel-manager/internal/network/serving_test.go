@@ -1,7 +1,9 @@
 package network
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -11,25 +13,83 @@ import (
 // Start a verified, published generation before interrupting the next command.
 func StartPublishedForTest(t *testing.T, m *Manager, name, kind string, s Startup) {
 	t.Helper()
-	send := func(r *dataResponse) any {
-		t.Helper()
-		result, err := m.Reconcile(ReconcileRequest{Name: name, Intent: boot, Resume: r})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
+	if _, err := m.StartTunnel(name, kind, s); err != nil {
+		t.Fatal(err)
 	}
-	id := strings.Repeat("a", 64)
-	request := send(nil).(dataRequest)
-	link := send(&dataResponse{Token: request.Token, Cold: &coldProposal{savedSettings: savedSettings{desiredConfig: s.desired(), Kind: kind}, Fingerprint: id}}).(verifiedLink)
-	send(&dataResponse{Token: link.Request.Token, Operation: start, Snapshot: id})
-	if !m.Outcome(name).Ready {
-		t.Fatal("unready generation")
+	if !m.ServingReady(t.Context(), name) {
+		t.Fatal("unpublished generation")
 	}
 }
 
-// Host fixtures exercise individual operations directly. The running manager
-// creates the reconciliation only when accepting an intent.
+// Host tests supply a fixed settings snapshot. The production controller
+// chooses every operation, including grant reads after shutdown hooks.
+func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause requestKind) (*Status, error) {
+	// Match the wire: later edits cannot mutate the serving network in place.
+	if s.Network != nil {
+		s.Network = new(*s.Network)
+	}
+	saved := savedSettings{desiredConfig: s.desired(), Kind: kind}
+	proposal := coldProposal{savedSettings: saved, Fingerprint: cmp.Or(s.AddressPlan, strings.Repeat("a", 64)), AddressPlan: s.AddressPlan}
+	if s.ReplacementClients != nil {
+		proposal.AddressPlan = proposal.Fingerprint
+	}
+	var link *Status
+	op := start
+	if r.Resume != nil {
+		op = activate
+	}
+	for {
+		result, err := m.Reconcile(*r)
+		if result == true && pause != "" {
+			return nil, fmt.Errorf("completed without a %s request", pause)
+		}
+		if err != nil || result == true {
+			return link, err
+		}
+		r.RevokedKeys = nil
+		if verified, ok := result.(verifiedLink); ok {
+			link, result = verified.Status, verified.Request
+		}
+		req := result.(dataRequest)
+		answer := &dataResponse{Token: req.Token}
+		switch req.Kind {
+		case requestCold:
+			if s.ReplacementClients != nil {
+				proposal.Clients = s.ReplacementClients
+			}
+			// A cold start needs an allocation or filtering to pause for a reread.
+			if pause == requestSnapshot && !*s.Firewall.Enabled {
+				proposal.AddressPlan = proposal.Fingerprint
+			}
+			answer.Cold = &proposal
+		case requestReplacement:
+			answer.Replacement = &restartProposal{coldProposal: proposal, ReplacementClients: s.ReplacementClients}
+		case requestSnapshot, requestConfirm:
+			if req.Kind == requestSnapshot {
+				op = activate
+			}
+			answer.Operation, answer.Snapshot = op, proposal.Fingerprint
+		case requestPublish:
+			id, err := m.VerifyPublication(r.Name, req.Token)
+			if err != nil {
+				return nil, err
+			}
+			answer.Operation, answer.Publication = op, &publicationResult{Status: "committed", AddressPlan: id}
+		case requestServing, requestRebuild, requestHeld:
+			answer.Serving = &saved
+		case requestGrants:
+			grants := saved.grants()
+			answer.Grants = &grants
+		default:
+			return nil, fmt.Errorf("unexpected request %q", req.Kind)
+		}
+		r.Resume = answer
+		if req.Kind == pause {
+			return link, nil
+		}
+	}
+}
+
 func (m *Manager) BeginSession(ctx context.Context) func() {
 	return m.beginSession(ctx)
 }
@@ -39,34 +99,68 @@ func (m *Manager) UpdatePeers(name string, cfg *firewall.Config, apply func(func
 }
 
 func (m *Manager) StartTunnel(name, kind string, input Startup) (*Status, error) {
-	return m.startTunnel(reconciliation{Name: name}, kind, input)
+	return m.runFixture(&ReconcileRequest{Name: name, Intent: boot}, kind, input, "")
 }
 
-func (m *Manager) PrepareStart(name, kind string, warm, manual bool, families []string, input Startup) (string, error) {
-	r := reconciliation{Name: name}
-	if manual {
-		r.Intent = restart
+func (m *Manager) CheckStart(name, kind string, input Startup) error {
+	_, err := m.prepareColdStart(name, kind, input)
+	return err
+}
+
+func (m *Manager) RestartTunnel(name, kind string, s Startup) (*Status, error) {
+	return m.runFixture(&ReconcileRequest{Name: name, Intent: restart}, kind, s, "")
+}
+
+// Pause for a host change between admission and the SQLite reread.
+func (m *Manager) PrepareStart(name, kind string, s Startup) (func() (*Status, error), error) {
+	r := ReconcileRequest{Name: name, Intent: restart}
+	if _, err := m.runFixture(&r, kind, s, requestSnapshot); err != nil {
+		return nil, err
 	}
-	return m.prepareStart(r, kind, warm, families, input)
+	return func() (*Status, error) {
+		return m.runFixture(&r, kind, s, "")
+	}, nil
 }
 
-func (m *Manager) Activate(name, kind, ticket string) (*Status, error) {
-	return m.activate(reconciliation{Name: name}, kind, ticket)
+// Leave the publication request outstanding for interrupted-commit tests.
+func (m *Manager) StartForPublication(name, kind string, s Startup) (*Status, error) {
+	return m.runFixture(&ReconcileRequest{Name: name, Intent: boot}, kind, s, requestPublish)
 }
 
 func (m *Manager) Recover(name string, manual bool, keys ...string) error {
 	return m.recoverJournal(reconciliation{Name: name, revoked: retiredKeys(keys)}, manual)
 }
 
-func (m *Manager) RecoverServing(name string, s Startup, keys ...string) error {
-	return m.recoverServing(reconciliation{Name: name, revoked: retiredKeys(keys)}, grantSnapshot{desiredConfig: s.desired()})
+func (m *Manager) Maintain(name string, s Startup, keys ...string) error {
+	_, err := m.runFixture(&ReconcileRequest{Name: name, Intent: maintain, RevokedKeys: keys}, m.generation(name).base.kind, s, "")
+	return err
 }
 
-func (m *Manager) ApplySettings(name string, s Startup, keys ...string) error {
-	saved := savedSettings{desiredConfig: s.desired(), Kind: m.generation(name).base.kind}
-	return m.applyServing(reconciliation{Name: name, revoked: retiredKeys(keys)}, saved, update)
+func (m *Manager) ApplySettings(name string, s Startup) error {
+	_, err := m.runFixture(&ReconcileRequest{Name: name, Intent: save}, m.generation(name).base.kind, s, "")
+	return err
 }
 
+func (m *Manager) ExpectStagedSave(t *testing.T, name string, s Startup, reason error) {
+	t.Helper()
+	if err := m.ApplySettings(name, s); err != nil {
+		t.Fatalf("save %s expecting %q: %v", name, reason, err)
+	}
+	report := m.Outcome(name).Terminal
+	if report == nil {
+		t.Fatalf("save %s missing terminal report, expected %q", name, reason)
+	}
+	if report.RestartReason != reason.Error() {
+		t.Fatalf("save %s restart reason = %q, want %q", name, report.RestartReason, reason)
+	}
+}
+
+func (m *Manager) Revoke(name string, s Startup, keys ...string) error {
+	_, err := m.runFixture(&ReconcileRequest{Name: name, Intent: revoke, RevokedKeys: keys}, m.generation(name).base.kind, s, "")
+	return err
+}
+
+// Isolate the grant-only write for malformed grants or missing host resources.
 func (m *Manager) ReconcileAccess(name string, s Startup, rejected map[int]PeerExport, keys ...string) error {
 	return m.applyAccess(reconciliation{Name: name, revoked: retiredKeys(keys)}, grantSnapshot{desiredConfig: s.desired(), ExportFields: rejected})
 }

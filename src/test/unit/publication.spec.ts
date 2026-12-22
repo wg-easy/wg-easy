@@ -4,7 +4,11 @@ import { join } from 'node:path';
 import { createClient, LibsqlError } from '@libsql/client';
 import { expect, test, onTestFinished, vi } from 'vitest';
 
-import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
+import {
+  expectPacketGuards,
+  restartAndVerify,
+  simulatedHost,
+} from '../helpers/simulatedHost';
 import { testKey } from '../helpers/wireguardKeys';
 import { profileAddresses } from '../helpers/lifecycleModel';
 
@@ -66,6 +70,7 @@ fs.appendFileSync(root+"/at-teardown",JSON.stringify({address,peers:peers?.lengt
     await observer.execute(`CREATE TRIGGER reject_update BEFORE UPDATE OF ipv4_address ON clients_table
     BEGIN SELECT RAISE(ABORT,'publication interrupted'); END`);
     await expect(lifecycle.restart()).rejects.toMatchObject({
+      cause: { message: expect.stringContaining('publication interrupted') },
       outcome: {
         generation: 'started',
         ready: false,
@@ -115,34 +120,17 @@ test.each([true, false])(
       undefined,
       filtering
     );
-    const check = async (blocked: boolean) => {
-      for (const table of ['iptables', 'ip6tables']) {
-        const rules = await readFile(join(dir, table), 'utf8');
-        for (const selector of [
-          'INPUT -i',
-          'FORWARD -i',
-          'FORWARD -o',
-          'OUTPUT -o',
-        ]) {
-          expect(
-            rules.includes(
-              `-A ${selector} wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
-            )
-          ).toBe(blocked);
-        }
-      }
-    };
     const exported = () => readFile(join(dir, 'wg0.conf'), 'utf8');
     expect(await exported()).toContain('10.8.0.42/32');
     expect(await exported()).not.toContain('10.91.0.2/32');
-    await check(true);
+    await expectPacketGuards(dir, true);
     expect(await driver.step('restart')).toMatchObject({
       ...replacement,
       publications: 1,
       ready: true,
     });
     expect(await exported()).toContain('10.91.0.2/32');
-    await check(false);
+    await expectPacketGuards(dir, false);
   }
 );
 
@@ -546,7 +534,7 @@ test.each([false, true])(
 test.each(['acknowledge', 'interrupt', 'edit'] as const)(
   'profile readers see the whole commit before acknowledgement (%s)',
   async (action) => {
-    const { driver, store, observe, live, interruptStats, assignments } =
+    const { driver, store, dir, observe, live, interruptStats, assignments } =
       await simulatedHost();
     const ipv6 = 'fdcc:ad94:bacf:61a4::cafe:3';
     await store.clients.insert({
@@ -620,6 +608,7 @@ test.each(['acknowledge', 'interrupt', 'edit'] as const)(
       });
       await checkSecondProfile('10.8.0.43');
       await checkWrites(0, 0);
+      await expectPacketGuards(dir, true);
       // Redemption is a writer. It waits for the publication transaction,
       // but doesn't need to wait for the manager's acknowledgement.
       const { redemption } = await waitingRedemption(store, token);
@@ -633,6 +622,7 @@ test.each(['acknowledge', 'interrupt', 'edit'] as const)(
       });
       await checkSecondProfile('10.91.0.3');
       await checkWrites(1, 1);
+      await expectPacketGuards(dir, true);
       expect(profileAddresses((await redemption).contents)).toEqual([
         `Address = 10.91.0.3/32, ${ipv6}/128`,
       ]);
@@ -656,9 +646,11 @@ test.each(['acknowledge', 'interrupt', 'edit'] as const)(
       expect(await live()).toEqual(replacement);
       expect(await observe()).toMatchObject({ publications: 1, ready: true });
       await checkWrites(1, 1);
+      await expectPacketGuards(dir, false);
       return;
     }
     await expect(restart).rejects.toThrow('Tunnel manager');
+    await expectPacketGuards(dir, true);
     const edited = action === 'edit';
     if (edited) {
       await store.clients.update(1, { ipv4Address: '10.91.0.57' });
@@ -670,6 +662,7 @@ test.each(['acknowledge', 'interrupt', 'edit'] as const)(
     );
     await checkSecondProfile('10.91.0.3');
     await checkWrites(edited ? 2 : 1, 1);
+    await expectPacketGuards(dir, false);
     expect(retry).toMatchObject({
       address,
       profile: [`Address = ${address}/32, ${driver.ipv6}/128`],
@@ -725,7 +718,8 @@ test('a separate SQLite writer can commit while a link waits, and the next save 
 test.each(['before commit', 'before acknowledgement'] as const)(
   'rechecks the replacement gateway %s',
   async (point) => {
-    const { driver, store, dir, control, observe } = await simulatedHost();
+    const { driver, store, dir, control, observe, readDevice } =
+      await simulatedHost();
     await driver.step('save');
     const transaction = store.transaction;
     let original = '';
@@ -763,6 +757,13 @@ test.each(['before commit', 'before acknowledgement'] as const)(
           terminal: { state: 'unpublished' },
         },
       });
+      expect(original).not.toBe('');
+      expect(await readDevice()).toMatchObject({
+        gateways: [],
+        port: 51901,
+        peers: [`${driver.key} 10.91.0.2/32 ${driver.ipv6}/128`],
+      });
+      await expectPacketGuards(dir, true);
       const committed = point === 'before acknowledgement';
       expect(await observe()).toMatchObject({
         address: committed ? '10.91.0.2' : '10.8.0.42',
@@ -780,6 +781,7 @@ test.each(['before commit', 'before acknowledgement'] as const)(
       publications: 1,
       ready: true,
     });
+    await expectPacketGuards(dir, false);
   }
 );
 
@@ -807,7 +809,11 @@ test.each(['managed', 'inherited'])(
     expect(await teardown()).toEqual([
       { address: '10.8.0.42', peers: 0, configPeers: 0 },
     ]);
-    expect(await observe()).toMatchObject({ publications: 0, ready: false });
+    expect(await observe(true)).toMatchObject({
+      enabled: false,
+      publications: 0,
+      ready: false,
+    });
   }
 );
 

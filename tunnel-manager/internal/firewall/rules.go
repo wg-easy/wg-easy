@@ -30,6 +30,17 @@ func (cfg *Config) Filtering() (bool, error) {
 	return *cfg.Enabled, nil
 }
 
+// A filtered tunnel must support established replies even before its first site.
+func ReplyFamilies(filtering, ipv6 bool) []string {
+	if !filtering {
+		return nil
+	}
+	if ipv6 {
+		return []string{"IPv4", "IPv6"}
+	}
+	return []string{"IPv4"}
+}
+
 // Clients in a snapshot are enabled peers only.
 type Client struct {
 	PublicKey    string         `json:"publicKey,omitempty"`

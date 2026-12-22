@@ -160,13 +160,9 @@ func (m *Manager) captureDownConfig(r *state.HookRecord, s *tunnelConfig, plan *
 func (m *Manager) applyServing(r reconciliation, input savedSettings, step work) (err error) {
 	name := r.Name
 	g := m.generation(name)
-	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind ||
-		g.replacement.phase == awaitingActivation || g.restore != nil {
+	if (step != update && step != withdraw) || !input.complete() || input.Kind == "" || input.Kind != g.base.kind || g.restore != nil {
 		return ErrInvalidReconcile
 	}
-	// Recovery can resume a preflight interrupted before teardown. Its
-	// grant set predates this save, even if the device update later fails.
-	g.replacement.clear()
 	a := m.beginUpdate(r, apply, input.desiredConfig)
 	defer a.finish(&err)
 	if g.base.rebuild || g.runtime.record == nil {
@@ -227,7 +223,7 @@ func (m *Manager) reconcileWithdrawal(r *state.HookRecord, u savePlan) error {
 }
 
 // recoverServing resumes a fail-closed stop with the current grants. The
-// serving plan cannot carry a startup ticket or a replacement address plan.
+// serving plan cannot carry a replacement address plan.
 func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err error) {
 	name := r.Name
 	a := m.beginUpdate(r, rebuild, input.desiredConfig)
@@ -245,7 +241,7 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 		if err != nil {
 			return err
 		}
-		link, err := m.restoreAfterPostDown(name, restore, u.live, r.current != nil)
+		link, err := m.restoreAfterPostDown(name, restore, u.live)
 		if err != nil {
 			return err
 		}
@@ -268,10 +264,8 @@ func (m *Manager) recoverServing(r reconciliation, input grantSnapshot) (err err
 	if err != nil {
 		return err
 	}
-	s.replyFamilies = s.activeReplyFamilies()
 	plan := servingPlan(s, routes)
-	plan.awaitRefresh = r.current != nil
-	if err := m.stopForReplacement(name, &plan); err != nil {
+	if err := a.stopForReplacement(&plan); err != nil {
 		if m.generation(name).runtime.stoppingFilter != nil {
 			err = errors.Join(err, m.suspendPendingAccess(name))
 		}
@@ -311,37 +305,45 @@ func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error,
 
 // A failed teardown can leave its original link up after clearing the live
 // record. Recheck that generation before resuming the journaled deletion.
-func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
+func (m *Manager) interruptedServingRecord(name string) (*state.HookRecord, error) {
 	if m.generation(name).link.index == 0 {
-		return m.stop(name, resumeRecordedTeardown)
+		return nil, nil
 	}
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer j.Release()
 	r, err := j.Read(name)
+	if err != nil || r == nil {
+		return nil, err
+	}
+	link, _, err := m.linkForTeardown(m.cleanupContext, r)
+	if err != nil || link == nil || !link.Up {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (a *attempt) stopForReplacement(plan *startPlan) error {
+	m, name := a.m, a.Name
+	r, err := m.interruptedServingRecord(name)
 	if err != nil {
 		return err
 	}
-	if r != nil {
-		link, _, err := m.linkForTeardown(m.cleanupContext, r)
-		if err != nil {
-			return err
-		}
-		if link != nil && link.Up {
-			if err := m.admitReplacement(r, plan); err != nil {
-				if !r.Filtering {
-					if accessErr := m.applyPeerAccess(name, m.generation(name).accessPolicy(plan.next), nil, true); accessErr != nil {
-						return errors.Join(err, accessErr, m.suspendGeneration(name, r))
-					}
-				}
-				return err
-			}
-			return m.teardown(name, resumeRecordedTeardown, name, &preparedRestart{running: savePlan{live: plan.next, routes: plan.routes}, startPlan: *plan})
-		}
+	if r == nil {
+		return m.stop(name, resumeRecordedTeardown)
 	}
-	return m.stop(name, resumeRecordedTeardown)
+	if err := m.admitReplacement(r, plan); err != nil {
+		if !r.Filtering {
+			if accessErr := m.applyPeerAccess(name, m.generation(name).accessPolicy(plan.next), nil, true); accessErr != nil {
+				return errors.Join(err, accessErr, m.suspendGeneration(name, r))
+			}
+		}
+		return err
+	}
+	a.before = r
+	return m.teardown(name, resumeRecordedTeardown, name, plan)
 }
 
 func (m *Manager) applyLive(r *state.HookRecord, u *savePlan, e *event) (serving *routePlan, routeErr, err error) {

@@ -358,7 +358,7 @@ func TestCheckCannotChangeServingPeers(t *testing.T) {
 	}
 	for _, params := range []message{
 		{"name": "wg0", "filterTables": true, "disableIpv6": false},
-		{"name": "wg0", "replyFamilies": []string{"IPv4", "IPv6"}},
+		{"name": "wg0", "filterTables": true, "disableIpv6": true},
 	} {
 		if r := call("tunnel.check", params); r.Error != "" || string(r.Result) != "true" {
 			t.Fatalf("rejected save probe: %+v", r)

@@ -1,7 +1,6 @@
 package network
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -12,10 +11,9 @@ var ErrStaleSnapshot = errors.New("tunnel settings changed or a peer expired. Re
 // A fingerprint is required even if no addresses will change.
 type coldProposal struct {
 	savedSettings
-	Fingerprint          string   `json:"fingerprint"`
-	ReplyFamilies        []string `json:"replyFamilies"`
-	AddressPlan          string   `json:"addressPlan"`
-	PublishedFingerprint string   `json:"publishedFingerprint"`
+	Fingerprint          string `json:"fingerprint"`
+	AddressPlan          string `json:"addressPlan"`
+	PublishedFingerprint string `json:"publishedFingerprint"`
 }
 
 // Keep the source, allocation and expected post-commit fingerprint together
@@ -35,11 +33,10 @@ func (v coldProposal) snapshot() activationSnapshot {
 
 type preparedActivation struct {
 	activationSnapshot
-	ticket string
+	plan startPlan
 }
 
-// The private ticket never leaves the worker. Only the result of a verified
-// activation can request publication of the corresponding address plan.
+// Only a verified activation can request publication of its address plan.
 type verifiedActivation struct {
 	activationSnapshot
 	link      *Status
@@ -56,8 +53,13 @@ func validFingerprint(s string) bool {
 	if len(s) != 64 {
 		return false
 	}
-	_, err := hex.DecodeString(s)
-	return err == nil
+	// Match the application's canonical lowercase fingerprint on the wire.
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validPlan(id, addressPlan, published string) bool {
@@ -65,8 +67,8 @@ func validPlan(id, addressPlan, published string) bool {
 		(published == "" || addressPlan != "" && validFingerprint(published))
 }
 
-// A cold start without an allocation or routed reply checks needs no
-// preparation. Every other start must spend a ticket against a fresh snapshot.
+// A cold start without allocation or filtering can start directly. Every
+// prepared plan remains with this reconciliation until its snapshot reply.
 func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 	v := r.Cold
 	if r.Replacement != nil {
@@ -78,33 +80,19 @@ func (m *Manager) prepareActivation(p *continuation, r *dataResponse) error {
 	warm := r.Replacement != nil
 	if warm {
 		s.ReplacementClients = r.Replacement.ReplacementClients
-	} else if v.AddressPlan == "" && len(v.ReplyFamilies) == 0 {
-		link, err := m.startTunnel(p.reconciliation, v.Kind, s)
+	} else if v.AddressPlan == "" && !*s.Firewall.Enabled {
+		plan, err := s.startPlan(p.Name)
 		if err != nil {
+			m.begin(p.reconciliation, start, s.Clients).finish(&err)
 			return err
 		}
-		return m.verifyStart(p, link, start, v.snapshot())
-	} else {
-		s.ResolveEndpoints = true
+		return m.startActivation(p, start, &preparedActivation{plan: *plan, activationSnapshot: v.snapshot()})
 	}
-
-	ticket, err := m.prepareStart(p.reconciliation, v.Kind, warm, v.ReplyFamilies, s)
+	plan, err := m.prepareStart(p.reconciliation, v.Kind, warm, s)
 	if err != nil {
 		return err
 	}
-	if warm && ticket == "" {
-		// Only an interrupted journal remained. Its cleanup may have run down
-		// hooks. Prepare against the proposed clients on the resulting host.
-		if s.ReplacementClients != nil {
-			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
-		}
-		s.ResolveEndpoints = true
-		ticket, err = m.prepareStart(p.reconciliation, v.Kind, false, v.ReplyFamilies, s)
-		if err != nil {
-			return err
-		}
-	}
-	p.prepared = &preparedActivation{ticket: ticket, activationSnapshot: v.snapshot()}
+	p.prepared = &preparedActivation{plan: *plan, activationSnapshot: v.snapshot()}
 	return nil
 }
 
@@ -112,7 +100,6 @@ func (m *Manager) resumeActivation(p *continuation, response *dataResponse) erro
 	a := p.prepared
 	p.prepared = nil
 	if response.Snapshot != a.fingerprint {
-		m.generation(p.Name).replacement.clear()
 		err := ErrStaleSnapshot
 		if response.Failure != "" {
 			err = fmt.Errorf("read tunnel settings: %s", response.Failure)
@@ -124,11 +111,22 @@ func (m *Manager) resumeActivation(p *continuation, response *dataResponse) erro
 		check.finish(&err)
 		return err
 	}
-	link, err := m.activate(p.reconciliation, p.kind, a.ticket)
+	return m.startActivation(p, activate, a)
+}
+
+func (m *Manager) startActivation(p *continuation, op Operation, a *preparedActivation) error {
+	check := m.begin(p.reconciliation, op, a.plan.next.Clients)
+	if err := a.plan.checkGrants(); err != nil {
+		check.before = m.controller(p.Name).departed
+		check.finish(&err)
+		return err
+	}
+	link, err := m.executeStart(p.Name, p.kind, a.plan)
+	check.finish(&err)
 	if err != nil {
 		return err
 	}
-	return m.verifyStart(p, link, activate, a.activationSnapshot)
+	return m.verifyStart(p, link, op, a.activationSnapshot)
 }
 
 type verifiedLink struct {

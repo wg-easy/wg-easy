@@ -164,7 +164,7 @@ func TestScopedEndpointChanges(t *testing.T) {
 		{"[fe80::1%" + index + "]:51821", true},
 	} {
 		peers := []Peer{{Endpoint: &tc.endpoint}}
-		(Control{}).ResolveEndpoints(t.Context(), peers)
+		(Control{}).ResolveEndpoints(t.Context(), peers, "")
 		want := desiredPeer{key: live.PublicKey, endpoint: &peers[0], live: &live}
 		update, changed, err := want.changes(t.Context())
 		if err != nil || changed != tc.changed || (update.Endpoint != nil) != tc.changed {
@@ -182,10 +182,9 @@ func TestCheckedEndpointRevalidatesRemovedZone(t *testing.T) {
 					endpoint := "[" + host + "%" + zone + "]:51821"
 					peers := []Peer{{Endpoint: &endpoint}}
 					addr := netip.MustParseAddrPort(endpoint)
-					if err := peers[0].UseCheckedEndpoint(CheckedEndpoint{endpoint, addr}); err != nil {
-						t.Fatal(err)
-					}
-					got, err := control.ProposedEndpoints(t.Context(), peers, nil, nil)
+					control.ResolveEndpoints(t.Context(), peers, zone)
+					control.ResolveEndpoints(t.Context(), peers, "")
+					got, err := ConfiguredEndpoints(peers)
 					if userspace && host == "2001:db8::2" {
 						if err != nil || len(got) != 1 || got[0] != addr {
 							t.Errorf("userspace %s lost checked endpoint %s: %v (%v)", kind, addr, got, err)
@@ -202,7 +201,8 @@ func TestCheckedEndpointRevalidatesRemovedZone(t *testing.T) {
 func TestMappedEndpointUsesIPv4ForPreflightAndApply(t *testing.T) {
 	peers := []Peer{{Endpoint: new("[::ffff:192.0.2.1%missing-uplink]:51820")}}
 	want := netip.MustParseAddrPort("192.0.2.1:51820")
-	paths, err := (Control{}).ProposedEndpoints(t.Context(), peers, nil, nil)
+	(Control{}).ResolveEndpoints(t.Context(), peers, "")
+	paths, err := ConfiguredEndpoints(peers)
 	if err != nil || len(paths) != 1 || paths[0] != want {
 		t.Fatalf("preflight endpoints = %v, error %v", paths, err)
 	}
@@ -228,21 +228,22 @@ func TestInvalidEndpointRejectedByValidationAndPreflight(t *testing.T) {
 		if _, ok := errors.AsType[PeerConfigError](ValidatePeers(peers)); !ok {
 			t.Errorf("expected peer validation error for %q", endpoint)
 		}
-		if paths, err := (Control{}).ProposedEndpoints(t.Context(), peers, nil, nil); err == nil || len(paths) != 0 {
+		(Control{}).ResolveEndpoints(t.Context(), peers, "")
+		if paths, err := ConfiguredEndpoints(peers); err == nil || len(paths) != 0 {
 			t.Errorf("preflight for %q returned %v, error %v", endpoint, paths, err)
 		}
 	}
 }
 
-func TestProposedEndpointPathFailure(t *testing.T) {
+func TestLiveEndpointPathFailure(t *testing.T) {
 	key := wgtypes.Key{1}
 	learned := netip.MustParseAddrPort("192.0.2.1:51820")
 	peers := []Peer{{PublicKey: key.String(), Endpoint: new("192.0.2.2:51820")}}
 	live := []PeerStat{{PublicKey: key, Endpoint: &learned}}
 	blocked := errors.New("endpoint would be routed through the tunnel")
-	paths, err := (Control{}).ProposedEndpoints(t.Context(), peers, live, func(netip.AddrPort) error { return blocked })
-	if len(paths) != 1 || paths[0] != learned || !errors.Is(err, blocked) || strings.Contains(err.Error(), "resolve endpoint") {
-		t.Fatalf("preflight returned %v, %v", paths, err)
+	paths := (Control{}).LiveEndpoints(t.Context(), peers, live, func(netip.AddrPort) error { return blocked })
+	if len(paths) != 1 || paths[0] != learned {
+		t.Fatalf("preflight returned %v", paths)
 	}
 	p := desiredPeer{key: key, endpoint: &peers[0], live: &wgtypes.Peer{PublicKey: key}}
 	update, _, err := p.changes(t.Context())
@@ -267,7 +268,7 @@ func TestPeerUpdatesAfterEndpointFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	device.control.ResolveEndpoints(t.Context(), peers)
+	device.control.ResolveEndpoints(t.Context(), peers, "")
 	batch, err := desired.peerUpdates(t.Context())
 	if !errors.Is(err, lookupErr) || !strings.Contains(err.Error(), retained.String()) || !strings.Contains(err.Error(), missing.String()) {
 		t.Fatalf("expected endpoint errors for both peers, got %v", err)
@@ -283,7 +284,7 @@ func TestPeerUpdatesAfterEndpointFailure(t *testing.T) {
 	}
 }
 
-func TestProposedEndpointsUseApplyDNSResult(t *testing.T) {
+func TestLiveEndpointsUseApplyDNSResult(t *testing.T) {
 	resolver := net.DefaultResolver
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("no DNS server")
@@ -298,10 +299,7 @@ func TestProposedEndpointsUseApplyDNSResult(t *testing.T) {
 		{PublicKey: (wgtypes.Key{3}).String(), Endpoint: new("[::ffff:192.0.2.42]:51820")},
 	}
 	live := []PeerStat{{PublicKey: wgtypes.Key{1}, Endpoint: &learned}, {PublicKey: wgtypes.Key{4}, Endpoint: &removed}}
-	paths, err := (Control{}).ProposedEndpoints(t.Context(), peers, live, nil)
-	if _, ok := errors.AsType[*net.DNSError](err); !ok {
-		t.Fatalf("expected saved endpoint DNS error: %v", err)
-	}
+	paths := (Control{}).LiveEndpoints(t.Context(), peers, live, func(netip.AddrPort) error { return nil })
 	if len(paths) != 3 || paths[0] != learned || !paths[1].Addr().IsLoopback() || paths[2] != mapped {
 		t.Fatalf("projected endpoints: %v", paths)
 	}
@@ -314,7 +312,9 @@ func TestProposedEndpointsUseApplyDNSResult(t *testing.T) {
 	})
 	for i := range peers {
 		p := desiredPeer{endpoint: &peers[i]}
-		if update, _, err := p.changes(t.Context()); i == 0 && err == nil || i != 0 && (err != nil || update.Endpoint == nil) {
+		update, _, err := p.changes(t.Context())
+		_, dnsError := errors.AsType[*net.DNSError](err)
+		if i == 0 && !dnsError || i != 0 && (err != nil || update.Endpoint == nil) {
 			t.Fatalf("peer %d did not reuse its endpoint resolution: %+v (%v)", i, update, err)
 		}
 	}

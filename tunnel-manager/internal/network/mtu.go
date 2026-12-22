@@ -44,7 +44,7 @@ func (inputs *mtuInputs) samePaths(previous *mtuInputs) bool {
 }
 
 // A live update keeps learned endpoints when a saved address cannot be used.
-// ProposedEndpoints records each failure on its peer for the subsequent apply.
+// LiveEndpoints records each failure on its peer for the subsequent apply.
 func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelConfig, staged bool) error {
 	padding := s.Device.TransportPadding()
 	if staged || s.MTU != 0 {
@@ -59,7 +59,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		return err
 	}
 	if padding > 0 || staged {
-		control.ResolveEndpoints(ctx, s.peers)
+		control.ResolveEndpoints(ctx, s.peers, "")
 	}
 	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
@@ -80,7 +80,7 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 			}
 			checkMTU = paths.stagedEndpointCheck(ctx, link, device, s.DisableIPv6)
 		}
-		paths.endpoints, _ = control.ProposedEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
+		paths.endpoints = control.LiveEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
 			if err := paths.checkPoolEndpoint(ctx, m.generation(name).link.index, s.addresses, ep); err != nil || checkMTU == nil {
 				return err
 			}

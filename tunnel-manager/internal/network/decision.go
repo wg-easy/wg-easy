@@ -57,7 +57,7 @@ func (step work) input() requestKind {
 	return ""
 }
 
-// A command can produce a prepared ticket, a verified start, or a publication
+// A command can produce a prepared plan, a verified start, or a publication
 // receipt. Only the matching stage can advance activation.
 type event struct {
 	step                          work
@@ -69,7 +69,7 @@ type event struct {
 	discardedProposal             bool  // Journal recovery began with a pending allocation.
 	unpublished, preDownCompleted bool
 	network                       *servingNetwork
-	prepared                      *preparedActivation
+	prepared                      bool
 	verified                      *verifiedActivation
 	published                     *publishedActivation
 }
@@ -173,9 +173,9 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 	if r.revoked != nil && e.step.input() == requestGrants && o.Generation.survived() {
 		o.requestSync()
 	}
-	// A prepared ticket can still leave restoration pending. Keep the
+	// A prepared plan can still leave restoration pending. Keep the
 	// previous baseline until a replacement has actually started.
-	if e.prepared != nil || e.step == activatePrepared {
+	if e.prepared || e.step == activatePrepared {
 		c.serving = o.RestorePending
 	}
 	switch e.step {
@@ -298,7 +298,10 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			return fallbackGrants
 		}
 	}
-	if e.step == replace && e.err != nil && !e.readFailed {
+	// A rebuild can resume the same shutdown hooks as an explicit restart.
+	// A retry of an existing restoration cannot reject a new proposal.
+	rebuilding := e.step == restore && !before.RestorePending
+	if (e.step == replace || rebuilding) && e.err != nil && !e.readFailed {
 		switch {
 		case o.Generation == Retained && (!o.Ready || errors.Is(e.err, ErrStaleSnapshot)):
 			return refreshRejected
@@ -358,7 +361,7 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			return replace
 		}
 	case cold, replace, activatePrepared:
-		if e.prepared != nil {
+		if e.prepared {
 			return activatePrepared
 		}
 		if e.verified != nil {

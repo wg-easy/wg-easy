@@ -67,7 +67,7 @@ func (d *Device) applySaved(ctx context.Context, settings DeviceSettings, peers 
 			return restart, fmt.Errorf("configure WireGuard device: %w", err)
 		}
 	}
-	d.control.ResolveEndpoints(ctx, peers)
+	d.control.ResolveEndpoints(ctx, peers, "")
 	if err := ctx.Err(); err != nil {
 		return restart, err
 	}

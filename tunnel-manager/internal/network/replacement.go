@@ -21,11 +21,10 @@ import (
 // A start plan carries the exact peer, driver and route inputs to be used by
 // both admission and activation. Only a new start can carry an address plan.
 type startPlan struct {
-	next             tunnelConfig
-	routes           *routePlan
-	addressPlan      string
-	awaitRefresh     bool // Restoration requires fresh grants after its hooks.
-	awaitPublication bool // Controller starts require a fresh SQLite acknowledgement.
+	next        tunnelConfig
+	routes      *routePlan
+	addressPlan string
+	restoring   bool // Restoration requires fresh grants after its hooks.
 }
 
 func proposalPlan(s tunnelConfig, routes *routePlan, input Startup) startPlan {
@@ -69,26 +68,8 @@ func (p startPlan) checkGrants() error {
 
 // Restoration and live rebuilds carry only the serving settings.
 func servingPlan(s tunnelConfig, routes *routePlan) startPlan {
-	return startPlan{next: s, routes: routes}
+	return startPlan{next: s, routes: routes, restoring: true}
 }
-
-type preparedRestart struct {
-	Ticket        string
-	refreshGrants bool
-	running       savePlan
-	startPlan
-}
-
-// A warm proposal is tied to the serving link until journaled teardown
-// completes. Only then can its ticket be spent. An interrupted attempt is
-// recovered from the journal, never by replaying the in-memory proposal.
-type replacementPhase uint8
-
-const (
-	idle replacementPhase = iota
-	preparing
-	awaitingActivation
-)
 
 // Restoring the previous network must wait for a new SQLite read. Retain
 // its driver and route hints, never the pre-hook authorization snapshot.
@@ -98,97 +79,62 @@ type restoration struct {
 	learned map[wgtypes.Key]netip.AddrPort
 }
 
-type replacement struct {
-	phase    replacementPhase
-	proposal *preparedRestart
-}
-
-func (r *replacement) clear() { *r = replacement{phase: idle} }
-
-func (r *replacement) prepare(proposal *preparedRestart) {
-	*r = replacement{phase: preparing, proposal: proposal}
-}
-
-// Only an interrupted preparation may resume. A recovery request explicitly
-// abandons any pending activation from a previous SQLite snapshot.
-func (r *replacement) resume() *preparedRestart {
-	if r.phase == preparing {
-		return r.proposal
-	}
-	r.clear()
-	return nil
-}
-
-func (r *replacement) stage(proposal *preparedRestart) {
-	*r = replacement{phase: awaitingActivation, proposal: proposal}
-}
-
-func (r *replacement) activate(kind, ticket string) (startPlan, error) {
-	a := r.proposal
-	if r.phase != awaitingActivation || ticket == "" || ticket != a.Ticket || kind != a.next.driver.kind {
-		return startPlan{}, errors.New("stale tunnel startup ticket")
-	}
-	r.clear()
-	return a.startPlan, nil
-}
-
-// prepareStart runs the checks and any down hooks before the caller
-// re-reads SQLite. An empty ticket requests fresh cold preparation.
-func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, families []string, input Startup) (ticket string, err error) {
+// A successful warm preparation includes journaled teardown. If only an
+// interrupted journal remained, check the proposed clients on the cleaned host.
+func (m *Manager) prepareStart(r reconciliation, kind string, warm bool, input Startup) (_ *startPlan, err error) {
 	name := r.Name
-	defer m.beginUpdate(r, prepare, input.desired()).finish(&err)
+	a := m.beginUpdate(r, prepare, input.desired())
+	defer a.finish(&err)
 	if !validName(name) {
-		return "", errInvalidName
+		return nil, errInvalidName
+	}
+	if !warm {
+		return m.prepareColdStart(name, kind, input)
 	}
 	g := m.generation(name)
-	g.replacement.clear()
-	if warm {
-		if g.base.kind != "" && g.base.kind != kind {
-			return "", errors.New("tunnel protocol changed during restart")
-		}
-		proposal, err := m.PrepareRestart(name, families, input)
-		if err != nil {
-			return "", err
-		}
-		if proposal == nil {
-			// Resolve any interrupted journal before a fresh cold preparation.
-			return "", m.recover(name, r.Intent == restart, nil)
-		}
-		// Invalidate only the proposal on a failed observation. Teardown
-		// rechecks the serving record before it deletes the link.
-		link, same, err := m.linkForTeardown(m.sessionContext, g.runtime.record)
-		if err == nil && (!same || link == nil || !link.Owned || link.Kind != kind) {
-			err = ErrForeignLink
-		}
-		if err != nil {
-			g.replacement.clear()
-			return "", err
-		}
-		proposal.refreshGrants = true
-		if err := m.recover(name, r.Intent == restart, proposal); err != nil {
-			return "", err
-		}
-	} else if err := m.CheckStart(name, kind, families, input); err != nil {
-		return "", err
+	if g.base.kind != "" && g.base.kind != kind {
+		return nil, errors.New("tunnel protocol changed during restart")
 	}
-	attempt := m.generation(name).replacement
-	if attempt.phase != awaitingActivation {
-		return "", errors.New("tunnel preparation was interrupted")
-	}
-	return attempt.proposal.Ticket, nil
-}
-
-func (m *Manager) activate(r reconciliation, kind, ticket string) (link *Status, err error) {
-	name := r.Name
-	a := m.begin(r, activate, nil)
-	defer a.finish(&err)
-	plan, err := m.generation(name).replacement.activate(kind, ticket)
+	proposal, err := m.PrepareRestart(name, input)
 	if err != nil {
 		return nil, err
 	}
-	a.clients = plan.next.Clients
-	plan.awaitPublication = r.current != nil
-	return m.executeStart(name, kind, plan)
+	if proposal == nil && input.ReplacementClients != nil {
+		input.Clients, input.ReplacementClients = input.ReplacementClients, nil
+	}
+	if proposal == nil && g.base.rebuild {
+		// The failed stop cleared the runtime record. An explicit restart
+		// still needs warm admission against a surviving journaled link.
+		a.before, err = m.interruptedServingRecord(name)
+		if err != nil {
+			return nil, err
+		}
+		if a.before != nil {
+			proposal, err = input.startPlan(name)
+			if err == nil {
+				err = m.admitReplacement(a.before, proposal)
+			}
+			if err != nil {
+				return nil, errors.Join(err, m.suspendPendingAccess(name))
+			}
+		}
+	}
+	if proposal != nil {
+		link, same, err := m.linkForTeardown(m.sessionContext, a.before)
+		if err != nil {
+			return nil, err
+		}
+		if !same || link == nil || !link.Owned || link.Kind != kind {
+			return nil, ErrForeignLink
+		}
+	}
+	if err := m.recover(name, r.Intent == restart, proposal); err != nil {
+		return nil, err
+	}
+	if proposal != nil {
+		return proposal, nil
+	}
+	return m.prepareColdStart(name, kind, input)
 }
 
 type StartedPlan struct {
@@ -246,7 +192,7 @@ func (x *startup) confirmActivation() error {
 	if err := verifyGateways(x.ctx, r.Index, x.next.addresses); err != nil {
 		return err
 	}
-	if x.addressPlan == "" && !x.awaitPublication {
+	if x.restoring {
 		return nil
 	}
 	confirmed := *r

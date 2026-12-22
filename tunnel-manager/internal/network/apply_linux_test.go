@@ -150,7 +150,7 @@ func TestColdMTUWithNumericSite(t *testing.T) {
 			s.DisableIPv6, s.RoutingTable = true, "600"
 			s.Clients = testClients(testKey(t), "198.51.100.0/24")
 			s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
-			check := m.CheckStart(name, "wireguard", nil, s)
+			check := m.CheckStart(name, "wireguard", s)
 			link, start := m.StartTunnel(name, "wireguard", s)
 			if tc.captured && !tc.narrowDefault {
 				if check != nil || start != nil || link.MTU != 1440 {
@@ -176,14 +176,14 @@ func TestColdMTUBeforePoolPostUp(t *testing.T) {
 	s.Clients = testClients(testKey(t))
 	s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
 	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan"
-	check := m.CheckStart(name, "wireguard", nil, s)
+	check := m.CheckStart(name, "wireguard", s)
 	_, start := m.StartTunnel(name, "wireguard", s)
 	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
 		t.Fatalf("host route survives pool assignment: check = %v, start = %v", check, start)
 	}
 	runCommand(t, "ip", "route", "del", endpoint+"/32")
 	runCommand(t, "ip", "route", "add", "10.8.0.0/16", "dev", "wan", "mtu", "100")
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	link, err := m.StartTunnel(name, "wireguard", s)
@@ -196,19 +196,19 @@ func TestColdMTUBeforePoolPostUp(t *testing.T) {
 	runCommand(t, "ip", "route", "del", endpoint+"/32")
 	runCommand(t, "ip", "route", "replace", "10.8.0.0/16", "dev", "wan")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan", "mtu", "100")
-	check = m.CheckStart(name, "wireguard", nil, s)
+	check = m.CheckStart(name, "wireguard", s)
 	_, start = m.StartTunnel(name, "wireguard", s)
 	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
 		t.Fatalf("pool captures the wide route before PostUp: check = %v, start = %v", check, start)
 	}
 	runCommand(t, "ip", "route", "add", "10.8.0.0/24", "dev", "wan", "metric", "1")
-	check = m.CheckStart(name, "wireguard", nil, s)
+	check = m.CheckStart(name, "wireguard", s)
 	_, start = m.StartTunnel(name, "wireguard", s)
 	if !errors.Is(check, network.ErrAutomaticMTU) || !errors.Is(start, network.ErrAutomaticMTU) {
 		t.Errorf("connected pool displaces the exact route before PostUp: check = %v, start = %v", check, start)
 	}
 	runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan")
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	link, err = m.StartTunnel(name, "wireguard", s)
@@ -533,9 +533,7 @@ func TestStagedPortHookConfig(t *testing.T) {
 	saved()
 	// The down hook must see the serving port even with a pending default.
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
-		t.Fatal(err)
-	}
+	m.ExpectStagedSave(t, name, s, network.ErrPendingDefaultRoutes)
 	if port := runCommand(t, "wg", "show", name, "listen-port"); port != "51820" {
 		t.Fatalf("listen port on replacement generation: %s", port)
 	}
@@ -729,7 +727,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Clients[0].ServerEndpoint = new("retained.invalid:51820")
 			for _, table := range []string{"100", "200"} {
 				s.RoutingTable = table
-				err := m.ApplySettings(name, s, keys...)
+				err := m.Maintain(name, s, keys...)
 				if err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 					t.Fatalf("expected a peer DNS failure: %v", err)
 				}
@@ -786,7 +784,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			// A saved hostname is required on a fresh link, even when this
 			// generation still knows the peer's previous endpoint.
 			s.Clients[0].ServerEndpoint = new("192.0.2.1:51820")
-			if err := m.ApplySettings(name, s, keys...); err != nil {
+			if err := m.Maintain(name, s, keys...); err != nil {
 				t.Fatal(err)
 			}
 			before, err := m.Status(name)
@@ -796,7 +794,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 			s.Clients[0].ServerEndpoint = bad.ServerEndpoint
 			for _, mtu := range []int{0, 1400} {
 				s.MTU = mtu
-				if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), "unavailable.invalid") {
+				if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), "unavailable.invalid") {
 					t.Fatalf("restart preflight for MTU %d: %v", mtu, err)
 				}
 			}
@@ -805,7 +803,7 @@ func TestPartialPeerRoutes(t *testing.T) {
 				t.Fatalf("preflight lost serving generation: %+v (%v)", after, err)
 			}
 			s.Clients[0].ServerEndpoint = nil
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatalf("restart preflight for roaming peer: %v", err)
 			}
 		})
@@ -1218,12 +1216,10 @@ func TestNumericDefaultConflictKeepsRunningTunnel(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "-4", "route", "add", "default", "dev", "lo", "table", "200")
 	s.RoutingTable = "200"
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("explicit restart allowed a numeric default conflict: %v", err)
 	}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
-		t.Fatalf("expected a pending default: %v", err)
-	}
+	m.ExpectStagedSave(t, name, s, network.ErrPendingDefaultRoutes)
 	if live, err := m.Status(name); err != nil || live == nil || live.Index != link.Index || !live.Up {
 		t.Fatalf("lost serving generation: %+v (%v)", live, err)
 	}
@@ -1506,10 +1502,7 @@ func TestRejectedRecoveryExportsServingPeersToPostDown(t *testing.T) {
 	s.ReplacementClients = slices.Clone(s.Clients)
 	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 	s.Device.ListenPort = 51830
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("recovery after peer roamed into the staged pool: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link == nil || !link.Up || link.Index != original.Index {
@@ -1634,7 +1627,7 @@ func TestCheckRevokesPeerDuringBlockedRestart(t *testing.T) {
 	runCommand(t, "ip", "link", "set", "lo", "up")
 	runCommand(t, "ip", "route", "add", "198.51.100.0/24", "dev", "lo")
 	s.Clients[0].ServerAllowedIPs = []string{"::/0", "198.51.100.0/24", "203.0.113.0/24"}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, policy.ErrMark) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, policy.ErrMark) {
 		t.Fatalf("restart preflight missed the mark conflict: %v", err)
 	}
 	if got := runCommand(t, "wg", "show", name, "peers"); got != s.Clients[0].PublicKey {

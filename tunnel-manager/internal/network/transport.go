@@ -83,28 +83,6 @@ func (a *admission) endpoints() error {
 	return nil
 }
 
-// A cold preflight only resolves configured peers. Learned addresses stay
-// in the routing journal and never become configured device endpoints.
-func (s tunnelConfig) useEndpoints(endpoints map[string]vpn.CheckedEndpoint) error {
-	if endpoints == nil {
-		return nil
-	}
-	for i := range s.peers {
-		peer := &s.peers[i]
-		if peer.Endpoint == nil {
-			continue
-		}
-		key, err := wgtypes.ParseKey(peer.PublicKey)
-		if err != nil {
-			return err
-		}
-		if err := peer.UseCheckedEndpoint(endpoints[key.String()]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
 	journal, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
@@ -118,39 +96,20 @@ func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace str
 // each answer on its peer through the up hooks and the device write. A cold
 // PreUp can instead establish DNS before the first configuration.
 func (a *admission) configuredEndpoints() error {
-	s := a.next
-	control := vpn.Control{Kind: s.driver.kind, Userspace: s.driver.executable != nil}
-	switch a.phase {
-	case coldStart:
-		if !a.due(throughPreUp) {
-			return nil
-		}
-		checked, err := control.CheckStartEndpoints(a.ctx, s.peers, a.name, a.resolve)
-		if err != nil {
-			return err
-		}
-		for _, endpoint := range checked {
-			a.configured = append(a.configured, endpoint.Address)
-		}
-		if a.resolve {
-			return s.useEndpoints(checked)
-		}
+	if a.phase == coldStart && !a.due(throughPreUp) {
 		return nil
-	case beforeDown:
-		var err error
-		a.configured, err = control.ProposedEndpoints(a.ctx, s.peers, nil, nil)
-		if err != nil {
-			return err
-		}
-	default:
-		// The DNS answer is pinned, but a down hook may have removed
-		// its zone even when the endpoint lies outside every pool.
-		for _, peer := range s.peers {
-			if checked, ok := peer.CheckedEndpoint(); ok {
-				a.configured = append(a.configured, checked.Address)
-			}
-		}
 	}
+	s := a.next
+	if a.phase == coldStart || a.phase == beforeDown {
+		control := vpn.Control{Kind: s.driver.kind, Userspace: s.driver.executable != nil}
+		control.ResolveEndpoints(a.ctx, s.peers, a.devicePaths().futureInterface)
+	}
+	var err error
+	a.configured, err = vpn.ConfiguredEndpoints(s.peers)
+	if err != nil || a.phase == coldStart {
+		return err
+	}
+	// A down hook may have removed a zone even outside every pool.
 	return a.routeFailure(a.devicePaths().checkZones(a.ctx))
 }
 

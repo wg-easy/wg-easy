@@ -32,6 +32,30 @@ const config = vi.hoisted(() => ({
 }));
 vi.mock('#server/utils/config', () => ({ WG_ENV: config }));
 
+// Change SQLite in the hook process while the controller waits.
+export const disableInHook = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").exec("UPDATE clients_table SET enabled = 0 WHERE id=1")'`;
+export const expireInHook = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET expires_at = ? WHERE id=1").run(new Date().toISOString())'`;
+export const inspectPostUp = `node -e 'const link = require(process.env.WG_TEST_HOST + "/link.json"); console.log({{port}}, link.Device.Peers?.length ?? 0)' >> "$WG_TEST_HOST/up"`;
+export const breakGrantRead = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET server_allowed_ips=? WHERE id=1").run("[")'`;
+
+export async function expectPacketGuards(dir: string, blocked: boolean) {
+  for (const table of ['iptables', 'ip6tables']) {
+    const rules = await readFile(join(dir, table), 'utf8');
+    for (const selector of [
+      'INPUT -i',
+      'FORWARD -i',
+      'FORWARD -o',
+      'OUTPUT -o',
+    ]) {
+      expect(
+        rules.includes(
+          `-A ${selector} wg0 -m comment --comment "wg-easy rebuild wg0" -j DROP`
+        )
+      ).toBe(blocked);
+    }
+  }
+}
+
 // These expectations apply to the fixture's single staged subnet change.
 // A restored network can still be ready while publication is pending.
 export function unpublishedAfterDown(profile: string[], ready = false) {
@@ -112,6 +136,22 @@ export async function simulatedHost(
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   const peer = (await store.clients.get(1))!;
   const assignments = await watchAssignments(observer);
+  // A malformed grant prevents the normal client and profile reads.
+  const expectBrokenGrant = async (enabled: boolean) => {
+    const saved = await observer.execute(
+      'SELECT server_allowed_ips FROM clients_table WHERE id=1'
+    );
+    expect(saved.rows[0]?.server_allowed_ips).toBe('[');
+    expect(await assignments()).toEqual([
+      {
+        id: 1,
+        ipv4: '10.8.0.42',
+        ipv6: peer.ipv6Address,
+        enabled: Number(enabled),
+        writes: 0,
+      },
+    ]);
+  };
   if (serverEndpoint) {
     await store.clients.update(1, { serverEndpoint });
   }
@@ -360,5 +400,6 @@ export async function simulatedHost(
     crashBeforeReply,
     interruptStats,
     assignments,
+    expectBrokenGrant,
   };
 }

@@ -48,23 +48,18 @@ func TestRestartMTUWithReplacementPort(t *testing.T) {
 			if phase == "PreUp" {
 				s.Hooks.PreUp = "ip route replace " + endpoint + "/32 dev wan table 600 mtu 1500"
 			}
-			proposal, err := m.PrepareRestart(name, nil, s)
+			replacement, err := m.RestartTunnel(name, "wireguard", s)
 			if phase != "prepare" {
-				if err != nil {
-					t.Fatalf("prepare: %v", err)
-				}
-				err = m.Recover(name, true)
 				if phase == "PreUp" {
 					if err != nil {
 						t.Fatal(err)
 					}
-					link, err := m.Activate(name, "wireguard", proposal.Ticket)
-					if err != nil || link.MTU != 1440 {
-						t.Fatalf("PreUp repaired the replacement path: got %+v (%v)", link, err)
+					if replacement.MTU != 1440 {
+						t.Fatalf("PreUp repaired the replacement path: got %+v", replacement)
 					}
 					return
 				}
-				if !errors.Is(err, network.ErrRestartRejected) {
+				if (m.Outcome(name).Generation == network.Restored) != strings.HasPrefix(phase, "PostDown") {
 					t.Errorf("restart after %s did not retain or restore the serving generation: %v", phase, err)
 				}
 			}
@@ -126,7 +121,7 @@ func TestRestartMTUWithNumericSite(t *testing.T) {
 				}
 				s.MTU, s.RoutingTable = 0, "600"
 				s.Clients[0].ServerAllowedIPs = []string{"198.51.100.0/24"}
-				proposal, err := m.PrepareRestart(name, nil, s)
+				link, err := m.RestartTunnel(name, kind, s)
 				if narrowDefault {
 					if !errors.Is(err, network.ErrAutomaticMTU) {
 						t.Errorf("prepare accepted a captured socket with an unusable fallback: %v", err)
@@ -142,13 +137,6 @@ func TestRestartMTUWithNumericSite(t *testing.T) {
 					}
 					return
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := m.Recover(name, true); err != nil {
-					t.Fatal(err)
-				}
-				link, err := m.Activate(name, kind, proposal.Ticket)
 				if err != nil || link.MTU != wantMTU {
 					t.Fatalf("replacement with usable fallback: %+v (%v), want MTU %d", link, err, wantMTU)
 				}
@@ -270,7 +258,7 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 			s.ReplacementClients = testClients(testKey(t))
 			s.ReplacementClients[0].IPv4Address = "10.9.0.2"
 			s.ReplacementClients[0].ServerEndpoint = new(peerAddress + ":51821")
-			proposal, err := m.PrepareRestart(name, nil, s)
+			link, err := m.RestartTunnel(name, "wireguard", s)
 			if tc.narrow {
 				if !errors.Is(err, network.ErrAutomaticMTU) {
 					t.Fatalf("prepare with a narrow surviving path: %v", err)
@@ -287,14 +275,6 @@ func TestRestartMTUAfterPoolDeparts(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			s.Clients = s.ReplacementClients
-			link, err := m.Activate(name, "wireguard", proposal.Ticket)
 			if err != nil || link.MTU != 1440 {
 				t.Fatalf("replacement after pool removal: got %+v (%v), want MTU 1440", link, err)
 			}
@@ -322,11 +302,7 @@ func TestRestartRequiresUsablePostUpMTU(t *testing.T) {
 	s.ReplacementClients[0].IPv4Address = "10.91.0.2"
 	s.AddressPlan = strings.Repeat("a", 64)
 	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 100"
-	ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if link, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrAutomaticMTU) {
+	if link, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrAutomaticMTU) {
 		t.Fatalf("activation with an unusable PostUp route: %+v (%v)", link, err)
 	}
 	if plan, err := m.StartedPlan(name); err != nil || plan != nil || m.Ready(t.Context(), name) {
@@ -335,11 +311,7 @@ func TestRestartRequiresUsablePostUpMTU(t *testing.T) {
 	runCommand(t, "ip", "route", "replace", endpoint+"/32", "dev", "wan", "mtu", "1500")
 	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
 	s.Hooks.PostUp = "ip route replace " + endpoint + "/32 dev wan mtu 1400"
-	ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	link, err := m.Activate(name, "wireguard", ticket)
+	link, err := m.RestartTunnel(name, "wireguard", s)
 	if err != nil || link.MTU != 1340 || link.AddressPlan != s.AddressPlan || !m.Ready(t.Context(), name) {
 		t.Fatalf("corrected path: %+v (%v)", link, err)
 	}

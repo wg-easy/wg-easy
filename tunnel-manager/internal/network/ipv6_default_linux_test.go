@@ -138,7 +138,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			if phase == "prepare" {
 				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
 			}
-			_, err = m.PrepareRestart(name, nil, s)
+			_, err = m.PrepareRestart(name, s)
 			if phase != "prepare" {
 				if err != nil {
 					t.Fatal(err)
@@ -146,12 +146,12 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 				if phase == "recover" {
 					setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
 				}
-				err = m.Recover(name, true)
+				_, err = m.RestartTunnel(name, "wireguard", s)
 			}
 			if err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
 				t.Fatalf("%s accepted a replacement that cannot assign its IPv6 address: %v", phase, err)
 			}
-			if phase != "prepare" && errors.Is(err, network.ErrRestartRejected) != (phase != "PostDown") {
+			if phase != "prepare" && phase != "recover" && errors.Is(err, network.ErrRestartRejected) != (phase != "PostDown") {
 				t.Fatalf("wrong serving-state result after %s: %v", phase, err)
 			}
 			checkRejected := func() {
@@ -184,7 +184,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 				if !warm {
 					s.Clients = s.ReplacementClients
 				}
-				if _, err := m.PrepareStart(name, "wireguard", warm, true, nil, s); err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
+				if _, err := m.RestartTunnel(name, "wireguard", s); err == nil || !strings.Contains(err.Error(), "disable_ipv6") {
 					t.Fatalf("second rejection after %s: %v", phase, err)
 				}
 				checkRejected()
@@ -192,11 +192,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 					t.Fatalf("down hook after two rejections = %q (%v)", data, err)
 				}
 				setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "0")
-				ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+				if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 					t.Fatal(err)
 				}
 				if link, err := netlink.LinkByName(name); err != nil || link.Attrs().Group == group || !m.Ready(t.Context(), name) {
@@ -242,11 +238,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			case "PreUp enables IPv6", "cold PreUp enables IPv6":
 				s.Hooks.PreUp = "echo 0 > " + proc + "/%i/disable_ipv6"
 			}
-			ticket, err := m.PrepareStart(name, "wireguard", warm, true, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+			if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			if addrs := runCommand(t, "ip", "-6", "addr", "show", "dev", name); strings.Contains(addrs, "fd08::1/64") == s.DisableIPv6 {

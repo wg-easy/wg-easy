@@ -38,7 +38,7 @@ func simulatedTunnel(t *testing.T) (*Manager, Startup) {
 	return m, input
 }
 
-func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *preparedRestart) {
+func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *startPlan) {
 	t.Helper()
 	const name = "wg0"
 	m, input := simulatedTunnel(t)
@@ -47,7 +47,7 @@ func prepareSimulatedRestart(t *testing.T) (*Manager, *Status, Startup, *prepare
 		t.Fatal(err)
 	}
 	input.Device.ListenPort = 51901
-	proposal, err := m.PrepareRestart(name, nil, input)
+	proposal, err := m.PrepareRestart(name, input)
 	if err != nil || proposal == nil {
 		t.Fatalf("warm restart preparation: %v", err)
 	}
@@ -72,11 +72,11 @@ func TestRestartRetriesAdmissionAfterTeardownLookupFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(simhost.Dir, "occupied"), []byte("51901"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if ticket, err := m.PrepareStart(name, vpn.WireGuard, true, true, nil, input); ticket != "" || !errors.Is(err, syscall.EADDRINUSE) {
-		t.Fatalf("retry skipped the new port conflict: ticket %q, error %v", ticket, err)
+	if prepared, err := m.PrepareStart(name, vpn.WireGuard, input); prepared != nil || !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("retry skipped the new port conflict: prepared %t, error %v", prepared != nil, err)
 	}
 	link, err := simhost.Read()
-	if err != nil || link == nil || link.Group != original.group || link.Device.ListenPort != 51820 || !m.Ready(t.Context(), name) {
+	if err != nil || link == nil || link.Group != original.group || link.Device.ListenPort != 51820 || !m.ServingReady(t.Context(), name) {
 		t.Fatalf("retry lost the original listener: %v", err)
 	}
 }

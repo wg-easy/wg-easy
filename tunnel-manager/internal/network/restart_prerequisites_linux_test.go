@@ -46,14 +46,9 @@ func TestPostDownRestoresOperatorFilter(t *testing.T) {
 	s.ReplacementClients[0].IPv4Address = "10.19.0.2"
 	// Startup checks ownership before it can run even a PreUp that removes the chain.
 	s.Hooks = hooks.Commands{PreUp: "iptables -F " + chain + " && iptables -X " + chain}
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatal(err)
-	}
-	err := m.Recover(name, true)
+	_, err := m.RestartTunnel(name, "wireguard", s)
 	if err == nil {
-		s.Clients = s.ReplacementClients
-		_, startErr := m.StartTunnel(name, "wireguard", s)
-		t.Fatalf("recovery accepted operator chain before renumbering; replacement start returned %v", startErr)
+		t.Fatal("recovery accepted operator chain before renumbering")
 	}
 	if !strings.Contains(err.Error(), chain) || errors.Is(err, network.ErrRestartRejected) {
 		t.Fatalf("recovery after PostDown restored the operator's chain: %v", err)
@@ -68,7 +63,7 @@ func TestPostDownRestoresOperatorFilter(t *testing.T) {
 	runCommand(t, "iptables", "-X", chain)
 	s.Clients = s.ReplacementClients
 	s.Hooks = hooks.Commands{}
-	if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+	if err := m.CheckStart(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -100,6 +95,17 @@ func TestDownHookChangesBash(t *testing.T) {
 			}
 			if binary, err := exec.LookPath("wireguard-go"); err == nil {
 				t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
+			}
+			// Remove only Bash. A retained or renumbered peer still needs the
+			// host firewall tools until the new grants have been confirmed.
+			for _, tool := range []string{"iptables", "ip6tables", "iptables-restore", "ip6tables-restore"} {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(path, filepath.Join(dir, tool)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			private := filepath.Join(dir, "bash")
 			if err := os.Symlink(bash, private); err != nil {
@@ -140,12 +146,9 @@ func TestDownHookChangesBash(t *testing.T) {
 				s.Hooks.PostUp = "{{device}}"
 			}
 			t.Setenv("PATH", dir)
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
-				t.Fatal(err)
-			}
-			err = m.Recover(name, true)
+			_, err = m.RestartTunnel(name, "wireguard", s)
 			if tc.nextUp || tc.remainingPostDown {
-				if err == nil || !strings.Contains(err.Error(), "bash") || errors.Is(err, network.ErrRestartRejected) == tc.oldUp {
+				if err == nil || !strings.Contains(err.Error(), "bash") || (m.Outcome(name).Generation == network.Restored) != (!tc.preDown && !tc.oldUp) {
 					t.Fatalf("restart after losing Bash: %v", err)
 				}
 				live, statusErr := m.Status(name)
@@ -164,10 +167,6 @@ func TestDownHookChangesBash(t *testing.T) {
 			} else {
 				if err != nil {
 					t.Fatal(err)
-				}
-				s.Clients = s.ReplacementClients
-				if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
-					t.Fatalf("startup with only a down hook: %v", err)
 				}
 			}
 		})
@@ -293,22 +292,15 @@ func TestDownHookChangesDriver(t *testing.T) {
 			device := *s.Device
 			device.ListenPort++
 			s.Device = &device
-			proposal, err := m.PrepareRestart(name, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			err = m.Recover(name, true)
+			_, err = m.RestartTunnel(name, kind, s)
 			if tc.change == "repaired by PostDown" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
-					t.Fatalf("replacement with the restored executable: %v", err)
-				}
 				return
 			}
 			retained := tc.phase == "PreDown" || tc.change == "previous executable"
-			if err == nil || !strings.Contains(err.Error(), expected) || errors.Is(err, network.ErrRestartRejected) != retained {
+			if err == nil || !strings.Contains(err.Error(), expected) || (m.Outcome(name).Generation == network.Restored) != (tc.change == "previous executable") {
 				t.Fatalf("recovery after %s changed %s: %v", tc.phase, tc.change, err)
 			}
 			live, statusErr := m.Status(name)
@@ -378,7 +370,7 @@ func TestRestartRequiresTUNCreation(t *testing.T) {
 			s.Clients = testClients(testKey(t))
 			original := startPreparedDriver(t, m, name, kind, s)
 			denyTUNIoctl(t, tc.ioctl)
-			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+			_, err := m.RestartTunnel(name, kind, s)
 			if tc.ioctl != unix.TUNGETFEATURES {
 				if !errors.Is(err, unix.EPERM) {
 					t.Fatalf("admitted a driver without permission to create a TUN: %v", err)
@@ -388,8 +380,6 @@ func TestRestartRequiresTUNCreation(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("optional TUN query blocked preparation: %v", err)
-			} else if _, err := m.Activate(name, kind, ticket); err != nil {
-				t.Fatal(err)
 			}
 			if !m.Ready(t.Context(), name) {
 				t.Fatal("serving tunnel lost readiness")
@@ -417,13 +407,13 @@ func TestActivationReleasesPartiallyCreatedTUN(t *testing.T) {
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
-	ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
+	prepared, err := m.PrepareStart(name, kind, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// The driver has the descriptor but hasn't marked the new link yet.
 	denyTUNIoctl(t, unix.TUNSETOWNER)
-	if _, err := m.Activate(name, kind, ticket); !errors.Is(err, unix.EPERM) {
+	if _, err := prepared(); !errors.Is(err, unix.EPERM) {
 		t.Fatalf("creation after permission was withdrawn: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {

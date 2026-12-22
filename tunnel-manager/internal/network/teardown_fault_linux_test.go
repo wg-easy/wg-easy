@@ -63,7 +63,7 @@ func testDeletionBlocker(t *testing.T, dir, name string, blocked error, block, c
 		Network:  &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd08::/64"},
 		Device:   &vpn.DeviceSettings{PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE=", ListenPort: 51820},
 		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off",
-		Clients: []ClientSettings{{ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", IPv4Address: "10.8.0.42", IPv6Address: "fd08::2"}},
+		Clients: []ClientSettings{{ID: 1, PublicKey: "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", IPv4Address: "10.8.0.2", IPv6Address: "fd08::2"}},
 	}
 	original, err := m.StartTunnel(name, vpn.WireGuard, input)
 	if err != nil {
@@ -71,7 +71,9 @@ func testDeletionBlocker(t *testing.T, dir, name string, blocked error, block, c
 	}
 	input.Hooks.PreUp = "{{mtu}}"
 	input.AddressPlan = strings.Repeat("b", 64)
-	proposal, err := m.PrepareRestart(name, nil, input)
+	input.ReplacementClients = []ClientSettings{input.Clients[0]}
+	input.ReplacementClients[0].IPv4Address = "10.8.0.42"
+	proposal, err := m.PrepareRestart(name, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,12 +104,8 @@ func testDeletionBlocker(t *testing.T, dir, name string, blocked error, block, c
 	if err := correct(); err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := m.PrepareStart(name, vpn.WireGuard, false, false, nil, input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	current, err := m.Activate(name, vpn.WireGuard, ticket)
-	if err != nil || current == nil || current.group == original.group || current.AddressPlan != input.AddressPlan || !m.Ready(t.Context(), name) {
+	current, err := m.RestartTunnel(name, vpn.WireGuard, input)
+	if err != nil || current == nil || current.group == original.group || current.AddressPlan != input.AddressPlan || !m.ServingReady(t.Context(), name) {
 		t.Fatalf("incorrect generation after retry: %+v (%v)", current, err)
 	}
 	assertTeardownPeer(t, name, input.Clients[0].PublicKey)
@@ -171,7 +169,7 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 		reopen()
 	} else {
 		x.mode = manualTeardown
-		x.proposal, err = m.PrepareRestart(name, nil, input)
+		x.proposal, err = m.PrepareRestart(name, input)
 		if err != nil || x.proposal == nil {
 			t.Fatalf("warm restart preparation: %v", err)
 		}
@@ -224,11 +222,12 @@ func testTeardownFailure(t *testing.T, index int, path, when string) {
 				t.Fatalf("remaining %s rules: %s (%v)", tool, rules, err)
 			}
 		}
-		for _, file := range []string{"go-hooks-" + name, "failed-post-up"} {
-			_, err := os.Stat(filepath.Join(dir, ".wg-easy", file))
-			if (released && !errors.Is(err, os.ErrNotExist)) || (!released && err != nil) {
-				t.Fatalf("released=%t, %s: %v", released, file, err)
-			}
+		_, err = os.Stat(filepath.Join(dir, ".wg-easy", "go-hooks-"+name))
+		if (released && !errors.Is(err, os.ErrNotExist)) || (!released && err != nil) {
+			t.Fatalf("released=%t, journal: %v", released, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".wg-easy", "failed-post-up")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("teardown created a legacy marker: %v", err)
 		}
 	}
 	check(done["delete"], done["withdraw"], done["release"])

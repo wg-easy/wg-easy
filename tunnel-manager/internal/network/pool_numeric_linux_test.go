@@ -61,7 +61,7 @@ func TestPoolEndpointWithNumericRoutingTable(t *testing.T) {
 			s.MTU, s.RoutingTable = 1400, "100"
 			s.Clients = testClients(testKey(t), tc.proposed)
 			s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
-			if err := m.CheckStart(name, "wireguard", nil, s); errors.Is(err, network.ErrRouteConflict) != tc.wantConflict || err != nil && !tc.wantConflict {
+			if err := m.CheckStart(name, "wireguard", s); errors.Is(err, network.ErrRouteConflict) != tc.wantConflict || err != nil && !tc.wantConflict {
 				t.Errorf("cold check: %v, want conflict %t", err, tc.wantConflict)
 			}
 			_, err := m.StartTunnel(name, "wireguard", s)
@@ -130,7 +130,7 @@ func TestNumericPoolSocketRouteSelectors(t *testing.T) {
 			s.MTU, s.RoutingTable = 1400, "100"
 			s.Clients = testClients(testKey(t), site)
 			s.Clients[0].ServerEndpoint = new(netip.AddrPortFrom(addr, 51821).String())
-			check := m.CheckStart(name, "wireguard", nil, s)
+			check := m.CheckStart(name, "wireguard", s)
 			_, start := m.StartTunnel(name, "wireguard", s)
 			if tc.conflict {
 				if !errors.Is(check, network.ErrRouteConflict) || !errors.Is(start, network.ErrRouteConflict) {
@@ -179,7 +179,7 @@ func TestRestartPoolEndpointWithNumericRoutingTable(t *testing.T) {
 			s.Clients = testClients(testKey(t), endpoint+"/32")
 			s.Clients[0].ServerEndpoint = new(endpoint + ":51821")
 			// Outside every pool, a numeric table follows the operator's policy.
-			if err := m.CheckStart(name, "wireguard", nil, s); err != nil {
+			if err := m.CheckStart(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			serving, err := m.StartTunnel(name, "wireguard", s)
@@ -197,7 +197,7 @@ func TestRestartPoolEndpointWithNumericRoutingTable(t *testing.T) {
 			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 			s.ReplacementClients[0].ServerEndpoint = new(endpoint + ":51821")
 			if tc.conflict {
-				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+				if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) {
 					t.Fatalf("prepare with captured pool peer: %v", err)
 				}
 				if link, err := m.Status(name); err != nil || link == nil || link.Index != serving.Index || !m.Ready(t.Context(), name) {
@@ -205,15 +205,7 @@ func TestRestartPoolEndpointWithNumericRoutingTable(t *testing.T) {
 				}
 				runCommand(t, "ip", "route", "add", endpoint+"/32", "dev", "wan", "table", "100", "metric", "100")
 			}
-			proposal, err := m.PrepareRestart(name, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			s.Clients = s.ReplacementClients
-			if _, err := m.Activate(name, "wireguard", proposal.Ticket); err != nil {
+			if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			if got := route(); !strings.Contains(got, "dev wan") {
@@ -244,10 +236,7 @@ func TestPostDownSelectsReplacementNumericTable(t *testing.T) {
 	s.ReplacementClients = testClients(testKey(t), "0.0.0.0/0")
 	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 	s.ReplacementClients[0].ServerEndpoint = new(endpoint + ":51821")
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.RestartTunnel(name, "wireguard", s); m.Outcome(name).Generation != network.Restored || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("recheck after PostDown: %v", err)
 	}
 	if !m.Ready(t.Context(), name) || runCommand(t, "wg", "show", name, "peers") != s.Clients[0].PublicKey {
@@ -315,7 +304,7 @@ func TestNumericPoolUplinkSurvival(t *testing.T) {
 			s.ReplacementClients = testClients(testKey(t), "0.0.0.0/0")
 			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 			s.ReplacementClients[0].ServerEndpoint = new(endpoint + ":51821")
-			_, err = m.PrepareRestart(name, nil, s)
+			_, err = m.PrepareRestart(name, s)
 			if tc.capture && (!errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint)) || !tc.capture && err != nil {
 				t.Fatalf("proposed default captures endpoint=%t, got %v", tc.capture, err)
 			}

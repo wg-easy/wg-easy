@@ -99,6 +99,10 @@ func (m *Manager) Reconcile(r ReconcileRequest) (any, error) {
 	p := m.pending
 	answer := r.Resume
 	if answer != nil {
+		if err := m.sessionContext.Err(); err != nil {
+			m.pending = nil
+			return nil, err
+		}
 		if p == nil || p.Name != r.Name || p.Intent != r.Intent || r.RevokedKeys != nil || r.Unchanged || p.request.Token != answer.Token || !p.accepts(answer) {
 			return nil, ErrInvalidReconcile
 		}
@@ -155,7 +159,7 @@ func (m *Manager) execute(p *continuation, r *dataResponse) event {
 	e.err = m.run(p, r)
 	p.current = nil
 	e.cancelled = m.sessionContext.Err() != nil
-	e.prepared, e.verified = p.prepared, p.verified
+	e.prepared, e.verified = p.prepared != nil, p.verified
 	g := m.generation(p.Name)
 	e.preDownCompleted = g.runtime.preDownCompleted
 	e.unpublished = g.runtime.unpublished != nil

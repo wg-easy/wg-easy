@@ -389,7 +389,7 @@ func TestWithdrawalDownConfig(t *testing.T) {
 				kept.ServerAllowedIPs = []string{"198.51.100.0/24"}
 				s.Clients = []ClientSettings{expired, kept, simulatedPeer(4, "10.8.0.5", "fd08::5")}
 			}
-			err := m.ReconcileAccess("wg0", s, nil, retired.PublicKey)
+			err := m.Revoke("wg0", s, retired.PublicKey)
 			if err == nil || path != "interrupted-revoke" && !errors.Is(err, ErrStaleSnapshot) {
 				t.Fatalf("expected a pending update: %v", err)
 			}
@@ -497,7 +497,7 @@ func TestStaleGrantWithdrawalFailure(t *testing.T) {
 				t.Fatalf("unverified expiry left the link up: %v", err)
 			}
 			s.Clients = []ClientSettings{}
-			if err := m.RecoverServing("wg0", s); err != nil || !m.Ready(t.Context(), "wg0") {
+			if err := m.Maintain("wg0", s); err != nil || !m.ServingReady(t.Context(), "wg0") {
 				t.Fatalf("failed to restore after expiry: %v", err)
 			}
 		})
@@ -521,7 +521,7 @@ func TestGrantExpiresBeforeLiveExport(t *testing.T) {
 		s.MTU = 1400
 		s.Clients = s.Clients[:2]
 		s.Clients[1].ServerAllowedIPs = nil
-		if err := m.ApplySettings("wg0", s, retired.PublicKey); !errors.Is(err, ErrStaleSnapshot) {
+		if err := m.Maintain("wg0", s, retired.PublicKey); !errors.Is(err, ErrStaleSnapshot) {
 			t.Fatalf("accepted expiry during a live update: %v", err)
 		}
 		if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.MTU != 1400 || len(link.Device.Peers) != 1 || len(link.Device.Peers[0].AllowedIPs) != 2 {

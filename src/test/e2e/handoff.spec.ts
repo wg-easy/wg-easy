@@ -6,6 +6,7 @@ const dir = '/etc/wireguard/.wg-easy';
 const phases = '/etc/wireguard/handoff.log';
 const marker = dir + '/failed-post-up';
 const record = dir + '/wg0.json';
+const journal = dir + '/go-hooks-wg0';
 const tools = ['iptables', 'ip6tables'];
 
 test.use({ ipv6: true, keepNamespace: true });
@@ -97,7 +98,7 @@ test.describe('native TypeScript', () => {
     await api.post(iface + '/restart');
   });
 
-  test('upgrades a stopped native volume in its namespace and rolls back after clean teardown', async ({
+  test('upgrades a stopped native volume and restores its backup after clean teardown', async ({
     app,
     api,
     request,
@@ -125,7 +126,7 @@ test.describe('native TypeScript', () => {
     };
     const clean = async (count: number) => {
       await app.shell(
-        `test ! -e /sys/class/net/wg0 && test ! -e ${record} && test ! -s ${marker}`
+        `test ! -e /sys/class/net/wg0 && test ! -e ${record} && test ! -e ${journal} && test ! -s ${marker}`
       );
       for (const tool of tools) {
         expect(await app.execServer([tool, '-S'])).not.toContain(
@@ -137,6 +138,7 @@ test.describe('native TypeScript', () => {
     await checkActive(0);
     await app.stopNative('TERM');
     await clean(1);
+    await app.shell('cp -a /etc/wireguard /tmp/native-backup');
 
     await app.startProcess();
     await expect(async () => {
@@ -144,15 +146,24 @@ test.describe('native TypeScript', () => {
     }).toPass({ timeout: 10000 });
     await admin(request, app.url);
     await generation(app);
+    await app.shell(`test ! -s ${marker}`);
     await checkActive(1);
     await app.stopProcess('TERM');
     await clean(2);
 
+    // The test volume and its hook log must both return to the stopped snapshot.
+    await app.shell(`
+      mkdir /tmp/stopped-go
+      mv /etc/wireguard/* /etc/wireguard/.[!.]* /tmp/stopped-go/
+      cp -a /tmp/native-backup/. /etc/wireguard/
+      test ! -e ${dir}/go-link-owner
+    `);
+    await clean(1);
     await app.startNative();
     await admin(request, app.url);
-    await checkActive(2);
+    await checkActive(1);
     await app.stopNative('TERM');
-    await clean(3);
+    await clean(2);
   });
 
   test('leaves interrupted native cleanup to the native manager and holds a failed hook for inspection', async ({
@@ -199,8 +210,9 @@ test.describe('native TypeScript', () => {
     expect(await savedAddress()).toBe('10.8.0.42');
     await app.stopProcess('TERM');
     await app.startNative();
+    // The surviving kernel link can pass the native health check before PostUp.
+    await expect.poll(() => app.read(phases)).toBe('up\ndown\nup');
     await admin(request, app.url);
-    expect(await app.read(phases)).toBe('up\ndown\nup');
 
     await stageNetwork();
     await app.shell('touch /etc/wireguard/fail');
@@ -213,13 +225,8 @@ test.describe('native TypeScript', () => {
     await app.shell('test ! -e /sys/class/net/wg0');
     await app.shell('rm /etc/wireguard/fail');
     await api.post(iface + '/restart');
-    // The active Go generation keeps the native manager from starting.
-    const active = JSON.parse(await app.read(marker));
-    expect(active).toEqual({
-      name: 'wg0',
-      generation: expect.stringMatching(/^wg-easy-/),
-    });
-    expect(active.generation).not.toBe(JSON.parse(hold).generation);
+    await generation(app);
+    await app.shell(`test ! -e ${marker}`);
     expect((await request.get('/api/health')).status()).toBe(204);
     expect(await savedAddress()).toBe('10.91.0.2');
     expect(

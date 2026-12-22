@@ -46,7 +46,10 @@ let keys: ReturnType<typeof mockWireGuardKeys>;
 let store: Awaited<ReturnType<typeof databaseFixture>>['store'];
 let clients: typeof store.clients;
 let db: Awaited<ReturnType<typeof databaseFixture>>['db'];
+// New clients are assigned to user 1, including those registered by an admin.
 const owner = { id: 1, role: roles.CLIENT };
+const otherOwner = { id: 2, role: roles.CLIENT };
+const admin = { id: 3, role: roles.ADMIN };
 
 function event(clientId = '1', body?: Record<string, unknown>) {
   const event = requestEvent(
@@ -66,24 +69,25 @@ function event(clientId = '1', body?: Record<string, unknown>) {
 beforeEach(async () => {
   vi.resetAllMocks();
 
-  getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
+  getCurrentUser.mockResolvedValue(admin);
   keys = mockWireGuardKeys();
 
   ({ db, store } = await databaseFixture());
   manager = await recordManager();
-  await db.insert(schema.user).values({
-    id: 1,
-    username: 'admin',
-    name: 'Admin',
-    role: 1,
-    totpVerified: false,
-    enabled: true,
-  });
+  await db.insert(schema.user).values(
+    [owner, otherOwner, admin].map((actor) => ({
+      ...actor,
+      username: `user-${actor.id}`,
+      name: `User ${actor.id}`,
+      totpVerified: false,
+      enabled: true,
+    }))
+  );
   await db.update(schema.userConfig).set({ host: 'vpn.example.com' });
   await db.insert(schema.client).values(
     [1, 2].map((id) => ({
       id,
-      userId: 1,
+      userId: owner.id,
       interfaceId: 'wg0',
       name: `Client ${id}`,
       ipv4Address: `10.8.0.${id + 1}`,
@@ -125,7 +129,6 @@ async function issueLink(clientId = 1) {
 }
 
 describe('device-held private keys', () => {
-  const admin = { id: 1, role: roles.ADMIN };
   const firstKey = Buffer.alloc(32, 1).toString('base64');
   const nextKey = Buffer.alloc(32, 2).toString('base64');
 
@@ -200,7 +203,7 @@ describe('device-held private keys', () => {
   test('an owner can replace a public key and retry without changing other settings or synchronizing twice', async () => {
     const { clientId } = await register(firstKey);
     const before = await clients.get(clientId);
-    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    getCurrentUser.mockResolvedValue(owner);
     manager.serving.mockClear();
     await replace(clientId, firstKey, ` ${nextKey} `);
     expect(await clients.get(clientId)).toEqual({
@@ -224,7 +227,7 @@ describe('device-held private keys', () => {
     await expect(replace(1, testKey(31), firstKey)).rejects.toMatchObject({
       status: 409,
     });
-    getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+    getCurrentUser.mockResolvedValue(otherOwner);
     await expect(replace(clientId, nextKey, firstKey)).rejects.toMatchObject({
       status: 403,
     });
@@ -234,7 +237,7 @@ describe('device-held private keys', () => {
 
   test('only the first failed key replacement reports a committed change', async () => {
     const { clientId } = await register(firstKey);
-    getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+    getCurrentUser.mockResolvedValue(owner);
     await manager.control('fault', 'read-routes');
     try {
       await expect(replace(clientId, firstKey, nextKey)).rejects.toMatchObject({
@@ -350,7 +353,7 @@ describe('converting client keys', () => {
     const token = await issueLink();
     const useDevice = (currentPublicKey: string, publicKey: string) =>
       setKeyMode(event('1', { mode: 'device', currentPublicKey, publicKey }));
-    getCurrentUser.mockResolvedValue({ id: 2, role: roles.CLIENT });
+    getCurrentUser.mockResolvedValue(otherOwner);
     await expect(useDevice(original, original)).rejects.toMatchObject({
       status: 403,
     });
@@ -405,10 +408,7 @@ describe('client key actions', () => {
       });
       const pending = {
         create: () =>
-          clientOperations.create(
-            { id: 1, role: roles.ADMIN },
-            { name: 'Laptop', expiresAt: null }
-          ),
+          clientOperations.create(admin, { name: 'Laptop', expiresAt: null }),
         rotate: () => rotateKeyPair(event()),
         convert: () =>
           setKeyMode(
@@ -471,13 +471,10 @@ describe('client key actions', () => {
       );
       expect(await clients.getAll()).toEqual(existing);
 
-      const clientId = await clientOperations.create(
-        { id: 1, role: roles.ADMIN },
-        {
-          name: 'New client',
-          expiresAt: null,
-        }
-      );
+      const clientId = await clientOperations.create(admin, {
+        name: 'New client',
+        expiresAt: null,
+      });
       expect(await clients.get(clientId)).toMatchObject({
         privateKey: keyPair.privateKey,
         publicKey: keyPair.publicKey,
@@ -631,14 +628,14 @@ describe('client key actions', () => {
     ['rotate key pair', rotateKeyPair],
   ] as const)('%s authorization', (_name, action) => {
     test('allows the client owner', async () => {
-      getCurrentUser.mockResolvedValue({ id: 1, role: 2 });
+      getCurrentUser.mockResolvedValue(owner);
       expect(await action(event())).toEqual({ success: true });
       expect(manager.serving).toHaveBeenCalledOnce();
     });
 
     test('rejects a different owner without modifying keys', async () => {
       const before = await clients.get(1);
-      getCurrentUser.mockResolvedValue({ id: 2, role: 2 });
+      getCurrentUser.mockResolvedValue(otherOwner);
       await expect(action(event())).rejects.toMatchObject({ status: 403 });
       expect(await clients.get(1)).toEqual(before);
       expectNoKeyGeneration();

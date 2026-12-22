@@ -74,11 +74,7 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 			s.Network = &pool
 			s.ReplacementClients = append([]network.ClientSettings(nil), s.Clients...)
 			s.ReplacementClients[0].IPv4Address, s.ReplacementClients[0].IPv6Address = "10.19.0.2", "fd19::2"
-			var families []string
-			if !tc.unfiltered {
-				families = []string{tc.family}
-			}
-			proposal, err := m.PrepareRestart(name, families, s)
+			proposal, err := m.PrepareRestart(name, s)
 			if err != nil || proposal == nil {
 				t.Fatalf("missing prepared restart: %v", err)
 			}
@@ -87,29 +83,32 @@ func TestRestartRechecksRoutedReplies(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err = m.Recover(name, true)
+			_, err = m.RestartTunnel(name, "wireguard", s)
 			wantReject := !tc.unfiltered && tc.repair != "PreUp" && tc.repair != "PostDown"
 			if err == nil {
-				_, startErr := m.Activate(name, "wireguard", proposal.Ticket)
-				if wantReject || startErr != nil {
-					t.Fatalf("recovery accepted replacement; start returned %v", startErr)
+				if wantReject {
+					t.Fatal("recovery accepted replacement without conntrack")
 				}
 				if !tc.unfiltered && !strings.Contains(runCommand(t, tool, "-S", "WG_CLIENTS_"+name), "--ctdir REPLY") {
 					t.Fatal("replacement filter lacks routed replies")
 				}
 				return
 			}
-			if !wantReject || !errors.Is(err, network.ErrRoutedReply) || errors.Is(err, network.ErrRestartRejected) == tc.oldSite {
+			removed := tc.when == "PostDown"
+			if !wantReject || !errors.Is(err, network.ErrRoutedReply) || errors.Is(err, network.ErrRestartRejected) != (tc.when == "PreDown") {
 				t.Fatalf("recovery with missing %s conntrack: %v", tc.family, err)
 			}
 			live, err := m.Status(name)
-			if err != nil || tc.oldSite != (live == nil) {
+			if err != nil || removed != (live == nil) {
 				t.Fatalf("previous tunnel: %+v (%v)", live, err)
 			}
-			if live == nil {
+			if removed {
+				if m.Ready(t.Context(), name) {
+					t.Fatal("claimed readiness without a filtered generation")
+				}
 				return
 			}
-			if !live.Up || (live.Index == serving.Index) != (tc.when != "PostDown") || m.Ready(t.Context(), name) != (tc.when != "PreDown") {
+			if !live.Up || live.Index != serving.Index || m.Ready(t.Context(), name) != (tc.when != "PreDown") {
 				t.Fatalf("previous generation after rejected restart: %+v", live)
 			}
 			peers := runCommand(t, "wg", "show", name, "allowed-ips")
@@ -183,10 +182,8 @@ func TestStagedGatewayRechecksRoutedReplies(t *testing.T) {
 	// The save stages the gateway. Only the explicit restart runs PreDown.
 	s.Clients[0].ServerAllowedIPs = append(s.Clients[0].ServerAllowedIPs, "0.0.0.0/0")
 	s.Hooks = hooks.Commands{}
-	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrPendingDefaultRoutes) {
-		t.Fatal(err)
-	}
-	err = replace(m, name, "wireguard", s, "IPv4")
+	m.ExpectStagedSave(t, name, s, network.ErrPendingDefaultRoutes)
+	err = replace(m, name, "wireguard", s)
 	live, statusErr := m.Status(name)
 	if !errors.Is(err, network.ErrRoutedReply) || !errors.Is(err, network.ErrRestartRejected) ||
 		statusErr != nil || live == nil || !live.Up || live.Index != serving.Index || m.Ready(t.Context(), name) {
@@ -205,7 +202,7 @@ func TestStagedGatewayRechecksRoutedReplies(t *testing.T) {
 	if err := os.Symlink(module, private); err != nil {
 		t.Fatal(err)
 	}
-	if err := replace(m, name, "wireguard", s, "IPv4"); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal("explicit restart retry after restoring conntrack:", err)
 	}
 	live, err = m.Status(name)
@@ -253,20 +250,21 @@ func TestRoutedReplyHandoff(t *testing.T) {
 			if err := os.Remove(private); err != nil {
 				t.Fatal(err)
 			}
-			var families []string
-			if phase != "no routed site" {
-				s.Clients = testClients(key, "2001:db8:20::/64")
-				families = []string{"IPv6"}
+			if phase == "no routed site" {
+				if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRoutedReply) {
+					t.Fatalf("missing conntrack without sites: %v", err)
+				}
+				if rules := runCommand(t, "ip6tables", "-S", "WG_CLIENTS_"+name); strings.Contains(rules, "--ctdir REPLY") || !m.Ready(t.Context(), name) {
+					t.Fatalf("unexpected serving filter: %s", rules)
+				}
+				return
 			}
-			ticket, err := m.PrepareStart(name, "wireguard", !cold, true, families, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+			s.Clients = testClients(key, "2001:db8:20::/64")
+			if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
 			rules := runCommand(t, "ip6tables", "-S", "WG_CLIENTS_"+name)
-			if strings.Contains(rules, "--ctdir REPLY") != (len(families) > 0) || !m.Ready(t.Context(), name) {
+			if !strings.Contains(rules, "--ctdir REPLY") || !m.Ready(t.Context(), name) {
 				t.Fatalf("unexpected replacement filter: %s", rules)
 			}
 		})
@@ -280,18 +278,16 @@ func TestRoutedReplyChangedAfterPreparation(t *testing.T) {
 	m := testManager(t, t.TempDir())
 	s := testStartup(t)
 	s.Firewall.Enabled = new(true)
-	// The caller includes sites that are masked by active peers and can
-	// become effective on expiry. The installed policy alone omits them.
-	s.Clients = testClients(testKey(t))
-	ticket, err := m.PrepareStart(name, "wireguard", false, false, []string{"IPv6"}, s)
+	// Even an empty filter needs the match when the prepared plan is used.
+	prepared, err := m.PrepareStart(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(private); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrRoutedReply) {
-		t.Fatalf("installed a policy without IPv6 routed replies: %v", err)
+	if _, err := prepared(); !errors.Is(err, network.ErrRoutedReply) {
+		t.Fatalf("installed a filter without conntrack: %v", err)
 	}
 	if live, err := m.Status(name); err != nil || live != nil || m.Ready(t.Context(), name) {
 		t.Fatalf("unverified filter left a serving link: %+v (%v)", live, err)
@@ -299,7 +295,7 @@ func TestRoutedReplyChangedAfterPreparation(t *testing.T) {
 	if err := os.Symlink(module, private); err != nil {
 		t.Fatal(err)
 	}
-	if err := replace(m, name, "wireguard", s, "IPv6"); err != nil {
+	if err := replace(m, name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -69,10 +69,18 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	delete(update, "fingerprint")
 	delete(update, "addressPlan")
 
-	if r := call("tunnel.reconcile", message{"name": "wg0", "serving": update,
-		"resume": message{"token": token, "operation": "activate", "snapshot": id},
-	}); r.Error == "" {
-		t.Fatal("serving update consumed the prepared startup ticket")
+	answer := message{"token": token, "operation": "activate", "snapshot": id}
+	for _, bad := range []message{
+		{"name": "wg1", "intent": "boot", "resume": answer},
+		{"name": "wg0", "intent": "restart", "resume": answer},
+		{"name": "wg0", "intent": "boot", "serving": update, "resume": answer},
+		{"name": "wg0", "intent": "boot", "resume": message{"token": token, "operation": "start", "snapshot": id}},
+		{"name": "wg0", "intent": "boot", "resume": message{"token": token, "operation": "activate", "serving": update}},
+		{"name": "wg0", "intent": "boot", "resume": message{"token": token, "operation": "activate", "snapshot": strings.ToUpper(id)}},
+	} {
+		if r := call("tunnel.reconcile", bad); r.Error != network.ErrInvalidReconcile.Error() {
+			t.Fatalf("malformed or unrelated reply consumed the snapshot request: %+v", r)
+		}
 	}
 	verified := resume(token, id)
 	if verified.Outcome.Terminal != nil || verified.Outcome.AccessProof != nil {

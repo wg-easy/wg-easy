@@ -143,7 +143,6 @@ type admission struct {
 	old              *state.HookRecord
 	inherited        vpn.Control
 	pending          hookSet // remaining commands before the current consumer
-	resolve          bool
 	previousPort     int
 	deferredSnapshot bool
 	mark             uint32 // Predicted socket selector for this admission only.
@@ -159,6 +158,9 @@ type admission struct {
 // Manual restarts, live rebuilds and interrupted teardowns all recheck the
 // serving generation here before starting (or resuming) its down hooks.
 func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error {
+	if err := vpn.ValidatePeers(plan.next.peers); err != nil {
+		return err
+	}
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
 	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan}
@@ -186,7 +188,7 @@ func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error
 		}
 		return nil
 	}
-	a := admission{m: x.m, ctx: x.m.sessionContext, phase: phase, name: x.replacement, startPlan: &x.proposal.startPlan}
+	a := admission{m: x.m, ctx: x.m.sessionContext, phase: phase, name: x.replacement, startPlan: x.proposal}
 	switch phase {
 	case afterPreDown:
 		if !x.hadPreDown || x.link == nil || x.record.Phase != state.HookDeleting {
@@ -205,7 +207,7 @@ func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error
 	case afterPostDown:
 		a.name, a.kind = x.record.Name, x.proposal.next.driver.kind
 		a.departed, a.journal = x.record, x.journal
-		a.previousPort = int(x.proposal.running.live.Device.ListenPort)
+		a.previousPort = int(x.m.generation(x.name).base.port)
 		a.noLowerBroadcast = x.noLowerBroadcast
 	}
 	if err := remaining.admit(&a); err != nil {

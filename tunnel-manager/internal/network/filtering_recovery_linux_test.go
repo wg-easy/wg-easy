@@ -203,8 +203,10 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	if err := firewall.Apply(ctx, name, true, owner, &cfg); err != nil {
 		t.Fatal(err)
 	}
+	// Exercise the filter on the synthetic TUN without a serving generation.
 	m.generation(name).base = configuredTunnel{kind: "wireguard", rebuild: true}
-	if err := m.RecoverServing(name, Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}); !errors.Is(err, unix.ELOOP) {
+	input := Startup{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}
+	if err := m.recoverServing(reconciliation{Name: name}, grantSnapshot{desiredConfig: input.desired()}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)

@@ -64,7 +64,7 @@ func TestUserspaceGlobalEndpointAfterZoneDisappears(t *testing.T) {
 			if err := m.ApplySettings(name, s); err != nil {
 				t.Errorf("applying saved endpoint after the zone disappeared: %v", err)
 			}
-			if err := m.Stop(name); err != nil {
+			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := network.StartUserspaceForTest(m, name, kind, s); err != nil {
@@ -532,11 +532,11 @@ func TestDaemonReadiness(t *testing.T) {
 
 func startPreparedDriver(t *testing.T, m *network.Manager, name, kind string, s network.Startup) *network.Status {
 	t.Helper()
-	ticket, err := m.PrepareStart(name, kind, false, false, nil, s)
+	prepared, err := m.PrepareStart(name, kind, s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := m.Activate(name, kind, ticket)
+	link, err := prepared()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,16 +599,13 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 				}
 				t.Skip("requires a serving userspace daemon")
 			}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Remove(binary); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !strings.Contains(err.Error(), binary) {
-				t.Fatalf("recovery after the prepared executable disappeared: %v", err)
-			}
-			if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), binary) {
+			if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), binary) {
 				t.Fatalf("preparing a replacement with a missing executable: %v", err)
 			}
 			if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !current.Up || !m.Ready(t.Context(), name) {
@@ -627,7 +624,7 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 				if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, vpn.ErrAmneziaSettings) || !strings.Contains(err.Error(), "upgrade") || !strings.Contains(err.Error(), "amneziawg-go") {
+				if _, err := m.PrepareRestart(name, s); !errors.Is(err, vpn.ErrAmneziaSettings) || !strings.Contains(err.Error(), "upgrade") || !strings.Contains(err.Error(), "amneziawg-go") {
 					t.Fatalf("unsupported AmneziaWG daemon needs an upgrade instruction: %v", err)
 				}
 				if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
@@ -640,11 +637,11 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			if err := os.Symlink(original, binary); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			if _, err := m.PrepareRestart(name, s); err != nil {
 				t.Fatalf("preparing a replacement with the restored executable: %v", err)
 			}
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/bin/false")
-			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+			if _, err := m.PrepareRestart(name, s); err == nil {
 				t.Fatalf("recovery accepted a different executable that cannot serve UAPI: %v", err)
 			}
 			if !m.Ready(t.Context(), name) {
@@ -653,7 +650,8 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			// Even a working executable at a different inode needs a fresh
 			// preparation. Recovery must not silently change a selected driver.
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", binary)
-			if _, err := m.PrepareRestart(name, nil, s); err != nil {
+			checked, err := m.PrepareStart(name, kind, s)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if kind == vpn.AmneziaWG {
@@ -664,17 +662,17 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			copyPath := filepath.Join(t.TempDir(), "replacement")
 			runCommand(t, "cp", original, copyPath)
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", copyPath)
-			if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) {
+			if _, err := checked(); err == nil || !strings.Contains(err.Error(), "changed after restart preflight") {
 				t.Fatalf("recovery switched to a different executable: %v", err)
 			}
-			if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
-				t.Fatalf("original daemon after rejected switch: %+v (%v)", current, err)
+			if current, err := m.Status(name); err != nil || current != nil || m.Ready(t.Context(), name) {
+				t.Fatalf("started an unchecked driver: %+v (%v)", current, err)
 			}
-			ticket, err := m.PrepareStart(name, kind, true, true, nil, s)
+			prepared, err := m.PrepareStart(name, kind, s)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := m.Activate(name, kind, ticket); err != nil {
+			if _, err := prepared(); err != nil {
 				t.Fatal(err)
 			}
 			if control, err := m.WireGuardControl(name); err != nil || !control.Userspace || !m.Ready(t.Context(), name) {
@@ -731,7 +729,7 @@ func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
 			}
 		}
 	})
-	if _, err := m.PrepareRestart(name, nil, s); err == nil || !strings.Contains(err.Error(), private+" is still active") {
+	if _, err := m.PrepareRestart(name, s); err == nil || !strings.Contains(err.Error(), private+" is still active") {
 		t.Fatalf("expected live probe socket rejection: %v", err)
 	}
 	if info, err := os.Lstat(private); err != nil || !os.SameFile(inode, info) {
@@ -743,15 +741,8 @@ func TestReplacementProbeRecoversRefusedSocket(t *testing.T) {
 
 	// The same generated slot becomes recoverable when its listener exits.
 	closeTestResource(t, listener)
-	proposal, err := m.PrepareRestart(name, nil, s)
-	if err != nil || proposal == nil {
+	if _, err := m.RestartTunnel(name, kind, s); err != nil {
 		t.Fatalf("replacement with a refused probe socket: %v", err)
-	}
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
-		t.Fatal(err)
 	}
 	if live, err := m.Status(probe); err != nil || live != nil {
 		t.Fatalf("leaked probe interface: %+v (%v)", live, err)
@@ -777,7 +768,7 @@ func TestRecoverInterruptedReplacementProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", candidate)
-		_, err := m.PrepareRestart(name, nil, s)
+		_, err := m.PrepareRestart(name, s)
 		t.Fatalf("replacement probe returned before manager death: %v", err)
 	}
 
@@ -882,19 +873,19 @@ func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
 				if err := m.ApplySettings(name, s); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, vpn.ErrPacketDescription) {
+				if _, err := m.PrepareRestart(name, s); !errors.Is(err, vpn.ErrPacketDescription) {
 					t.Fatalf("kernel replacement accepted a userspace-only signature: %v", err)
 				}
 				s.Device.Amnezia = nil
 				s.Clients[0].ServerEndpoint = new("[fe80::2%wan]:51821")
-				if _, err := m.PrepareRestart(name, nil, s); err != nil {
+				if _, err := m.PrepareRestart(name, s); err != nil {
 					t.Fatalf("kernel replacement supports an AmneziaWG link-local scope: %v", err)
 				}
 			}
 			// A kernel socket honors a global zone. The userspace sender ignores
 			// it, including a zone that names the departing tunnel itself.
 			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%" + name + "]:51821")
-			if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+			if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) {
 				t.Fatalf("kernel replacement accepted a departing scope: %v", err)
 			}
 			if link, err := m.Status(name); err != nil || link == nil || link.Index != old.Index || !m.Ready(t.Context(), name) {
@@ -909,15 +900,8 @@ func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
 			s.Network.IPv6CIDR = "2001:db8:5::/64"
 			s.Clients[0].IPv6Address = "2001:db8:5::2"
 			s.Clients[0].ServerEndpoint = new("[2001:db8:5::99%wan]:51821")
-			proposal, err := m.PrepareRestart(name, nil, s)
-			if err != nil {
+			if _, err := m.RestartTunnel(name, kind, s); err != nil {
 				t.Fatalf("kernel replacement scoped to the uplink: %v", err)
-			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatalf("kernel scope across down hooks: %v", err)
-			}
-			if _, err := m.Activate(name, kind, proposal.Ticket); err != nil {
-				t.Fatal(err)
 			}
 			if control, err := m.WireGuardControl(name); err != nil || control.Userspace || !m.Ready(t.Context(), name) {
 				t.Fatalf("replacement driver: %+v, %v", control, err)
@@ -1214,13 +1198,7 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	s.Clients = testClients(testKey(t)) // A passive peer makes Close refresh its endpoint hint.
 	s.Hooks.PreDown = "echo PreDown >> " + output
 	s.Hooks.PostDown = "echo PostDown >> " + output
-	// Public reads and live changes target an acknowledged generation.
-	// Recovery deliberately starts with an unacknowledged one.
-	if settingsMethod != "recover" {
-		network.StartPublishedForTest(t, m, name, vpn.AmneziaWG, s)
-	} else if _, err := network.StartUserspaceForTest(m, name, vpn.AmneziaWG, s); err != nil {
-		t.Fatal(err)
-	}
+	network.StartPublishedForTest(t, m, name, vpn.AmneziaWG, s)
 	control, err := m.WireGuardControl(name)
 	if err != nil {
 		t.Fatal(err)
@@ -1264,7 +1242,12 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 				if operation == "restart" {
 					operation = "replacement"
 				}
-				if err := replies.send(sender, name, operation, control.Kind, s); err != nil {
+				target := name
+				if operation == "recover" {
+					// A new saved name triggers discovery of the running journal.
+					target = "wg-new"
+				}
+				if err := replies.send(sender, target, operation, control.Kind, s); err != nil {
 					t.Error(err)
 					return
 				}

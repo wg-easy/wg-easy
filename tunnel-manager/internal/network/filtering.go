@@ -246,9 +246,6 @@ func (m *Manager) applyAccess(r reconciliation, input grantSnapshot) (err error)
 	a := m.beginUpdate(r, access, input.desiredConfig)
 	defer a.finish(&err)
 	g := m.generation(name)
-	// Discard any proposal that could still grant the old keys. A pending
-	// restoration contains only the previous network and needs fresh grants.
-	g.replacement.clear()
 	if g.runtime.record == nil {
 		// A previous recovery may have started teardown while the app still
 		// remembers this generation. Its access is gone once the link is gone
@@ -482,9 +479,6 @@ func (m *Manager) recordFiltering(r *state.HookRecord, enabled bool) error {
 		return err
 	}
 	*r = next
-	if enabled {
-		return j.MarkLegacyHook(r)
-	}
 	return nil
 }
 

@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import { expect, test } from 'vitest';
 
 import {
+  breakGrantRead,
+  disableInHook,
+  expireInHook,
+  inspectPostUp,
   restartAndVerify,
   simulatedHost,
   unpublishedAfterDown,
@@ -13,26 +17,33 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 import { roles } from '#shared/utils/permissions';
 
 const occupy = 'echo 51901 > "$WG_TEST_HOST/occupied"';
-const disable = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").exec("UPDATE clients_table SET enabled = 0 WHERE id=1")'`;
-const expire = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET expires_at = ? WHERE id=1").run(new Date().toISOString())'`;
 
 test.each(['keep', 'postDown', 'expiry', 'postUp'])(
   'restores the original network with current grants after PostDown takes the staged port (%s)',
   async (change) => {
     const postDown = [
       occupy,
-      change === 'postDown' ? disable : change === 'expiry' ? expire : '',
+      change === 'postDown'
+        ? disableInHook
+        : change === 'expiry'
+          ? expireInHook
+          : '',
     ]
       .filter(Boolean)
       .join(' && ');
-    const { driver, dir, live, observe, store } = await simulatedHost('', {
-      postDown,
-    });
-    const inspect = `node -e 'const link = require(process.env.WG_TEST_HOST + "/link.json"); console.log({{port}}, link.Device.Peers?.length ?? 0)' >> "$WG_TEST_HOST/up"`;
+    const { driver, dir, readDevice, observe, store } = await simulatedHost(
+      '',
+      {
+        postDown,
+      }
+    );
     await lifecycle.commit(
       (tx) =>
         tx.hooks.update({
-          postUp: change === 'postUp' ? inspect + ' && ' + disable : inspect,
+          postUp:
+            change === 'postUp'
+              ? inspectPostUp + ' && ' + disableInHook
+              : inspectPostUp,
         }),
       'live'
     );
@@ -59,11 +70,12 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
           next: change === 'postUp' ? 'sync' : 'routes',
         },
       });
-      const serving = await live();
+      const serving = await readDevice();
       expect(serving.generation.linkGroup).not.toBe(driver.original.linkGroup);
       previous ??= serving.generation;
-      expect(serving).toEqual({
+      expect(serving).toMatchObject({
         generation: previous,
+        gateways: original.gateways,
         peers: grants('10.8.0.42'),
         port: 51820,
       });
@@ -71,10 +83,15 @@ test.each(['keep', 'postDown', 'expiry', 'postUp'])(
         namespace: driver.original.namespace,
         protocol: driver.original.protocol,
       });
-      expect(await observe()).toMatchObject({
+      expect(await observe(true)).toMatchObject({
         ...unpublishedAfterDown(original.profile, true),
+        enabled: change === 'keep' || change === 'expiry',
+        savedKey: driver.key,
         syncPending: change === 'postUp',
       });
+      if (change === 'expiry') {
+        expect((await store.clients.get(1))?.expiresAt).toBeTruthy();
+      }
       expect(await up()).toBe(restored);
       const { restartReason } = lifecycle.interfaceStatus(
         await store.interfaces.get()
@@ -147,14 +164,21 @@ test.each([
 );
 
 test('a disable after a failed grant read preserves the previous network for restoration', async () => {
-  const postDown =
-    occupy +
-    ` && node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET server_allowed_ips=? WHERE id=1").run("[")'`;
-  const { driver, store, observe, live, control } = await simulatedHost('', {
+  const postDown = occupy + ' && ' + breakGrantRead;
+  const {
+    driver,
+    store,
+    observe,
+    observeDevice,
+    live,
+    control,
+    expectBrokenGrant,
+  } = await simulatedHost('', {
     postDown,
   });
   const original = await driver.step('save');
   await expect(lifecycle.restart()).rejects.toMatchObject({
+    message: expect.stringMatching(/listen port[\s\S]*access is pending/),
     outcome: {
       generation: 'absent',
       ready: false,
@@ -162,7 +186,13 @@ test('a disable after a failed grant read preserves the previous network for res
       next: 'rebuild',
     },
   });
+  expect((await observeDevice()).generation).toBeNull();
+  await expectBrokenGrant(true);
   await store.clients.update(1, { serverAllowedIps: [] });
+  expect(await observe(true)).toMatchObject({
+    ...unpublishedAfterDown(original.profile),
+    enabled: true,
+  });
   await lifecycle.commitClientAccess(
     { id: 1, role: roles.ADMIN },
     async (tx) => ({

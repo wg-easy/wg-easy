@@ -36,6 +36,13 @@ const mutations = [
     diagnostic: "recovery claimed another installation's tunnel",
   },
   {
+    file: 'network/hooks.go',
+    from: 'current != nil && !current.SameHold(marker)',
+    to: 'current != nil && marker == nil',
+    test: 'network/TestRecoveryInspectsMarkerChangedByPostDown/manual_changed_matching_marker',
+    diagnostic: 'new inspection marker ignored',
+  },
+  {
     file: 'network/controller.go',
     from: 'g.retire(p.revoked)',
     to: '// forget the committed removal while awaiting SQLite',
@@ -142,7 +149,7 @@ const mutations = [
   },
   {
     file: 'network/startup_filter.go',
-    from: 'return (p.addressPlan != "" || p.awaitRefresh) && len(p.next.peers) != 0',
+    from: 'return (p.addressPlan != "" || p.restoring) && len(p.next.peers) != 0',
     to: 'return p.addressPlan != "" && *p.next.Firewall.Enabled',
     test: 'network/TestGrantDeadline/acknowledge',
     diagnostic: 'unpublished peers not contained',
@@ -212,8 +219,8 @@ const mutations = [
   },
   {
     file: 'network/startup.go',
-    from: 'x.awaitPublication || x.awaitRefresh',
-    to: 'x.awaitPublication',
+    from: 'Unpublished: true,',
+    to: 'Unpublished: !x.restoring,',
     test: 'api/TestRestorationWithdrawal/filter=false-inherited',
     diagnostic: 'PreDown observed 1 device peers and 1 config peers, want 0',
   },
@@ -223,6 +230,13 @@ const mutations = [
     to: 'if false {',
     test: 'api/TestRestorationWithdrawal/filter=false-blocked-snapshot',
     diagnostic: 'released access before securing the shutdown snapshot',
+  },
+  {
+    file: 'network/activation.go',
+    from: 'if err := a.plan.checkGrants(); err != nil {',
+    to: 'if err := a.plan.checkGrants(); false {',
+    test: 'network/TestGrantDeadline/activate',
+    diagnostic: 'expired proposal replaced the previous export',
   },
   {
     file: 'network/replacement.go',

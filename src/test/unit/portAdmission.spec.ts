@@ -5,6 +5,8 @@ import { test, expect } from 'vitest';
 
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
 import {
+  disableInHook,
+  expireInHook,
   restartAndVerify,
   simulatedHost,
   unpublishedAfterDown,
@@ -315,15 +317,9 @@ test('a process restart after an early rejection gives the replacement a fresh i
 test.each(['keep', 'disable', 'expire'])(
   'retains the original link and enforces current grants after PreDown (%s)',
   async (change) => {
-    const update =
-      change === 'expire'
-        ? 'db.prepare("UPDATE clients_table SET expires_at = ? WHERE id = 1").run(new Date().toISOString())'
-        : 'db.exec("UPDATE clients_table SET enabled = 0 WHERE id = 1")';
     const hook = ['echo 51901 > "$WG_TEST_HOST/occupied"'];
     if (change !== 'keep') {
-      hook.push(
-        `node -e 'const db = new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db"); ${update}'`
-      );
+      hook.push(change === 'expire' ? expireInHook : disableInHook);
     }
     const { driver, observe, live, store } = await simulatedHost(
       hook.join(' && ')

@@ -10,34 +10,6 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
-func TestReplacementTransitions(t *testing.T) {
-	proposal := &preparedRestart{Ticket: "warm", startPlan: startPlan{addressPlan: "pending", next: tunnelConfig{driver: &restartDriver{kind: "wireguard"}}}}
-	var r replacement
-	requireRejected := func() {
-		t.Helper()
-		if _, err := r.activate("wireguard", "warm"); err == nil {
-			t.Fatal("spent a ticket outside activation")
-		}
-	}
-	requireRejected()
-	r.prepare(proposal)
-	requireRejected()
-	if r.resume() != proposal {
-		t.Fatal("lost preparation on resume")
-	}
-	r.stage(proposal)
-	if r.resume() != nil {
-		t.Fatal("recovered a ticket instead of its generation")
-	}
-	requireRejected()
-	r.stage(proposal)
-	plan, err := r.activate("wireguard", "warm")
-	if err != nil || plan.addressPlan != "pending" {
-		t.Fatal("lost address plan", err)
-	}
-	requireRejected()
-}
-
 // Observe the probes scheduled by the real admission traversal, without
 // touching the host. Socket, filter and gateway removal all precede deletion.
 func TestRequirementsFollowHookConsumers(t *testing.T) {
@@ -117,8 +89,7 @@ func TestPlanRechecksRemainingConsumers(t *testing.T) {
 				link:   &Status{Up: true}, hadPreDown: true, inherited: vpn.Control{Kind: vpn.WireGuard},
 			}
 			if !tc.recovery {
-				x.proposal = &preparedRestart{}
-				x.proposal.running.live.Device = &vpn.DeviceSettings{ListenPort: 51820}
+				x.proposal = &startPlan{}
 				x.proposal.next.driver = &restartDriver{kind: vpn.WireGuard}
 			}
 			if tc.shutdown {

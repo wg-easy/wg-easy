@@ -10,7 +10,7 @@ Here are some frequently asked questions or errors about `wg-easy`. If you have 
 
 Use the **Per-Client Firewall** feature to enforce server-side restrictions on what each client can access.
 
-**Requirements:** The host kernel must provide the firewall support required by `iptables` (and `ip6tables` for IPv6), either built in or through loaded kernel modules. This includes the `xt_comment` module: each per-client rule stores the client name in a rule comment (`-m comment`), so the feature cannot be enabled on hosts whose kernel does not provide it, such as Synology DSM.
+**Requirements:** The host kernel must provide the firewall support required by `iptables` (and `ip6tables` for IPv6), either built in or through loaded kernel modules. Every enabled family must support conntrack matching of established replies, even without routed sites. The host also needs the `xt_comment` module because each per-client rule stores the client name in a rule comment (`-m comment`), so the feature cannot be enabled on hosts whose kernel does not provide it, such as Synology DSM.
 
 1. Turn on **Enable Per-Client Firewall** in **Admin Panel → Interface → Traffic Filtering** and select **Save**
 2. Edit a client and configure "Firewall Allowed IPs"

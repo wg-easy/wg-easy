@@ -91,17 +91,14 @@ func TestStartedPlanAfterManagerCrash(t *testing.T) {
 		}},
 		AddressPlan: strings.Repeat("a", 64),
 	}
-	if _, err := first.StartTunnel(name, "wireguard", input); err == nil {
-		t.Fatal("an unprepared start accepted an address plan")
-	}
-	ticket, err := first.PrepareStart(name, "wireguard", false, false, nil, input)
-	if err != nil {
+	request := &ReconcileRequest{Name: name, Intent: boot}
+	if _, err := first.runFixture(request, vpn.WireGuard, input, requestSnapshot); err != nil {
 		t.Fatal(err)
 	}
 	if plan, err := first.StartedPlan(name); err != nil || plan != nil {
 		t.Fatalf("preparation alone confirmed a plan: %+v (%v)", plan, err)
 	}
-	link, err := first.Activate(name, "wireguard", ticket)
+	link, err := first.runFixture(request, vpn.WireGuard, input, requestPublish)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,20 +199,20 @@ func TestRecoverCreationAfterInterfaceNameChange(t *testing.T) {
 // Start the real userspace driver even when the suite's host already has
 // the corresponding kernel module loaded.
 func StartUserspaceForTest(m *Manager, name, kind string, input Startup) (*Status, error) {
-	s, err := input.startConfig(name)
+	selectDriver := m.coldDriver
+	defer func() { m.coldDriver = selectDriver }()
+	m.coldDriver = func(_ context.Context, kind string, _ *vpn.AmneziaSettings) (*restartDriver, error) {
+		executable, err := checkUserspaceDriver(kind)
+		if err != nil {
+			return nil, err
+		}
+		return &restartDriver{kind: kind, executable: executable}, nil
+	}
+	activate, err := m.PrepareStart(name, kind, input)
 	if err != nil {
 		return nil, err
 	}
-	routes, err := s.routePlan()
-	if err != nil {
-		return nil, err
-	}
-	executable, err := checkUserspaceDriver(kind)
-	if err != nil {
-		return nil, err
-	}
-	s.driver = &restartDriver{kind: kind, executable: executable}
-	return m.executeStart(name, kind, startPlan{next: s, routes: routes, addressPlan: input.AddressPlan})
+	return activate()
 }
 
 func TestHeldTunnelGone(t *testing.T) {
@@ -261,20 +258,12 @@ func TestHeldTunnelGone(t *testing.T) {
 			if err := j.Save(r, state.HookHeld); err != nil {
 				t.Fatal(err)
 			}
-			if err := j.MarkLegacyHook(r); err != nil {
-				t.Fatal(err)
-			}
 			var file, data string
 			switch scenario {
 			case "legacy marker":
-				file, data = "failed-post-up", `{"failedDownHook":"PostDown"}`
+				file, data = "failed-post-up", `{"name":"wg-old","generation":"wg-easy-12345678-1234-1234-1234-123456789012","failedDownHook":"PostDown"}`
 			case "corrupt marker":
-				file = "failed-post-up"
-				marker, err := os.ReadFile(filepath.Join(dir, ".wg-easy", file))
-				if err != nil {
-					t.Fatal(err)
-				}
-				data = string(marker) + "{"
+				file, data = "failed-post-up", "{"
 			case "Node journal":
 				file, data = "wg-node.json", `{"version":1,"name":"wg-node"}`
 			case "other Go journal":
@@ -381,10 +370,10 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 					t.Fatalf("interrupted hook was not held: %v", err)
 				}
 				if phase == state.HookPreDown {
-					data, readErr := os.ReadFile(filepath.Join(m.owner.Dir, ".wg-easy", "failed-post-up"))
-					if readErr != nil || !strings.Contains(string(data), `"failedDownHook":"PreDown and PostDown"`) ||
+					held, readErr := j.Read(old)
+					if readErr != nil || held == nil || held.Phase != state.HookHeld || held.Failed != "PreDown outcome unknown and PostDown" ||
 						!strings.Contains(err.Error(), "PreDown outcome unknown and PostDown failed") {
-						t.Fatalf("lost down-hook outcomes for rollback: %s (%v, %v)", data, readErr, err)
+						t.Fatalf("lost down-hook outcomes: %+v (%v, %v)", held, readErr, err)
 					}
 				}
 				// The operator chose a different name before acknowledging the

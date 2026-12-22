@@ -340,7 +340,7 @@ func TestAutomaticSiteProtectsPeerEndpoint(t *testing.T) {
 	}
 	defer closeTestResource(t, holder)
 	for range 2 {
-		if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, unix.EADDRINUSE) {
+		if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, unix.EADDRINUSE) {
 			t.Fatal("expected blocked restart:", err)
 		}
 		if o := m.Outcome(name); o.Generation != network.Retained || !o.SyncPending || !o.RestartRequired || o.Next != network.Sync {
@@ -427,7 +427,7 @@ func TestNumericMainTableProtectsPeerEndpoint(t *testing.T) {
 	if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) || siteRoute() != "" {
 		t.Fatalf("recursive site survived live sync: %v", err)
 	}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint "+endpoint) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint "+endpoint) {
 		t.Fatalf("restart preflight missed learned endpoint: %v", err)
 	}
 }
@@ -494,10 +494,7 @@ func rejectedRoamingRestart(t *testing.T, roamBack bool) {
 	runCommand(t, "wg", "set", name, "peer", key, "endpoint", "192.0.2.9:51821")
 	s.Network.IPv4CIDR = "198.51.100.0/24"
 	s.Clients[0].IPv4Address = "198.51.100.2"
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, true); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRestartRejected) || !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("replacement accepted a pool covering the roamed endpoint: %v", err)
 	}
 	if got, err := m.Status(name); err != nil || got == nil || !got.Up || m.Ready(t.Context(), name) || got.Index != original.Index {
@@ -519,7 +516,7 @@ func rejectedRoamingRestart(t *testing.T, roamBack bool) {
 		assertSaved("192.0.2.9:51821")
 		return
 	}
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("retry forgot the roamed endpoint: %v", err)
 	}
 	if err := m.Close(); err != nil {
@@ -568,11 +565,7 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			if phase == "PreDown" {
 				s.Hooks.PreDown = move
 			}
-			ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
-			if err != nil {
-				t.Fatal(err)
-			}
-			link, err := m.Activate(name, "wireguard", ticket)
+			link, err := m.RestartTunnel(name, "wireguard", s)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -589,7 +582,7 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			s.ReplacementClients = []network.ClientSettings{s.Clients[0], s.Clients[1]}
 			s.ReplacementClients[0].IPv4Address = "198.51.100.2"
 			s.ReplacementClients[1].IPv4Address = "198.51.100.3"
-			if _, err := m.PrepareStart(name, "wireguard", true, true, nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
+			if _, err := m.RestartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
 				t.Fatalf("cached hint masked a newer observation: %v", err)
 			}
 			if got, err := m.Status(name); err != nil || got == nil || !got.Up || got.Index != link.Index || !got.Owned {
@@ -608,7 +601,7 @@ func TestSilentRestartUsesFresherJournal(t *testing.T) {
 			}
 			m = testManager(t, dir)
 			s.Clients, s.ReplacementClients = s.ReplacementClients, nil
-			if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
+			if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "198.51.100.99") {
 				t.Fatalf("cold retry lost the newer observation: %v", err)
 			}
 		})
@@ -638,7 +631,7 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 	s.Network.IPv4CIDR = "198.51.100.0/24"
 	s.ReplacementClients = []network.ClientSettings{s.Clients[0]}
 	s.ReplacementClients[0].IPv4Address = "198.51.100.2"
-	ticket, err := m.PrepareStart(name, "wireguard", true, true, nil, s)
+	prepared, err := m.PrepareStart(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +640,7 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCommand(t, "ip", "route", "del", endpoint+"/32", "dev", "wan")
-	if _, err := m.Activate(name, "wireguard", ticket); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
+	if _, err := prepared(); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), endpoint) {
 		t.Fatalf("activation forgot the latest observation: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
@@ -658,15 +651,11 @@ func TestActivationKeepsPostDownEndpoint(t *testing.T) {
 	}
 	m = testManager(t, dir)
 	s.Clients, s.ReplacementClients = s.ReplacementClients, nil
-	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("cold retry missed the failed path: %v", err)
 	}
 	s.Hooks.PostUp = "ip route add " + endpoint + "/32 dev wan"
-	ticket, err = m.PrepareStart(name, "wireguard", false, true, nil, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Activate(name, "wireguard", ticket); err != nil {
+	if _, err := m.RestartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Fields(runCommand(t, "wg", "show", name, "endpoints")); len(got) != 2 || got[0] != key || got[1] != "(none)" {
@@ -710,7 +699,7 @@ func TestCleanShutdownChecksLearnedEndpointAgainstStagedPool(t *testing.T) {
 	s.Network.IPv4CIDR = "198.51.100.0/24"
 	s.Clients[0].IPv4Address = "198.51.100.2"
 	reopen()
-	if err := m.CheckStart(name, "wireguard", nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if err := m.CheckStart(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("cold preflight missed the remembered endpoint: %v", err)
 	}
 	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) {
@@ -823,7 +812,7 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			s.Hooks.PostUp, s.Hooks.PostDown = "", ""
 			s.Clients[0].ServerAllowedIPs = []string{site, "::/0"}
 			if explicit {
-				_, err = m.PrepareRestart(name, nil, s)
+				_, err = m.PrepareRestart(name, s)
 			} else {
 				err = replace(m, name, "wireguard", s)
 			}
@@ -843,17 +832,14 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 				const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 				last := strings.IndexByte(alphabet, keyText[len(keyText)-2])
 				s.Clients[0].PublicKey = keyText[:len(keyText)-2] + string(alphabet[last+1]) + "="
-				proposal, err := m.PrepareRestart(name, nil, s)
+				prepared, err := m.PrepareStart(name, "wireguard", s)
 				if err != nil {
-					t.Fatal(err)
-				}
-				if err := m.Recover(name, true); err != nil {
 					t.Fatal(err)
 				}
 				// Fail the first startup after teardown, then retry in a new manager
 				// without an IPC preflight result, as Node does on a cold retry.
 				runCommand(t, "ip", "link", "add", name, "type", "dummy")
-				if _, err := m.Activate(name, "wireguard", proposal.Ticket); !errors.Is(err, network.ErrLinkExists) {
+				if _, err := prepared(); !errors.Is(err, network.ErrLinkExists) {
 					t.Fatalf("expected collision, got %v", err)
 				}
 				runCommand(t, "ip", "link", "del", name)
@@ -884,7 +870,7 @@ func TestReplacementChecksLearnedEndpointAfterDownHook(t *testing.T) {
 			// still serving. Its next sync must restore the durable route hint.
 			proposed := s
 			proposed.Clients = []network.ClientSettings{}
-			if _, err := m.PrepareRestart(name, nil, proposed); err != nil {
+			if _, err := m.PrepareRestart(name, proposed); err != nil {
 				t.Fatal(err)
 			}
 			if err := m.ApplySettings(name, s); !errors.Is(err, network.ErrRouteConflict) {
@@ -993,7 +979,7 @@ func TestRouteConflictOrder(t *testing.T) {
 	}
 	// wgctrl accepts this base64 spelling with the same 32 key bytes.
 	s.Clients[0].PublicKey = strings.TrimSuffix(s.Clients[0].PublicKey, "A=") + "B="
-	_, err := m.PrepareRestart(name, nil, s)
+	_, err := m.PrepareRestart(name, s)
 	if !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "learned peer endpoint 192.0.2.4 and install a conflicting route for 192.0.2.0/24") {
 		t.Fatalf("unexpected first learned endpoint conflict: %v", err)
 	}
@@ -1033,19 +1019,19 @@ func TestAutomaticSiteWithEndpointPolicy(t *testing.T) {
 
 	// After learning the endpoint, restart must use its replacement mark.
 	s.Clients[0].ServerEndpoint = nil
-	if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, s); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart predicted the old socket mark: %v", err)
 	}
 	runCommand(t, "ip", "rule", "del", "pref", "100")
 	runCommand(t, "ip", "rule", "add", "pref", "100", "ipproto", "udp", "sport", "51820", "dport", "51821", "table", table)
-	if _, err := m.PrepareRestart(name, nil, s); err != nil {
+	if _, err := m.PrepareRestart(name, s); err != nil {
 		t.Fatal("both generations can use the early uplink:", err)
 	}
 	nextPort := *s.Device
 	nextPort.ListenPort++
 	next := s
 	next.Device = &nextPort
-	if _, err := m.PrepareRestart(name, nil, next); !errors.Is(err, network.ErrRouteConflict) {
+	if _, err := m.PrepareRestart(name, next); !errors.Is(err, network.ErrRouteConflict) {
 		t.Fatalf("restart predicted the old socket port: %v", err)
 	}
 

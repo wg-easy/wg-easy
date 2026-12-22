@@ -14,6 +14,7 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 import * as interfaces from '#server/features/vpn/interface';
 import * as ipc from '#server/features/vpn/tunnelManager';
 import { WG_ENV } from '#server/utils/config';
+import { ClientUpdateSchema } from '#shared/contracts/client';
 import { roles } from '#shared/utils/permissions';
 
 const admin = { id: 1, role: roles.ADMIN };
@@ -200,25 +201,18 @@ test.each(['stage', 'restart'])(
   }
 );
 
-test('rolls back a client edit when shutdown starts during its reply check', async () => {
-  const { store, manager } = await vpnFixture();
+test('rolls back a client edit when shutdown starts inside its transaction', async () => {
+  const { store } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
   await lifecycle.start();
-  const checking = Promise.withResolvers<undefined>();
-  const finish = Promise.withResolvers<true>();
-  manager.check.mockImplementationOnce(() => {
-    checking.resolve(undefined);
-    return finish.promise;
-  });
-  const result = expect(
-    lifecycle.commitClient(admin, (tx) =>
-      tx.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] })
-    )
+  let stopped: Promise<void> | undefined;
+  await expect(
+    lifecycle.commitClient(admin, async (tx) => {
+      await tx.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+      stopped = lifecycle.stop();
+    })
   ).rejects.toThrow('shutting down');
-  await checking.promise;
-  const stopped = lifecycle.stop();
-  finish.resolve(true);
-  await Promise.all([result, stopped]);
+  await stopped;
   expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
 });
 
@@ -537,7 +531,6 @@ test.each(['', 'true'])(
       clients: [{ ipv4Address: '10.9.0.2' }],
       hooks: { preUp },
       firewall: { enabled: true },
-      replyFamilies: ['IPv4'],
     });
     expect(manager.check).not.toHaveBeenCalled();
     expect(await lifecycle.tunnelReady()).toBe(false);
@@ -867,6 +860,18 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
     await tx.interfaces.update({ port: 51900, firewallEnabled: true });
     await tx.hooks.update({ postDown });
   });
+  const journal = join(manager.dir, '.wg-easy');
+  expect(
+    JSON.parse(await readFile(join(journal, 'go-hooks-wg0'), 'utf8'))
+  ).toMatchObject({
+    filtering: true,
+    phase: 'ready',
+  });
+  await expect(readFile(join(journal, 'failed-post-up'))).rejects.toMatchObject(
+    {
+      code: 'ENOENT',
+    }
+  );
   const serving = manager.serving.mock.lastCall?.[0];
   expect(serving).toMatchObject({
     device: { listenPort: 51900 },
@@ -892,7 +897,6 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
   const { addressPlan } = cold;
   expect(addressPlan).toMatch(/^[a-f0-9]{64}$/);
   expect(cold).toMatchObject({
-    replyFamilies: [],
     fingerprint: addressPlan,
     kind: 'wireguard',
     device: { listenPort: 51900 },
@@ -932,25 +936,26 @@ test('recovers the latest subnet and hooks after losing a manager process', asyn
   expect(await readFile(join(manager.dir, 'post'), 'utf8')).toContain('51900');
 });
 
-test('probes newly required reply families before committing, and permits revocations', async () => {
-  const { store, manager } = await vpnFixture();
-  await store.interfaces.update({ firewallEnabled: true });
-  await lifecycle.start();
-  manager.check.mockRejectedValueOnce(
-    new Error('IPv6 conntrack is unavailable')
-  );
-  await expect(
-    lifecycle.commit((tx) =>
-      tx.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] })
-    )
-  ).rejects.toMatchObject({ status: 422 });
-  expect(manager.check).toHaveBeenCalledExactlyOnceWith('wg0', {
-    replyFamilies: ['IPv6'],
-  });
-  expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
-  await lifecycle.commit((tx) => tx.clients.update(1, { enabled: false }));
-  expect(manager.serving.mock.lastCall?.[0].clients).toEqual([]);
-});
+test.each(['iptables', 'ip6tables'])(
+  'checks %s conntrack during filtered cold startup without clients',
+  async (tool) => {
+    const { store, manager } = await vpnFixture();
+    await store.interfaces.update({ firewallEnabled: true });
+    await store.clients.update(1, { enabled: false });
+    const fault = tool + '-conntrack';
+    await manager.control('fault', fault);
+    await expect(lifecycle.restart()).rejects.toThrow(fault);
+    expect(await lifecycle.tunnelReady()).toBe(false);
+    expect((await manager.observeDevice()).generation).toBeNull();
+    expect(await readFile(join(manager.dir, tool), 'utf8')).toBe('');
+    await manager.control('fault');
+    await lifecycle.restart();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+    expect(await readFile(join(manager.dir, tool), 'utf8')).not.toContain(
+      '--ctdir REPLY'
+    );
+  }
+);
 
 test('a rejected manual restart leaves the serving subnet in place until the next explicit restart', async () => {
   const { store, manager } = await vpnFixture();
@@ -976,9 +981,6 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
   await manager.control('fault');
   expect(await manager.live()).toEqual(original);
-  expect(manager.replacement.mock.lastCall?.[0].replyFamilies).toEqual([
-    'IPv4',
-  ]);
   await lifecycle.maintain();
   expect(manager.serving).not.toHaveBeenCalled();
   await store.clients.update(1, { expiresAt: new Date(0).toISOString() });
@@ -997,7 +999,7 @@ test('a rejected manual restart leaves the serving subnet in place until the nex
   expect((await store.clients.get(2))?.ipv4Address).toBe('10.9.0.3');
 });
 
-test('preflights reply families using replacement addresses while preserving the serving grants', async () => {
+test('preserves the serving grants when a staged address would expose a site', async () => {
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
   await store.clients.update(1, { serverAllowedIps: ['10.8.0.2/32'] });
@@ -1012,9 +1014,7 @@ test('preflights reply families using replacement addresses while preserving the
   await expect(lifecycle.restart()).rejects.toThrow('iptables-restore');
   await manager.control('fault');
   expect(await manager.live()).toEqual(original);
-  const { clients, replyFamilies, replacementClients } =
-    manager.replacement.mock.lastCall![0];
-  expect(replyFamilies).toEqual(['IPv4']);
+  const { clients, replacementClients } = manager.replacement.mock.lastCall![0];
   expect(clients[0]?.ipv4Address).toBe('10.8.0.2');
   expect(replacementClients?.[0]?.ipv4Address).toBe('10.9.0.2');
   expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
@@ -1047,12 +1047,11 @@ test('ordinary cold startup uses the saved settings repaired during recovery', a
   expect(await lifecycle.tunnelReady()).toBe(true);
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     mtu: 1400,
-    replyFamilies: [],
     addressPlan: undefined,
   });
 });
 
-test('cold start omits reply probes for gateways that expire during recovery', async () => {
+test('cold start omits gateways that expire during recovery', async () => {
   const { store, manager } = await vpnFixture();
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -1067,7 +1066,6 @@ test('cold start omits reply probes for gateways that expire during recovery', a
   await lifecycle.start();
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     clients: [],
-    replyFamilies: [],
   });
   expect(manager.check).not.toHaveBeenCalled();
 });
@@ -1252,8 +1250,8 @@ test('confirms expiry independently of a failed rotation, rejected restart and p
   expect((await manager.live()).peers).toEqual([]);
 });
 
-test('discards the ticket when a peer expires during teardown', async () => {
-  const { store, manager } = await vpnFixture();
+test('a grant expiring after preparation invalidates an unchanged allocation', async () => {
+  const { store, manager } = await fileBackedVpn();
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
   await store.clients.update(1, {
@@ -1261,11 +1259,22 @@ test('discards the ticket when a peer expires during teardown', async () => {
     expiresAt: new Date(now + 60000).toISOString(),
   });
   await lifecycle.start();
-  manager.replacement.mockImplementationOnce(() => {
-    clock.mockReturnValue(now + 61000);
+  const saved = await store.clients.get(1);
+  manager.reply.mockImplementation(async ({ result }) => {
+    if (result !== true && 'kind' in result && result.kind === 'snapshot') {
+      clock.mockReturnValue(now + 61000);
+    }
   });
-  await expect(lifecycle.restart()).rejects.toMatchObject({ status: 409 });
+  await expect(lifecycle.restart()).rejects.toMatchObject({
+    status: 409,
+    outcome: { operation: 'activate', generation: 'absent', ready: false },
+  });
   expect(manager.replacement.mock.lastCall?.[0].clients).toHaveLength(1);
+  expect(manager.replacement.mock.lastCall?.[0].addressPlan).toBeUndefined();
+  expect(Date.now()).toBe(now + 61000);
+  expect(await store.clients.get(1)).toEqual(saved);
+  expect(await lifecycle.tunnelReady()).toBe(false);
+  expect((await manager.observeDevice()).generation).toBeNull();
   await lifecycle.restart();
   expect((await manager.live()).peers).toEqual([]);
 });
@@ -1454,17 +1463,14 @@ test.each(['disable', 'delete'])(
   }
 );
 
-test('cold routed replies use the prepared hook sequence without a renumber', async () => {
+test('cold filtering uses the prepared hook sequence without a renumber', async () => {
   const { store, manager } = await vpnFixture();
   await store.interfaces.update({ firewallEnabled: true });
   await store.hooks.update({ preUp: 'true' });
-  await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
-  manager.check.mockRejectedValue(new Error('IPv6 conntrack unavailable'));
 
   await lifecycle.start();
   expect(manager.cold.mock.lastCall?.[0]).toMatchObject({
     hooks: { preUp: 'true' },
-    replyFamilies: ['IPv6'],
     addressPlan: undefined,
   });
   expect(
@@ -1478,90 +1484,105 @@ test('cold routed replies use the prepared hook sequence without a renumber', as
   expect(await lifecycle.tunnelReady()).toBe(true);
 });
 
-test.each(['unrelated', 'settings', 'account', 'proposal'] as const)(
-  'releases SQLite while probing the first filtered site and rechecks the %s change',
+test('commits the first routed site once without a client probe and can withdraw it', async () => {
+  const { store, manager, observer } = await fileBackedVpn();
+  await store.interfaces.update({ firewallEnabled: true });
+  await lifecycle.start();
+  await observer.executeMultiple(`
+    CREATE TABLE changes (id INTEGER);
+    CREATE TRIGGER record_change AFTER UPDATE OF server_allowed_ips ON clients_table
+    BEGIN INSERT INTO changes VALUES (NEW.id); END;`);
+  const rules = () => readFile(join(manager.dir, 'iptables'), 'utf8');
+  expect(await rules()).not.toContain('--ctdir REPLY');
+  // A probe always creates an isolated chain, including when Go starts it.
+  await manager.control('attempts');
+  const site = '192.0.2.0/24';
+  let edits = 0;
+  await lifecycle.commitClient(admin, (tx) => {
+    edits++;
+    return tx.clients.update(1, { serverAllowedIps: [site] });
+  });
+  expect(edits).toBe(1);
+  expect((await observer.execute('SELECT * FROM changes')).rows).toEqual([
+    { id: 1 },
+  ]);
+  expect((await store.clients.get(1))?.serverAllowedIps).toEqual([site]);
+  expect((await manager.live()).peers[0]).toContain(site);
+  expect(await rules()).toContain(
+    '-s 192.0.2.0/24 -d 10.8.0.0/24 -o wg0 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT'
+  );
+
+  await manager.control('fault', 'iptables-conntrack');
+  await clients.apply(admin, 1, 'disable');
+  expect((await store.clients.get(1))?.enabled).toBe(false);
+  expect((await manager.live()).peers).toEqual([]);
+  expect(await rules()).not.toContain('--ctdir REPLY');
+  expect(manager.check).not.toHaveBeenCalled();
+  expect(await readFile(join(manager.dir, 'attempts'), 'utf8')).not.toContain(
+    '-probe-create'
+  );
+});
+
+test.each(['owner', 'role', 'disabled'])(
+  'checks the current %s before enabling a filtered site',
   async (change) => {
-    const { store, manager, observer } = await fileBackedVpn();
+    const { store, manager } = await fileBackedVpn();
+    const owner = { id: 2, role: roles.CLIENT };
+    await store.users.insert({
+      ...owner,
+      username: 'owner',
+      name: 'Owner',
+      totpVerified: false,
+      enabled: true,
+    });
+    await store.clients.update(1, {
+      userId: owner.id,
+      enabled: false,
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
     await store.interfaces.update({ firewallEnabled: true });
     await lifecycle.start();
-    await observer.executeMultiple(`
-      CREATE TABLE changes (id INTEGER);
-      CREATE TRIGGER record_change AFTER UPDATE OF server_allowed_ips ON clients_table
-      BEGIN INSERT INTO changes VALUES (NEW.id); END;`);
-    const checking = Promise.withResolvers<undefined>();
-    const finish = Promise.withResolvers<true>();
-    manager.check.mockImplementationOnce(() => {
-      checking.resolve(undefined);
-      return finish.promise;
-    });
-    let site = '192.0.2.0/24';
-    const result = lifecycle.commitClient(admin, (tx) =>
-      tx.clients.update(1, { serverAllowedIps: [site] })
-    );
-    try {
-      await Promise.race([checking.promise, result]);
-      expect((await store.clients.get(1))?.serverAllowedIps).toEqual([]);
-      await observer.execute(
-        'UPDATE clients_table SET enabled=enabled WHERE 0'
-      );
-      if (change === 'settings') {
-        await store.clients.update(1, { name: 'Concurrent edit' });
-      } else if (change === 'account') {
-        await store.users.update(1, { role: roles.CLIENT });
-      } else if (change === 'proposal') {
-        site = '198.51.100.0/24';
-      } else {
-        await store.oneTimeLinks.save(1, 'profile', '2099-01-01');
-      }
-    } finally {
-      finish.resolve(true);
-    }
-    const accepted = change === 'unrelated';
-    if (accepted) {
-      await result;
-      expect(await store.oneTimeLinks.getByToken('profile')).toBeDefined();
+    if (change === 'owner') {
+      await store.clients.update(1, { userId: admin.id });
     } else {
-      await expect(result).rejects.toMatchObject({
-        status: change === 'account' ? 403 : 409,
-      });
+      await store.users.update(
+        owner.id,
+        change === 'role' ? { role: roles.ADMIN } : { enabled: false }
+      );
     }
-    const client = await store.clients.get(1);
-    expect(client?.serverAllowedIps).toEqual(accepted ? [site] : []);
-    if (change === 'settings') {
-      expect(client?.name).toBe('Concurrent edit');
-    }
-    expect((await observer.execute('SELECT * FROM changes')).rows).toHaveLength(
-      accepted ? 1 : 0
-    );
+    await expect(clients.apply(owner, 1, 'enable')).rejects.toMatchObject({
+      status: 403,
+    });
+    expect((await store.clients.get(1))?.enabled).toBe(false);
+    expect((await manager.live()).peers).toEqual([]);
+    expect(manager.check).not.toHaveBeenCalled();
   }
 );
 
-test('rechecks client ownership after probing a filtered site during enable', async () => {
-  const { store, manager } = await fileBackedVpn();
-  const owner = { id: 2, role: roles.CLIENT };
-  await store.users.insert({
-    ...owner,
-    username: 'owner',
-    name: 'Owner',
-    totpVerified: false,
-    enabled: true,
-  });
-  await store.clients.update(1, {
-    userId: owner.id,
-    enabled: false,
-    serverAllowedIps: ['192.0.2.0/24'],
-  });
-  await store.interfaces.update({ firewallEnabled: true });
-  await lifecycle.start();
-  manager.check.mockImplementationOnce(async () => {
-    await store.clients.update(1, { userId: admin.id });
-    return true;
-  });
-  await expect(clients.apply(owner, 1, 'enable')).rejects.toMatchObject({
-    status: 403,
-  });
-  expect(await store.clients.get(1)).toMatchObject({
-    userId: admin.id,
-    enabled: false,
-  });
-});
+test.each(['role', 'disabled'])(
+  'checks the current account before client withdrawals (%s)',
+  async (change) => {
+    const { store, manager } = await fileBackedVpn();
+    await lifecycle.start();
+    const before = await store.clients.get(1);
+    const serving = await manager.live();
+    const form = ClientUpdateSchema.parse({
+      ...before,
+      enabled: false,
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
+    await store.users.update(
+      admin.id,
+      change === 'role' ? { role: roles.CLIENT } : { enabled: false }
+    );
+    for (const edit of [
+      () => clients.update(admin, 1, form),
+      () => clients.apply(admin, 1, 'disable'),
+      () => clients.apply(admin, 1, 'delete'),
+    ]) {
+      await expect(edit()).rejects.toMatchObject({ status: 403 });
+      expect(await store.clients.get(1)).toEqual(before);
+      expect(await manager.live()).toEqual(serving);
+    }
+  }
+);

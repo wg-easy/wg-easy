@@ -64,69 +64,9 @@ type endpointResolution struct {
 	err  error
 }
 
-// CheckedEndpoint binds a restart preflight's address to the saved endpoint
-// it came from. An empty Endpoint carries a learned address for route checks only.
-type CheckedEndpoint struct {
-	Endpoint string         `json:"endpoint"`
-	Address  netip.AddrPort `json:"address"`
-}
-
-func (p *Peer) CheckedEndpoint() (CheckedEndpoint, bool) {
-	if p.Endpoint == nil || p.resolved == nil || p.resolved.err != nil {
-		return CheckedEndpoint{}, false
-	}
-	return CheckedEndpoint{*p.Endpoint, p.resolved.addr}, true
-}
-
-func (p *Peer) UseCheckedEndpoint(checked CheckedEndpoint) error {
-	if p.Endpoint == nil || *p.Endpoint != checked.Endpoint || !checked.Address.IsValid() {
-		return errors.New("saved endpoint differs from restart preflight")
-	}
-	_, port, err := splitEndpoint(*p.Endpoint)
-	if err != nil || port != checked.Address.Port() {
-		return errors.New("invalid checked endpoint port")
-	}
-	p.resolved = &endpointResolution{addr: checked.Address}
-	return nil
-}
-
 type hostAnswer struct {
 	addr netip.Addr
 	err  error
-}
-
-// CheckStartEndpoints checks the configured transports before the link exists.
-// The address-commit preflight also resolves hostnames so startup can reuse the
-// exact peer addresses that passed its routing and MTU checks.
-func (c Control) CheckStartEndpoints(ctx context.Context, peers []Peer, newInterface string, resolveNames bool) (map[string]CheckedEndpoint, error) {
-	var hosts endpointHosts
-	if resolveNames {
-		hosts = lookupEndpointHosts(ctx, peers, lookupEndpointIP)
-	}
-	checked := make(map[string]CheckedEndpoint)
-	for _, peer := range peers {
-		if peer.Endpoint == nil {
-			continue
-		}
-		if !resolveNames {
-			if _, err := netip.ParseAddrPort(*peer.Endpoint); err != nil {
-				continue
-			}
-		}
-		addr, err := peer.endpointAddress(hosts)
-		if err == nil {
-			err = c.CheckEndpointZone(ctx, addr.Addr(), newInterface)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("peer %s: %w", peer.PublicKey, err)
-		}
-		key, err := wgtypes.ParseKey(peer.PublicKey)
-		if err != nil {
-			return nil, err
-		}
-		checked[key.String()] = CheckedEndpoint{Endpoint: *peer.Endpoint, Address: addr}
-	}
-	return checked, nil
 }
 
 type endpointHosts map[string]*hostAnswer
@@ -177,9 +117,6 @@ func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup lookupIP) end
 }
 
 func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
-	if r := p.resolved; r != nil {
-		return r.addr, r.err
-	}
 	addr, err := resolveEndpoint(*p.Endpoint, hosts)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("resolve endpoint: %w", err)
@@ -189,7 +126,7 @@ func (p *Peer) endpointAddress(hosts endpointHosts) (netip.AddrPort, error) {
 
 // ResolveEndpoints completes configured DNS lookups before sampling roaming
 // peers. Retain the answer (including errors) for the matching device write.
-func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
+func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer, newInterface string) {
 	hosts := lookupEndpointHosts(ctx, peers, lookupEndpointIP)
 	for i := range peers {
 		p := &peers[i]
@@ -201,7 +138,7 @@ func (c Control) ResolveEndpoints(ctx context.Context, peers []Peer) {
 			p.resolved = &endpointResolution{addr, err}
 		}
 		if p.resolved.err == nil {
-			p.resolved.err = c.CheckEndpointZone(ctx, p.resolved.addr.Addr(), "")
+			p.resolved.err = c.CheckEndpointZone(ctx, p.resolved.addr.Addr(), newInterface)
 		}
 	}
 }
@@ -231,12 +168,33 @@ func (c Control) CheckEndpointZone(ctx context.Context, addr netip.Addr, newInte
 	return nil
 }
 
-// ProposedEndpoints predicts the endpoints of the saved peers and retains each
-// DNS result for the ensuing apply. An existing peer keeps its live endpoint
-// if its saved endpoint is absent or fails resolution or path validation. Errors
-// are also returned because a replacement link cannot use that fallback.
-func (c Control) ProposedEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) ([]netip.AddrPort, error) {
-	c.ResolveEndpoints(ctx, peers)
+// ConfiguredEndpoints returns the saved peers' resolved transports. A new
+// link cannot fall back to learned addresses if any resolution failed.
+func ConfiguredEndpoints(peers []Peer) ([]netip.AddrPort, error) {
+	var addresses []netip.AddrPort
+	var failures []error
+	for i := range peers {
+		p := &peers[i]
+		if p.Endpoint == nil {
+			continue
+		}
+		if p.resolved == nil {
+			return nil, fmt.Errorf("peer %s: missing endpoint resolution", p.PublicKey)
+		}
+		if err := p.resolved.err; err != nil {
+			failures = append(failures, fmt.Errorf("peer %s: %w", p.PublicKey, err))
+			continue
+		}
+		addresses = append(addresses, p.resolved.addr)
+	}
+	return addresses, errors.Join(failures...)
+}
+
+// LiveEndpoints predicts the endpoints of the saved peers for an update.
+// Keep an existing peer's learned address when the saved endpoint is absent
+// or unusable. The device write reports the failure stored on that peer.
+func (c Control) LiveEndpoints(ctx context.Context, peers []Peer, live []PeerStat, checkPath func(netip.AddrPort) error) []netip.AddrPort {
+	c.ResolveEndpoints(ctx, peers, "")
 	learned := make(map[wgtypes.Key]netip.AddrPort, len(live))
 	for _, p := range live {
 		if p.Endpoint != nil {
@@ -244,20 +202,16 @@ func (c Control) ProposedEndpoints(ctx context.Context, peers []Peer, live []Pee
 		}
 	}
 	var endpoints []netip.AddrPort
-	var failures []error
 	for i := range peers {
 		p := &peers[i]
-		if p.Endpoint != nil {
-			addr, err := p.resolved.addr, p.resolved.err
-			if err == nil && checkPath != nil {
-				err = checkPath(addr)
-			}
-			p.resolved = &endpointResolution{addr, err}
+		if p.Endpoint != nil && p.resolved.err == nil {
+			addr := p.resolved.addr
+			err := checkPath(addr)
 			if err == nil {
 				endpoints = append(endpoints, addr)
 				continue
 			}
-			failures = append(failures, fmt.Errorf("peer %s: %w", p.PublicKey, err))
+			p.resolved = &endpointResolution{addr, err}
 		}
 		if len(learned) == 0 {
 			continue
@@ -268,7 +222,7 @@ func (c Control) ProposedEndpoints(ctx context.Context, peers []Peer, live []Pee
 			}
 		}
 	}
-	return endpoints, errors.Join(failures...)
+	return endpoints
 }
 
 func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, error) {
