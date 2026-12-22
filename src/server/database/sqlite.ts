@@ -4,6 +4,7 @@ import { createClient } from '@libsql/client';
 import { createDebug } from 'obug';
 import { eq } from 'drizzle-orm';
 
+import { DATABASE_PATH, restrictDatabaseFile } from '#db/file';
 import * as schema from '#db/schema';
 import { createStore } from '#db/store';
 import type { DBType } from '#db/types';
@@ -14,7 +15,8 @@ export async function connect(options: {
   interfaceName: string;
   disableIpv6: boolean;
 }) {
-  const client = createClient({ url: 'file:/etc/wireguard/wg-easy.db' });
+  await restrictDatabaseFile(DATABASE_PATH);
+  const client = createClient({ url: `file:${DATABASE_PATH}` });
   const db = drizzle({ client, schema });
   try {
     await migrate(db);
