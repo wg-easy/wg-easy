@@ -12,13 +12,19 @@ Set `EXPERIMENTAL_AWG=true` to enable automatic detection. wg-easy selects Amnez
 
 With the feature enabled, set `OVERRIDE_AUTO_AWG=awg` to force AmneziaWG or `OVERRIDE_AUTO_AWG=wg` to force WireGuard. To run AmneziaWG without the kernel module, force `awg` and give the container access to `/dev/net/tun` for the bundled userspace driver.
 
+Custom images need the bundled `amneziawg-go` or a compatible modern daemon on `PATH`. Legacy 1.5 and 2.0 userspace daemons are unsupported. If wg-easy reports missing capabilities, upgrade the daemon or restore the bundled binary and retry. The kernel module has separate checks for the settings it supports. These server checks do not change client version requirements.
+
 ## AmneziaWG Parameters
 
 Set server parameters under **Admin Panel → Interface**. The table below shows which values must match on every device and which ones clients can choose independently. [AmneziaWG parameter reference](https://docs.amnezia.org/documentation/amnezia-wg)
 
 - Use whole numbers for `Jc`, `Jmin`, `Jmax` and `S1`–`S4`. When clearing `Jmax`, also clear `Jmin` or set it to zero.
 - The `I1`–`I5` signatures are optional. When entering bytes, use two hexadecimal digits per byte, such as `<b 0x01ff>`. [AmneziaWG signature guide](https://docs.amnezia.org/documentation/instructions/new-amneziawg-selfhosted/#how-to-extract-a-protocol-signature-for-amneziawg-15-manually)
-- Clear a server parameter to restore its default. Some resets require a fresh interface, including clearing the header protection key on a kernel interface. If the panel shows **Restart required**, select **Restart Interface** to apply the reset. Clients briefly disconnect during the restart. After changing or clearing a shared parameter such as `S1` or `S2`, update each device’s profile to match the server so it can reconnect.
+- Clear a server parameter to restore its default. Changing or clearing `S4` transport padding requires a fresh interface. Empty and zero are equivalent. Some driver resets also require a restart, including clearing the header protection key on a kernel interface.
+
+When the panel shows **Restart required** for an AmneziaWG change, the current tunnel keeps its transport settings and server MTU. Select **Restart Interface** to apply the saved values together. Clients briefly disconnect. [Choosing the server MTU](../../guides/admin.md#automatic-server-mtu)
+
+Generated profiles already include saved shared parameters. If a change requires a restart, wait for it to succeed before distributing profiles. Update every affected device when the shared settings take effect.
 
 ### Parameter Compatibility Table
 

@@ -53,7 +53,7 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, 
 	// For cleanup, a hook may have removed the rule and its match extension.
 	// A parse failure alone cannot establish whether the rule still exists.
 	// Tagged rules sharing a chain can have the same target. Match the
-	// protected address and distinguish the legacy UDP-wide restore.
+	// protected address.
 	listing, listErr := g.run(ctx, name, r, "-S")
 	if listErr != nil {
 		return false, errors.Join(err, listErr)
@@ -70,10 +70,6 @@ func (g *GatewayFilter) exists(ctx context.Context, name string, r GatewayRule, 
 			return false, err
 		}
 		if fields[jump+1] != target {
-			continue
-		}
-		if r.Kind == "restore-mark" && slices.Contains(fields, "--dport") {
-			// A newer, port-scoped rule can still be awaiting withdrawal.
 			continue
 		}
 		if r.Kind == ProtectAddress {

@@ -39,13 +39,12 @@ func linkStatus(link netlink.Link) *Status {
 		kind = "" // No IFLA_INFO_KIND on a plain device.
 	}
 	return &Status{
-		Name:     attrs.Name,
-		Kind:     kind,
-		Index:    attrs.Index,
-		MTU:      attrs.MTU,
-		Up:       attrs.Flags&net.FlagUp != 0,
-		group:    attrs.Group,
-		altNames: attrs.AltNames,
+		Name:  attrs.Name,
+		Kind:  kind,
+		Index: attrs.Index,
+		MTU:   attrs.MTU,
+		Up:    attrs.Flags&net.FlagUp != 0,
+		group: attrs.Group,
 	}
 }
 
@@ -181,8 +180,8 @@ func (m *Manager) checkReplacementDriver(ctx context.Context, r *state.HookRecor
 	if running, err := daemon.RunningExecutable(); err == nil && os.SameFile(running, driver.executable) {
 		return driver, m.checkAmnezia(ctx, r.Name, settings)
 	}
-	// A changed executable can speak a different packet grammar. Probe the
-	// candidate on a separate, unconfigured, fd-owned TUN while the old one serves.
+	// Check a replacement daemon's capabilities on a disposable TUN
+	// while the old one still serves.
 	return driver, driver.probeReplacement(ctx, m.cleanupContext, replacementProbeName(socketID(r.Owner, r.Name)), settings)
 }
 

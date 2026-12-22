@@ -42,15 +42,35 @@ When AmneziaWG is active, **Config** also provides default obfuscation parameter
 
 - **Port** is the UDP port on which the server listens. Set the public port that clients connect to under **Config**.
 - **Device** is the network interface used by the default forwarding rules, such as `eth0`.
-- **MTU** sets the maximum packet size in bytes. Leave it empty for automatic detection. For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only. Changes take effect as soon as you save. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate the automatic MTU.
+- **MTU** sets the maximum packet size in bytes. Leave it empty for [automatic detection](#automatic-server-mtu). For a manual value, use 1280–9000 with IPv6 enabled or 1024–9000 for IPv4 only.
 - **Routing Table** controls where wg-easy installs routes. Choose `auto` for automatic routing, `off` to manage routes yourself, or enter a routing table ID.
-- **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. If the driver needs a fresh interface to reset a parameter, the panel shows **Restart required**. The associated MTU change waits for the restart too. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
+- **AmneziaWG Obfuscation Parameters** appear when AmneziaWG is active. [AmneziaWG settings and client compatibility](../advanced/config/amnezia.md)
+
+### Save or restart
+
+**Save** stores your changes. **Restart Interface** briefly disconnects clients and applies all pending settings together. Starting wg-easy also applies saved settings.
+
+| Change                                                                                         | What happens when you save                                                                                                   |
+| ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Peers, per-client firewall rules and ordinary site routes                                      | Apply immediately on the running network.                                                                                    |
+| Server MTU alone, including a switch to automatic                                              | Apply immediately.                                                                                                           |
+| Listen port, uplink device, VPN address ranges or server hooks                                 | Wait for restart. The current tunnel keeps its original shutdown hooks.                                                      |
+| First or last managed default route in either address family, or a change to its routing table | Wait for restart. [Switching gateways](#routing-through-a-client) within the same family and table takes effect immediately. |
+| Change or clear AmneziaWG `S4` padding, or reset a parameter that requires a fresh interface   | Keep the current AmneziaWG parameters and MTU together until restart. Empty and zero `S4` both mean no padding.              |
+
+You can still manage clients while a restart is pending. Disabling, deleting or expiring a client revokes its access immediately, even if another peer's endpoint fails to resolve. If wg-easy cannot verify removal, [check the warning](#when-a-change-needs-attention).
+
+Downloaded profiles can already contain saved shared AmneziaWG parameters while the server is using the previous values. Wait for a successful restart before distributing updated profiles. Reassigned client addresses appear only after wg-easy verifies the replacement and saves the assignments.
+
+### Automatic server MTU
+
+wg-easy checks routes to known peer endpoints and subtracts the tunnel headers and any `S4` padding. For a roaming peer with no known endpoint, it uses available default routes and allows for either IPv4 or IPv6. If only the underlying route or its MTU changes, select **Restart Interface** to recalculate.
+
+If the current tunnel hides the route to a peer, restart checks account for routes that will disappear and possible replies through source-based IPv4 rules. With `S4` padding and an uncertain firewall mark, wg-easy uses the smallest MTU among eligible paths. A change to a hook alone does not require a manual MTU.
+
+If wg-easy cannot establish a safe automatic value before shutdown, check the routes and padding. Enter an explicit **MTU** that fits the intended path, select **Save**, then retry **Restart Interface**.
 
 If you set the interface MTU explicitly, wg-easy reapplies it after PostUp. With automatic MTU, wg-easy preserves a value changed by PostUp during live saves. When AmneziaWG transport padding is enabled, the override must fit the measured path at startup. A hook that writes the value already on the interface is indistinguishable from one that only changes routes.
-
-If the current tunnel hides the route to a peer, automatic MTU checks on restart account for possible reply paths through source-based IPv4 rules. This can lower the estimate even for a source address that is currently unused. Set an explicit MTU if you know the path can carry larger packets.
-
-With AmneziaWG transport padding, restart checks account for the firewall marks a startup hook could set. On hosts with many overlapping mark rules, wg-easy uses the smallest MTU among candidate routes when it cannot check every possible path. If you change PreUp, its configuration inputs, or PostUp while using transport padding, save an explicit MTU before restarting. The manager cannot measure a route that the new hook has yet to create. After the hook runs, you can switch back to automatic MTU.
 
 ### Change the listen port
 
@@ -87,6 +107,8 @@ Inside the wg-easy container, run `ip -4 rule show` or `ip -6 rule show`. In the
 ### When a change needs attention
 
 **Restart required** means a saved setting needs a restart or the last restart failed. **Retrying saved changes** means live work remains. Both notices can appear together. For example, wg-easy can retry a conflicting site route on the current network while a new subnet waits for **Restart Interface**. If a failed live change requires recreating the tunnel, wg-easy first uses its previous network settings with current client permissions.
+
+Maintenance leaves a healthy tunnel running with its current settings. To cancel a pending edit, enter the active value and save again. This clears the notice for that change. Unrelated failures still need attention.
 
 After a rejected restart, check the reason under **Interface** and the response from `GET /api/health`. A ready tunnel returns 204. A 503 means wg-easy cannot report it ready, even if Linux still shows the link as up.
 
@@ -132,6 +154,8 @@ The host must support `iptables` and, when IPv6 is enabled, `ip6tables`. Custom 
 
 Server hooks run commands when the VPN starts or stops. The default hooks allow clients to reach networks beyond the server. Hooks configured on a client's page run on that device.
 
+Reserve [`WG_INTERFACE`](../advanced/config/optional-config.md#wireguard-interface) exclusively for wg-easy. Finish any tunnel changes before the hook returns. Background jobs or other services that keep modifying the tunnel are unsupported. wg-easy rechecks the network after hooks run and verifies the interface before reporting it ready. You are responsible for undoing changes your hooks make outside the tunnel.
+
 - **PreUp** runs before startup. **PostUp** runs after wg-easy sets up the interface, default routes and any per-client firewall rules. With per-client filtering enabled, wg-easy blocks incoming tunnel traffic until PostUp finishes and wg-easy verifies the peers and their firewall rules. A route to a client's network may still be waiting for a conflict to clear.
 - **PreDown** runs before shutdown. **PostDown** runs afterward.
 
@@ -167,6 +191,8 @@ If `PreDown` exits with an error, wg-easy records the failure, removes the inter
 The app waits up to five minutes for each tunnel-manager request, including time spent running hooks. If a request times out, the app ends the manager process and starts recovery from the saved settings. A hook interrupted by the timeout may require manual recovery.
 
 The admin panel stays available when a failed or interrupted hook leaves the VPN down. An inspection hold survives container restarts and upgrades from older hook failure records. Check the hook named under **Interface**, undo any partial changes it made, and correct the command under **Hooks**. Then select **Restart Interface**. If the error mentions the configuration volume, check that wg-easy can write to the whole `/etc/wireguard` folder before retrying.
+
+If `/etc/wireguard/.wg-easy/failed-post-up` exceeds 4096 bytes, wg-easy cannot verify whether a shutdown hook changed it. If the hold remains after teardown, inspect the hook effects again and select **Restart Interface**. Completed shutdown hooks will not run again.
 
 If the hook supervisor stopped before confirming completion, a hook process may still be running. Stop any surviving hook processes and inspect their effects before selecting **Restart Interface**. The restart stays blocked while a process holds the hook's inherited lock. Check for daemons that closed their inherited file descriptors as well. Automatic recovery waits for your acknowledgement.
 

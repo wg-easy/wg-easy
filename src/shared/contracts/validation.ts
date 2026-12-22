@@ -2,7 +2,10 @@ import z from 'zod';
 import { isIP, isIPv4, isIPv6 } from 'is-ip';
 import isCidr from 'is-cidr';
 
-import { packetFormats } from '#shared/utils/packetDescription';
+import {
+  packetFormats,
+  validClientPacket,
+} from '#shared/utils/packetDescription';
 import { wireGuardKeyPattern } from '#shared/utils/wireguard';
 import { parseRoutingTableId } from '#shared/utils/routingTable';
 
@@ -181,15 +184,20 @@ export const KeySchema = z
   )
   .nullable();
 
-export const ISchema = z
-  .string()
-  .pipe(safeStringRefine)
-  .pipe(controlStringRefine)
-  .refine(
-    (spec) => spec === '' || packetFormats(spec).length > 0,
-    t('validation.messages.validPacketDescription')
-  )
-  .nullable();
+function packetSchema(accepts: (spec: string) => boolean) {
+  return z
+    .string()
+    .pipe(safeStringRefine)
+    .pipe(controlStringRefine)
+    .refine(
+      (spec) => spec === '' || accepts(spec),
+      t('validation.messages.validPacketDescription')
+    )
+    .nullable();
+}
+
+export const ISchema = packetSchema((spec) => packetFormats(spec).length > 0);
+export const ClientISchema = packetSchema(validClientPacket);
 
 export const PortSchema = z
   .int({ message: t('validation.portInteger') })

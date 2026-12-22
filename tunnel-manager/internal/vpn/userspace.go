@@ -43,7 +43,9 @@ func (c Control) socket() userspaceSocket {
 func UserspaceKind(ctx context.Context, name string) (string, error) {
 	for _, kind := range []string{WireGuard, AmneziaWG} {
 		path := filepath.Join(socketDirectory(), kind, name+".sock")
-		if _, err := ProbeUserspace(ctx, path, nil); err != nil {
+		// Only a fresh, unconfigured daemon advertises its default headers.
+		socket := userspaceSocket{path: path, timeout: controlTimeout}
+		if err := socket.request(ctx, "get=1\n\n", nil); err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 				continue
 			}
@@ -54,9 +56,9 @@ func UserspaceKind(ctx context.Context, name string) (string, error) {
 	return "", nil
 }
 
-// ProbeUserspace waits for a complete device reply and reports whether the
-// fresh daemon advertises AmneziaWG's default H1 value.
-func ProbeUserspace(ctx context.Context, path string, inode os.FileInfo) (bool, error) {
+// ProbeUserspace checks the freshly launched daemon before any configuration.
+// Modern AmneziaWG daemons advertise H1=1 even at their defaults.
+func ProbeUserspace(ctx context.Context, path string, inode os.FileInfo, kind string) error {
 	socket := userspaceSocket{path, controlTimeout, inode}
 	var reportsDefaultHeader bool
 	err := socket.request(ctx, "get=1\n\n", func(key, value string) error {
@@ -66,9 +68,12 @@ func ProbeUserspace(ctx context.Context, path string, inode os.FileInfo) (bool, 
 		return nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("probe userspace daemon: %w", err)
+		return fmt.Errorf("probe userspace daemon: %w", err)
 	}
-	return reportsDefaultHeader, nil
+	if kind == AmneziaWG && !reportsDefaultHeader {
+		return fmt.Errorf("%w: userspace daemon does not report the default H1 header, %s", ErrAmneziaSettings, upgradeAmnezia)
+	}
+	return nil
 }
 
 // Bound the connect, write and complete reply on the private socket together.
@@ -157,15 +162,15 @@ type userspaceDump struct {
 	device       wgtypes.Device
 	config       bool // Statistics skip secrets, AllowedIPs and unused Amnezia settings.
 	amneziaField func(key, value string) error
-	headers      [4]bool // Older daemons omit a header when it uses its default.
 }
 
 func newUserspaceDump(control Control, config bool) *userspaceDump {
 	dump := &userspaceDump{device: wgtypes.Device{Name: control.Name, Type: wgtypes.Userspace, IsAmnezia: control.Kind == AmneziaWG}, config: config}
 	if config && dump.device.IsAmnezia {
-		// UAPI cannot distinguish 1.5 and a fresh 2.0 or 3.0 device.
-		dump.device.AmneziaVersion = wgtypes.AWG20
-		dump.amneziaField = amneziaFields(&dump.device, &dump.headers)
+		// The startup probe established modern UAPI support. Timing fields
+		// are absent at their defaults, even on a 3.0 daemon.
+		dump.device.AmneziaVersion = wgtypes.AWG30
+		dump.amneziaField = amneziaFields(&dump.device)
 	}
 	return dump
 }
@@ -261,7 +266,7 @@ func (dump *userspaceDump) peerField(p *wgtypes.Peer, key, value string) error {
 
 // Keep the UAPI field names next to their destinations. Only fields actually
 // advertised by the daemon raise the version used for compatibility checks.
-func amneziaFields(d *wgtypes.Device, reported *[4]bool) func(string, string) error {
+func amneziaFields(d *wgtypes.Device) func(string, string) error {
 	numbers := map[string]*int{
 		"jc": &d.Jc, "jmin": &d.Jmin, "jmax": &d.Jmax,
 		"s1": &d.S1, "s2": &d.S2, "s3": &d.S3,
@@ -280,18 +285,15 @@ func amneziaFields(d *wgtypes.Device, reported *[4]bool) func(string, string) er
 			*numbers[key], err = strconv.Atoi(value)
 		case headers[key] != nil:
 			*headers[key], err = wgtypes.ParseUintRange(value)
-			reported[key[1]-'1'] = true
 		case packets[key] != nil:
 			*packets[key] = value
 		case timing[key] != nil:
 			r, err := wgtypes.ParseUintRange(value)
 			*timing[key] = &r
-			d.AmneziaVersion = max(d.AmneziaVersion, wgtypes.AWG30)
 			return err
 		case key == "header_protection_key":
 			headerKey, err := uapiKey(value)
 			d.HeaderProtectionKey = (*[32]byte)(&headerKey)
-			d.AmneziaVersion = max(d.AmneziaVersion, wgtypes.AWG30)
 			return err
 		case key == "random_trailers":
 			d.RandomTrailers, err = strconv.ParseBool(value)

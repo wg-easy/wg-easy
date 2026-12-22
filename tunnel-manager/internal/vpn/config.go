@@ -16,6 +16,14 @@ type DeviceSettings struct {
 	Amnezia    *AmneziaSettings `json:"amnezia,omitempty"`
 }
 
+// TransportPadding returns the effective S4 value of a fresh interface.
+func (s *DeviceSettings) TransportPadding() int {
+	if s.Amnezia == nil {
+		return 0
+	}
+	return max(effective(s.Amnezia.S4, 0), 0)
+}
+
 // Peer carries the saved settings of one enabled peer.
 type Peer struct {
 	ID           int

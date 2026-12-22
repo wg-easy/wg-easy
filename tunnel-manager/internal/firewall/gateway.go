@@ -59,10 +59,6 @@ func (r GatewayRule) args(name string, g *GatewayFilter, action string) ([]strin
 		table, chain = "mangle", "PREROUTING"
 		match = []string{"!", "-i", name, "-p", "udp", "--dport", strconv.Itoa(int(g.Port)), "-m", "addrtype", "--dst-type", "LOCAL", "-m", "connmark", "--mark", m, "-m", "mark", "--mark", "0"}
 		target = []string{"CONNMARK", "--restore-mark"}
-	case "restore-mark": // Earlier journals record the original, unscoped rule for cleanup.
-		table, chain = "mangle", "PREROUTING"
-		match = []string{"-p", "udp"}
-		target = []string{"CONNMARK", "--restore-mark"}
 	default:
 		return nil, fmt.Errorf("unknown gateway firewall rule %q", r.Kind)
 	}

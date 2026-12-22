@@ -101,6 +101,9 @@ export async function simulatedManager(backend = 'kernel') {
       gateways: (link.Addresses ?? []).sort() as string[],
       port: Number(link.Device.ListenPort),
       mtu: Number(link.MTU),
+      ...(link.Protocol === 'amneziawg'
+        ? { padding: Number(link.Device.S4) }
+        : {}),
       ...(endpoint ? { endpoint: endpoint.IP + ':' + endpoint.Port } : {}),
     };
   };

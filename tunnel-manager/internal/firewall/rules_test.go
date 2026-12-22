@@ -19,9 +19,6 @@ func TestRestoreTunnelConnmark(t *testing.T) {
 	if got := spec(RestoreMark); !strings.Contains(got, "! -i wg0 -p udp --dport 51820 -m addrtype --dst-type LOCAL -m connmark --mark 600 -m mark --mark 0") {
 		t.Fatal("restore rule missing socket selectors:", got)
 	}
-	if got := spec("restore-mark"); got != "-t mangle -D PREROUTING -p udp -m comment --comment gateway -j CONNMARK --restore-mark" {
-		t.Fatal("legacy journal no longer identifies its rule:", got)
-	}
 }
 
 func TestDestinations(t *testing.T) {

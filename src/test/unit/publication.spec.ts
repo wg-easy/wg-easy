@@ -146,6 +146,60 @@ test.each([true, false])(
   }
 );
 
+test.each([
+  'S1',
+  'S4',
+  'H1',
+  'HeaderProtectionKey',
+  'RandomTrailers',
+  'SQLite',
+])(
+  'a change to %s during PostUp blocks publication of replacement addresses',
+  async (field) => {
+    const { driver, store, observe } = await simulatedHost('', {
+      protocol: 'amneziawg',
+    });
+    const serving = await driver.step('save');
+    const changeDevice = field !== 'SQLite';
+    const editDevice = (edit: string) =>
+      `node -e 'const fs=require("node:fs"),file=process.env.WG_TEST_HOST+"/link.json",link=JSON.parse(fs.readFileSync(file)); ${edit}; fs.writeFileSync(file,JSON.stringify(link))'`;
+    const postUp = changeDevice
+      ? editDevice(`delete link.Device.${field}`)
+      : `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").exec("UPDATE interfaces_table SET s4 = 64 WHERE s4 = 32")'`;
+    await lifecycle.commit(async (tx) => {
+      await tx.interfaces.update({
+        s1: 24,
+        s2: 12,
+        s3: 12,
+        s4: 32,
+        h1: '10-10',
+        headerProtectionKey: testKey(33),
+        randomTrailers: true,
+        mtu: 1300,
+      });
+      await tx.hooks.update({ postUp });
+    }, 'live');
+    const restart = lifecycle.restart();
+    await expect(restart).rejects.toThrow(
+      changeDevice ? field : 'tunnel settings changed'
+    );
+    await expect(restart).rejects.not.toThrow(testKey(33));
+    expect(await observe()).toMatchObject({
+      profile: serving.profile,
+      address: serving.address,
+      publications: 0,
+      ready: false,
+      hookRuns: 1,
+    });
+    // Independent junk settings may differ from the profile.
+    await store.hooks.update({ postUp: editDevice('link.Device.Jc=3') });
+    expect(await restartAndVerify(driver)).toMatchObject({
+      padding: changeDevice ? 32 : 64,
+      mtu: 1300,
+    });
+  }
+);
+
 test.each(['gateway', 'listener', 'grant', 'disable'])(
   'discards a pending allocation after a %s change',
   async (change) => {

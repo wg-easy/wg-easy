@@ -64,20 +64,16 @@ func checkPoolRoutes(context.Context, int, []netip.Prefix, routeEndpoints, bool,
 func (routeEndpoints) checkStartedPools(context.Context, int, []netip.Prefix) error {
 	return errLinuxRequired
 }
-func (m *Manager) restoreServingMTU(string, tunnelConfig, *vpn.AmneziaSettings) (*mtuInputs, error) {
+func (m *Manager) restoreServingMTU(string, bool) (*mtuInputs, error) {
 	return nil, errLinuxRequired
 }
-func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig, bool) (int, error) {
-	return 0, errLinuxRequired
-}
-func (m *Manager) lowerMTU(string, int) error { return errLinuxRequired }
-func (m *Manager) preparePaddingIncrease(context.Context, string, tunnelConfig) error {
+func (m *Manager) checkLiveEndpoints(context.Context, string, tunnelConfig, bool) error {
 	return errLinuxRequired
 }
 func (tunnelConfig) checkColdMTU(context.Context, string, routeEndpoints, *routePlan) error {
 	return errLinuxRequired
 }
-func (m *Manager) checkRestartMTU(context.Context, *state.HookRecord, tunnelConfig, routeEndpoints) error {
+func (tunnelConfig) checkRestartMTU(context.Context, *state.HookRecord, routeEndpoints) error {
 	return errLinuxRequired
 }
 func (m *Manager) configureMTU(context.Context, string, int, bool, *mtuInputs) (*mtuInputs, error) {

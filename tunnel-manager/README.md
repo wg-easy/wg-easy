@@ -17,7 +17,7 @@ go build -o tunnel-manager ./cmd/manager
 
 The tagged tests exercise reconciliation, teardown and daemon cleanup against a simulated host. Before pushing a lifecycle change, run [the local checks](#reviewing-a-lifecycle-change). The separate [Linux network tests](../scripts/test-network.sh) create real VPN interfaces in isolated networks. They need `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`.
 
-The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. The manager checks the running driver, routes, ports, and firewall capabilities on the host.
+The TypeScript backend validates proposed settings before committing them and checks saved settings before startup or a live update. For an interface save, it combines the applicable AmneziaWG, firewall and routed reply checks in one manager request outside the SQLite write transaction. It skips a request with no checks and verifies the snapshot again before committing. Client edits have their own routed reply check.
 
 To trace a dashboard change, start where the app sends the settings, then follow the request into Go. [TypeScript caller](../src/server/features/vpn/lifecycle.ts) → [Reconciliation adapter](../src/server/features/vpn/tunnelReconcile.ts) → [Go request handler](internal/api/server.go) → [Controller](internal/network/controller.go) → [Save planner](internal/network/planner.go) → [Live tunnel update](internal/network/apply.go)
 
@@ -30,8 +30,10 @@ The [TypeScript lifecycle](../src/server/features/vpn/lifecycle.ts) serializes m
 | Operation | What happens to the serving interface |
 | --- | --- |
 | Save peers, firewall rules or ordinary site routes | Apply compatible changes live. |
+| Change the server MTU alone | Apply live, including a return to automatic detection. |
 | Disable, delete or expire a peer | Withdraw its keys, recompute retained grants, filtering and site ownership, and preserve the serving transport. An unrelated live failure still needs its own retry. |
-| Change managed default families or their table, or request a driver reset that needs a fresh interface | Save the proposal and report that a restart is required. Maintenance does not restart a healthy tunnel to apply it. |
+| Change the effective AmneziaWG S4 padding or request a driver reset that needs a fresh interface | Keep the serving transport and MTU together. Check new endpoints against that transport until restart. |
+| Change the listener, uplink, pools, server hooks, managed default families or their table | Stage the change. Maintenance leaves a healthy tunnel in place. |
 | Restart | Check the proposal, run the old generation's shutdown hooks and request a fresh SQLite snapshot. |
 | Recover after interruption | Verify any completed address plan before cleaning up the previous generation. Resume from its recorded hook phase. |
 
@@ -113,9 +115,11 @@ The public server export can include staged fields. The [shutdown snapshot](inte
 
 After the boot attempt, [maintenance](../src/server/jobs/maintenance.ts) immediately expires clients and one-time links. The first scheduled tick retries recoverable startup failures after one minute. An administrator can restart sooner. A failed hook that requires inspection still waits for an explicit restart.
 
-The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a failed checkpoint while it knows the result, including when a rename was visible before directory sync failed. A command known never to have launched can be retried. An uncertain command requires inspection. Shutdown closes stdin to cancel active work before draining the application queue. Unfinished cleanup remains in the journal for the next manager.
+The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a failed checkpoint while it knows the result, including when a rename was visible before directory sync failed. A command known never to have launched can be retried. An uncertain command requires inspection. Shutdown rejects queued mutations that have yet to start and closes stdin to cancel active manager work before draining in-flight operations. Unfinished cleanup remains in the journal for the next manager.
 
-[Recovery](internal/network/hooks.go) matches saved generations by namespace, group, index, protocol and any required private userspace socket. A legacy record can use an alternate name as its marker. A missing AmneziaWG flag denotes WireGuard. With no record, only recovery of the configured primary name can remove an unmarked kernel VPN (group 0), after all recorded generations have been handled. An untracked TUN may belong to a different daemon and is left alone.
+[Recovery](internal/network/hooks.go) matches saved generations by namespace, nonzero link group, index, protocol and any required private userspace socket. Unsupported draft records, including those relying only on an alternate name, block cleanup until the [originating build finishes teardown](../docs/content/advanced/migrate/from-15.5-to-15.6.md#go-development-image). With no record, only recovery of the configured primary name can remove an unmarked kernel VPN (group 0), after all recorded generations have been handled. An untracked TUN may belong to a different daemon and is left alone.
+
+The [rollback marker](internal/state/hooks.go) protects older TypeScript installations. Missing and empty files indicate a cleared hold. A malformed record or one larger than 4096 bytes requires inspection. Recovery checks the marker against the recorded generation and reads it again after hooks or writes can change it. A retired marker with a matching archive still protects rollback while permitting a new Go tunnel.
 
 ### Adding a prerequisite
 
@@ -190,3 +194,5 @@ The manager checks the generation across hooks and uses the Linux interface inde
 The manager resolves each peer hostname once per settings snapshot. A lookup has up to 15 seconds, and all lookups together have up to one minute.
 
 For automatic default routes, the container needs `iptables` for IPv4 and `ip6tables` for IPv6. The standard image includes both. The manager tries the kernel driver first. When the kernel operation is unsupported, it falls back to userspace. To enable that fallback, expose `/dev/net/tun` and put `wireguard-go` or `amneziawg-go` on `PATH`. [Driver startup](internal/supervisor/process_linux.go)
+
+Use the bundled `amneziawg-go` or a compatible modern replacement. The [userspace probe](internal/vpn/userspace.go) expects a fresh daemon to report `h1=1` before configuration. The replacement must also accept the configured settings. Kernel validation uses the module's netlink capabilities independently.

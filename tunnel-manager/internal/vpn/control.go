@@ -18,7 +18,7 @@ func (c Control) Open(ctx context.Context, name string) (*Device, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Device{Device: &dump.device, userspaceHeaders: dump.headers, control: c, configure: func(cfg wgtypes.Config) error {
+		return &Device{Device: &dump.device, control: c, configure: func(cfg wgtypes.Config) error {
 			return c.socket().request(ctx, userspaceConfig(cfg), nil)
 		}}, nil
 	}

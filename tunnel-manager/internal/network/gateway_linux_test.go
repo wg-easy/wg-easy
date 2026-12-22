@@ -17,11 +17,9 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/policy"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 )
 
 func TestReplacementGatewayAfterDownHooks(t *testing.T) {
@@ -580,19 +578,6 @@ func TestAutomaticGatewayRecovery(t *testing.T) {
 			t.Fatal("missing gateway filter:", got)
 		}
 	}
-	// An older journal identifies the original UDP-wide restore by its kind.
-	// Recover that exact rule alongside the current generation's narrower one.
-	withTestJournal(t, dir, func(journal *state.HookJournal) {
-		record, err := journal.Read(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		runCommand(t, "ip6tables", "-t", "mangle", "-A", "PREROUTING", "-p", "udp", "-m", "comment", "--comment", record.Gateway.Tag, "-j", "CONNMARK", "--restore-mark")
-		record.Gateway.Filters = append(record.Gateway.Filters, firewall.GatewayRule{Kind: "restore-mark", IPv6: true})
-		if err := journal.Save(record, record.Phase); err != nil {
-			t.Fatal(err)
-		}
-	})
 	// Keep protocol, table, mark, priority and inversion. Adding just one
 	// selector makes this a host rule that must survive recovery.
 	selector := []string{"pref", "32765", "not", "fwmark", "600", "lookup", "602", "protocol", "242"}

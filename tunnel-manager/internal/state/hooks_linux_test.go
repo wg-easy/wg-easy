@@ -51,7 +51,7 @@ func TestRestoreLearnedAfterCleanRename(t *testing.T) {
 	save("wg-new", ns, older, 1)
 	save("wg-foreign", "other", older, 3)
 	save("wg-held", ns, older, 3)
-	if err := j.Save(&HookRecord{Name: "wg-held", Namespace: ns, Index: 42, Failed: "PreDown"}, HookHeld); err != nil {
+	if err := j.Save(&HookRecord{Name: "wg-held", Namespace: ns, Index: 42, LinkGroup: 17, Failed: "PreDown"}, HookHeld); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := j.RestoreLearned("wg-new", ns); err != nil || !maps.Equal(got, latest) {
@@ -221,8 +221,7 @@ func TestJournalNamesRefresh(t *testing.T) {
 
 func TestJournalValidatesPhaseBeforeSaving(t *testing.T) {
 	o := &Owner{Dir: t.TempDir()}
-	id, err := o.Claim()
-	if err != nil {
+	if _, err := o.Claim(); err != nil {
 		t.Fatal(err)
 	}
 	cleanupCloser(t, o)
@@ -232,14 +231,9 @@ func TestJournalValidatesPhaseBeforeSaving(t *testing.T) {
 	}
 	cleanupCloser(t, j)
 
-	// Older versions wrote the phase as a plain JSON string.
-	path := filepath.Join(o.Dir, ".wg-easy", hookPrefix+"wg0")
-	if err := os.WriteFile(path, []byte(`{"name":"wg0","owner":"`+id+`","index":1,"namespace":"ns","phase":"ready"}`), 0600); err != nil {
+	r := &HookRecord{Name: "wg0", Index: 1, LinkGroup: 17, Namespace: "ns"}
+	if err := j.Save(r, HookReady); err != nil {
 		t.Fatal(err)
-	}
-	r, err := j.Read("wg0")
-	if err != nil || r == nil || r.Phase != HookReady {
-		t.Fatalf("read previous journal: %+v, %v", r, err)
 	}
 	for _, phase := range []HookPhase{"typo", HookHeld} {
 		if err := j.Save(r, phase); err == nil {

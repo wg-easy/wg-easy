@@ -49,22 +49,19 @@ func RecoveryControl(name, kind, id string) (vpn.Control, func() error, error) {
 }
 
 type Process struct {
-	Kind         string
-	ControlName  string
-	PacketSyntax vpn.UserspacePacketSyntax
-	HeaderRanges bool
-	handle       processHandle
-	lifetime     context.Context
-	cleanup      func() error
-	staging      string
-	socket       os.FileInfo
+	Kind        string
+	ControlName string
+	handle      processHandle
+	lifetime    context.Context
+	cleanup     func() error
+	staging     string
+	socket      os.FileInfo
 }
 
 // Control binds each UAPI request to the listener inherited by this daemon.
 func (p *Process) Control() vpn.Control {
 	return vpn.Control{
 		Name: p.ControlName, Kind: p.Kind, Userspace: true, SocketInode: p.socket,
-		PacketSyntax: p.PacketSyntax, HeaderRanges: p.HeaderRanges,
 	}
 }
 

@@ -43,6 +43,7 @@ if [[ "$driver" == userspace ]]; then
   # CI repeats these cases with both kernel modules disabled on the host.
   userspace_tests=$(test_names \
     TestDaemonReadiness TestColdEndpointZonesMatchStartup \
+    TestAmneziaCapabilityPreflight TestAmneziaSignaturePreflight \
     TestRecoverInterruptedReplacementProbe TestReplacementProbeRecoversRefusedSocket \
     TestRestartRechecksUserspaceExecutable TestRestartRequiresTUNCreation \
     TestActivationReleasesPartiallyCreatedTUN TestAutomaticMTUUsesScopedEndpointUplink \

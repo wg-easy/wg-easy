@@ -17,6 +17,7 @@ import * as lifecycle from '#server/features/vpn/lifecycle';
 import { download } from '#server/features/vpn/provisioning';
 import { interfaceUpdateSchemas } from '#shared/contracts/interface';
 import { roles } from '#shared/utils/permissions';
+import { WG_ENV } from '#server/utils/config';
 
 vi.mock('#server/utils/config', () => ({
   WG_ENV: {
@@ -38,6 +39,7 @@ async function profile(id: number) {
   const { contents } = await download(admin, id);
   return {
     address: profileAddresses(contents),
+    padding: contents.match(/^S4 = (\d+)$/m)?.[1],
     digest: createHash('sha256').update(contents).digest('hex'),
   };
 }
@@ -121,7 +123,17 @@ async function twoPeers({ backend, phase, revokeInHook }: History) {
     preDown: postDown ? '' : hook,
     postDown: postDown ? hook : '',
   });
-  await store.interfaces.update({ routingTable: '600', firewallEnabled: true });
+  // Exercise an independent MTU and one coupled to staged transport
+  // across the same clean, rejected and recovered histories.
+  WG_ENV.WG_KIND = backend === 'kernel' ? 'amneziawg' : 'wireguard';
+  await store.interfaces.update({
+    routingTable: '600',
+    firewallEnabled: true,
+    h1: '5',
+    h2: '6',
+    h3: '7',
+    h4: '8',
+  });
   await lifecycle.start();
   return {
     control,
@@ -165,7 +177,8 @@ async function stage(history: History) {
   );
   const network = await store.interfaces.get();
   const settings = {
-    ...interfaceUpdateSchemas.wireguard.parse(network),
+    ...interfaceUpdateSchemas[WG_ENV.WG_KIND].parse(network),
+    ...(WG_ENV.WG_KIND === 'amneziawg' ? { s4: 32 } : {}),
     port: 51901,
     mtu: 1372,
   };
@@ -189,11 +202,19 @@ async function stage(history: History) {
     original.assignments[0],
     { ...original.assignments[1], enabled: 0 },
   ];
+  // Shared parameters can be downloaded immediately. The addresses
+  // remain unchanged until the replacement is verified and published.
+  const padded = WG_ENV.WG_KIND === 'amneziawg';
   expect(staged).toEqual({
     ...original,
     assignments: revokeInHook ? original.assignments : revoked,
     peers: revokeInHook ? original.peers : [originalA],
-    mtu: 1372,
+    profiles: padded
+      ? original.profiles.map(({ address }) =>
+          expect.objectContaining({ address, padding: '32' })
+        )
+      : original.profiles,
+    mtu: padded ? 1420 : 1372,
     status: expect.objectContaining({
       restartRequired: true,
       syncReason: undefined,
@@ -313,6 +334,7 @@ async function replay(history: History, interrupt = false) {
     gateways: ['10.91.0.1/24', v6 + '1/112'],
     port: 51901,
     mtu: 1372,
+    ...(WG_ENV.WG_KIND === 'amneziawg' ? { padding: 32 } : {}),
     status: {
       restartRequired: false,
       pendingFields: [],

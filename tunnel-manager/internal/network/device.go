@@ -143,7 +143,7 @@ func (x *startup) configure() error {
 	}
 	ctx, cancel := grantContext(x.ctx, x.next.grantDeadline())
 	defer cancel()
-	restart, err := vpn.ApplySaved(ctx, x.m, x.name, *x.next.Device, x.next.peers, nil, nil)
+	restart, err := vpn.ApplySaved(ctx, x.m, x.name, *x.next.Device, x.next.peers, nil)
 	if err != nil {
 		return x.bindError(err)
 	}

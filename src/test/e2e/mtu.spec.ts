@@ -26,6 +26,39 @@ async function requireS4(app: App) {
 test.describe('AmneziaWG padding', () => {
   test.use({ backend: 'awg', ipv6: true });
 
+  test('revokes a peer while S4 and its MTU wait for Restart Interface', async ({
+    app,
+    api,
+    request,
+  }) => {
+    await requireS4(app);
+    const iface = '/api/admin/interface';
+    const client = await api.create('Retired laptop');
+    expect(await app.peers()).toEqual([(await api.json(client)).publicKey]);
+    const mtu = () => app.read('/sys/class/net/wg0/mtu');
+    const padding = () => app.shell("awg showconf wg0 | sed -n '/^S4 = /p'");
+    const original = await mtu();
+
+    await api.post(iface, { ...(await api.json(iface)), s4: 64, mtu: 1300 });
+    expect(await api.json(iface)).toMatchObject({
+      restartRequired: true,
+      restartReason: expect.stringContaining('AmneziaWG'),
+    });
+    expect(await api.download(client)).toContain('S4 = 64');
+
+    await api.post(client + '/disable');
+    expect(await app.peers()).toEqual([]);
+    expect(await mtu()).toBe(original);
+    expect(await padding()).not.toContain('S4 = 64');
+
+    await api.post(iface + '/restart');
+    expect((await api.json(iface)).restartRequired).toBe(false);
+    expect(await padding()).toBe('S4 = 64');
+    expect(await mtu()).toBe('1300');
+    expect(await app.peers()).toEqual([]);
+    expect((await request.get('/api/health')).status()).toBe(204);
+  });
+
   for (const phase of ['preDown', 'postDown'] as const) {
     test(`rechecks the proposed port's MTU after ${phase}`, async ({
       app,

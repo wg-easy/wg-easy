@@ -34,12 +34,12 @@ async function fileBackedVpn() {
   return { ...fixture, observer, addresses };
 }
 
-test.each(['queue', 'HTTP'])(
-  'shutdown interrupts a startup hook and waits for both drains when %s finishes first',
+test(
+  'shutdown interrupts a startup hook without publishing new addresses',
   { timeout: 15_000 },
-  async (first) => {
+  async () => {
     const { store, manager, addresses } = await fileBackedVpn();
-    await store.clients.update(1, { ipv4Address: '10.8.0.42' });
+    await store.interfaces.update({ ipv4Cidr: '10.9.0.1/24' });
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await store.hooks.update({
       preUp: 'echo ready > "$WG_TEST_HOST/pre-up" && exec sleep 30',
@@ -52,20 +52,31 @@ test.each(['queue', 'HTTP'])(
         ),
       { timeout: 5_000 }
     );
-    const reading = Promise.withResolvers<undefined>();
-    const finishRead = Promise.withResolvers<undefined>();
-    const queuedRead = lifecycle.commit(async (tx) => {
-      reading.resolve(undefined);
-      await finishRead.promise;
+    await Promise.all([startup, lifecycle.stop()]);
+    expect(await addresses()).toEqual(['10.8.0.2']);
+    expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
+  }
+);
+
+test.each(['queue', 'HTTP'])(
+  'shutdown rejects queued mutations and waits for both drains when %s finishes first',
+  async (first) => {
+    const { store } = await vpnFixture();
+    const started = Promise.withResolvers<undefined>();
+    const finish = Promise.withResolvers<undefined>();
+    const active = lifecycle.commit(async (tx) => {
+      started.resolve(undefined);
+      await finish.promise;
       await tx.interfaces.get();
       return lifecycle.unchanged;
     });
+    await started.promise;
     const queuedMutation = vi.fn();
     const rejectedWrite = expect(
       lifecycle.commit(async (tx) => {
         queuedMutation();
         await tx.clients.update(1, { ipv4Address: '10.8.0.7' });
-      }, 'peer')
+      })
     ).rejects.toThrow('shutting down');
     const queuedRestart = expect(lifecycle.restart()).rejects.toThrow(
       'shutting down'
@@ -73,15 +84,11 @@ test.each(['queue', 'HTTP'])(
     const httpDrained = Promise.withResolvers<undefined>();
     const onStopped = vi.fn();
     const stopped = lifecycle.stop(httpDrained.promise).then(onStopped);
-    const work = [startup, stopped, queuedRead, queuedRestart, rejectedWrite];
+    const work = [active, stopped, queuedRestart, rejectedWrite];
     try {
-      expect(manager.close).toHaveBeenCalledOnce();
-      await startup;
-      await reading.promise;
-      await manager.close.mock.results[0]!.value;
       if (first === 'queue') {
-        finishRead.resolve(undefined);
-        await Promise.all([queuedRead, queuedRestart, rejectedWrite]);
+        finish.resolve(undefined);
+        await Promise.all([active, queuedRestart, rejectedWrite]);
       } else {
         httpDrained.resolve(undefined);
       }
@@ -89,15 +96,15 @@ test.each(['queue', 'HTTP'])(
       expect(onStopped).not.toHaveBeenCalled();
       await expect(lifecycle.restart()).rejects.toThrow('shutting down');
     } finally {
-      finishRead.resolve(undefined);
+      finish.resolve(undefined);
       httpDrained.resolve(undefined);
       await Promise.allSettled(work);
     }
     await Promise.all(work);
     expect(onStopped).toHaveBeenCalledOnce();
     expect(queuedMutation).not.toHaveBeenCalled();
-    expect(await addresses()).toEqual(['10.8.0.42']);
-    expect(ipc.startTunnelManager).toHaveBeenCalledOnce();
+    expect((await store.clients.get(1))?.ipv4Address).toBe('10.8.0.2');
+    expect(ipc.startTunnelManager).not.toHaveBeenCalled();
   }
 );
 

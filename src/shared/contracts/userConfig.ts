@@ -3,7 +3,7 @@ import z from 'zod';
 import {
   AllowedIpEntrySchema,
   DnsSchema,
-  ISchema,
+  ClientISchema,
   JcSchema,
   JmaxSchema,
   JminSchema,
@@ -40,11 +40,11 @@ export const UserConfigUpdateSchema = wireGuardUserConfigUpdateSchema
     defaultJC: JcSchema,
     defaultJMin: JminSchema,
     defaultJMax: JmaxSchema,
-    defaultI1: ISchema,
-    defaultI2: ISchema,
-    defaultI3: ISchema,
-    defaultI4: ISchema,
-    defaultI5: ISchema,
+    defaultI1: ClientISchema,
+    defaultI2: ClientISchema,
+    defaultI3: ClientISchema,
+    defaultI4: ClientISchema,
+    defaultI5: ClientISchema,
   })
   .superRefine(({ defaultJMin, defaultJMax }, ctx) =>
     checkJunkSizes(defaultJMin, defaultJMax, ctx, 'defaultJMax')

@@ -5,7 +5,6 @@ package supervisor
 import (
 	"cmp"
 	"context"
-	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -45,22 +44,12 @@ func Start(ctx context.Context, name, kind, control string, tun, binary *os.File
 		// The daemon already inherited its own descriptor.
 		slog.Warn("close manager copy of userspace control socket", "interface", name, "error", err)
 	}
-	reportsDefaultHeader, err := vpn.ProbeUserspace(ctx, private, listener.inode)
-	if err != nil {
+	if err := vpn.ProbeUserspace(ctx, private, listener.inode, kind); err != nil {
 		_ = cmd.Process.Kill()
 		return nil, errors.Join(err, cmd.Wait(), cleanup())
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	p := &Process{lifetime: lifetime, Kind: kind, ControlName: controlName(control), handle: processHandle{cmd: cmd}, cleanup: cleanup, staging: staging, socket: listener.inode}
-	if kind == vpn.AmneziaWG {
-		var info *buildinfo.BuildInfo
-		if !reportsDefaultHeader {
-			// A compatible executable can lack Go build information.
-			info, _ = buildinfo.ReadFile(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid))
-		}
-		p.PacketSyntax = vpn.DetectPacketSyntax(reportsDefaultHeader, info)
-		p.HeaderRanges = vpn.SupportsHeaderRanges(p.PacketSyntax, info)
-	}
 	go p.watch(crashes, cancel)
 	return p, nil
 }

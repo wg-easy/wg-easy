@@ -18,13 +18,12 @@ func TestApplySavedPreservesRestartOnCancellation(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			// Clearing Jc needs a fresh legacy daemon. A key change can still apply live.
+			// Clearing header protection needs a fresh kernel interface. A key change can still apply live.
 			d := &Device{
 				Device: &wgtypes.Device{
-					Type: wgtypes.Userspace, IsAmnezia: true, AmneziaVersion: wgtypes.AWG20,
-					ListenPort: 51820, Jc: 4,
+					Type: wgtypes.LinuxKernel, IsAmnezia: true, AmneziaVersion: wgtypes.AWG30,
+					ListenPort: 51820, HeaderProtectionKey: &[32]byte{1},
 				},
-				control: Control{PacketSyntax: PacketSyntaxLegacy20},
 				configure: func(wgtypes.Config) error {
 					cancel()
 					if stage == "device write" {
@@ -34,7 +33,7 @@ func TestApplySavedPreservesRestartOnCancellation(t *testing.T) {
 				},
 			}
 			settings := DeviceSettings{PrivateKey: wgtypes.Key{1}.String(), ListenPort: 51820}
-			checks := &LiveDeviceChecks{BeforeDevice: func(_ *Device, restart bool) error {
+			checkLive := func(restart bool) error {
 				if !restart {
 					t.Fatal("expected a pending transport reset")
 				}
@@ -43,8 +42,8 @@ func TestApplySavedPreservesRestartOnCancellation(t *testing.T) {
 					return ctx.Err()
 				}
 				return nil
-			}}
-			restart, err := d.applySaved(ctx, settings, []Peer{}, nil, checks)
+			}
+			restart, err := d.applySaved(ctx, settings, []Peer{}, &LiveUpdate{CheckEndpoints: checkLive})
 			if !restart || !errors.Is(err, context.Canceled) {
 				t.Fatalf("restart = %t, error = %v, want restart and cancellation", restart, err)
 			}

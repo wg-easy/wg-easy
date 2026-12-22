@@ -36,22 +36,13 @@ func (s desiredConfig) deviceFor(base configuredTunnel) (*NetworkSettings, *vpn.
 	}
 }
 
-type transportChange uint8
-
-const (
-	applyTransport transportChange = iota
-	applyTransportAndMTU
-	stageTransport
-)
-
 // The live projection carries the saved export but only the serving network's
 // grants. A route error cannot prevent using those grants for withdrawal.
 type savePlan struct {
-	live      tunnelConfig
-	routes    *routePlan
-	routeErr  error
-	pending   error
-	transport transportChange
+	live     tunnelConfig
+	routes   *routePlan
+	routeErr error
+	pending  error
 }
 
 var errRetiredGrant = errors.New("a saved client still requests a key pending removal")
@@ -125,9 +116,6 @@ func (g *generation) planUpdate(name string, saved tunnelConfig) (savePlan, erro
 		}
 	}
 	u.live = live
-	if live.MTU == 0 || live.MTU != base.mtu {
-		u.transport = applyTransportAndMTU
-	}
 	return u, nil
 }
 
@@ -136,13 +124,6 @@ func withTransportReset(pending error) error {
 		return errPendingBoth
 	}
 	return ErrPendingTransport
-}
-
-// The driver can only decide reset compatibility after withdrawing retired
-// peers and reading the running transport. A reset stages the MTU with it.
-func (u *savePlan) stageTransportReset() {
-	u.pending = withTransportReset(u.pending)
-	u.transport = stageTransport
 }
 
 // A rebuild restores the previous transport and table. Revisit compatible

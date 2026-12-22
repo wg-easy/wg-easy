@@ -237,15 +237,7 @@ test('validates packet descriptions for the interface, client and client default
     ClientUpdateSchema.shape.i3,
     UserConfigUpdateSchema.shape.defaultI3,
   ]) {
-    for (const spec of [
-      null,
-      '',
-      '<b 0x01><r 2><t>',
-      '<b 0x1>',
-      '<b 0Xabc>',
-      '<c>',
-      '<ds><dz 2>',
-    ]) {
+    for (const spec of [null, '', '<b 0x01><r 2><t>', '<c>', '<ds><dz 2>']) {
       expect(schema.safeParse(spec).success, String(spec)).toBe(true);
     }
     for (const spec of [
@@ -254,6 +246,7 @@ test('validates packet descriptions for the interface, client and client default
       '<>',
       '<b 0x1z>',
       '<c extra>',
+      '<wt 10><c >',
       '<wt 100 extra>',
       '<b xx>',
       '<unknown>',
@@ -265,12 +258,23 @@ test('validates packet descriptions for the interface, client and client default
   }
 });
 
+test.each(['<b 0x1>', '<b 0Xabc>', '<c><wt 100>'])(
+  'keeps %s available only for client profiles and defaults',
+  (spec) => {
+    expect(ClientUpdateSchema.shape.i3.safeParse(spec).success).toBe(true);
+    expect(UserConfigUpdateSchema.shape.defaultI3.safeParse(spec).success).toBe(
+      true
+    );
+    expect(InterfaceUpdateSchema.shape.i3.safeParse(spec).success).toBe(false);
+  }
+);
+
 test.each([
-  ['<b 0x0102><r 4><t>', ['kernel', 'modern', 'legacy15', 'legacy20']],
-  ['<c>', ['kernel', 'legacy15', 'legacy20']],
-  ['<c><wt 100>', ['legacy15']],
-  ['<b 0x1>', ['legacy15', 'legacy20']],
-  ['<rc 8><rd 2>', ['kernel', 'modern', 'legacy20']],
+  ['<b 0x0102><r 4><t>', ['kernel', 'modern']],
+  ['<c>', ['kernel']],
+  ['<c><wt 100>', []],
+  ['<b 0x1>', []],
+  ['<rc 8><rd 2>', ['kernel', 'modern']],
   ['<d><ds><dz 2>', ['modern']],
   ['<r 2 extra>', ['modern']],
   ['<r 65535><t>', []],

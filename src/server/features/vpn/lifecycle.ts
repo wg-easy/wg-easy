@@ -150,16 +150,11 @@ export function interfaceStatus(saved: InterfaceType) {
 type CommitMode = 'peer' | 'restart' | 'live';
 
 /** Each caller waits for its own update; a failure must not block later updates. */
-async function enqueue<T>(
-  operation: () => Promise<T>,
-  kind?: CommitMode | 'read'
-) {
+async function enqueue<T>(operation: () => Promise<T>, kind?: CommitMode) {
   const database = getDatabase();
   assertOpen(database);
   const result = pending.then(() => {
-    if (kind !== 'read') {
-      assertOpen(database);
-    }
+    assertOpen(database);
     return operation();
   });
   pending = result.catch(() => {});
@@ -286,9 +281,6 @@ async function checkReplies(
   name: string,
   families: Set<string>
 ) {
-  if (!families.size) {
-    return;
-  }
   try {
     await manager.check(name, { replyFamilies: [...families] });
   } catch (cause) {
@@ -885,11 +877,10 @@ class ReplyCheck extends Error {
 // Generate keys and perform other external effects outside this callback.
 export function commit<T>(
   change: (tx: Repositories) => Promise<T>,
-  mode?: CommitMode,
+  mode: CommitMode = 'live',
   actor?: Actor
 ) {
   let changed = false;
-  const allowQueuedRead = mode === undefined;
   let phase: 'validation' | 'change' | 'apply' = 'validation';
   return enqueue(async () => {
     const database = getDatabase();
@@ -913,9 +904,7 @@ export function commit<T>(
         ? repairState(source, now)
         : undefined;
       const before = savedReplyFamilies(previous?.preview ?? source, now);
-      if (!allowQueuedRead || checked) {
-        assertOpen(database);
-      }
+      assertOpen(database);
       phase = 'change';
       const value = await change(tx);
       phase = 'validation';
@@ -977,7 +966,7 @@ export function commit<T>(
       );
     }
     return result;
-  }, mode ?? 'read').catch((error: unknown) => {
+  }, mode).catch((error: unknown) => {
     if (changed && phase === 'apply') {
       if (closing.has(getDatabase())) {
         throw shutdownAfterCommit();
@@ -1160,21 +1149,28 @@ export function commitInterface(
 
     // Both endpoint DNS and firewall probes may take seconds. Keep the saved
     // interface visible and release SQLite until all host checks have passed.
-    const check = next.settings && amneziaCheck(next.settings);
-    if (check) {
-      await connection(database).manager.check(check.name, check.options);
+    const check: Parameters<Manager['check']>[1] = {};
+    if (next.settings?.device.amnezia) {
+      const { device, mtu, clients } = next.settings;
+      check.device = { amnezia: device.amnezia };
+      check.mtu = mtu;
+      check.clients = clients.map(({ publicKey, serverEndpoint }) => ({
+        publicKey,
+        serverEndpoint,
+      }));
     }
     if (next.saved.network.firewallEnabled) {
-      const { manager } = connection(database);
-      const name = next.saved.network.name;
-      await manager.check(name, {
-        filterTables: true,
-        disableIpv6: WG_ENV.DISABLE_IPV6,
-      });
+      check.filterTables = true;
+      check.disableIpv6 = WG_ENV.DISABLE_IPV6;
       const added = savedReplyFamilies(next.preview, now).difference(
         savedReplyFamilies(repair?.preview ?? previous, now)
       );
-      await checkReplies(manager, name, added);
+      if (added.size) {
+        check.replyFamilies = [...added];
+      }
+    }
+    if (check.device || check.filterTables) {
+      await connection(database).manager.check(next.saved.network.name, check);
     }
 
     await database.transaction(async (tx) => {
@@ -1200,23 +1196,6 @@ export function commitInterface(
       throw savedChangeFailure(cause, true);
     }
   });
-}
-
-function amneziaCheck(settings: ReturnType<typeof tunnelSettings>) {
-  const { name, device, clients, mtu } = settings;
-  if (device.amnezia) {
-    return {
-      name,
-      options: {
-        device: { amnezia: device.amnezia },
-        mtu,
-        clients: clients.map(({ publicKey, serverEndpoint }) => ({
-          publicKey,
-          serverEndpoint,
-        })),
-      },
-    };
-  }
 }
 
 export function maintain(run: 'startup' | 'scheduled' = 'scheduled') {

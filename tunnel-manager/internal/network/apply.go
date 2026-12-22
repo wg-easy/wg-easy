@@ -199,7 +199,7 @@ func (m *Manager) reconcileServing(r reconciliation, u savePlan, step work, caus
 	case withdraw:
 		return m.reconcileWithdrawal(record, u)
 	case update:
-		return m.reconcileLive(record, u, cause)
+		return m.reconcileLive(record, u, cause, r.current)
 	default:
 		return ErrInvalidReconcile
 	}
@@ -296,13 +296,13 @@ func (e liveUpdateFailure) Unwrap() error { return e.error }
 
 // A routing conflict can reject a replacement while still allowing a live
 // save. Both paths publish the same verified down-hook snapshot.
-func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error) error {
-	serving, routeErr, applyErr := m.applyLive(r, &u)
+func (m *Manager) reconcileLive(r *state.HookRecord, u savePlan, conflict error, e *event) error {
+	serving, routeErr, applyErr := m.applyLive(r, &u, e)
 	if conflict != nil && applyErr != nil {
 		applyErr = m.reconcileRejectedUpdate(r.Name, m.generation(r.Name).accessPolicy(u.live), applyErr)
 	}
 	pending := cmp.Or(conflict, u.pending)
-	exportErr := m.exportLiveUpdate(r.Name, u.live, serving, u.transport == stageTransport || applyErr != nil || routeErr != nil)
+	exportErr := m.exportLiveUpdate(r.Name, u.live, serving, errors.Is(u.pending, ErrPendingTransport) || applyErr != nil || routeErr != nil)
 	if applyErr != nil || routeErr != nil || exportErr != nil {
 		return liveUpdateFailure{errors.Join(pending, applyErr, routeErr, exportErr)}
 	}
@@ -344,27 +344,12 @@ func (m *Manager) stopForReplacement(name string, plan *startPlan) error {
 	return m.stop(name, resumeRecordedTeardown)
 }
 
-func (s tunnelConfig) automaticPadding() int {
-	if s.MTU != 0 {
-		return 0
-	}
-	return s.transportPadding()
-}
-
-func (s tunnelConfig) transportPadding() int {
-	if awg := s.Device.Amnezia; awg != nil && awg.S4 != nil {
-		return max(*awg.S4, 0)
-	}
-	return 0
-}
-
-func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePlan, routeErr, err error) {
+func (m *Manager) applyLive(r *state.HookRecord, u *savePlan, e *event) (serving *routePlan, routeErr, err error) {
 	s := u.live
 	// A partial peer update can reduce this apply's filter. Preserve the
 	// complete grant set for any independent withdrawal after a rejection.
 	s.Firewall = new(*s.Firewall)
 	var peerErr error
-	var rollback *vpn.AmneziaSettings
 	var deviceApplied bool
 	grants := grantSettings{filter: s.Firewall, peers: s.peers, deadline: s.grantDeadline()}
 	err = m.updatePeers(r.Name, &grants, func(beforePeers func(bool) error) error {
@@ -372,29 +357,22 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 		defer cancel()
 		ctx, expire := grantContext(op, grants.deadline)
 		defer expire()
-		checks := &vpn.LiveDeviceChecks{
-			BeforeDevice: func(device *vpn.Device, restart bool) error {
-				target, err := m.checkLiveEndpoints(ctx, r.Name, s, restart)
-				if err != nil || restart || !device.IsAmnezia || u.transport != applyTransportAndMTU {
-					return err
-				}
-				rollback = new(device.TransportSettings())
-				if device.S4 < s.transportPadding() {
-					return m.lowerMTU(r.Name, target)
-				}
-				return nil
-			},
-			BeforePaddingIncrease: func() error { return m.preparePaddingIncrease(ctx, r.Name, s) },
+		checkLive := func(staged bool) error {
+			// A later failure cannot undo the driver's compatibility check.
+			if e != nil {
+				e.transportPending = &staged
+			}
+			return m.checkLiveEndpoints(ctx, r.Name, s, staged)
 		}
-		reset, applyErr := vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, beforePeers, checks)
+		reset, applyErr := vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, &vpn.LiveUpdate{
+			BeforePeers: beforePeers, CheckEndpoints: checkLive,
+		})
 		if reset {
-			u.stageTransportReset()
+			u.pending = withTransportReset(u.pending)
 		}
 		partial := errors.Is(applyErr, vpn.ErrPartialPeerUpdate)
-		deviceApplied = applyErr == nil || partial
-		// A rebuild must always have the last compatible pair available.
-		// Commit a changed transport with its MTU only after both succeed.
-		if deviceApplied && u.transport == applyTransport {
+		deviceApplied = !reset && (applyErr == nil || partial)
+		if deviceApplied {
 			m.generation(r.Name).base.amnezia = s.Device.Amnezia
 		}
 		if applyErr == nil {
@@ -446,45 +424,25 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan) (serving *routePla
 		peerErr = applyErr
 		return nil
 	})
-	// Only a live device write can change S4. Its matching MTU is still
-	// required when a later peer verification or filter update failed.
-	if u.transport != applyTransportAndMTU || m.generation(r.Name).runtime.record != r {
+	// Only a compatible transport can take an independent MTU edit.
+	// Peer changes can also require a new automatic value.
+	g := m.generation(r.Name)
+	if !deviceApplied || g.runtime.record != r || s.MTU != 0 && s.MTU == g.base.mtu {
 		return serving, routeErr, errors.Join(err, peerErr)
 	}
-	// Route reconciliation may have moved sites to a new serving table.
-	base := m.generation(r.Name).base
-	var mtuErr error
-	if deviceApplied {
-		base.autoMTU, mtuErr = m.configureMTU(m.sessionContext, r.Name, s.MTU, s.DisableIPv6, base.autoMTU)
-		if mtuErr == nil {
-			base.mtu, base.amnezia = s.MTU, s.Device.Amnezia
-			m.generation(r.Name).base = base
-			return serving, routeErr, errors.Join(err, peerErr)
+	inputs, mtuErr := m.configureMTU(m.sessionContext, r.Name, s.MTU, s.DisableIPv6, g.base.autoMTU)
+	if mtuErr == nil {
+		g.base.mtu, g.base.autoMTU = s.MTU, inputs
+	} else if restored, rollbackErr := m.restoreServingMTU(r.Name, s.DisableIPv6); rollbackErr == nil {
+		g.base.autoMTU = restored
+	} else {
+		// A forced stop runs the armed hooks before reconcileLive can
+		// publish its snapshot. Include any verified peer and site edits.
+		var exportErr error
+		if r.HasDownHooks() {
+			exportErr = m.exportLiveUpdate(r.Name, s, serving, true)
 		}
-		if rollback != nil {
-			// Only a confirmed device write can keep the new non-padding settings.
-			var confirmed vpn.AmneziaSettings
-			if s.Device.Amnezia != nil {
-				confirmed = *s.Device.Amnezia
-			}
-			rollback = new(confirmed.WithPadding(*rollback))
-		}
-	}
-	// A rejected device write can leave the old padding in place. In
-	// particular, raising a manual MTU could exceed that transport's limit.
-	if rollback != nil || mtuErr != nil {
-		if inputs, rollbackErr := m.restoreServingMTU(r.Name, s, rollback); rollbackErr != nil {
-			// A forced stop runs the armed hooks before reconcileLive can
-			// publish its snapshot. Include any verified peer and site edits.
-			var exportErr error
-			if r.HasDownHooks() {
-				exportErr = m.exportLiveUpdate(r.Name, s, serving, true)
-			}
-			mtuErr = errors.Join(mtuErr, rollbackErr, exportErr, m.stopForRebuild(r.Name))
-		} else {
-			base.autoMTU, base.amnezia = inputs, rollback
-			m.generation(r.Name).base = base
-		}
+		mtuErr = errors.Join(mtuErr, rollbackErr, exportErr, m.stopForRebuild(r.Name))
 	}
 	return serving, routeErr, errors.Join(err, peerErr, mtuErr)
 }

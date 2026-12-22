@@ -65,7 +65,8 @@ type event struct {
 	err                           error
 	interrupted, cancelled, ready bool
 	invalid, readFailed           bool
-	discardedProposal             bool // Journal recovery began with a pending allocation.
+	transportPending              *bool // Nil until the serving driver checked this proposal.
+	discardedProposal             bool  // Journal recovery began with a pending allocation.
 	unpublished, preDownCompleted bool
 	network                       *servingNetwork
 	prepared                      *preparedActivation
@@ -192,8 +193,8 @@ func (c *controller) next(r reconciliation, e event, before Outcome) work {
 			return done
 		}
 	case update:
-		if e.err == nil || OnlyPendingRestart(e.err) || errors.Is(e.err, ErrPendingTransport) {
-			c.transportPending = errors.Is(e.err, ErrPendingTransport)
+		if e.transportPending != nil {
+			c.transportPending = *e.transportPending
 		}
 	case restore:
 		// A successful rebuild reapplies the previous transport. Only a

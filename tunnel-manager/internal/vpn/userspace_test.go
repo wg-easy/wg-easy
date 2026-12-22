@@ -86,11 +86,11 @@ errno=0
 		len(d.Peers[0].AllowedIPs) != 1 || len(d.Peers[1].AllowedIPs) != 1 {
 		t.Fatal("peer configuration fields did not survive the dump")
 	}
-	serving := (&Device{Device: d, userspaceHeaders: dump.headers}).Settings()
+	serving := (&Device{Device: d}).Settings()
 	awg := serving.Amnezia
-	if awg.H1 == nil || *awg.H1 != "0" || awg.H2 != nil || awg.H3 == nil || *awg.H3 != "100-120" ||
+	if awg.H1 == nil || *awg.H1 != "0" || awg.H2 == nil || *awg.H2 != "0" || awg.H3 == nil || *awg.H3 != "100-120" ||
 		awg.RandomTrailers == nil || *awg.RandomTrailers || awg.RekeyTimeout == nil || *awg.RekeyTimeout != "3-4" {
-		t.Fatal("down-hook settings lost explicit or omitted Amnezia values")
+		t.Fatal("down-hook settings lost an explicit or omitted zero header")
 	}
 	if bits, width := d.Peers[0].AllowedIPs[0].Mask.Size(); bits != 128 || width != 128 || !iputil.PrefixFromIPNet(d.Peers[0].AllowedIPs[0]).Addr().Is4In6() {
 		t.Fatal("userspace dump changed the mapped prefix family")
@@ -99,7 +99,7 @@ errno=0
 		fields  string
 		version wgtypes.AmneziaVersion
 	}{
-		{"", wgtypes.AWG20},
+		{"", wgtypes.AWG30},
 		{"rekey_timeout=0\n", wgtypes.AWG30},
 		{"random_trailers=0\n", wgtypes.AWG31},
 	} {
@@ -121,24 +121,28 @@ errno=0
 
 func TestProbeUserspace(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		reply  string
-		header bool
-		err    error
+		name  string
+		reply string
+		kind  string
+		err   error
 	}{
-		{"default header", "h1=1\nerrno=0\n\n", true, nil},
-		{"legacy daemon", "errno=0\n\n", false, nil},
-		{"truncated reply", "h1=1\nerrno=0\n", false, io.ErrUnexpectedEOF},
-		{"rejected request", "h1=1\nerrno=-22\n\n", false, errUserspaceRejected},
+		{"default header", "h1=1\nerrno=0\n\n", AmneziaWG, nil},
+		{"WireGuard", "errno=0\n\n", WireGuard, nil},
+		{"unsupported AmneziaWG", "errno=0\n\n", AmneziaWG, ErrAmneziaSettings},
+		{"truncated reply", "h1=1\nerrno=0\n", AmneziaWG, io.ErrUnexpectedEOF},
+		{"rejected request", "h1=1\nerrno=-22\n\n", AmneziaWG, errUserspaceRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := serveControlRequest(t, "get=1\n\n", func(c net.Conn) error {
 				_, err := io.WriteString(c, tc.reply)
 				return err
 			})
-			header, err := ProbeUserspace(t.Context(), path, nil)
-			if header != tc.header || !errors.Is(err, tc.err) {
-				t.Errorf("probe = (%t, %v), want (%t, %v)", header, err, tc.header, tc.err)
+			err := ProbeUserspace(t.Context(), path, nil, tc.kind)
+			if tc.err == ErrAmneziaSettings && (err == nil || !strings.Contains(err.Error(), "upgrade") || !strings.Contains(err.Error(), "amneziawg-go")) {
+				t.Fatalf("missing daemon upgrade instruction: %v", err)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Errorf("probe error = %v, want %v", err, tc.err)
 			}
 		})
 	}

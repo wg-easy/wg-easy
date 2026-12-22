@@ -24,22 +24,19 @@ func ValidKind(kind string) bool {
 var errDeviceChanged = errors.New("WireGuard device ownership changed")
 
 type Control struct {
-	Name         string
-	Index        int
-	Group        uint32
-	Kind         string
-	Userspace    bool
-	SocketInode  os.FileInfo
-	PacketSyntax UserspacePacketSyntax
-	HeaderRanges bool
+	Name        string
+	Index       int
+	Group       uint32
+	Kind        string
+	Userspace   bool
+	SocketInode os.FileInfo
 }
 
 type Device struct {
 	*wgtypes.Device
-	userspaceHeaders [4]bool
-	client           io.Closer
-	configure        func(wgtypes.Config) error
-	control          Control
+	client    io.Closer
+	configure func(wgtypes.Config) error
+	control   Control
 }
 
 func OpenDevice(ctx context.Context, manager Controller, name string) (*Device, error) {

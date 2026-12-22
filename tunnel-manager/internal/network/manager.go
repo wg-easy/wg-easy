@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,7 +39,6 @@ type Status struct {
 	AddressPlan   string `json:"addressPlan,omitempty"`
 	PendingRoutes error  `json:"-"`
 	group         uint32
-	altNames      []string
 	inheritedTUN  bool
 }
 
@@ -220,8 +218,8 @@ func validName(name string) bool {
 	return validStoredName(name) && !strings.HasSuffix(name, "+")
 }
 
-// Previous versions accepted a trailing '+'. Its literal link and journal can
-// still be inspected and removed after the installation chooses a new name.
+// Permit reading a draft journal with a trailing '+' to explain how to
+// finish cleanup. The journal rejects it before any link operation.
 func validStoredName(name string) bool {
 	return interfaceName.MatchString(name) && name != "." && name != ".."
 }
@@ -240,7 +238,6 @@ func (m *Manager) Status(name string) (*Status, error) {
 	return m.status(m.sessionContext, name, nil)
 }
 
-// Teardown also inspects names accepted by older versions.
 func (m *Manager) status(ctx context.Context, name string, record *state.HookRecord) (*Status, error) {
 	current, err := lookupContext(ctx, 0, name)
 	if err != nil || current == nil {
@@ -404,11 +401,11 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 		return err
 	}
 	defer journal.Release()
-	legacy, err := journal.LegacyHookPending()
-	if err != nil || legacy {
-		if err != nil {
-			return err
-		}
+	marker, err := journal.PendingRollback()
+	if err != nil {
+		return err
+	}
+	if marker != nil {
 		return legacyHookHold
 	}
 	record, err := journal.Read(name)
@@ -459,11 +456,7 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 }
 
 func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
-	if record.LinkGroup != 0 {
-		return link.group == record.LinkGroup
-	}
-	// Older managers put the volume's ownership tag in an alternate name.
-	return slices.Contains(link.altNames, "wg-easy-go-"+record.Owner+"-"+record.Name)
+	return record.LinkGroup != 0 && link.group == record.LinkGroup
 }
 
 // Close finishes pending teardown, stops active links and releases the volume lease.

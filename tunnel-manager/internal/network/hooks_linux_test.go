@@ -518,7 +518,7 @@ func TestRetireForeignPostDownWithoutConfig(t *testing.T) {
 	const name = "wg-old"
 	const hook = `echo replayed >> "$CONFIG_FILE.log"`
 	withTestJournal(t, dir, func(j *state.HookJournal) {
-		r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", PostDown: hook}
+		r := &state.HookRecord{Name: name, Index: 42, LinkGroup: 17, Namespace: "previous namespace", PostDown: hook}
 		if err := j.Save(r, state.HookPostDown); err != nil {
 			t.Fatal(err)
 		}
@@ -571,7 +571,7 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			const name = "wg-old"
 			const downConfig = "[Interface]\nListenPort = 51821\n"
 			withTestJournal(t, dir, func(j *state.HookJournal) {
-				r := &state.HookRecord{Name: name, Index: 42, Namespace: "previous namespace", Filtering: true, PostDown: "exit 1"}
+				r := &state.HookRecord{Name: name, Index: 42, LinkGroup: 17, Namespace: "previous namespace", Filtering: true, FilterID: 47, PostDown: "exit 1"}
 				public := downConfig
 				if staged {
 					public = "replacement config"
@@ -1444,7 +1444,7 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 	dir := t.TempDir()
 	const name, unrelated = "wg-close", "wg-other"
 	withTestJournal(t, dir, func(j *state.HookJournal) {
-		r := &state.HookRecord{Name: unrelated, Namespace: "other namespace", Index: 42, PostDown: "exit 1"}
+		r := &state.HookRecord{Name: unrelated, Namespace: "other namespace", Index: 42, LinkGroup: 17, PostDown: "exit 1"}
 		if err := j.Save(r, state.HookDeleting); err != nil {
 			t.Fatal(err)
 		}
@@ -1481,7 +1481,7 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 		if r, err := j.Read(name); err != nil || r != nil {
 			t.Errorf("journal after shutdown: %+v (%v)", r, err)
 		}
-		if pending, err := j.LegacyHookPending(); err != nil || pending {
+		if pending, err := j.PendingRollback(); err != nil || pending != nil {
 			t.Errorf("rollback marker after shutdown: %v (%v)", pending, err)
 		}
 		if r, err := j.Read(unrelated); err != nil || r == nil || r.Phase != state.HookDeleting {

@@ -278,7 +278,7 @@ func TestHeldTunnelGone(t *testing.T) {
 			case "Node journal":
 				file, data = "wg-node.json", `{"version":1,"name":"wg-node"}`
 			case "other Go journal":
-				other := &state.HookRecord{Name: "wg-active", Namespace: ns, Index: 43}
+				other := &state.HookRecord{Name: "wg-active", Namespace: ns, Index: 43, LinkGroup: 88}
 				if err := j.Save(other, state.HookReady); err != nil {
 					t.Fatal(err)
 				}
@@ -533,7 +533,7 @@ func TestRecoverMismatchedRecordedKind(t *testing.T) {
 	}
 	current, err := lookup(link.Name)
 	if err != nil || current == nil || !current.Up || current.Kind != link.LinkType ||
-		current.Index != link.Index || current.group != link.Group || len(current.altNames) != 0 {
+		current.Index != link.Index || current.group != link.Group {
 		t.Fatalf("recovery changed the link: %+v (%v)", current, err)
 	}
 }

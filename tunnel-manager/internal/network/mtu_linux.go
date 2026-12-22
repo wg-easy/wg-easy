@@ -23,31 +23,6 @@ import (
 )
 
 func (s tunnelConfig) checkInitialMTU(ctx context.Context, name string, inputs *mtuInputs) error {
-	if inputs.markMayChange {
-		unknown := inputs.unknownEndpoint || len(inputs.endpoints) == 0
-		ipv4, ipv6 := unknown, unknown
-		for _, endpoint := range inputs.endpoints {
-			ipv4 = ipv4 || endpoint.Addr().Is4()
-			ipv6 = ipv6 || endpoint.Addr().Is6()
-		}
-		marks, err := policy.SocketMarks(ctx, ipv4, ipv6)
-		if err != nil {
-			return fmt.Errorf("read socket marks for MTU detection: %w", err)
-		}
-		if marks != nil {
-			// Each candidate goes through the same endpoint lookup and fallback
-			// as the replacement socket, including its UDP port and scope.
-			for _, mark := range marks {
-				candidate := *inputs
-				candidate.markMayChange = false
-				candidate.firewallMark = int(mark)
-				if err := s.checkInitialMTU(ctx, name, &candidate); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
 	if err := s.projectMTURoutes(ctx, inputs); err != nil {
 		return err
 	}
@@ -263,7 +238,7 @@ func (inputs mtuInputs) detect(ctx context.Context, name string, disableIPv6 boo
 				limit = 1500
 			}
 			if limit == 0 {
-				return 0, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, ep.addr)
+				return 0, fmt.Errorf("%w: no surviving path to %s", ErrAutomaticMTU, ep.addr)
 			}
 			best.consider(limit, headers)
 		}
@@ -451,7 +426,7 @@ func (paths mtuPaths) afterRemoval(ctx context.Context, tables policy.PrefixLook
 	}
 	fallback = fallback || !complete
 	if fallback && inputs.transportPadding != 0 {
-		return 0, false, fmt.Errorf("%w: no surviving path to %s. Set an explicit MTU before restarting", ErrAutomaticMTU, socket)
+		return 0, false, fmt.Errorf("%w: no surviving path to %s", ErrAutomaticMTU, socket)
 	}
 	// Bound usable paths for both the initial packet and replies. A
 	// rejected reply cannot carry traffic or change the initial fallback.

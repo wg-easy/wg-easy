@@ -208,7 +208,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)
-	if link, err := lookup(name); err != nil || link == nil || !link.Up || len(link.altNames) != 0 {
+	if link, err := lookup(name); err != nil || link == nil || !link.Up || link.group != r.LinkGroup {
 		t.Fatalf("changed unverified interface: %+v (%v)", link, err)
 	}
 	// The tracked index can remain unreadable after a rename, while a
@@ -293,54 +293,10 @@ func TestAccessSuspensionVerifiesGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, err := lookupIndex(track.index)
-	if err != nil || status == nil || status.Name != "renamed" || status.Up || len(status.altNames) != 0 {
+	if err != nil || status == nil || status.Name != "renamed" || status.Up || status.group != track.group {
 		t.Fatalf("suspension of the tracked generation: %+v (%v)", status, err)
 	}
 	if err := netlink.LinkSetName(link, name); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestSuspendRecordedLegacyGeneration(t *testing.T) {
-	EnterNetworkNamespace(t)
-	const name = "wg-legacy"
-	m := NewManager(t.TempDir())
-	owner, err := m.owner.Claim()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := m.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	link := &netlink.GenericLink{Name: name, LinkType: "wireguard"}
-	if err := netlink.LinkAdd(link); err != nil {
-		if errors.Is(err, unix.EOPNOTSUPP) {
-			t.Skip("requires kernel WireGuard")
-		}
-		t.Fatal(err)
-	}
-	if err := netlink.LinkSetUp(link); err != nil {
-		t.Fatal(err)
-	}
-	ns, err := networkNamespace()
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := &state.HookRecord{Name: name, Owner: owner, Index: link.Index, Namespace: ns}
-	if err := m.suspendGeneration(name, r); !errors.Is(err, ErrForeignLink) {
-		t.Fatalf("suspended a link without the legacy generation marker: %v", err)
-	}
-	tag := "wg-easy-go-" + owner + "-" + name
-	if err := netlink.LinkAddAltName(link, tag); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.suspendGeneration(name, r); err != nil {
-		t.Fatal(err)
-	}
-	got, err := lookupIndex(link.Index)
-	if err != nil || got == nil || got.Up || len(got.altNames) != 1 || got.altNames[0] != tag {
-		t.Fatalf("legacy generation after suspension: %+v (%v)", got, err)
 	}
 }

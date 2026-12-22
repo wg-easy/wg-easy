@@ -85,7 +85,13 @@ func (m *Manager) Check(p SaveProbe) error {
 			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
 		}
 	}
-	_, err = m.checkLiveEndpoints(ctx, r.Name, s, false)
+	return withMTUGuidance(m.checkLiveEndpoints(ctx, r.Name, s, false))
+}
+
+func withMTUGuidance(err error) error {
+	if errors.Is(err, ErrAutomaticMTU) {
+		return fmt.Errorf("%w. Set an explicit MTU on the server only after verifying the intended path supports it", err)
+	}
 	return err
 }
 

@@ -143,7 +143,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if _, err := m.recoverReplyProbe(m.sessionContext); err != nil {
 		slog.Warn("retry routed reply probe cleanup", "error", err)
 	}
-	legacy, err := j.LegacyHookPending()
+	marker, err := j.PendingRollback()
 	if err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 			}
 		}
 	}
-	if legacy && !manual {
+	if marker != nil && !manual {
 		ownedMarker := false
 		for _, old := range names {
 			r, err := j.Read(old)
@@ -167,7 +167,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 				return err
 			}
 			if r != nil {
-				matches, err := j.OwnsLegacyHook(r)
+				matches := marker.Matches(r)
 				if r.Phase == state.HookHeld {
 					// Release saves the hold before removing the private copy.
 					// Retry only that cleanup, never acknowledge the hold.
@@ -178,9 +178,6 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 						}
 					}
 					return errors.Join(hookHold(r.Name, r.Failed), err)
-				}
-				if err != nil {
-					return err
 				}
 				ownedMarker = ownedMarker || matches
 			}
@@ -253,6 +250,18 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 	if teardownErr != nil {
 		return teardownErr
 	}
+	// Teardown may run hooks, clear a generation's marker or restore a
+	// retired one. A manual restart acknowledges only the original hold.
+	if len(names) != 0 {
+		current, err := j.PendingRollback()
+		if err != nil {
+			return err
+		}
+		if current != nil && (!manual || !current.SameHold(marker)) {
+			return legacyHookHold
+		}
+		marker = current
+	}
 	// Only recover an unmarked predecessor on the configured name after
 	// every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
@@ -260,7 +269,7 @@ func (m *Manager) recover(name string, manual bool, fresh *preparedRestart) (err
 			return err
 		}
 	}
-	if legacy {
+	if marker != nil {
 		if err := j.ClearLegacyHook(); err != nil {
 			return err
 		}
@@ -917,12 +926,8 @@ func (x *teardown) release() error {
 	}
 	manual, alreadyHeld := x.mode == manualTeardown || x.mode == manualOtherNameTeardown, x.alreadyHeld
 	if record.Failed == "" || (manual && alreadyHeld) {
-		if ours, err := journal.OwnsLegacyHook(record); err != nil {
+		if err := journal.ClearOwnedRollback(record); err != nil {
 			return err
-		} else if ours {
-			if err := journal.ClearLegacyHook(); err != nil {
-				return err
-			}
 		}
 		if err := journal.Remove(name); err != nil {
 			return err
@@ -1084,7 +1089,7 @@ func (m *Manager) untrackedTunnelGone(name string, requireHold bool) bool {
 		return !requireHold
 	}
 	namespace, err := networkNamespace()
-	if err != nil || namespace != r.Namespace || !validStoredName(r.Name) {
+	if err != nil || namespace != r.Namespace || !validName(r.Name) {
 		return false
 	}
 	if r.Name != name {
@@ -1126,7 +1131,7 @@ func (m *Manager) linkForTeardown(ctx context.Context, record *state.HookRecord)
 		if err != nil {
 			return nil, false, err
 		}
-		if byIndex != nil && (record.LinkGroup == 0 || byIndex.hasRecordMarker(record)) {
+		if byIndex != nil && byIndex.hasRecordMarker(record) {
 			return nil, false, fmt.Errorf("recorded interface %s is still present as %s: %w", name, byIndex.Name, ErrForeignLink)
 		}
 	}
@@ -1134,10 +1139,6 @@ func (m *Manager) linkForTeardown(ctx context.Context, record *state.HookRecord)
 }
 
 func (m *Manager) guardBeforeTeardown(record *state.HookRecord) error {
-	if !validName(record.Name) {
-		// An iptables guard on a legacy wildcard would affect other links.
-		return m.suspendGeneration(record.Name, record)
-	}
 	ctx, cancel := m.operationContext(m.lifetime(record.Name))
 	defer cancel()
 	if err := m.guardRecordedLink(ctx, record); err != nil {
@@ -1241,11 +1242,11 @@ func (m *Manager) SaveHeldConfig(name string, input Startup) error {
 		return err
 	}
 	if r == nil || r.Phase != state.HookHeld {
-		legacy, err := j.LegacyHookPending()
+		marker, err := j.PendingRollback()
 		if err != nil {
 			return err
 		}
-		if !legacy {
+		if marker == nil {
 			return errors.New("interface is not held for hook repair")
 		}
 	}

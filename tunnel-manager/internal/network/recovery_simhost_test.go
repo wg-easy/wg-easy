@@ -5,6 +5,7 @@ package network
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -33,6 +34,202 @@ func simulatedPeer(id int, v4, v6 string, sites ...string) ClientSettings {
 			ID: id, PublicKey: (wgtypes.Key{byte(id)}).String(), IPv4Address: v4, IPv6Address: v6,
 		},
 		ServerAllowedIPs: sites,
+	}
+}
+
+func TestRecoveryPreservesDraftJournal(t *testing.T) {
+	for _, tc := range []struct {
+		scenario, name, fields string
+	}{
+		{"alternate name only", "wg0", ""},
+		{"wildcard name", "wg-old+", `,"linkGroup":24`},
+		{"unidentified filter", "wg0", `,"linkGroup":24,"filtering":true`},
+		{"unidentified PostUp guard", "wg0", `,"linkGroup":24,"postUpGuard":true`},
+		{"unscoped gateway restore", "wg0", `,"linkGroup":24,"gateway":{"filters":[{"kind":"restore-mark"}]}`},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			m, _ := simulatedTunnel(t)
+			if err := m.Recover("wg0", false); err != nil {
+				t.Fatal(err)
+			}
+			// A draft journal must never be treated as an absent record on
+			// the reserved name, even if a kernel tunnel is unmarked.
+			link := simhost.Link{Index: 9, Up: true, Protocol: vpn.WireGuard, Device: wgtypes.Device{Name: "wg0", Type: wgtypes.LinuxKernel}}
+			if err := link.Create(); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(simhost.Dir, ".wg-easy")
+			owner, err := os.ReadFile(filepath.Join(dir, "go-link-owner"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "go-hooks-"+tc.name)
+			record := fmt.Sprintf(`{"owner":%q,"name":%q,"index":9,"namespace":"simulated","phase":"ready"%s}`, owner, tc.name, tc.fields)
+			if err := os.WriteFile(file, []byte(record), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, intent := range []Intent{boot, restart} {
+				if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: intent}); err == nil || !strings.Contains(err.Error(), "originating build") {
+					t.Fatalf("missing draft cleanup instructions on %s: %v", intent, err)
+				}
+				if got, err := os.ReadFile(file); err != nil || string(got) != record {
+					t.Fatalf("draft journal changed: %q, %v", got, err)
+				}
+				if live, err := simhost.Read(); err != nil || live == nil || !live.Up || live.Index != link.Index || m.Outcome("wg0").Ready {
+					t.Fatalf("draft recovery disturbed or adopted the tunnel: %v, %v", live, err)
+				}
+			}
+		})
+	}
+}
+
+func interruptedTunnel(t *testing.T, postDown string) (*Manager, Startup, string) {
+	t.Helper()
+	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	input.Hooks.PostDown = postDown
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	if err := m.owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := NewManager(simhost.Dir)
+	t.Cleanup(func() {
+		if err := fresh.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return fresh, input, filepath.Join(simhost.Dir, ".wg-easy", "failed-post-up")
+}
+
+func TestRecoveryRequiresMatchingRollbackMarker(t *testing.T) {
+	fresh, input, marker := interruptedTunnel(t, `echo down >> "$WG_TEST_HOST/ran-down"`)
+	active, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{
+		`{"name":"wg0","generation":"wg-easy-12345678-1234-1234-1234-123456789012"}`,
+		strings.Replace(string(active), "wg0", "wg1", 1),
+		string(active) + "{",
+		string(active) + strings.Repeat(" ", 4097-len(active)),
+		strings.TrimSuffix(string(active), "}") + `,"failedDownHook":"unknown"}`,
+	} {
+		if err := os.WriteFile(marker, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := fresh.Recover("wg0", false); !errors.Is(err, ErrHookHold) || !fresh.Outcome("wg0").InspectionHold {
+			t.Fatalf("unverified marker authorized teardown: %.120s, %v", invalid, err)
+		}
+		if data, err := os.ReadFile(marker); err != nil || string(data) != invalid {
+			t.Fatalf("inspection marker replaced: %v", err)
+		}
+		if live, err := simhost.Read(); err != nil || live == nil || !live.Up || fresh.Outcome("wg0").Ready {
+			t.Fatalf("held generation disturbed or adopted: %v, %v", live, err)
+		}
+	}
+	if err := os.WriteFile(marker, active, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(simhost.Dir, "ran-down")); err != nil || string(data) != "down\n" {
+		t.Fatalf("unexpected shutdown hook effects: %q, %v", data, err)
+	}
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	StartPublishedForTest(t, fresh, "wg0", vpn.WireGuard, input)
+}
+
+func TestStartupInspectsMarkerChangedByPostUp(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	input.Hooks.PostUp = `printf '{' > "$WG_TEST_HOST/.wg-easy/failed-post-up"`
+	if _, err := m.StartTunnel("wg0", vpn.WireGuard, input); !errors.Is(err, ErrHookHold) || m.Outcome("wg0").Ready {
+		t.Fatalf("new inspection marker ignored: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(simhost.Dir, ".wg-easy", "failed-post-up")); err != nil || string(data) != "{" {
+		t.Fatalf("new marker replaced: %q, %v", data, err)
+	}
+}
+
+func TestRecoveryInspectsMarkerChangedByPostDown(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		manual       bool
+	}{
+		{"automatic", "", false},
+		{"manual", "", true},
+		{"manual oversized", strings.Repeat("x", 4097), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh, _, marker := interruptedTunnel(t, `echo down >> "$WG_TEST_HOST/ran-down" && printf '{' >> "$WG_TEST_HOST/.wg-easy/failed-post-up"`)
+			if tc.prefix != "" {
+				if err := os.WriteFile(marker, []byte(tc.prefix), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, acknowledge := range []bool{tc.manual, false} {
+				if err := fresh.Recover("wg0", acknowledge); !errors.Is(err, ErrHookHold) || !fresh.Outcome("wg0").InspectionHold {
+					t.Fatalf("new inspection marker ignored: %v", err)
+				}
+				if data, err := os.ReadFile(marker); err != nil || !strings.HasSuffix(string(data), tc.prefix+"{") {
+					t.Fatalf("new marker replaced: %q, %v", data, err)
+				}
+			}
+			if err := fresh.Recover("wg0", true); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(filepath.Join(simhost.Dir, "ran-down")); err != nil || string(data) != "down\n" {
+				t.Fatalf("unexpected shutdown hook effects: %q, %v", data, err)
+			}
+			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("acknowledged hold left a rollback marker: %v", err)
+			}
+		})
+	}
+}
+
+func TestRetiredRollbackMarker(t *testing.T) {
+	fresh, _, marker := interruptedTunnel(t, "")
+	file := filepath.Join(simhost.Dir, ".wg-easy", "go-hooks-wg0")
+	record, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(strings.Replace(string(record), "simulated", "other namespace", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := simhost.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover("wg0", false); err == nil || !strings.Contains(err.Error(), "other namespace") {
+		t.Fatalf("recovered a foreign namespace: %v", err)
+	}
+	if err := fresh.Recover("wg0", true); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := os.ReadFile(marker)
+	if err != nil || !strings.Contains(string(retired), `"retired":true`) {
+		t.Fatalf("retirement lost the rollback marker: %s (%v)", retired, err)
+	}
+	// Even a complete, matching retired record must fit within the limit.
+	padded := string(retired) + strings.Repeat(" ", 4096-len(retired))
+	if err := os.WriteFile(marker, []byte(padded+" "), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover("wg0", false); !errors.Is(err, ErrHookHold) || !fresh.Outcome("wg0").InspectionHold {
+		t.Fatalf("oversized retired marker bypassed inspection: %v", err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != padded+" " {
+		t.Fatalf("inspection lost the oversized marker: %v", err)
+	}
+	if err := os.WriteFile(marker, []byte(padded), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.Recover("wg0", false); err != nil {
+		t.Fatalf("bounded retired marker blocked recovery: %v", err)
 	}
 }
 
@@ -226,7 +423,7 @@ func TestPartialTableMovePublishesVerifiedDownConfig(t *testing.T) {
 	if err := os.WriteFile(fault, []byte("read-routes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	plan, routeErr, applyErr := m.applyLive(g.runtime.record, &u)
+	plan, routeErr, applyErr := m.applyLive(g.runtime.record, &u, nil)
 	if applyErr != nil || routeErr == nil || !strings.Contains(routeErr.Error(), "read-routes") || plan == nil || plan.table.id != 200 || g.base.table.id != 100 {
 		t.Fatalf("expected a hard route failure after the peer update: %v / %v", routeErr, applyErr)
 	}

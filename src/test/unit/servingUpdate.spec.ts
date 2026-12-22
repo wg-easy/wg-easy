@@ -167,6 +167,96 @@ test('editing the staged subnet in SQLite forgets that proposal’s restart reas
   await checkServing(true);
 });
 
+test('a failed endpoint save cannot delay rotation or lose a withdrawal across worker loss', async () => {
+  const { driver, control, store, readDevice, observeDevice, observe, dir } =
+    await simulatedHost(capture, { protocol: 'amneziawg' });
+  const first = (await store.clients.get(1))!;
+  const second = testKey(79);
+  const ipv6 = 'fdcc:ad94:bacf:61a4::cafe:3';
+  const sitePeer = `${second} 10.8.0.3/32 ${ipv6}/128`;
+  await lifecycle.commit(async (tx) => {
+    await tx.interfaces.update({ s4: 32, mtu: 1280 });
+    await tx.clients.insert({
+      ...first,
+      id: 2,
+      name: 'B',
+      publicKey: second,
+      ipv4Address: '10.8.0.3',
+      ipv6Address: ipv6,
+    });
+  }, 'live');
+  const serving = await readDevice();
+  expect(serving).toMatchObject({
+    generation: driver.original,
+    mtu: 1420,
+    padding: 0,
+    peers: [`${driver.key} 10.8.0.42/32 ${driver.ipv6}/128`, sitePeer],
+  });
+  const saved = await readFile(join(dir, 'wg0.conf'), 'utf8');
+  expect(saved.match(/^(MTU|S4) = .+$/gm)).toEqual(['MTU = 1280', 'S4 = 32']);
+  await control('dns');
+  await expect(
+    lifecycle.commit(
+      (tx) => tx.clients.update(2, { serverEndpoint: 'peer.test:51820' }),
+      'peer'
+    )
+  ).rejects.toThrow('no such host');
+  const rotated = testKey(52);
+  expect(await driver.step('lostRotation')).toMatchObject({
+    ...serving,
+    peers: [sitePeer],
+    savedKey: rotated,
+    syncPending: true,
+  });
+  await control('dns', '198.51.100.1');
+  await control(
+    'uplink',
+    JSON.stringify({ prefix: '198.51.100.0/24', mtu: 1350 })
+  );
+  await expect(lifecycle.maintain()).rejects.toThrow('serving MTU 1420');
+  expect((await readDevice()).endpoint).toBeUndefined();
+  await control('uplink');
+  await lifecycle.maintain();
+  expect(await readDevice()).toMatchObject({
+    ...serving,
+    endpoint,
+    peers: [sitePeer, `${rotated} 10.8.0.42/32 ${driver.ipv6}/128`],
+  });
+  expect(await observe()).toMatchObject({
+    hookRuns: 0,
+    ready: true,
+    restartRequired: true,
+    syncPending: false,
+  });
+  expect(await driver.step('lostRevoke')).toMatchObject({
+    ...serving,
+    peers: [sitePeer],
+    enabled: false,
+    ready: false,
+    syncPending: true,
+  });
+  // The replacement worker first proves removal. Only a separate
+  // startup can activate the saved transport.
+  await lifecycle.maintain();
+  expect((await observeDevice()).generation).toBeNull();
+  const served = await readFile(join(dir, 'served.conf'), 'utf8');
+  expect(served.match(/^PublicKey = .+$/gm)).toEqual(['PublicKey = ' + second]);
+  expect(served.match(/^(MTU|S4) = .+$/gm)).toEqual(['MTU = 1420']);
+  await lifecycle.maintain();
+  expect(await readDevice()).toMatchObject({
+    mtu: 1280,
+    padding: 32,
+    peers: [sitePeer],
+    endpoint,
+  });
+  expect(await observe()).toMatchObject({
+    hookRuns: 1,
+    ready: true,
+    restartRequired: false,
+    syncPending: false,
+  });
+});
+
 test('a staged gateway leaves site grants live and its withdrawal preserves a failed site retry', async () => {
   const { control, live, observe, driver, store } = await simulatedHost();
   const status = async () =>

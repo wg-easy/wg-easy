@@ -3,6 +3,8 @@
 package vpn
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
@@ -32,11 +34,18 @@ func TestSimulatedAmneziaTransport(t *testing.T) {
 	save := func(want AmneziaSettings) {
 		t.Helper()
 		settings := DeviceSettings{PrivateKey: wgtypes.Key{1}.String(), ListenPort: 51820, Amnezia: &want}
-		if restart, err := open().applySaved(t.Context(), settings, []Peer{}, nil, nil); err != nil || restart {
+		if restart, err := open().applySaved(t.Context(), settings, []Peer{}, nil); err != nil || restart {
 			t.Fatalf("save: restart %v, err %v", restart, err)
 		}
-		if remaining, err := open().transportChanges(want); err != nil || remaining != nil {
-			t.Fatalf("reapplying saved transport should be a no-op, remaining changes %+v, err %v", remaining, err)
+		fault := filepath.Join(simhost.Dir, "fault")
+		if err := os.WriteFile(fault, []byte("before:configure"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if restart, err := open().applySaved(t.Context(), settings, []Peer{}, nil); err != nil || restart {
+			t.Fatalf("reapplying saved transport should be a no-op: restart %v, err %v", restart, err)
+		}
+		if err := os.Remove(fault); err != nil {
+			t.Fatal(err)
 		}
 	}
 	s := AmneziaSettings{

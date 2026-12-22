@@ -66,8 +66,6 @@ func TestMTUReadCancellation(t *testing.T) {
 	check("nexthop objects", err)
 	_, err = policy.LookupPrefixes(ctx, false, nil, nil, 0)
 	check("policy prefixes", err)
-	_, err = policy.SocketMarks(ctx, true, true)
-	check("socket marks", err)
 	_, err = paths.departingGateway.SocketRules(ctx, false)
 	check("socket rules", err)
 }

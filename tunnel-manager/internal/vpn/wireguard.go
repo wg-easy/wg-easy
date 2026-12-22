@@ -21,17 +21,16 @@ type Controller interface {
 // device settings were checked. Other peers may already match the snapshot.
 var ErrPartialPeerUpdate = errors.New("could not reconcile all WireGuard peers")
 
-// LiveDeviceChecks prepares the link after revocation and verifies the paths
-// the driver actually retained before increasing transport padding.
-type LiveDeviceChecks struct {
-	BeforeDevice          func(device *Device, restart bool) error
-	BeforePaddingIncrease func() error
+// LiveUpdate guards peer ownership and checks endpoints against the
+// transport the serving interface will keep. A fresh start passes nil.
+type LiveUpdate struct {
+	BeforePeers    func(ownershipMatches bool) error
+	CheckEndpoints func(transportStaged bool) error
 }
 
 // ApplySaved reconciles the complete saved snapshot. Once a backend setting
 // requires a fresh link, report the restart even if the remaining updates fail.
-// The peer callback guards source ownership before any write.
-func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, beforePeers func(ownershipMatches bool) error, checks *LiveDeviceChecks) (restart bool, err error) {
+func ApplySaved(ctx context.Context, manager Controller, name string, settings DeviceSettings, peers []Peer, live *LiveUpdate) (restart bool, err error) {
 	if peers == nil {
 		return false, errors.New("peers must be an array")
 	}
@@ -40,62 +39,42 @@ func ApplySaved(ctx context.Context, manager Controller, name string, settings D
 		return false, err
 	}
 	defer d.Release()
-	return d.applySaved(ctx, settings, peers, beforePeers, checks)
+	return d.applySaved(ctx, settings, peers, live)
 }
 
-func (d *Device) applySaved(ctx context.Context, settings DeviceSettings, peers []Peer, beforePeers func(bool) error, checks *LiveDeviceChecks) (bool, error) {
-	desired, err := d.preparePeers(peers, fullPeerConfig, beforePeers)
+func (d *Device) applySaved(ctx context.Context, settings DeviceSettings, peers []Peer, live *LiveUpdate) (bool, error) {
+	checks := effective(live, LiveUpdate{})
+	desired, err := d.preparePeers(peers, fullPeerConfig, checks.BeforePeers)
 	if err != nil {
 		return false, err
 	}
-	// Startup configures a fresh interface. As in the disposable probe,
-	// a range-incompatible daemon may reject the write without affecting
-	// a serving device. Live changes still require positive evidence.
-	if checks == nil {
-		d.control.HeaderRanges = true
-	}
 	cfg, restart, err := d.deviceChanges(settings, desired)
-	if err == nil && checks != nil {
-		err = checks.BeforeDevice(d, restart)
-	}
 	if err != nil {
 		return restart, err
 	}
-	// Once planned, the restart requirement is independent of every
-	// device write, endpoint resolution and cancellation that follows.
-	return restart, d.configureWithPeers(ctx, cfg, peers, desired, checks)
-}
-
-func (d *Device) configureWithPeers(ctx context.Context, cfg wgtypes.Config, peers []Peer, desired *desiredPeerSet, checks *LiveDeviceChecks) error {
-	var transport *wgtypes.Config
-	if checks != nil && cfg.S4 != nil && *cfg.S4 > d.S4 {
-		// A new endpoint can support padding that would exceed the old
-		// path even at the IPv6 minimum. Move peers at the lower padding.
-		// Change the key first in case a peer uses the old device key.
-		transport = new(cfg)
-		transport.PrivateKey, transport.ListenPort = nil, nil
+	// Stage the entire transport on any effective S4 change, including clearing it.
+	if live != nil && d.S4 != settings.TransportPadding() {
+		restart = true
 		cfg = wgtypes.Config{PrivateKey: cfg.PrivateKey, ListenPort: cfg.ListenPort}
 	}
-	if err := d.configureDevice(ctx, cfg); err != nil {
-		return err
+	if checks.CheckEndpoints != nil {
+		if err := checks.CheckEndpoints(restart); err != nil {
+			return restart, err
+		}
+	}
+	if !reflect.ValueOf(cfg).IsZero() {
+		if err := d.writeSettings(cfg); err != nil {
+			return restart, fmt.Errorf("configure WireGuard device: %w", err)
+		}
 	}
 	d.control.ResolveEndpoints(ctx, peers)
 	if err := ctx.Err(); err != nil {
-		return err
+		return restart, err
 	}
-	peerErr := d.applyPeers(ctx, desired)
-	if transport != nil {
-		if err := checks.BeforePaddingIncrease(); err != nil {
-			return errors.Join(err, peerErr)
-		}
-		if err := d.configureDevice(ctx, *transport); err != nil {
-			return errors.Join(err, peerErr)
-		}
+	if err := d.applyPeers(ctx, desired); err != nil {
+		return restart, fmt.Errorf("%w: %w", ErrPartialPeerUpdate, err)
 	}
-	if peerErr != nil {
-		return fmt.Errorf("%w: %w", ErrPartialPeerUpdate, peerErr)
-	}
-	return nil
+	return restart, nil
 }
 
 func (d *Device) deviceChanges(settings DeviceSettings, desired *desiredPeerSet) (cfg wgtypes.Config, restart bool, err error) {
@@ -117,27 +96,6 @@ func (d *Device) deviceChanges(settings DeviceSettings, desired *desiredPeerSet)
 		return cfg, false, errPlainWireGuard
 	}
 	return cfg, restart, err
-}
-
-func (d *Device) configureDevice(ctx context.Context, cfg wgtypes.Config) error {
-	// All fields in the zero wgtypes.Config leave the device untouched.
-	if !reflect.ValueOf(cfg).IsZero() {
-		if err := d.configure(cfg); err != nil {
-			return fmt.Errorf("configure WireGuard device: %w", err)
-		}
-		// A smaller S4 may authorize a larger link MTU. Confirm the
-		// effective transport before treating this as a completed write.
-		if cfg.S4 != nil && *cfg.S4 != d.S4 {
-			live, err := d.control.Stats(ctx, d.Name)
-			if err != nil {
-				return fmt.Errorf("verify transport padding: %w", err)
-			}
-			if live.TransportPadding != *cfg.S4 {
-				return errors.New("driver did not apply the requested transport padding")
-			}
-		}
-	}
-	return nil
 }
 
 func (d *Device) applyPeers(ctx context.Context, desired *desiredPeerSet) error {
@@ -200,6 +158,11 @@ func (d *Device) VerifyActivation(settings DeviceSettings, peers []Peer) error {
 	_, public, err := settings.validate(desired)
 	if err != nil {
 		return err
+	}
+	if d.IsAmnezia {
+		if err := effective(settings.Amnezia, AmneziaSettings{}).verifyShared(d.Device); err != nil {
+			return err
+		}
 	}
 	d.matchLivePeers(peers, desired)
 	if d.PublicKey != public || d.ListenPort != int(settings.ListenPort) || !desired.ownershipMatches(len(d.Peers)) {

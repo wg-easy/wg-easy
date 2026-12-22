@@ -259,7 +259,7 @@ func (a *admission) transportRoutes() error {
 func (a *admission) initialMTU() error {
 	s, paths := a.next, a.devicePaths()
 	if a.old != nil {
-		return proposalBlocker(a.m.checkRestartMTU(a.ctx, a.old, s, paths))
+		return proposalBlocker(s.checkRestartMTU(a.ctx, a.old, paths))
 	}
 	if !a.due(throughPreUp) {
 		return nil

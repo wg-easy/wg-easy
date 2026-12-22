@@ -637,9 +637,6 @@ func RemoveGuarded(ctx context.Context, name string, ipv6 bool, id uint64) error
 			return err
 		}
 		if !t.ownsChain(listing, id) {
-			if id == 0 && listing.declared[t.chain()] {
-				return fmt.Errorf("inspect and remove the legacy %s chain %s before retrying cleanup: the old journal cannot verify its owner", t.binary(), t.chain())
-			}
 			seen := make(map[string]bool)
 			for _, parent := range parents {
 				if t.referencesTunnel(listing, parent, seen) {

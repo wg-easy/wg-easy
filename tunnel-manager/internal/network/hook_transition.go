@@ -34,9 +34,19 @@ func hookSuccess(from, hook state.HookPhase) (state.HookPhase, error) {
 }
 
 func (m *Manager) journalHook(ctx context.Context, j *state.HookJournal, r *state.HookRecord, phase state.HookPhase, command, dir string) error {
-	return m.generation(r.Name).transitionHook(r, phase, j.Save, func() error {
+	err := m.generation(r.Name).transitionHook(r, phase, j.Save, func() error {
 		return m.runHook(ctx, r, command, dir, j)
 	})
+	if err != nil || phase != state.HookPreUp && phase != state.HookPostUp {
+		return err
+	}
+	// Startup must not publish over a new hold left by a hook. Down hooks
+	// are checked together at release, once cleanup has finished.
+	marker, err := j.PendingRollback()
+	if marker != nil && !marker.Matches(r) {
+		return legacyHookHold
+	}
+	return err
 }
 
 type saveHook func(*state.HookRecord, state.HookPhase) error

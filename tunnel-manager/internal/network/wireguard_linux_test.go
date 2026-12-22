@@ -220,7 +220,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 		return d
 	}
 	if kind == "amneziawg" {
-		settings := amneziaTrafficSettings(read().AmneziaVersion, testKey(t))
+		settings := amneziaTrafficSettings(amneziaVersion(read()), testKey(t))
 		serverSettings.Amnezia, clientSettings.Amnezia = settings, settings
 	}
 	use(clientNS)
@@ -232,7 +232,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 		if m == client {
 			name = clientName
 		}
-		if restart, err := vpn.ApplySaved(t.Context(), m, name, *settings, peers, nil, nil); err != nil || restart {
+		if restart, err := vpn.ApplySaved(t.Context(), m, name, *settings, peers, nil); err != nil || restart {
 			t.Fatalf("apply %s: restart %t, error %v", name, restart, err)
 		}
 	}
@@ -252,17 +252,17 @@ func testPeerTraffic(t *testing.T, kind string) {
 	if len(read().Peers) != 2 {
 		t.Fatal("expected both peers from the initial apply")
 	}
-	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, nil, nil, nil); err == nil || len(read().Peers) != 2 {
+	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, nil, nil); err == nil || len(read().Peers) != 2 {
 		t.Fatal("a missing snapshot must leave both peers intact")
 	}
 	malformed := vpn.Peer{PublicKey: "invalid"}
-	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{malformed, clientPeer}, nil, nil); err == nil || !strings.Contains(err.Error(), "public key") {
+	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{malformed, clientPeer}, nil); err == nil || !strings.Contains(err.Error(), "public key") {
 		t.Fatalf("expected a public key validation error, got %v", err)
 	}
 	if peers := read().Peers; len(peers) != 1 || peers[0].PublicKey != clientKey.PublicKey() {
 		t.Fatal("expected only the enabled client to remain after revocation")
 	}
-	if _, err := vpn.ApplySaved(t.Context(), network.NewManager(t.TempDir()), serverName, *serverSettings, []vpn.Peer{}, nil, nil); err == nil {
+	if _, err := vpn.ApplySaved(t.Context(), network.NewManager(t.TempDir()), serverName, *serverSettings, []vpn.Peer{}, nil); err == nil {
 		t.Fatal("a foreign manager was allowed to revoke peers")
 	}
 	use(clientNS)
@@ -401,7 +401,7 @@ func testPeerTraffic(t *testing.T, kind string) {
 		t.Fatalf("unexpected source for the IPv6 endpoint: got %v, want %s", endpoint, clientIPv6)
 	}
 	broken := vpn.Peer{PublicKey: testKey(t).PublicKey().String(), Endpoint: new("missing.invalid.:51820"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("10.8.0.3/32")}}
-	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{broken}, nil, nil); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
+	if _, err := vpn.ApplySaved(t.Context(), server, serverName, *serverSettings, []vpn.Peer{broken}, nil); err == nil || !strings.Contains(err.Error(), "resolve endpoint") {
 		t.Fatalf("expected endpoint lookup failure, got %v", err)
 	}
 	if len(read().Peers) != 0 {
@@ -544,6 +544,27 @@ func startPreparedDriver(t *testing.T, m *network.Manager, name, kind string, s 
 }
 
 func TestRestartRechecksUserspaceExecutable(t *testing.T) {
+	if os.Getenv("WG_TEST_UNSUPPORTED_AWG") != "" {
+		// Answer the supervisor's probe like a daemon with no default H1.
+		listener, err := net.FileListener(os.NewFile(4, "uapi"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestResource(t, listener)
+		conn, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTestResource(t, conn)
+		var request [7]byte
+		if _, err := io.ReadFull(conn, request[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "errno=0\n\n"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	for _, kind := range []string{vpn.WireGuard, vpn.AmneziaWG} {
 		t.Run(kind, func(t *testing.T) {
 			enterNetworkNamespace(t)
@@ -596,6 +617,26 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			if peers, err := m.PeerStats(t.Context(), name); err != nil || len(peers) != 1 || peers[0].PublicKey.String() != s.Clients[0].PublicKey {
 				t.Fatalf("serving peers after rejected restart: %+v (%v)", peers, err)
 			}
+			if kind == vpn.AmneziaWG {
+				testBinary, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("WG_TEST_UNSUPPORTED_AWG", testBinary)
+				script := "#!/bin/sh\nexec \"$WG_TEST_UNSUPPORTED_AWG\" -test.run=^TestRestartRechecksUserspaceExecutable$\n"
+				if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, vpn.ErrAmneziaSettings) || !strings.Contains(err.Error(), "upgrade") || !strings.Contains(err.Error(), "amneziawg-go") {
+					t.Fatalf("unsupported AmneziaWG daemon needs an upgrade instruction: %v", err)
+				}
+				if current, err := m.Status(name); err != nil || current == nil || current.Index != link.Index || !m.Ready(t.Context(), name) {
+					t.Fatalf("original daemon after rejected upgrade: %+v (%v)", current, err)
+				}
+				if err := os.Remove(binary); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := os.Symlink(original, binary); err != nil {
 				t.Fatal(err)
 			}
@@ -615,6 +656,11 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			if _, err := m.PrepareRestart(name, nil, s); err != nil {
 				t.Fatal(err)
 			}
+			if kind == vpn.AmneziaWG {
+				s.Device.Amnezia = &vpn.AmneziaSettings{
+					H1: new("10-12"), I3: new("<dz 2>"), PacketFormats: map[string][]string{"I3": {"modern"}},
+				}
+			}
 			copyPath := filepath.Join(t.TempDir(), "replacement")
 			runCommand(t, "cp", original, copyPath)
 			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", copyPath)
@@ -633,6 +679,16 @@ func TestRestartRechecksUserspaceExecutable(t *testing.T) {
 			}
 			if control, err := m.WireGuardControl(name); err != nil || !control.Userspace || !m.Ready(t.Context(), name) {
 				t.Fatalf("new userspace driver: %+v (%v)", control, err)
+			}
+			if kind == vpn.AmneziaWG {
+				device, err := vpn.OpenDevice(t.Context(), m, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer device.Release()
+				if device.H1.String() != "10-12" || device.I3 != "<dz 2>" {
+					t.Fatalf("replacement lost H1 or I3: %v, %q", device.H1, device.I3)
+				}
 			}
 		})
 	}
@@ -823,14 +879,8 @@ func TestReplacementDriverAcceptsAvailableKernel(t *testing.T) {
 				// This signature is accepted by the modern daemon alone. A running
 				// copy on that daemon cannot confirm kernel compatibility.
 				s.Device.Amnezia = &vpn.AmneziaSettings{I1: new("<dz 2>"), PacketFormats: map[string][]string{"I1": {"modern"}}}
-				control, err := m.WireGuardControl(name)
-				if err != nil {
+				if err := m.ApplySettings(name, s); err != nil {
 					t.Fatal(err)
-				}
-				if control.PacketSyntax == vpn.PacketSyntaxModern {
-					if err := m.ApplySettings(name, s); err != nil {
-						t.Fatal(err)
-					}
 				}
 				if _, err := m.PrepareRestart(name, nil, s); !errors.Is(err, vpn.ErrPacketDescription) {
 					t.Fatalf("kernel replacement accepted a userspace-only signature: %v", err)
@@ -1327,7 +1377,7 @@ func amneziaTrafficSettings(version wgtypes.AmneziaVersion, key wgtypes.Key) *vp
 	}
 	if version >= wgtypes.AWG20 {
 		s.H1, s.H4 = new("100-110"), new("400-410")
-		s.PacketFormats = map[string][]string{"I1": {"kernel", "modern", "legacy15", "legacy20"}}
+		s.PacketFormats = map[string][]string{"I1": {"kernel", "modern"}}
 		s.S3, s.S4, s.I1 = new(32), new(20), new("<b 0x0102>")
 	}
 	if version >= wgtypes.AWG30 {

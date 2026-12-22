@@ -276,7 +276,7 @@ func TestRecoverPreservesUntrackedTUNWithPublicSocket(t *testing.T) {
 
 	// The socket remains visible after entering a different network namespace.
 	enterNetworkNamespace(t)
-	if _, err := vpn.ProbeUserspace(t.Context(), socket, nil); err != nil {
+	if err := vpn.ProbeUserspace(t.Context(), socket, nil, vpn.WireGuard); err != nil {
 		t.Fatal(err)
 	}
 	m := testManager(t, t.TempDir())
@@ -303,65 +303,11 @@ func TestRecoverPreservesUntrackedTUNWithPublicSocket(t *testing.T) {
 	}
 }
 
-func TestRecoverLegacyWildcardName(t *testing.T) {
+func TestRejectWildcardName(t *testing.T) {
 	enterNetworkNamespace(t)
-	const old = "wg-old+"
-	dir := t.TempDir()
-	m := testManager(t, dir)
-	if _, err := m.StartTunnel(old, "wireguard", testStartup(t)); err == nil {
+	m := testManager(t, t.TempDir())
+	if _, err := m.StartTunnel("wg-old+", "wireguard", testStartup(t)); err == nil {
 		t.Fatal("new tunnel accepted an iptables wildcard")
-	}
-	// Assemble a ready journal from an older installation with a literal link.
-	var tag string
-	withTestJournal(t, dir, func(journal *state.HookJournal) {
-		link := &netlink.GenericLink{Name: old, LinkType: "wireguard"}
-		if err := netlink.LinkAdd(link); err != nil {
-			if errors.Is(err, unix.EOPNOTSUPP) {
-				t.Skip("requires kernel WireGuard")
-			}
-			t.Fatal(err)
-		}
-		if err := netlink.LinkSetUp(link); err != nil {
-			t.Fatal(err)
-		}
-		ns, err := os.Readlink("/proc/thread-self/ns/net")
-		if err != nil {
-			t.Fatal(err)
-		}
-		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-		if err != nil {
-			t.Fatal(err)
-		}
-		record := &state.HookRecord{Name: old, Index: link.Attrs().Index,
-			Namespace: strings.TrimSpace(string(boot)) + "/" + ns, Filtering: true, Env: hooks.Environment{DisableIPv6: true},
-			PreDown: `ip -o link show dev "$INTERFACE" | grep 'state DOWN' >/dev/null`}
-		if err := journal.Save(record, state.HookReady); err != nil {
-			t.Fatal(err)
-		}
-		tag = "wg-easy-go-" + record.Owner + "-" + old
-	})
-	const next = "wg+new"
-	untracked := &netlink.GenericLink{Name: next, LinkType: "wireguard"}
-	if err := netlink.LinkAdd(untracked); err != nil {
-		t.Fatal(err)
-	}
-	for _, manual := range []bool{false, true} {
-		if err := m.Recover(next, manual); !errors.Is(err, network.ErrForeignLink) {
-			t.Fatalf("recovered an unmarked link using a legacy record: %v", err)
-		}
-		if got, err := netlink.LinkByName(next); err != nil || got.Attrs().Index != untracked.Index {
-			t.Fatalf("failed recovery disturbed the untracked replacement: %+v (%v)", got, err)
-		}
-	}
-	runCommand(t, "ip", "link", "property", "add", "dev", old, "altname", tag)
-	if err := m.Recover(next, false); err != nil {
-		t.Fatalf("could not recover old link under new name: %v", err)
-	}
-	if _, err := netlink.LinkByName(old); err == nil {
-		t.Fatal("legacy link survived recovery")
-	}
-	if _, err := netlink.LinkByName(next); err == nil {
-		t.Fatal("unmarked replacement survived successful legacy recovery")
 	}
 }
 

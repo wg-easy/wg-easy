@@ -1,7 +1,9 @@
 import { describe, expect, onTestFinished, test, vi } from 'vitest';
 
+import { vpnDatabaseFixture } from '../helpers/database';
 import { testKey } from '../helpers/wireguardKeys';
 import { vpnFixture } from '../helpers/vpn';
+import { simulatedManager } from '../helpers/simulatedManager';
 
 import * as settings from '#server/features/vpn/interface';
 import * as vpn from '#server/features/vpn/lifecycle';
@@ -28,6 +30,41 @@ async function settingsFixture() {
 }
 
 describe('interface settings', () => {
+  test('reports the first failed host check before saving a filtered AmneziaWG site', async () => {
+    const { store } = await vpnDatabaseFixture();
+    const { control } = await simulatedManager();
+    const kind = WG_ENV.WG_KIND;
+    WG_ENV.WG_KIND = 'amneziawg';
+    onTestFinished(() => {
+      WG_ENV.WG_KIND = kind;
+    });
+    await store.hooks.update({ postUp: '', postDown: '' });
+    await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
+    await vpn.start();
+    const before = await settings.get(admin);
+    const proposal = InterfaceUpdateSchema.parse({
+      ...before,
+      firewallEnabled: true,
+      i1: '<dz 2>', // Only supported by userspace.
+    });
+    for (const [fault, error] of [
+      ['iptables', 'simulated failure: iptables'],
+      ['before:iptables-new-chain', 'routed reply firewall check failed'],
+      ['', 'invalid AmneziaWG packet description'],
+    ] as const) {
+      await control('fault', fault);
+      await expect(settings.update(admin, proposal)).rejects.toThrow(error);
+      expect(await settings.get(admin)).toEqual(before);
+    }
+
+    await settings.update(admin, { ...proposal, i1: '<c>' });
+    expect(await settings.get(admin)).toMatchObject({
+      firewallEnabled: true,
+      i1: '<c>',
+    });
+    expect(await vpn.tunnelReady()).toBe(true);
+  });
+
   test('identifies staged settings and clears each one when it matches the running interface', async () => {
     const { store } = await settingsFixture();
     await vpn.start();
@@ -92,7 +129,7 @@ describe('interface settings', () => {
     }
   );
 
-  test('allows transaction reads during endpoint checks and rejects a changed peer', async () => {
+  test('checks the filtered AmneziaWG site in one request and rejects a changed peer', async () => {
     const { store, manager } = await settingsFixture();
     const kind = WG_ENV.WG_KIND;
     WG_ENV.WG_KIND = 'amneziawg';
@@ -100,10 +137,16 @@ describe('interface settings', () => {
       WG_ENV.WG_KIND = kind;
     });
     const before = await store.interfaces.get();
-    await store.clients.update(1, { serverEndpoint: 'first.example:51820' });
-    const data = InterfaceUpdateSchema.parse({ ...before, mtu: 1400 });
-    manager.check.mockImplementationOnce(async (_name, check) => {
-      expect(check.clients?.[0]?.serverEndpoint).toBe('first.example:51820');
+    await store.clients.update(1, {
+      serverEndpoint: 'first.example:51820',
+      serverAllowedIps: ['192.0.2.0/24'],
+    });
+    const data = InterfaceUpdateSchema.parse({
+      ...before,
+      mtu: 1400,
+      firewallEnabled: true,
+    });
+    manager.check.mockImplementationOnce(async () => {
       expect(await store.transaction((tx) => tx.interfaces.get())).toEqual(
         before
       );
@@ -114,6 +157,16 @@ describe('interface settings', () => {
     await expect(settings.update(admin, data)).rejects.toMatchObject({
       status: 409,
     });
+    expect(manager.check).toHaveBeenCalledExactlyOnceWith(before.name, {
+      device: { amnezia: expect.any(Object) },
+      mtu: 1400,
+      clients: [
+        { publicKey: testKey(31), serverEndpoint: 'first.example:51820' },
+      ],
+      filterTables: true,
+      disableIpv6: false,
+      replyFamilies: ['IPv4'],
+    });
     expect(await store.interfaces.get()).toEqual(before);
     expect(manager.cold).not.toHaveBeenCalled();
 
@@ -121,7 +174,10 @@ describe('interface settings', () => {
     expect(manager.check.mock.lastCall?.[1].clients?.[0]?.serverEndpoint).toBe(
       'localhost:51820'
     );
-    expect((await store.interfaces.get()).mtu).toBe(1400);
+    expect(await settings.get(admin)).toMatchObject({
+      mtu: 1400,
+      firewallEnabled: true,
+    });
   });
 
   test('validates numeric routing tables with the kernel parser before saving', () => {
@@ -447,8 +503,14 @@ describe('interface settings', () => {
       InterfaceUpdateSchema.parse({ ...before, firewallEnabled: true })
     );
     expect(probes).toEqual([
-      { check: { filterTables: true, disableIpv6: false }, enabled: false },
-      { check: { replyFamilies: ['IPv4'] }, enabled: false },
+      {
+        check: {
+          filterTables: true,
+          disableIpv6: false,
+          replyFamilies: ['IPv4'],
+        },
+        enabled: false,
+      },
       { check: { replyFamilies: ['IPv4'] }, enabled: true },
     ]);
     expect(manager.cold).toHaveBeenCalledOnce();
@@ -459,13 +521,11 @@ describe('interface settings', () => {
     const before = await store.interfaces.get();
     await store.clients.update(1, { serverAllowedIps: ['192.0.2.0/24'] });
     await vpn.start();
-    manager.check
-      .mockResolvedValueOnce(true)
-      .mockImplementationOnce(async (_name, check) => {
-        expect(check.replyFamilies).toEqual(['IPv4']);
-        await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
-        return true;
-      });
+    manager.check.mockImplementationOnce(async (_name, check) => {
+      expect(check.replyFamilies).toEqual(['IPv4']);
+      await store.clients.update(1, { serverAllowedIps: ['2001:db8::/64'] });
+      return true;
+    });
     const data = InterfaceUpdateSchema.parse({
       ...before,
       firewallEnabled: true,
@@ -522,7 +582,7 @@ describe('interface settings', () => {
     );
 
     expect((await store.interfaces.get()).firewallEnabled).toBe(false);
-
+    expect(manager.check).not.toHaveBeenCalled();
     expect(manager.cold.mock.lastCall?.[0].firewall).toEqual({
       enabled: false,
     });
@@ -630,5 +690,5 @@ test('checks saved AmneziaWG fields before asking the driver about capabilities'
   await settings.update(admin, { ...network, i1: '<c>' });
   expect(
     manager.check.mock.calls[0]?.[1].device?.amnezia?.packetFormats
-  ).toEqual({ I1: ['kernel', 'legacy15', 'legacy20'] });
+  ).toEqual({ I1: ['kernel'] });
 });
