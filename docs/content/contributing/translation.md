@@ -2,26 +2,27 @@
 title: Translation
 ---
 
-This project supports multiple languages. If you would like to contribute a translation, please follow these steps:
+## Update a translation
 
-## Add new Translation
+Edit the matching JSON file in `src/i18n/locales/`. Use `en.json` as the reference for message keys. Translate the values and keep placeholders such as `{name}` intact.
 
-Create a new file in `src/i18n/locales`. Name it `<locale_code>.json` (e.g. `fr.json` for French).
+## Add a language
 
-Add your language in the `src/nuxt.config.ts` file. You have to specify code, file, language and name.
+1. Copy `src/i18n/locales/en.json` to a new file named for the locale, such as `fr.json` for French.
+2. Translate the messages.
+3. Add an entry to `i18n.locales` in `src/nuxt.config.ts`. Use the filename without `.json` as the code, a BCP 47 language tag and the language's own name.
 
-`code` is the name of the translation file without the extension (e.g. `fr` for `fr.json`).
+```ts
+{
+    code: 'fr',
+    file: 'fr.json',
+    language: 'fr-FR',
+    name: 'Français',
+}
+```
 
-`file` is the translation filename (e.g. `fr.json`), which Nuxt loads on demand.
+## Check your changes
 
-`language` is the BCP 47 language tag with region (e.g. `fr-FR` for French). See [www.lingoes.net](http://www.lingoes.net/en/translator/langcode.htm) for a list of language codes.
+With `jq` installed, run `pnpm scripts:i18n` from the repository root to compare message keys with English. The percentage counts matching keys, including untranslated text.
 
-`name` is the display name of the language (e.g. `Français` for French).
-
-## Update existing Translation
-
-If you need to update an existing translation, simply edit the corresponding `<locale_code>.json` file in `src/i18n/locales`.
-
-## Contribute changes
-
-See [Pull Requests](./issues-and-pull-requests.md#pull-requests) on how to contribute your translation.
+[Run the app](./general.md#run-the-app), select your language and check the wording and layout on the pages you changed. Then [open a pull request](./issues-and-pull-requests.md#pull-requests).

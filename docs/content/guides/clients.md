@@ -161,7 +161,7 @@ When AmneziaWG is active, an **AmneziaWG Obfuscation Parameters** section provid
 
 ### Hooks
 
-These commands are included in the client configuration and run on the client device. They are for clients using `wg-quick`; leave them empty for apps that do not support hooks.
+These commands are included in the client configuration and run on the client device. Each command is exported on one line, with line breaks replaced by spaces. [Server hooks](./admin.md#hooks) preserve line breaks. They are for clients using `wg-quick`; leave them empty for apps that do not support hooks.
 
 - **PreUp**: Commands to run before the interface is brought up.
 - **PostUp**: Commands to run after the interface is brought up.

@@ -89,37 +89,9 @@ Maintainer: [Buy kaaax0815 a coffee!](https://github.com/sponsors/kaaax0815) ☕
 
 ## Development
 
-### Prerequisites
+Run `pnpm dev` from the repository root to start the app with Docker Compose. See the [development guide](docs/content/contributing/general.md) for prerequisites, test commands and a local documentation preview.
 
-- Docker
-- Node LTS & corepack enabled
-- Visual Studio Code
-
-### Dev Server
-
-This starts the development server with docker
-
-```shell
-pnpm dev
-```
-
-### Update Auto Imports
-
-If you add something that should be auto-importable and VSCode complains, run:
-
-```shell
-cd src
-pnpm install
-cd ..
-```
-
-### Test Cli
-
-This starts the cli with docker
-
-```shell
-pnpm cli:dev
-```
+See [Contributing](contributing.md) to report a bug, translate the app or submit a pull request.
 
 ## License
 

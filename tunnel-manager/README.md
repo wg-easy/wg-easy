@@ -4,7 +4,7 @@ The tunnel manager starts automatically in the wg-easy container. It runs the Wi
 
 ## Working on the manager
 
-Build with `go build -o tunnel-manager ./cmd/manager` from `tunnel-manager`. See the contributor guide for [prerequisites and checks](../docs/content/contributing/general.md#tests) and [lifecycle replay](../docs/content/contributing/general.md#replaying-tunnel-lifecycle-failures).
+Build with `go build -o tunnel-manager ./cmd/manager` from `tunnel-manager`. See the contributor guide for [prerequisites and checks](../docs/content/contributing/general.md#tests).
 
 The [TypeScript lifecycle](../src/server/features/vpn/lifecycle.ts) serializes mutations, checks permissions, validates settings, evaluates expiry and owns SQLite transactions. It releases SQLite before hooks run. The [Go controller](internal/network/controller.go) owns the running tunnel and decides which changes are safe. A generation is one instance of an interface from creation through cleanup.
 
@@ -51,9 +51,41 @@ The public export can include staged server settings. Client addresses in the ex
 
 The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a checkpoint while it knows the result. Recovery resumes unfinished cleanup without repeating completed hooks. An uncertain command requires [inspection and explicit restart](../docs/content/guides/admin.md#if-a-hook-fails). Maintenance and process restarts cannot clear the hold.
 
-[Recovery](internal/network/hooks.go) matches the namespace, nonzero link group, index, protocol and any required private userspace socket. Only after resolving recorded generations can recovery remove an unmarked kernel VPN on the configured primary name. It leaves untracked TUN devices alone. Unsupported journals require [teardown by the originating build](../docs/content/advanced/migrate/from-15.5-to-15.6.md#go-development-image).
+[Recovery](internal/network/hooks.go) matches the namespace, nonzero link group, index, protocol and any required private userspace socket. Only after resolving recorded generations can recovery remove an unmarked kernel VPN on the configured primary name. It leaves untracked TUN devices alone. Unsupported journals require [teardown by the originating build](../docs/content/advanced/migrate/from-development-to-15.6.md#go-development-image).
 
-The manager reads legacy `failed-post-up` markers and creates none. Unexplained or malformed markers require inspection. A marker never proves ownership. Older managers may start over unfinished work. [Development rollback](../docs/content/advanced/migrate/from-15.5-to-15.6.md#rolling-back-to-a-development-image) requires a clean stop, verified host cleanup and the matching image and stopped-volume backup. Review revocations and key changes made since the backup before restoring access.
+The manager reads legacy `failed-post-up` markers and creates none. Unexplained or malformed markers require inspection. A marker never proves ownership. Older managers may start over unfinished work. [Development rollback](../docs/content/advanced/migrate/from-development-to-15.6.md#rolling-back-to-a-development-image) requires a clean stop, verified host cleanup and the matching image and stopped-volume backup. Review revocations and key changes made since the backup before restoring access.
+
+## Testing the tunnel manager
+
+Start with the [app dependencies and browser prerequisites](../docs/content/contributing/general.md#tests). From the repository root, choose the check that covers your change.
+
+- `node scripts/test-tunnel.mjs --full` runs the Go and application suites and checks whether the tests catch specific regressions introduced with temporary Go overlays.
+- `bash scripts/test-simulator.sh` checks concurrent simulator builds, recovery and cleanup.
+- `bash scripts/test-network.sh` runs Linux networking tests against the browser test image or a local build named by `E2E_IMAGE`. The host needs seccomp. Test containers use `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`. To test userspace fallback, disable both kernel drivers on the test host and set `E2E_WG_DRIVER=userspace`.
+
+### Upgrade and rollback tests
+
+Run `pnpm test:upgrade` in `src/` with Git, tar and a checkout containing `53d7a04d` (shell) and `0acec790` (TypeScript). The tests create databases and profiles with those development builds and load them with the current manager. Linux also exercises the volume lease.
+
+To test a packaged TypeScript upgrade, interrupted shutdown and rollback with kernel WireGuard, run from the repository root.
+
+```sh
+git archive 0acec790 | docker build -t wg-easy-e2e:native -
+cd src
+E2E_NATIVE_IMAGE=wg-easy-e2e:native E2E_WG_DRIVER=kernel pnpm test:e2e handoff.spec.ts
+```
+
+### Replaying tunnel lifecycle failures
+
+From `src/`, use the seed, phase and resource in the failure report. Copy the actions after `replay=` through the failing action. Omit `WG_LIFECYCLE_REPLAY` to run the whole sequence or `WG_LIFECYCLE_PHASE` to try every applicable phase. If the report says `actual=unknown`, the test could not read the state. Check the test environment first.
+
+The first example runs on the simulator. The second uses the browser test setup on Linux.
+
+```sh
+WG_LIFECYCLE_SEED=12 WG_LIFECYCLE_PHASE=preDown WG_LIFECYCLE_RESOURCE=listener WG_LIFECYCLE_REPLAY=save,failSync,restart,maintain,disable,restart,release,restart pnpm test:unit --coverage.enabled=false test/unit/lifecycleModel.spec.ts -t 'lifecycle sequence'
+
+WG_LIFECYCLE_SEED=13 WG_LIFECYCLE_PHASE=postDown WG_LIFECYCLE_RESOURCE=gateway WG_LIFECYCLE_REPLAY=save,restart,restart,release,interrupt pnpm test:e2e lifecycleModel.spec.ts
+```
 
 ## Custom deployments
 

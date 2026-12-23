@@ -160,7 +160,7 @@ Test access from a client after changing its rules. If wg-easy cannot safely app
 
 ///
 
-The host and container must support `iptables` and `iptables-restore` for IPv4, plus `ip6tables` and `ip6tables-restore` when IPv6 is enabled. Each enabled family must support the conntrack match `-m conntrack --ctstate ESTABLISHED --ctdir REPLY`, even with no clients or routed sites. Only eligible routed sites receive a reply rule.
+The host and container must support `iptables` and `iptables-restore` for IPv4, plus `ip6tables` and `ip6tables-restore` when IPv6 is enabled. Each enabled family needs the `raw` table, [comment support](../faq.md#warning-extension-comment-revision-0-not-supported-missing-kernel-module) and the conntrack match `-m conntrack --ctstate ESTABLISHED --ctdir REPLY`, even with no clients or routed sites. Only eligible routed sites receive a reply rule.
 
 wg-easy checks these prerequisites before saving a change that enables filtering. If the check fails, the saved and running settings stay unchanged. Restore support for the reported address family and save again.
 
@@ -223,6 +223,6 @@ If recovery reports a different network namespace, return wg-easy to the origina
 
 The retired `.conf` can contain the server private key and peer preshared keys. Protect volume backups containing it with the same access controls and retention policy as the live VPN configuration. The Go manager can run in the current namespace while an archive exists. Keep the retired record and matching `.conf` until you have verified cleanup in the old namespace. After you remove the archive, an older marker may need inspection.
 
-For [rollback to a development image](../advanced/migrate/from-15.5-to-15.6.md#rolling-back-to-a-development-image), stop wg-easy cleanly and verify that the interface, routes, firewall rules and hook effects are gone. Restore the matching image and complete backup taken with the old instance stopped. Keep access blocked until you have checked and reapplied later revocations and key changes.
+For [rollback to a development image](../advanced/migrate/from-development-to-15.6.md#rolling-back-to-a-development-image), stop wg-easy cleanly and verify that the interface, routes, firewall rules and hook effects are gone. Restore the matching image and complete backup taken with the old instance stopped. Keep access blocked until you have checked and reapplied later revocations and key changes.
 
 If recovery reports that the interface is not the expected VPN tunnel, inspect it with `ip -d link show dev <interface>`. A saved recovery record must match the interface. An untracked userspace daemon, another device type or a different interface group can also block startup. Have the other service release the name or [choose a different one](../advanced/config/optional-config.md#wireguard-interface). Reserve the name even when the previous instance has stopped. wg-easy can recreate a kernel VPN in the default group without a recovery record.

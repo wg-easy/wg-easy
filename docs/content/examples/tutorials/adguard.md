@@ -8,13 +8,7 @@ This tutorial is a follow-up to the official [Traefik tutorial](./traefik.md). I
 
 - A working [wg-easy](./basic-installation.md) and [Traefik](./traefik.md) setup from the previous guides.
 
-/// warning | Important: Following this guide will reset your WireGuard configuration.
-
-The process involves re-creating the `wg-easy` container and its data, which means **all existing WireGuard clients and settings will be deleted.**
-
-You will need to create your clients again after completing this guide.
-
-///
+Back up your existing wg-easy volume before changing the network. Keep the same volume mounted at `/etc/wireguard`. The steps below use the web UI to change DNS on an existing installation.
 
 ## Add `adguard` configuration
 
@@ -69,60 +63,38 @@ networks:
 
 ## Update `wg-easy` configuration
 
-Modify the corresponding sections of your existing `wg-easy` compose file to match the updated version below.
+Merge the network settings below into your existing `wg-easy` Compose file. Keep your volume, ports, IP addresses, network subnets and Traefik labels. The name `wg` must match the external network in the AdGuard Home Compose file.
 
 File: `/etc/docker/containers/wg-easy/docker-compose.yml`
 
 ```yaml
 services:
-  wg-easy:
-    ports:
-      - "51820:51820/udp"
-    ...
-    networks:
-      wg:
-        interface_name: eth0
-        ...
-      traefik:
-        interface_name: eth1
-      ...
-    ...
-    environment:
-      # Unattended Setup
-      - INIT_ENABLED=true
-      # Replace $username$ with your username
-      - INIT_USERNAME=$username$
-      # Replace $password$ with your unhashed password
-      - INIT_PASSWORD=$password$
-      # Replace $example.com$ with your domain
-      - INIT_HOST=wg-easy.$example.com$
-      - INIT_PORT=51820
-      - INIT_DNS=10.42.42.43,fdcc:ad94:bacf:61a3::2b
-      - INIT_IPV4_CIDR=10.8.0.0/24
-      - INIT_IPV6_CIDR=fd42:42:42::/64
-    ...
+    wg-easy:
+        networks:
+            wg:
+                interface_name: eth0
+                gw_priority: 1
+            traefik:
+                interface_name: eth1
 
 networks:
-  wg:
-    # Prevents Docker Compose from prefixing the network name.
-    name: wg
-    ...
-  ...
+    wg:
+        name: wg
+    traefik:
+        external: true
 ```
 
-## Setup Wireguard
+## Configure wg-easy
 
 1. Restart `wg-easy`:
 
     ```shell
     cd /etc/docker/containers/wg-easy
-    sudo docker compose down -v
+    sudo docker compose down
     sudo docker compose up -d
     ```
 
-2. Edit Wireguard's Hooks.
-
-    In the Admin Panel of your WireGuard server, go to the Hooks tab and replace it with:
+2. Under **Admin Panel → Hooks**, replace the default **PostUp** and **PostDown** commands with the examples below. If you have custom hooks, merge the DNS rules into them.
 
     **_PostUp_**
 
@@ -136,11 +108,7 @@ networks:
     iptables -D INPUT -p udp -m udp --dport {{port}} -j ACCEPT || true; ip6tables -D INPUT -p udp -m udp --dport {{port}} -j ACCEPT || true; iptables -t nat -D PREROUTING -i {{interface}} -p udp --dport 53 -j DNAT --to-destination 10.42.42.43 || true; iptables -t nat -D PREROUTING -i {{interface}} -p tcp --dport 53 -j DNAT --to-destination 10.42.42.43 || true; ip6tables -t nat -D PREROUTING -i {{interface}} -p udp --dport 53 -j DNAT --to-destination fdcc:ad94:bacf:61a3::2b || true; ip6tables -t nat -D PREROUTING -i {{interface}} -p tcp --dport 53 -j DNAT --to-destination fdcc:ad94:bacf:61a3::2b || true; iptables -D FORWARD -i {{interface}} -j ACCEPT || true; iptables -D FORWARD -o {{interface}} -j ACCEPT || true; ip6tables -D FORWARD -i {{interface}} -j ACCEPT || true; ip6tables -D FORWARD -o {{interface}} -j ACCEPT || true; iptables -t nat -D POSTROUTING -s {{ipv4Cidr}} -o {{device}} -j MASQUERADE || true; ip6tables -t nat -D POSTROUTING -s {{ipv6Cidr}} -o {{device}} -j MASQUERADE || true;
     ```
 
-3. Restart `wg-easy` to apply changes:
-
-    ```shell
-    sudo docker restart wg-easy
-    ```
+3. Save the hooks. Wait until AdGuard Home is ready before restarting the interface to apply them.
 
 ## Setup Adguard Home
 
@@ -162,6 +130,12 @@ After completing the setup, the AdGuard UI might appear unresponsive. This is ex
 > If you accidentally left it default (80), you will need to manually edit the `docker-compose.yml` file for AdGuard Home (`/etc/docker/containers/adguard/docker-compose.yml`) and change the line `traefik.http.services.adguard.loadbalancer.server.port=3000` to `traefik.http.services.adguard.loadbalancer.server.port=80`. After making this change, restart AdGuard Home by navigating to `/etc/docker/containers/adguard` and running `sudo docker compose up -d`.
 
 ///
+
+## Point clients at AdGuard Home
+
+1. Under **Admin Panel → Config → DNS**, enter `10.42.42.43` and `fdcc:ad94:bacf:61a3::2b` on separate rows and save. Check clients with their own DNS overrides.
+2. If you use [per-client filtering](../../guides/clients.md#firewall-allowed-ips), allow DNS on both addresses for the affected clients. Keep any other destinations they need.
+3. Select **Admin Panel → Interface → Restart Interface** to apply the hooks. Update existing devices with the new profiles and verify DNS resolution from a client.
 
 ## Final System Checks
 

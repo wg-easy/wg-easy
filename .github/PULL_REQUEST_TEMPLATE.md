@@ -12,9 +12,7 @@
 
 ## How has this been tested?
 
-<!-- Please describe in detail how you tested your changes. -->
-<!-- Include details of your testing environment, tests ran to see how -->
-<!-- your change affects other areas of the code, etc. -->
+<!-- Describe your testing environment, the checks you ran and what you observed. -->
 
 ## Screenshots
 
@@ -40,12 +38,9 @@
 - [ ] My code follows the code style of this project.
 - [ ] I have added or updated tests where appropriate.
 - [ ] My changes do not include unrelated modifications.
-- [ ] My change requires a change to the documentation.
-- [ ] I have updated the documentation accordingly.
+- [ ] I have updated the documentation where needed.
 
 ## AI Disclosure
 
 <!-- See the AI contribution policy: https://github.com/wg-easy/wg-easy/blob/master/contributing.md#ai-contribution-policy -->
-<!-- Disclose whether AI tools were used -->
-<!-- Which tools were used -->
-<!-- The extent to which they were used -->
+<!-- State whether you used AI tools. If so, name them and explain how you used them. -->

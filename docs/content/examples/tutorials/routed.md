@@ -31,7 +31,7 @@ services:
         restart: unless-stopped
 ```
 
-Because we’re on the host network, remove any `ports:` and container `sysctls:` you might have had before.
+Before starting the container, run `ip -d link show` on the host. Reserve [`WG_INTERFACE`](../../advanced/config/optional-config.md#wireguard-interface) exclusively for wg-easy. It can remove an existing kernel VPN using that name. With host networking, remove the `ports` and `sysctls` sections from the container configuration.
 
 ## Kernel parameters (on the host)
 
@@ -79,7 +79,7 @@ Don't forget to create the necessary firewall rules to allow these subnets to tr
 
 ## `wg-easy` configuration
 
-In the Web UI → Admin → Interface, click Change CIDR and set the IPv4/IPv6 routed subnets you chose above. Save.
+Under **Admin Panel → Interface**, select **Change CIDR** and save the routed IPv4 and IPv6 subnets.
 
 Then go to Admin → Hooks and add:
 
@@ -110,3 +110,5 @@ nft delete rule ip filter DOCKER-USER handle $(nft -a list chain ip filter DOCKE
 ```
 
 ///
+
+Save the hooks, then select **Admin Panel → Interface → Restart Interface**. [Check the new address ranges](../../guides/admin.md#change-the-vpn-address-range) and update profiles for any clients whose addresses changed.

@@ -14,8 +14,9 @@ By contributing to this project, you:
 
 ## Getting started
 
-- For code changes, follow the [development setup](README.md#development) and [testing instructions](docs/content/contributing/general.md#tests).
+- For code changes, follow the [development setup](docs/content/contributing/general.md#run-the-app) and [testing instructions](docs/content/contributing/general.md#tests).
 - For documentation changes, see [how to edit and preview the docs](docs/content/contributing/general.md#documentation).
+- For translations, see the [translation guide](docs/content/contributing/translation.md).
 - Before opening a pull request, follow the [pull request guide](docs/content/contributing/issues-and-pull-requests.md#pull-requests) and complete the pull request template.
 
 ## AI Contribution Policy
@@ -41,7 +42,7 @@ Use the issue template and include:
 
 - What happened, what you expected, and steps to reproduce it
 - Your operating system and wg-easy version
-- Error messages and relevant logs, formatted in code blocks
+- Error messages and relevant logs in code blocks, with passwords, private keys, tokens and configuration links removed
 - Any related extensions, plugins, or tools
 
 See the [issue guide](docs/content/contributing/issues-and-pull-requests.md#opening-an-issue) for details. The author or maintainers may close issues at any time, including resolved, duplicate, or out-of-scope reports and discussions that have run their course.

@@ -35,13 +35,11 @@ If you're new to wg-easy, make sure to read the [_Getting Started_ chapter][docs
 - [Clients](./guides/clients.md): Create and share configurations, monitor traffic, search and filter clients, and apply bulk actions.
 - [Admin Panel](./guides/admin.md): Manage client defaults, interface settings, firewall rules, hooks, and metrics.
 - [Account](./guides/account.md): Update your profile, password, two-factor authentication, and external sign-in provider.
-- [CLI](./guides/cli.md) and [API](./advanced/api.md): Manage wg-easy from the command line or scripts.
+- [CLI](./guides/cli.md) and [unstable API](./advanced/api.md): Manage wg-easy from the command line or scripts.
 
 ### Contributing
 
-We are always happy to welcome new contributors. For guidelines and entrypoints please have a look at the [Contributing section][docs-contributing].
-
-[docs-contributing]: ./contributing/issues-and-pull-requests.md
+[Run the app and preview the docs](./contributing/general.md), [translate the interface](./contributing/translation.md) or [report an issue and submit a pull request](./contributing/issues-and-pull-requests.md).
 
 ### Migration
 

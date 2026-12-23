@@ -2,60 +2,22 @@
 title: Issues and Pull Requests
 ---
 
-This project is Open Source. That means that you can contribute on enhancements, bug fixing or improving the documentation.
-
 ## Opening an Issue
 
-/// note | Attention
+For installation and configuration questions, ask in [Discussions](https://github.com/wg-easy/wg-easy/discussions/new?category=q-a). For bugs and feature requests, check the [README](https://github.com/wg-easy/wg-easy#readme), the docs for your version and [existing issues](https://github.com/wg-easy/wg-easy/issues) first.
 
-**Before opening an issue**, read the [`README`][github-file-readme] carefully, study the docs for your version (maybe [latest][docs-latest]) and your search engine you trust. The issue tracker is not meant to be used for unrelated questions!
+Choose the appropriate [issue template](https://github.com/wg-easy/wg-easy/issues/new/choose). Reports without a template may be closed. The author or maintainers can close an issue at any time, including when it is resolved, duplicated or outside the scope of wg-easy.
 
-///
+- **Bug report** — Include your wg-easy version, operating system, installation method and any relevant tools. Give the shortest steps that reproduce the problem, what you expected and what happened. Include the exact error and relevant logs in a code block. Remove passwords, private keys, tokens and configuration links.
+- **Feature request** — Describe what you're trying to do, how you do it today and what would make it easier. For a larger change, an issue is a good place to discuss the approach before writing code.
 
-When opening an issue, please provide details use case to let the community reproduce your problem.
-
-/// note | Attention
-
-**Use the issue templates** to provide the necessary information. Issues which do not use these templates are not worked on and closed.
-
-///
-
-By raising issues, I agree to these terms and I understand, that the rules set for the issue tracker will help both maintainers as well as everyone to find a solution.
-
-Maintainers take the time to improve on this project and help by solving issues together. It is therefore expected from others to make an effort and **comply with the rules**.
-
-### Filing a Bug Report
-
-Thank you for participating in this project and reporting a bug. `wg-easy` is a community-driven project, and each contribution counts!
-
-Maintainers and moderators are volunteers. We greatly appreciate reports that take the time to provide detailed information via the template, enabling us to help you in the best and quickest way. Ignoring the template provided may seem easier, but discourages receiving any support.
-
-Markdown formatting can be used in almost all text fields (_unless stated otherwise in the description_).
-
-Be as precise as possible, and if in doubt, it's best to add more information that too few.
-
-When an option is marked with "not officially supported" / "unsupported", then support is dependent on availability from specific maintainers.
+Report bugs in a dependency to that project. If wg-easy needs a dependency update to fix a bug, explain how to reproduce it in wg-easy.
 
 ## Pull Requests
 
-/// question | Motivation
+1. Fork the repository and create a branch from `master`.
+2. Keep the change focused. Follow the surrounding code style, update the relevant docs and [run the checks for your change](./general.md).
+3. Commit your changes and push the branch to your fork. Optionally [sign your commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits).
+4. Open a pull request against `master`. Fill out the template, link any related issue and describe how you tested the change. Include screenshots for visual changes.
 
-You want to add a feature? Feel free to start creating an issue explaining what you want to do and how you're thinking doing it. Other users may have the same need and collaboration may lead to better results.
-
-///
-
-### Submit a Pull-Request
-
-The development workflow is the following:
-
-1. Fork the project
-2. Write the code that is needed :D
-3. Document your improvements if necessary
-4. [Commit][commit] (and [sign your commit][gpg]), push and create a pull-request to merge into `master`. Please **use the pull-request template** to provide a minimum of contextual information and make sure to meet the requirements of the checklist.
-
-Pull requests are automatically tested against the CI and will be reviewed when tests pass. When your changes are validated, your branch is merged. CI builds the new `:edge` image on every push to the `master` branch and your changes will be included in the next version release.
-
-[docs-latest]: https://wg-easy.github.io/wg-easy/latest
-[github-file-readme]: https://github.com/wg-easy/wg-easy/blob/master/README.md
-[commit]: https://help.github.com/articles/closing-issues-via-commit-messages/
-[gpg]: https://docs.github.com/en/github/authenticating-to-github/generating-a-new-gpg-key
+Please read the [contribution policy](https://github.com/wg-easy/wg-easy/blob/master/contributing.md), including the disclosure requirements. Check the CI results and respond to review questions. Merged changes ship in the next successful `:edge` build.

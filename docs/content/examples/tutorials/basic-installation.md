@@ -52,7 +52,7 @@ These ports can be changed, so if you change them you have to update your firewa
 
 ## Update `wg-easy`
 
-When upgrading from 15.5, follow the [15.6 migration guide](../../advanced/migrate/from-15.5-to-15.6.md) first. If you share a network namespace, check that the previous tunnel has stopped and the interface name is free.
+Before moving to 15.6, follow the checklist for [15.5](../../advanced/migrate/from-15.5-to-15.6.md) or a [development image](../../advanced/migrate/from-development-to-15.6.md). Stop the old instance and back up the entire configuration volume before starting the new image.
 
 To update `wg-easy` to the latest version, run:
 
