@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -258,18 +259,11 @@ func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.A
 	if err != nil {
 		return nil, err
 	}
-	if selected.migrate {
-		return selected.Peers, selected.Publish(selected.Peers)
-	}
-	// A previous attempt can leave the replacement visible before its
-	// directory sync, or finish unlinking the last obsolete name.
-	if err := j.Sync(); err != nil {
-		return nil, err
-	}
-	return selected.Peers, selected.retire()
+	return selected.Peers, selected.Publish(selected.Peers)
 }
 
 // A LearnedSelection is valid while the journal is pinned and no hook runs.
+// Keep Peers read-only so Publish can compare it with the merged result.
 type LearnedSelection struct {
 	Peers           map[string]netip.AddrPort
 	journal         *HookJournal
@@ -287,6 +281,7 @@ func (j *HookJournal) SelectLearned(name, namespace string) (*LearnedSelection, 
 		return nil, err
 	}
 	selected := &LearnedSelection{journal: j, name: name, namespace: namespace}
+	var current map[string]netip.AddrPort
 	var written time.Time
 	for _, entry := range entries {
 		old, ok := strings.CutPrefix(entry.Name(), learnedPrefix)
@@ -313,12 +308,16 @@ func (j *HookJournal) SelectLearned(name, namespace string) (*LearnedSelection, 
 			return nil, err
 		}
 		if selected.Peers == nil || info.ModTime().After(written) || (info.ModTime().Equal(written) && old == name) {
-			written, selected.Peers, selected.migrate = info.ModTime(), peers, old != name
+			written, selected.Peers = info.ModTime(), peers
 		}
-		if old != name {
+		if old == name {
+			current = peers
+		} else {
 			selected.obsolete = append(selected.obsolete, entry.Name())
 		}
 	}
+	// A newer former snapshot may be an exact copy of the current one.
+	selected.migrate = len(selected.obsolete) > 0 && !maps.Equal(current, selected.Peers)
 	return selected, nil
 }
 
@@ -328,21 +327,28 @@ func (j *HookJournal) SelectLearned(name, namespace string) (*LearnedSelection, 
 func (s *LearnedSelection) Publish(peers map[string]netip.AddrPort) error {
 	record := LearnedEndpoints{Namespace: s.namespace, Peers: peers}
 	if len(peers) == 0 {
-		if err := s.retire(); err != nil {
+		// Even an already visible unlink must be synced before removing
+		// the last hint. Without a local selection there is nothing to remove.
+		if err := s.retireAndSync(); err != nil || s.Peers == nil {
 			return err
 		}
 		return s.journal.SaveLearned(s.name, record)
 	}
-	if err := s.journal.SaveLearned(s.name, record); err != nil {
+	if !s.migrate && maps.Equal(s.Peers, peers) {
+		// A previous replacement can be visible before its directory sync.
+		if err := s.journal.Sync(); err != nil {
+			return err
+		}
+	} else if err := s.journal.SaveLearned(s.name, record); err != nil {
 		return err
 	}
-	return s.retire()
-}
-
-func (s *LearnedSelection) retire() error {
 	if len(s.obsolete) == 0 {
 		return nil
 	}
+	return s.retireAndSync()
+}
+
+func (s *LearnedSelection) retireAndSync() error {
 	for _, file := range s.obsolete {
 		if err := os.Remove(filepath.Join(s.journal.path, file)); err != nil {
 			return err

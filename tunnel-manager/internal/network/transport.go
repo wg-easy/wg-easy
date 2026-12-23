@@ -68,16 +68,16 @@ func (a *admission) endpoints() error {
 			link.hintsUncertain = true
 		}
 		link.retainPassiveHints(live.Peers)
-		a.peers, a.previousPort = live.Peers, live.ListenPort
+		a.previousPort = live.ListenPort
+		for _, peer := range live.Peers {
+			if peer.Endpoint != nil {
+				a.routes.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
+			}
+		}
 	case afterPostDown:
 		// Carry the observation checked at release across the snapshot
 		// reread. A missing journal at activation cannot erase it.
 		return a.routes.restoreLearned(a.journal, name, a.departed.Namespace)
-	}
-	for _, peer := range a.peers {
-		if peer.Endpoint != nil {
-			a.routes.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
-		}
 	}
 	return nil
 }

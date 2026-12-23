@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jipok/wgctrl-go/wgtypes"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
@@ -87,6 +88,11 @@ func interruptedTunnel(t *testing.T, postDown string) (*Manager, Startup) {
 	t.Setenv("WG_TEST_HOST", simhost.Dir)
 	input.Hooks.PostDown = postDown
 	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	return handoffTunnel(t, m), input
+}
+
+func handoffTunnel(t *testing.T, m *Manager) *Manager {
+	t.Helper()
 	if err := m.owner.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +102,229 @@ func interruptedTunnel(t *testing.T, postDown string) (*Manager, Startup) {
 			t.Error(err)
 		}
 	})
-	return fresh, input
+	return fresh
+}
+
+func checkSimulatedHints(t *testing.T, path string, want map[string]netip.AddrPort) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got state.LearnedEndpoints
+	if err := json.Unmarshal(data, &got); err != nil || !maps.Equal(got.Peers, want) {
+		t.Fatalf("merged endpoints: %v, want %v (%v)", got.Peers, want, err)
+	}
+}
+
+func roamedLink(t *testing.T, key string, endpoint netip.AddrPort) *simhost.Link {
+	t.Helper()
+	link, err := simhost.Read()
+	if err != nil || link == nil {
+		t.Fatalf("serving link: %v", err)
+	}
+	for i := range link.Device.Peers {
+		peer := &link.Device.Peers[i]
+		if peer.PublicKey.String() == key {
+			peer.Endpoint = net.UDPAddrFromAddrPort(endpoint)
+			return link
+		}
+	}
+	t.Fatalf("serving link has no peer %s", key)
+	return nil
+}
+
+func TestRecoveryKeepsRepairedEndpoint(t *testing.T) {
+	repaired := simulatedPeer(1, "10.8.0.2", "fd08::2")
+	other := simulatedPeer(2, "10.8.0.3", "fd08::3")
+	for _, tc := range []struct {
+		name        string
+		unconfirmed bool
+		roamingPeer string
+	}{
+		{name: "published"},
+		{name: "unconfirmed", unconfirmed: true},
+		{name: "another peer roamed before withdrawal", unconfirmed: true, roamingPeer: other.PublicKey},
+		{name: "live overrides repair", roamingPeer: repaired.PublicKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, input := simulatedTunnel(t)
+			input.Clients = []ClientSettings{repaired, other}
+			input.Hooks.PreDown = "true"
+			if tc.unconfirmed {
+				unconfirmedStart(t, m, input)
+			} else {
+				StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+			}
+			key := repaired.PublicKey
+			dir := filepath.Join(simhost.Dir, ".wg-easy")
+			write := func(name string, addr netip.AddrPort, age time.Time) string {
+				t.Helper()
+				path := filepath.Join(dir, "go-learned-"+name)
+				writeSimulatedHints(t, path, map[string]netip.AddrPort{key: addr})
+				if err := os.Chtimes(path, age, age); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			repair := netip.MustParseAddrPort("10.8.0.99:51820")
+			older := time.Unix(1, 0)
+			current := write("wg0", netip.MustParseAddrPort("198.51.100.8:51820"), older)
+			write("wg-old", repair, time.Unix(2, 0))
+			want := map[string]netip.AddrPort{key: repair}
+			if tc.roamingPeer != "" {
+				addr := netip.MustParseAddrPort("192.0.2.1:51820")
+				if err := roamedLink(t, tc.roamingPeer, addr).Write(); err != nil {
+					t.Fatal(err)
+				}
+				want[tc.roamingPeer] = addr
+			}
+			fresh := handoffTunnel(t, m)
+			if err := fresh.Recover("wg0", false); err != nil {
+				t.Fatal(err)
+			}
+			if live, err := simhost.Read(); err != nil || live != nil {
+				t.Fatalf("expected link removal: %v, %v", live, err)
+			}
+			if tc.roamingPeer != "" {
+				checkSimulatedHints(t, current, want)
+			} else if info, err := os.Stat(current); err != nil || !info.ModTime().Equal(older) {
+				t.Fatalf("silent recovery changed the current snapshot: %v, %v", info, err)
+			}
+			if want[key] != repair {
+				StartPublishedForTest(t, fresh, "wg0", vpn.WireGuard, input)
+				return
+			}
+			_, err := fresh.StartTunnel("wg0", vpn.WireGuard, input)
+			if !errors.Is(err, ErrRouteConflict) || !strings.Contains(err.Error(), "10.8.0.99") {
+				t.Fatalf("expected conflict with repaired endpoint: %v", err)
+			}
+		})
+	}
+}
+
+func TestRejectedRestartRestoresSilentEndpoint(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+	input.Hooks.PreDown = `cd "$WG_TEST_HOST" && rm .wg-easy/go-learned-wg0 && echo 51901 > occupied`
+	if err := m.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
+	hints := map[string]netip.AddrPort{input.Clients[0].PublicKey: netip.MustParseAddrPort("192.0.2.1:51820")}
+	writeSimulatedHints(t, path, hints)
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	input.Device.ListenPort = 51901
+	if _, err := m.RestartTunnel("wg0", vpn.WireGuard, input); !errors.Is(err, ErrRestartRejected) {
+		t.Fatalf("expected rejected replacement: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proposal restored the removed snapshot: %v", err)
+	}
+	if err := m.MaintainRoutes("wg0"); err != nil {
+		t.Fatal(err)
+	}
+	checkSimulatedHints(t, path, hints)
+
+	fresh := handoffTunnel(t, m)
+	if err := fresh.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	input.Device.ListenPort = 51820
+	input.Hooks.PreDown = ""
+	input.Network.IPv4CIDR = "192.0.2.0/24"
+	input.Clients[0].IPv4Address = "192.0.2.4"
+	if _, err := fresh.StartTunnel("wg0", vpn.WireGuard, input); !errors.Is(err, ErrRouteConflict) {
+		t.Fatalf("expected conflict with retained endpoint: %v", err)
+	}
+}
+
+func TestDiscardedStartKeepsSilentPeerWhenAnotherRoams(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2"), simulatedPeer(2, "10.8.0.3", "fd08::3")}
+	if err := m.Recover("wg0", false); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
+	hints := map[string]netip.AddrPort{input.Clients[0].PublicKey: netip.MustParseAddrPort("198.51.100.8:51820")}
+	writeSimulatedHints(t, path, hints)
+	_, ack := unconfirmedStart(t, m, input)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := netip.MustParseAddrPort("192.0.2.1:51820")
+	if err := roamedLink(t, input.Clients[1].PublicKey, endpoint).Write(); err != nil {
+		t.Fatal(err)
+	}
+	ack.Publication.Status = "stale"
+	if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: boot, Resume: &ack}); !errors.Is(err, ErrStaleSnapshot) {
+		t.Fatalf("discarding start: %v", err)
+	}
+	hints[input.Clients[1].PublicKey] = endpoint
+	checkSimulatedHints(t, path, hints)
+}
+
+func TestRecoveryWithDamagedFormerSnapshot(t *testing.T) {
+	for _, scenario := range []string{"silent", "roam during PreDown"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, input := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+			input.Hooks.PreDown = `cd "$WG_TEST_HOST" && echo pre >> runs`
+			input.Hooks.PostDown = `cd "$WG_TEST_HOST" && test ! -e link.json && echo post >> runs`
+			roam := scenario == "roam during PreDown"
+			if roam {
+				input.Hooks.PreDown += " && mv roamed link.json"
+			}
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+			endpoint := netip.MustParseAddrPort("192.0.2.1:51820")
+			if roam {
+				data, err := json.Marshal(roamedLink(t, input.Clients[0].PublicKey, endpoint))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(simhost.Dir, "roamed"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			former := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-old")
+			if err := os.WriteFile(former, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fresh := handoffTunnel(t, m)
+			err := fresh.Recover("wg0", false)
+			if !roam {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = fresh.StartTunnel("wg0", vpn.WireGuard, input)
+			}
+			if err == nil || !strings.Contains(err.Error(), "endpoint snapshot for wg-old") {
+				t.Fatalf("missing snapshot error: %v", err)
+			}
+			if data, err := os.ReadFile(former); err != nil || string(data) != "{" {
+				t.Fatalf("damaged snapshot changed: %q, %v", data, err)
+			}
+			if roam {
+				if link, err := simhost.Read(); err != nil || link == nil || link.Up {
+					t.Fatalf("expected suspended device: %v, %v", link, err)
+				}
+				key := input.Clients[0].PublicKey
+				writeSimulatedHints(t, former, map[string]netip.AddrPort{key: netip.MustParseAddrPort("198.51.100.8:51820")})
+				if err := fresh.Recover("wg0", false); err != nil {
+					t.Fatal(err)
+				}
+				checkSimulatedHints(t, filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0"), map[string]netip.AddrPort{key: endpoint})
+			}
+			if link, err := simhost.Read(); err != nil || link != nil {
+				t.Fatalf("expected link removal: %v, %v", link, err)
+			}
+			if data, err := os.ReadFile(filepath.Join(simhost.Dir, "runs")); err != nil || string(data) != "pre\npost\n" {
+				t.Fatalf("down hook effects: %q, %v", data, err)
+			}
+		})
+	}
 }
 
 func TestRecoveryKeepsMissingHookInput(t *testing.T) {
@@ -462,12 +690,7 @@ func TestInterruptedRenameFinishesPostDownBeforeRepair(t *testing.T) {
 			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
 			endpoint := netip.MustParseAddrPort("192.0.2.1:51820")
 			if tc.observed {
-				link, err := simhost.Read()
-				if err != nil || link == nil {
-					t.Fatalf("serving link: %v", err)
-				}
-				link.Device.Peers[0].Endpoint = net.UDPAddrFromAddrPort(endpoint)
-				if err := link.Write(); err != nil {
+				if err := roamedLink(t, input.Clients[0].PublicKey, endpoint).Write(); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -518,14 +741,7 @@ func TestInterruptedRenameFinishesPostDownBeforeRepair(t *testing.T) {
 			defer repaired.Close()
 			StartPublishedForTest(t, repaired, "wg-new", vpn.WireGuard, input)
 			checkRuns()
-			data, err := os.ReadFile(dest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got state.LearnedEndpoints
-			if err := json.Unmarshal(data, &got); err != nil || !maps.Equal(got.Peers, want) {
-				t.Fatalf("merged endpoints: %v, want %v (%v)", got.Peers, want, err)
-			}
+			checkSimulatedHints(t, dest, want)
 		})
 	}
 }

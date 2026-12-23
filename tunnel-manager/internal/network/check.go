@@ -166,7 +166,7 @@ func (link *managedLink) hintsSaved(peers map[wgtypes.Key]netip.AddrPort) bool {
 	return !link.hintsUncertain && maps.Equal(peers, link.savedLearned)
 }
 
-func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort, live []vpn.PeerStat) error {
+func (m *Manager) rememberLearned(record *state.HookRecord, live []vpn.PeerStat) error {
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
@@ -184,11 +184,11 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	for _, peer := range live {
 		if peer.Endpoint == nil && link.routePlan.passive[peer.PublicKey] {
 			if addr, ok := selected.Peers[peer.PublicKey.String()]; ok {
-				peers[peer.PublicKey] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+				link.learned[peer.PublicKey] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 			}
 		}
 	}
-	return link.publishLearned(selected, peers)
+	return link.publishLearned(selected, link.learned)
 }
 
 func (link *managedLink) publishLearned(selected *state.LearnedSelection, peers map[wgtypes.Key]netip.AddrPort) error {

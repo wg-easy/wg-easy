@@ -5,8 +5,11 @@ package state
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestConfigExportDirectoryAccess(t *testing.T) {
@@ -46,4 +49,43 @@ func checkExportAgainstWrite(t *testing.T, o *Owner, name string) {
 		return
 	}
 	t.Fatalf("preflight = %v, write = %v", check, write)
+}
+
+func TestPublishLearnedKeepsMatchingSnapshot(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	j := HookJournal{File: dir, path: fdPath(dir)}
+	current := filepath.Join(j.path, learnedPrefix+"wg0")
+	former := filepath.Join(j.path, learnedPrefix+"wg-old")
+	peers := map[string]netip.AddrPort{"peer": netip.MustParseAddrPort("192.0.2.1:51820")}
+	// The current name wins a tie with an obsolete snapshot.
+	when := time.Unix(100, 0)
+	for _, name := range []string{"wg-old", "wg0"} {
+		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: "local", Peers: peers}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(j.path, learnedPrefix+name), when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Stat(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := j.SelectLearned("wg0", "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := selected.Publish(peers); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(current); err != nil || !os.SameFile(before, after) || !after.ModTime().Equal(when) {
+		t.Fatalf("replaced or touched the matching snapshot: %v (%v)", after, err)
+	}
+	if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obsolete snapshot survived publication: %v", err)
+	}
 }

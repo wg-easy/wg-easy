@@ -78,17 +78,49 @@ func TestRetryDirectorySync(t *testing.T) {
 		if _, err := j.RestoreLearned("wg0", "local"); !errors.Is(err, unix.EBADF) {
 			t.Fatalf("migration skipped sync: %v", err)
 		}
-		for _, path := range []string{snapshot, former} {
-			if _, err := os.Stat(path); err != nil {
-				t.Fatalf("lost snapshot during interrupted migration: %v", err)
+		for _, name := range []string{"wg0", "wg-old"} {
+			if got, err := j.ReadLearned(name, "local"); err != nil || got["key"].String() != "192.0.2.3:51820" {
+				t.Fatalf("lost %s during interrupted migration: %v (%v)", name, got, err)
 			}
 		}
 	}
 	if _, err := retry.RestoreLearned("wg0", "local"); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := retry.ReadLearned("wg0", "local"); err != nil || got["key"].String() != "192.0.2.3:51820" {
+		t.Fatalf("lost migrated endpoint after retry: %v (%v)", got, err)
+	}
 	if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("successful retry left the former snapshot: %v", err)
+	}
+	// When withdrawing the final hint, finish the former name's unlink
+	// before dropping the current one, even if the unlink is already visible.
+	if err := os.WriteFile(former, []byte(`{"namespace":"local","peers":{"key":"192.0.2.1:51820"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withdraw := func(j *HookJournal) error {
+		selected, err := j.SelectLearned("wg0", "local")
+		if err != nil {
+			return err
+		}
+		return selected.Publish(nil)
+	}
+	for _, step := range []string{"remove obsolete name", "retry obsolete removal sync"} {
+		if err := withdraw(&j); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("%s skipped directory sync: %v", step, err)
+		}
+		if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left the obsolete name: %v", step, err)
+		}
+		if _, err := os.Stat(snapshot); err != nil {
+			t.Fatalf("%s lost current snapshot before durable cleanup: %v", step, err)
+		}
+	}
+	if err := withdraw(&retry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful retry left the last hint: %v", err)
 	}
 	d, err := os.OpenFile(filepath.Join(dir, downConfigs), unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {

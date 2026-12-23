@@ -145,7 +145,6 @@ type admission struct {
 	pending          hookSet // remaining commands before the current consumer
 	previousPort     int
 	mark             uint32 // Predicted socket selector for this admission only.
-	peers            []vpn.PeerStat
 	journal          *state.HookJournal
 	selection        *state.LearnedSelection
 	configured       []netip.AddrPort
@@ -208,7 +207,7 @@ func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error
 			if err != nil {
 				return x.rejected(phase, err)
 			}
-			a.peers = append(a.peers, vpn.PeerStat{PublicKey: key, Endpoint: &addr})
+			a.routes.rememberEndpoint(key, addr)
 		}
 	case afterPostDown:
 		a.name, a.kind = x.record.Name, x.proposal.next.driver.kind

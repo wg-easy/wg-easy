@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -333,12 +332,61 @@ func writeSimulatedHints(t *testing.T, path string, peers map[string]netip.AddrP
 	}
 }
 
+func TestUnchangedSnapshotAcrossRestartAndShutdown(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	input.Hooks.PreDown = "true"
+	input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	endpoint := netip.MustParseAddrPort("192.0.2.1:51820")
+	hints := map[string]netip.AddrPort{input.Clients[0].PublicKey: endpoint}
+	if err := roamedLink(t, input.Clients[0].PublicKey, endpoint).Write(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.MaintainRoutes("wg0"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if got, err := os.Stat(path); err != nil || !os.SameFile(before, got) || !got.ModTime().Equal(before.ModTime()) {
+			t.Fatalf("snapshot changed: %v, %v", got, err)
+		}
+		checkSimulatedHints(t, path, hints)
+	}
+	if err := m.MaintainRoutes("wg0"); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := m.RestartTunnel("wg0", vpn.WireGuard, input); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	// A newer copy under a former name still matches the current file.
+	former := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-old")
+	writeSimulatedHints(t, former, hints)
+	newer := before.ModTime().Add(time.Minute)
+	if err := os.Chtimes(former, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("obsolete snapshot after shutdown: %v", err)
+	}
+}
+
 func TestTeardownAfterSnapshotWriteFailure(t *testing.T) {
 	// Isolate the process-wide file size limit from Go's test log.
 	const child = "WG_TEST_LIMIT_SNAPSHOT"
 	scenario := os.Getenv(child)
 	if scenario == "" {
-		for _, scenario := range []string{"failed PreDown", "shutdown"} {
+		for _, scenario := range []string{"migration", "failed PreDown", "shutdown"} {
 			t.Run(scenario, func(t *testing.T) {
 				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestTeardownAfterSnapshotWriteFailure$")
 				cmd.Env = append(os.Environ(), child+"="+scenario)
@@ -354,20 +402,20 @@ func TestTeardownAfterSnapshotWriteFailure(t *testing.T) {
 	t.Setenv("WG_TEST_HOST", simhost.Dir)
 	input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
 	input.Hooks.PreDown = `mv "$WG_TEST_HOST/snapshot" "$WG_TEST_HOST/.wg-easy/go-learned-wg0"`
-	if scenario == "failed PreDown" {
+	switch scenario {
+	case "migration":
+		input.Hooks.PreDown = `mv "$WG_TEST_HOST/snapshot" "$WG_TEST_HOST/.wg-easy/go-learned-wg-old"`
+	case "failed PreDown":
 		input.Hooks.PreDown += "; exit 1"
 	}
 	input.Hooks.PostDown = `test ! -e "$WG_TEST_HOST/link.json" && echo down >> "$WG_TEST_HOST/runs"`
 	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
 
-	// The snapshot installed by PreDown still has .1 for this live peer.
-	live, err := simhost.Read()
-	if err != nil {
-		t.Fatal(err)
-	}
-	live.Device.Peers[0].Endpoint = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 51820}
-	if err := live.Write(); err != nil {
-		t.Fatal(err)
+	if scenario != "migration" {
+		// The snapshot installed by PreDown still has .1 for this live peer.
+		if err := roamedLink(t, input.Clients[0].PublicKey, netip.MustParseAddrPort("192.0.2.2:51820")).Write(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Only the updated endpoint snapshot exceeds the temporary file size
 	// limit. The hook journal and the initial single-peer save still fit.
@@ -379,13 +427,27 @@ func TestTeardownAfterSnapshotWriteFailure(t *testing.T) {
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 4096, Max: 4096}); err != nil {
 		t.Fatal(err)
 	}
-	if scenario == "failed PreDown" {
+	var err error
+	switch scenario {
+	case "migration":
+		_, err = m.RestartTunnel("wg0", vpn.WireGuard, input)
+		if !errors.Is(err, ErrRestartRejected) {
+			t.Errorf("expected rejection after failed migration: %v", err)
+		}
+		if link, err := simhost.Read(); err != nil || link == nil || !link.Up {
+			t.Errorf("lost serving link: %v, %v", link, err)
+		}
+		checkSimulatedHints(t, filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-old"), peers)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	case "failed PreDown":
 		_, err = m.RestartTunnel("wg0", vpn.WireGuard, input)
 		if !errors.Is(err, ErrHookHold) || !strings.Contains(err.Error(), "PreDown failed") ||
 			!m.Outcome("wg0").InspectionHold || !m.HeldTunnelGone("wg0") {
 			t.Errorf("expected PreDown inspection hold: %v", err)
 		}
-	} else {
+	case "shutdown":
 		err = m.Close()
 		if errors.Is(err, ErrHookHold) {
 			t.Errorf("unexpected shutdown hold: %v", err)

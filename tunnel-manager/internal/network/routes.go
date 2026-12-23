@@ -283,7 +283,7 @@ func (m *Manager) updateLearned(name string, peers []vpn.PeerStat) error {
 	if g.runtime.record == nil || link.hintsSaved(link.learned) {
 		return nil
 	}
-	return m.rememberLearned(g.runtime.record, link.learned, peers)
+	return m.rememberLearned(g.runtime.record, peers)
 }
 
 // A hook or previous withdrawal can remove a peer. An access write may
@@ -361,7 +361,7 @@ func (m *Manager) saveShutdownHints(name string) error {
 	// when the live endpoints match the cache, including after withdrawal.
 	// Keep the merged observation available if PreDown removes the file.
 	link.learned = durableHints(device.Peers, link.learned, link.keepShutdownHint)
-	return m.rememberLearned(r, link.learned, device.Peers)
+	return m.rememberLearned(r, device.Peers)
 }
 
 func (routes routeState) hasMainSite() bool {

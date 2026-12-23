@@ -1284,20 +1284,7 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 }
 
 func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
-	for _, tc := range []struct {
-		retry     string
-		migration bool
-	}{
-		{retry: "apply"},
-		{retry: "maintain"},
-		{retry: "maintain", migration: true},
-		{retry: "shutdown"},
-		{retry: "empty"},
-	} {
-		scenario := tc.retry
-		if tc.migration {
-			scenario = "migration"
-		}
+	for _, scenario := range []string{"apply", "maintain", "migration", "shutdown", "empty"} {
 		t.Run(scenario, func(t *testing.T) {
 			enterNetworkNamespace(t)
 			const name, first, second = "wg-hint-retry", "192.0.2.1:51820", "192.0.2.2:51820"
@@ -1321,7 +1308,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 				t.Fatalf("first observation: %s (%v)", original, err)
 			}
 			former := filepath.Join(dir, ".wg-easy", "go-learned-wg-old")
-			if tc.migration {
+			if scenario == "migration" {
 				then := time.Unix(1, 0)
 				if err := os.Chtimes(path, then, then); err != nil {
 					t.Fatal(err)
@@ -1357,7 +1344,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 				t.Fatal(err)
 			}
 			roam(first)
-			switch tc.retry {
+			switch scenario {
 			case "empty":
 				s.Clients = s.Clients[:0]
 				if err := m.ApplySettings(name, s); err != nil {
@@ -1369,7 +1356,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 				return
 			case "apply":
 				err = m.ApplySettings(name, s)
-			case "maintain":
+			case "maintain", "migration":
 				err = m.MaintainRoutes(name)
 			case "shutdown":
 				err = m.Close()
@@ -1380,7 +1367,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 				t.Fatalf("retry left %s (%v), want %s", got, err, original)
 			}
-			if tc.migration {
+			if scenario == "migration" {
 				if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("maintenance left the former snapshot: %v", err)
 				}

@@ -312,19 +312,25 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			return err
 		}
 	}
-	renameNow := r.Name != replacement && !x.pendingRename
+	renaming := r.Name != replacement
+	renameNow := renaming && !x.pendingRename
 	if len(peers) == 0 && !renameNow && proposal == nil {
 		return nil
 	}
+	// A silent device leaves snapshot selection to startup. Check again after PreDown.
+	sameNameRecovery := proposal == nil && !renaming && mode != shutdownTeardown
+	if sameNameRecovery && !slices.ContainsFunc(peers, func(peer vpn.PeerStat) bool { return peer.Endpoint != nil }) {
+		return nil
+	}
 	var hints map[string]netip.AddrPort
+	var selected *state.LearnedSelection
 	var err error
-	restored := proposal != nil || mode == shutdownTeardown && !x.pendingRename
-	if restored {
-		// A former name can hold a newer repair, even after PreDown.
-		// A pending rename still needs both snapshots for its merge.
-		hints, err = j.RestoreLearned(r.Name, r.Namespace)
-	} else {
+	if renaming {
+		// The destination has its own observations until the rename checkpoint.
 		hints, err = j.ReadLearned(r.Name, r.Namespace)
+	} else {
+		// A former name can hold a newer repair, even after PreDown.
+		selected, err = j.SelectLearned(r.Name, r.Namespace)
 	}
 	if err != nil {
 		if proposal != nil {
@@ -332,11 +338,11 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 		}
 		return x.snapshotFailure(err)
 	}
+	if selected != nil {
+		hints = maps.Clone(selected.Peers)
+	}
 	if len(peers) > 0 {
 		serving := &m.generation(r.Name).link
-		// RestoreLearned also completes directory syncs. A plain read
-		// during recovery cannot prove that the source is durable.
-		saveSource := !restored || serving.hintsUncertain
 		if hints == nil {
 			hints = make(map[string]netip.AddrPort)
 		}
@@ -347,7 +353,6 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 				continue
 			}
 			if peer.Endpoint != nil {
-				saveSource = saveSource || hints[key] != *peer.Endpoint
 				hints[key] = *peer.Endpoint
 			} else if addr, ok := hints[key]; ok {
 				// A silent peer can have a newer observation under a former name.
@@ -355,25 +360,27 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			} else if addr, ok := serving.learned[peer.PublicKey]; ok {
 				// The proposal's journal can omit a still-serving passive peer.
 				peer.Endpoint = &addr
-				if mode == shutdownTeardown {
+				if sameNameRecovery || mode == shutdownTeardown {
 					hints[key] = addr
-					saveSource = true
 				}
 			}
 		}
-		// If recovery is interrupted, the original journal must still point
-		// to the latest observation even when its link has since disappeared.
-		if len(hints) > 0 {
-			// A rejected replacement can retain this link after PreDown.
-			// Keep its passive hints current for maintenance and shutdown.
-			serving.hintsUncertain = true
-			serving.retainPassiveHints(peers)
-			if saveSource {
-				if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
-					return x.snapshotFailure(err)
-				}
-			}
+		// Keep serving observations separate from the proposed snapshot.
+		serving.retainPassiveHints(peers)
+	}
+	if selected != nil {
+		err = selected.Publish(hints)
+		// A failed migration can reject the replacement without suspending
+		// the serving link when storage already holds every observation.
+		if err != nil && proposal != nil && maps.Equal(selected.Peers, hints) {
+			err = prerequisiteFailure{cause: err, shared: true}
 		}
+	} else if len(peers) > 0 && len(hints) > 0 {
+		// An interrupted rename still needs a durable source after link removal.
+		err = j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints})
+	}
+	if err != nil {
+		return x.snapshotFailure(err)
 	}
 	if proposal != nil {
 		x.hints, x.servingPort = hints, servingPort
@@ -914,7 +921,11 @@ func (x *teardown) rejected(phase transitionPhase, cause error) error {
 	if err := x.journal.Save(record, state.HookReady); err != nil {
 		return errors.Join(cause, err, m.suspendGeneration(name, record))
 	}
-	tunnel := &m.generation(name).runtime
+	g := m.generation(name)
+	// PreDown may have removed or damaged the snapshot. Maintenance must
+	// recheck it even when the retained peers have not roamed.
+	g.link.hintsUncertain = true
+	tunnel := &g.runtime
 	tunnel.record, tunnel.stoppingFilter = record, nil
 	tunnel.preDownCompleted = true
 	// PreDown may have removed the guard along with other filter rules.
