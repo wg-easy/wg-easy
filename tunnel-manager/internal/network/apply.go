@@ -323,9 +323,7 @@ func (m *Manager) applyLive(r *state.HookRecord, u *savePlan, e *event) (serving
 		defer expire()
 		checkLive := func(staged bool) error {
 			// A later failure cannot undo the driver's compatibility check.
-			if e != nil {
-				e.transportPending = &staged
-			}
+			e.transportPending = &staged
 			return m.checkLiveEndpoints(ctx, r.Name, s, staged)
 		}
 		reset, applyErr := vpn.ApplySaved(ctx, m, r.Name, *s.Device, s.peers, &vpn.LiveUpdate{

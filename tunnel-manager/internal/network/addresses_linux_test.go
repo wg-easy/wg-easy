@@ -748,7 +748,8 @@ func TestPoolWithVRFScopedEndpoint(t *testing.T) {
 func TestColdScopedEndpointWithPassiveHint(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name = "wg-hint-zone"
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
+	m := testManager(t, dir)
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
@@ -768,6 +769,7 @@ func TestColdScopedEndpointWithPassiveHint(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
+	m = testManager(t, dir)
 	s.Clients = append(s.Clients, network.ClientSettings{
 		ID: 2, PublicKey: testKey(t).PublicKey().String(), IPv4Address: "10.8.0.3", IPv6Address: "fd08::3",
 		ServerEndpoint: new("[fe80::2%" + name + "]:51821"),
@@ -784,6 +786,7 @@ func TestColdScopedEndpointWithPassiveHint(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
+	m = testManager(t, dir)
 	// A real conflict for the passive peer defers this pool until PostUp.
 	// The scoped peer must also pass the second check on the new interface.
 	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")

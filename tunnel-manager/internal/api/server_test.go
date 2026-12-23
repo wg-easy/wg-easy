@@ -22,7 +22,9 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 		`{"id":2,"method":"ping"}`,
 		`{"id":4,"method":"tunnel.reconcile","params":{"name":"../other","intent":"boot"}}`,
 		`{"id":5,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"invalid"}}`,
-		`{"id":6,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"save","serving":{}}}`,
+		`{"id":6,"method":"tunnel.reconcile","params":{"name":"wg0","serving":{},"intent":"save"}}`,
+		`{"id":7,"method":"tunnel.verifyPublication","params":{"name":"wg0","token":"stale"}}`,
+		`{"id":8,"method":"tunnel.check","params":{"name":"wg0","intent":"save"}}`,
 		`{"id":3,"method":"tunnel.ready","params":{"name":"wg0"}}`,
 	}
 	want := strings.Join([]string{
@@ -32,6 +34,8 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 		`{"id":4,"error":"invalid or stale tunnel reconciliation request"}`,
 		`{"id":5,"error":"invalid or stale tunnel reconciliation request"}`,
 		`{"id":6,"error":"invalid or stale tunnel reconciliation request"}`,
+		`{"id":7,"error":"invalid or stale tunnel reconciliation request"}`,
+		`{"id":8,"error":"invalid tunnel check"}`,
 		`{"id":3,"result":false}`,
 		"",
 	}, "\n")
@@ -44,6 +48,7 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 	go func() { finished <- api.Serve(server, server, manager) }()
 	var diagnostics bytes.Buffer
 	decoder := json.NewDecoder(client)
+	intents := map[uint64]network.Intent{4: "boot", 5: "invalid", 6: "save"}
 	for _, line := range input {
 		if _, err := io.WriteString(client, line+"\n"); err != nil {
 			t.Fatal(err)
@@ -57,7 +62,11 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 		if err := decoder.Decode(&reply); err != nil {
 			t.Fatal(err)
 		}
-		if (reply.ID >= 4) != (reply.Outcome != nil) {
+		if intent, ok := intents[reply.ID]; ok {
+			if o := reply.Outcome; o == nil || o.Intent != intent || o.Operation != "reconcile" || o.Generation != network.Unknown || o.Next != network.Recover {
+				t.Fatalf("rejected %s: %+v", intent, o)
+			}
+		} else if reply.Outcome != nil {
 			t.Fatalf("unexpected lifecycle outcome on reply %d: %+v", reply.ID, reply.Outcome)
 		}
 		reply.Outcome = nil

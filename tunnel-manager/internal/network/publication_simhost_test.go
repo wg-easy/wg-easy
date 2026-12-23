@@ -224,7 +224,7 @@ func TestPublicationCheckpoint(t *testing.T) {
 				if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
 					t.Fatal(err)
 				}
-				p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{}}}
+				p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{step: inspectJournal}}}
 				if err := m.recoverPublication(&p); err == nil || !strings.Contains(err.Error(), "lookup") || p.current.published != nil || !p.unpublished {
 					t.Fatalf("failed verification advanced publication: %v", err)
 				}
@@ -242,7 +242,7 @@ func TestPublicationCheckpoint(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{}}}
+				p := continuation{reconciliation: reconciliation{Name: "wg0", current: &event{step: inspectJournal}}}
 				if err := m.recoverPublication(&p); err != nil || p.current.published != nil || !p.unpublished {
 					t.Fatalf("recovered a different generation: %v", err)
 				}

@@ -45,10 +45,28 @@ const readyMethod = "tunnel.ready"
 const reconcileMethod = "tunnel.reconcile"
 const verifyMethod = "tunnel.verifyPublication"
 
+func (req *request) isReconcile() bool {
+	return req.Method == reconcileMethod && req.ID != 0
+}
+
 func (req *request) rememberWithdrawal(manager *network.Manager) {
-	if req.Method == reconcileMethod && req.ID != 0 && !req.rejected {
+	if req.isReconcile() && !req.rejected {
 		manager.RememberWithdrawal(req.reconcile)
 	}
+}
+
+// Rejected and undispatched commands cannot report a previous observation.
+func (req *request) outcome(manager *network.Manager) *network.Outcome {
+	if !req.isReconcile() {
+		return nil
+	}
+	if manager == nil {
+		return &network.Outcome{
+			Operation: "reconcile", Intent: req.reconcile.Intent,
+			Generation: network.Unknown, RestartRequired: true, Next: network.Recover,
+		}
+	}
+	return new(manager.Outcome(req.reconcile.Name))
 }
 
 func handle(ctx context.Context, req *request, manager *network.Manager) response {
@@ -58,52 +76,25 @@ func handle(ctx context.Context, req *request, manager *network.Manager) respons
 		req.rememberWithdrawal(manager)
 		return closingReply(req)
 	}
-	op, run := req.lifecycle()
-	var result any
-	var err error
-	// Read workers never consult the session's mutable continuation.
-	read := req.Method == peerStatsMethod || req.Method == readyMethod
-	if !read && req.Method != reconcileMethod && req.Method != verifyMethod && manager.AwaitingResponse() {
-		err = network.ErrInvalidReconcile
-	} else if run != nil {
-		result, err = run(manager)
-	} else {
-		result, err = req.execute(ctx, manager)
-	}
+	result, err := req.execute(ctx, manager)
 	reply := response{ID: req.ID, Result: result}
 	if err != nil {
 		reply = errorResponse(req, manager, err)
 	}
-	// Concurrent read workers never touch controller state.
-	if op != "" {
-		if errors.Is(err, network.ErrInvalidReconcile) {
-			reply.Outcome = unverified(op)
-			reply.Outcome.Intent = req.reconcile.Intent
-		} else {
-			reply.Outcome = new(manager.Outcome(req.reconcile.Name))
-		}
+	if errors.Is(err, network.ErrInvalidReconcile) {
+		reply.Outcome = req.outcome(nil)
+	} else {
+		reply.Outcome = req.outcome(manager)
 	}
 	return reply
 }
 
-// Keep each operation beside its handler. EOF can identify the expected
-// reply without dispatching the command or reading a previous outcome.
-func (req *request) lifecycle() (network.Operation, func(*network.Manager) (any, error)) {
-	if req.ID == 0 {
-		return "", nil
-	}
-	if req.Method == reconcileMethod {
-		return "reconcile", func(m *network.Manager) (any, error) {
-			if req.rejected {
-				return nil, network.ErrInvalidReconcile
-			}
-			return m.Reconcile(req.reconcile)
-		}
-	}
-	return "", nil
-}
-
 func (req *request) execute(ctx context.Context, manager *network.Manager) (any, error) {
+	// Read workers never consult the session's mutable continuation.
+	read := req.Method == peerStatsMethod || req.Method == readyMethod
+	if !read && req.Method != reconcileMethod && req.Method != verifyMethod && manager.AwaitingResponse() {
+		return nil, network.ErrInvalidReconcile
+	}
 	if req.ID == 0 || req.Method == "" {
 		return nil, errors.New("invalid request")
 	}
@@ -114,6 +105,11 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 	case readyMethod:
 		return manager.ServingReady(ctx, p.Name), nil
 
+	case reconcileMethod:
+		if req.rejected {
+			return nil, network.ErrInvalidReconcile
+		}
+		return manager.Reconcile(req.reconcile)
 	case verifyMethod:
 		if req.rejected {
 			return nil, network.ErrInvalidReconcile
@@ -201,6 +197,18 @@ func decodeRequest(line []byte) *request {
 		}
 		req.rejected = jsonv2.Unmarshal(line, &command, jsonv2.RejectUnknownMembers(true)) != nil
 		req.reconcile = command.Params
+		if req.rejected && req.reconcile.Intent == "" {
+			// Strict decoding may stop before the intent. Read only the
+			// label for the rejection, without accepting any command.
+			var label struct {
+				Params struct {
+					Intent network.Intent `json:"intent"`
+				} `json:"params"`
+			}
+			if jsonv2.Unmarshal(line, &label) == nil {
+				req.reconcile.Intent = label.Params.Intent
+			}
+		}
 	}
 	return req
 }

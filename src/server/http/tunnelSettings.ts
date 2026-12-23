@@ -44,15 +44,12 @@ export function validateTunnelUpdate<
       if (legacy?.success) {
         const { data } = legacy;
         const fields = full.error.issues.map((issue) => String(issue.path[0]));
-        // 15.5 accepted the bounds independently. A fractional bound
-        // skips Zod's size comparison, so verify both before retaining it.
+        // 15.5 accepted the bounds independently. Keep a conflicting pair
+        // only if both values still match the authorized row.
         const defaults = 'defaultJMin' in data;
         const min = defaults ? data.defaultJMin : data.jMin;
         const max = defaults ? data.defaultJMax : data.jMax;
         if (!validJunkSizes(min, max)) {
-          if (Number.isInteger(min ?? 0) && Number.isInteger(max ?? 0)) {
-            return { data: await validateFull(input) };
-          }
           fields.push(
             ...(defaults ? ['defaultJMin', 'defaultJMax'] : ['jMin', 'jMax'])
           );

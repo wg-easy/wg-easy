@@ -609,6 +609,15 @@ func breakHookInterpreter(t *testing.T, dir string) func() {
 	return func() { t.Setenv("PATH", path) }
 }
 
+func leavePreDownPending(t *testing.T, m *network.Manager, dir string) {
+	t.Helper()
+	restore := breakHookInterpreter(t, dir)
+	defer restore()
+	if err := m.Close(); !errors.Is(err, hooks.ErrNotStarted) {
+		t.Fatalf("close with pending PreDown: %v", err)
+	}
+}
+
 func TestUnstartedDownHooksRunInNextSession(t *testing.T) {
 	for _, phase := range []string{"PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
@@ -714,6 +723,8 @@ func TestSessionEndInterruptsActiveDownHook(t *testing.T) {
 			if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 				t.Fatal(err)
 			}
+			leavePreDownPending(t, m, dir)
+			m = testManager(t, dir)
 			input, sender := io.Pipe()
 			defer sender.Close()
 			var replies bytes.Buffer

@@ -7,8 +7,6 @@ import (
 	"io"
 	"net/http"
 	"time"
-
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 )
 
 type completedRequest struct {
@@ -62,16 +60,10 @@ func (q *requestQueue) close(output *json.Encoder, reader bool) (int, error) {
 }
 
 func closingReply(req *request) response {
-	reply := response{ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing"}
-	if op, _ := req.lifecycle(); op != "" {
-		reply.Outcome = unverified(op)
-		reply.Outcome.Intent = req.reconcile.Intent
+	return response{
+		ID: req.ID, Status: http.StatusServiceUnavailable, Error: "tunnel manager is closing",
+		Outcome: req.outcome(nil),
 	}
-	return reply
-}
-
-func unverified(op network.Operation) *network.Outcome {
-	return &network.Outcome{Operation: op, Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
 }
 
 const (

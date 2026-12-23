@@ -67,6 +67,7 @@ func TestUserspaceGlobalEndpointAfterZoneDisappears(t *testing.T) {
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
+			m = testManager(t, dir)
 			if _, err := network.StartUserspaceForTest(m, name, kind, s); err != nil {
 				t.Fatalf("starting with saved endpoint after the zone disappeared: %v", err)
 			}
@@ -920,18 +921,10 @@ func leaveUserspaceForRecovery(t *testing.T, dir, name string, s network.Startup
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, disconnect := context.WithCancel(t.Context())
-	disconnect()
-	end := original.BeginSession(session)
-	err = original.Close()
-	end()
-	if !errors.Is(err, hooks.ErrNotStarted) {
-		t.Fatalf("interrupted shutdown = %v", err)
-	}
-	// The unfinished PreDown leaves the verified TUN and its daemon alive
-	// after Close released the volume lease. Retire it with its creator.
+	leavePreDownPending(t, original, dir)
+	// The unfinished PreDown leaves the verified TUN and its daemon alive.
 	t.Cleanup(func() {
-		if err := original.Stop(name); err != nil {
+		if err := testManager(t, dir).Stop(name); err != nil {
 			t.Error(err)
 		}
 	})
@@ -1037,8 +1030,7 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	private := leaveUserspaceForRecovery(t, dir, name, s)
 	const endpoint = "198.51.100.27:51821"
 	runCommand(t, "wg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
-	fresh := network.NewManager(dir)
-	defer closeTestResource(t, fresh)
+	fresh := testManager(t, dir)
 	session, disconnect := context.WithCancel(t.Context())
 	disconnect()
 	end := fresh.BeginSession(session)
@@ -1050,6 +1042,8 @@ func TestColdRecoveryReadsSurvivingUserspaceDaemon(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(dir, ".wg-easy", "go-learned-"+name)); err != nil || !bytes.Contains(data, []byte(endpoint)) {
 		t.Fatalf("cold recovery did not save the serving daemon's new endpoint: %s (%v)", data, err)
 	}
+	closeTestResource(t, fresh)
+	fresh = testManager(t, dir)
 
 	// A second socket at the private pathname does not authenticate the
 	// same generation, even while the public daemon still responds.
@@ -1097,14 +1091,6 @@ func TestUserspaceShutdownWithStalledRecovery(t *testing.T) {
 }
 
 func TestUserspaceStopSharesShutdownDeadline(t *testing.T) {
-	for _, disconnected := range []bool{false, true} {
-		t.Run(fmt.Sprintf("disconnected=%t", disconnected), func(t *testing.T) {
-			testUserspaceStopDeadline(t, disconnected)
-		})
-	}
-}
-
-func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	enterNetworkNamespace(t)
 	dir := t.TempDir()
 	hookLog := filepath.Join(dir, "post-down")
@@ -1122,7 +1108,7 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	}
 	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
 
-	// Close inherits the parent's remaining budget. The stopped daemon cannot
+	// Close has only the remaining budget. The stopped daemon cannot
 	// handle its interrupt. If there's still time to attempt PostDown, fail
 	// execve synchronously (Linux limits each string to 32 pages). Starting
 	// a supervisor and waiting for it to report a broken Bash can race the
@@ -1136,15 +1122,9 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	defer cancel()
 	end := m.BeginSession(ctx)
 	start := time.Now()
-	if disconnected {
-		// Serve ends the session before the executable calls Close.
-		cancel()
-		end()
-	}
+	cancel()
+	end()
 	err = m.Close()
-	if !disconnected {
-		end()
-	}
 	if !errors.Is(err, hooks.ErrNotStarted) {
 		t.Fatalf("Close with pending PostDown: %v", err)
 	}
@@ -1155,29 +1135,27 @@ func testUserspaceStopDeadline(t *testing.T, disconnected bool) {
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("tunnel after close = %+v, %v", link, err)
 	}
-	for _, alias := range []string{control.Name, name} {
-		path := vpn.UserspaceSocketPath(control.Kind, alias)
+	private := vpn.UserspaceSocketPath(control.Kind, control.Name)
+	for _, path := range []string{private, filepath.Join(filepath.Dir(private), name+".sock")} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("socket after close at %s: %v", path, err)
 		}
 	}
 	fresh := testManager(t, dir)
-	if disconnected {
-		// A new link can take the name while PostDown is pending. Recovery
-		// must leave both the link and the command alone until it is free.
-		runCommand(t, "ip", "link", "add", name, "type", "dummy")
-		foreign := runCommand(t, "ip", "link", "show", name)
-		if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
-			t.Fatalf("recovery with reused name: %v", err)
-		}
-		if got := runCommand(t, "ip", "link", "show", name); got != foreign {
-			t.Errorf("foreign link changed: %s", got)
-		}
-		if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("PostDown ran with the reused name: %v", err)
-		}
-		runCommand(t, "ip", "link", "del", name)
+	// A new link can take the name while PostDown is pending. Recovery
+	// must leave both the link and the command alone until it is free.
+	runCommand(t, "ip", "link", "add", name, "type", "dummy")
+	foreign := runCommand(t, "ip", "link", "show", name)
+	if err := fresh.Recover(name, false); !errors.Is(err, network.ErrForeignLink) {
+		t.Fatalf("recovery with reused name: %v", err)
 	}
+	if got := runCommand(t, "ip", "link", "show", name); got != foreign {
+		t.Errorf("foreign link changed: %s", got)
+	}
+	if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PostDown ran with the reused name: %v", err)
+	}
+	runCommand(t, "ip", "link", "del", name)
 	if err := fresh.Recover(name, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1211,6 +1189,10 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	runCommand(t, "awg", "set", name, "peer", s.Clients[0].PublicKey, "endpoint", endpoint)
 	if err := m.MaintainRoutes(name); err != nil {
 		t.Fatal(err)
+	}
+	if settingsMethod == "recover" {
+		leavePreDownPending(t, m, dir)
+		m = testManager(t, dir)
 	}
 	signalUserspaceDaemon(t, control.Kind, name, unix.SIGSTOP)
 	// Observe the stopped daemon's real accept queue in the test namespace.
@@ -1306,6 +1288,15 @@ func testUserspaceShutdown(t *testing.T, settingsMethod string) {
 	}
 	if elapsed := time.Since(start); elapsed >= 4*time.Second {
 		t.Errorf("shutdown with a stalled hint refresh took %v", elapsed)
+	}
+	if settingsMethod == "recover" {
+		// The new manager could not verify the inherited daemon. Retry
+		// the pending hooks after the public control socket responds.
+		signalUserspaceDaemon(t, control.Kind, name, unix.SIGCONT)
+		m = testManager(t, dir)
+		if err := m.Recover("wg-new", false); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("tunnel after close = %+v, %v", link, err)

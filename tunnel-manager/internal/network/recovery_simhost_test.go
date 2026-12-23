@@ -3,13 +3,9 @@
 package network
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +15,6 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
-	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
@@ -355,223 +350,65 @@ func TestRestartDownLinkWithStagedDefault(t *testing.T) {
 
 func TestPartialTableMovePublishesVerifiedDownConfig(t *testing.T) {
 	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
 	input.RoutingTable, input.MTU = "100", 1300
-	input.Hooks.PostDown = "true"
+	input.Hooks.PostDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/post.conf"`
+	input.Device.Amnezia = &vpn.AmneziaSettings{S4: new(64)}
 	old := simulatedPeer(1, "10.8.0.2", "fd08::2", "192.0.2.0/24")
 	input.Clients = []ClientSettings{old}
-	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	StartPublishedForTest(t, m, "wg0", vpn.AmneziaWG, input)
 	input.RoutingTable, input.MTU = "200", 1400
+	input.Device.Amnezia = &vpn.AmneziaSettings{S4: new(16)}
 	next := simulatedPeer(2, "10.8.0.3", "fd08::3", "192.0.2.0/24")
 	input.Clients = []ClientSettings{next}
-	saved, err := input.parseConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	g := m.generation("wg0")
-	u, err := g.planUpdate("wg0", saved)
-	if err != nil || u.routeErr != nil {
-		t.Fatalf("plan table move: %v / %v", err, u.routeErr)
-	}
 	fault := filepath.Join(simhost.Dir, "fault")
 	if err := os.WriteFile(fault, []byte("read-routes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	plan, routeErr, applyErr := m.applyLive(g.runtime.record, &u, nil)
-	if applyErr != nil || routeErr == nil || !strings.Contains(routeErr.Error(), "read-routes") || plan == nil || plan.table.id != 200 || g.base.table.id != 100 {
-		t.Fatalf("expected a hard route failure after the peer update: %v / %v", routeErr, applyErr)
+	if err := m.ApplySettings("wg0", input); err == nil || !strings.Contains(err.Error(), "read-routes") {
+		t.Fatalf("expected a route failure: %v", err)
 	}
-	check := func(path, table, mtu, peer string) {
+	o := m.Outcome("wg0")
+	if o.Intent != save || o.Next != Sync || !o.SyncPending || !o.RestartRequired || o.Terminal == nil ||
+		len(o.Terminal.Pending) != 1 || o.Terminal.Pending[0] != Transport {
+		t.Fatalf("lost pending table move or transport reset: %+v, report %+v", o, o.Terminal)
+	}
+	live, err := simhost.Read()
+	if err != nil || live == nil || live.Device.S4 != 64 || len(live.Device.Peers) != 1 || live.Device.Peers[0].PublicKey.String() != next.PublicKey {
+		t.Fatalf("expected the new peer on the original transport: %v", err)
+	}
+	type expectedConfig struct{ table, mtu, padding string }
+	serving := expectedConfig{table: "100", mtu: "1300", padding: "64"}
+	staged := expectedConfig{table: "200", mtu: "1400", padding: "16"}
+	check := func(path string, want expectedConfig, peer string) {
 		t.Helper()
 		data, err := os.ReadFile(path)
 		config := string(data)
-		if err != nil || !strings.Contains(config, "Table = "+table+"\n") || !strings.Contains(config, "MTU = "+mtu+"\n") ||
-			strings.Count(config, "[Peer]") != 1 || !strings.Contains(config, "PublicKey = "+peer+"\n") {
-			t.Fatalf("expected table %s, MTU %s and peer %s in %s: %v", table, mtu, peer, path, err)
+		if err != nil || !strings.Contains(config, "Table = "+want.table+"\n") || !strings.Contains(config, "MTU = "+want.mtu+"\n") ||
+			!strings.Contains(config, "S4 = "+want.padding+"\n") || strings.Count(config, "[Peer]") != 1 || !strings.Contains(config, "PublicKey = "+peer+"\n") {
+			t.Fatalf("expected %+v and peer %s in %s: %v", want, peer, path, err)
 		}
 	}
 	public := filepath.Join(simhost.Dir, "wg0.conf")
 	private := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
 	// With the route dump still unavailable the old hook export must survive.
-	if err := m.exportLiveUpdate("wg0", u.live, plan, true); err == nil || !strings.Contains(err.Error(), "read-routes") {
-		t.Fatalf("expected a failed snapshot: %v", err)
-	}
-	check(private, "100", "1300", old.PublicKey)
-	check(public, "200", "1400", next.PublicKey)
+	check(private, serving, old.PublicKey)
+	check(public, staged, next.PublicKey)
 	if err := os.Remove(fault); err != nil {
 		t.Fatal(err)
 	}
-	// Retrying only the snapshot cannot complete the move or advance the baseline.
-	if err := m.exportLiveUpdate("wg0", u.live, plan, true); err != nil {
+	// A withdrawal refreshes grants without completing the table move.
+	if err := m.Revoke("wg0", input, old.PublicKey); err != nil {
 		t.Fatal(err)
 	}
-	check(private, "100", "1300", next.PublicKey)
-	check(public, "200", "1400", next.PublicKey)
-}
-
-func TestEndpointSnapshotCorruptedByPreDown(t *testing.T) {
-	for _, tc := range []struct {
-		name, command string
-		repaired      bool
-	}{
-		{"repaired by PostDown", "mv", true},
-		{"unrepaired by PostDown", "cp", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, input := simulatedTunnel(t)
-			t.Setenv("WG_TEST_HOST", simhost.Dir)
-			input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
-			const path = `"$WG_TEST_HOST/.wg-easy/go-learned-wg0"`
-			input.Hooks.PreDown = `umask 077 && mv "$WG_TEST_HOST/roamed" "$WG_TEST_HOST/link.json" && echo '{' > ` + path
-			input.Hooks.PostDown = tc.command + " " + path + ` "$WG_TEST_HOST/post-down"`
-			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
-			original, err := simhost.Read()
-			if err != nil || original == nil || len(original.Device.Peers) != 1 {
-				t.Fatalf("missing serving peer: %v", err)
-			}
-			endpoint := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 8), Port: 51821}
-			original.Device.Peers[0].Endpoint = endpoint
-			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
-			// The initial admission sees a silent peer. Only the final
-			// device read can carry its address past the failed snapshot.
-			roamed, err := json.Marshal(original)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(simhost.Dir, "roamed"), roamed, 0600); err != nil {
-				t.Fatal(err)
-			}
-			input.Hooks = hooks.Commands{}
-			input.Device.ListenPort = 51901
-			replacement, err := m.RestartTunnel("wg0", vpn.WireGuard, input)
-			if data, readErr := os.ReadFile(filepath.Join(simhost.Dir, "post-down")); readErr != nil || strings.TrimSpace(string(data)) != "{" {
-				t.Fatalf("PostDown did not receive the unreadable snapshot: %v (restart: %v)", readErr, err)
-			}
-			if !tc.repaired {
-				if replacement != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "endpoints") {
-					t.Fatalf("unrepaired snapshot authorized replacement: %t, %v", replacement != nil, err)
-				}
-				if link, err := simhost.Read(); err != nil || link != nil {
-					t.Fatalf("unexpected link after failed admission: %v", err)
-				}
-				return
-			}
-			if err != nil || replacement == nil {
-				t.Fatalf("repaired snapshot rejected: %v", err)
-			}
-			data, err := os.ReadFile(snapshot)
-			var hints state.LearnedEndpoints
-			if err != nil || json.Unmarshal(data, &hints) != nil || hints.Peers[input.Clients[0].PublicKey].String() != endpoint.String() {
-				t.Fatalf("replacement lost the fresh observation: %v (%v)", hints.Peers, err)
-			}
-			if link, err := simhost.Read(); err != nil || link == nil || !link.Up || link.Device.ListenPort != 51901 ||
-				len(link.Device.Peers) != 1 || link.Device.Peers[0].Endpoint != nil {
-				t.Fatalf("expected a passive peer on the new listener: %v", err)
-			}
-		})
+	if o := m.Outcome("wg0"); !o.SyncPending || !o.AccessConfirmed || o.Terminal == nil || o.Terminal.RestartReason != ErrPendingTransport.Error() {
+		t.Fatalf("withdrawal lost pending work: %+v, report %+v", o, o.Terminal)
 	}
-}
-
-func TestRecoverRenamedEndpointSnapshot(t *testing.T) {
-	const path = `"$WG_TEST_HOST/.wg-easy/go-learned-wg-new"`
-	const observe = `cat ` + path + ` >> "$WG_TEST_HOST/hook"`
-	const repair = observe + ` && mv "$WG_TEST_HOST/repaired" ` + path
-	const corrupt = `printf '{' > ` + path
-	for _, tc := range []struct {
-		name, preDown, postDown                 string
-		prepared, unrepaired, closeBeforeRepair bool
-	}{
-		{name: "PreDown", preDown: repair},
-		{name: "PostDown", postDown: repair},
-		{name: "prepared PreDown", preDown: repair, prepared: true},
-		{name: "prepared PostDown", postDown: repair, prepared: true},
-		{name: "during PreDown", preDown: corrupt, postDown: repair, prepared: true},
-		{name: "unrepaired", postDown: observe, unrepaired: true},
-		{name: "unrepaired PostDown close", postDown: observe, unrepaired: true, closeBeforeRepair: true},
-		{name: "unrepaired PreDown close", preDown: observe, unrepaired: true, closeBeforeRepair: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, input := simulatedTunnel(t)
-			t.Setenv("WG_TEST_HOST", simhost.Dir)
-			input.Hooks = hooks.Commands{PreDown: tc.preDown, PostDown: tc.postDown}
-			peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
-			other := simulatedPeer(2, "10.8.0.3", "fd08::3")
-			input.Clients = []ClientSettings{peer, other}
-			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
-			original, err := simhost.Read()
-			if err != nil || original == nil || len(original.Device.Peers) != 2 {
-				t.Fatalf("read serving peers: %v", err)
-			}
-			roamed := netip.MustParseAddrPort("198.51.100.8:51821")
-			original.Device.Peers[0].Endpoint = net.UDPAddrFromAddrPort(roamed)
-			if err := original.Write(); err != nil {
-				t.Fatal(err)
-			}
-			hints := state.LearnedEndpoints{Namespace: original.Namespace, Peers: map[string]netip.AddrPort{
-				other.PublicKey: netip.MustParseAddrPort("198.51.100.9:51821"),
-			}}
-			data, err := json.Marshal(hints)
-			if err != nil {
-				t.Fatal(err)
-			}
-			repairedFile := filepath.Join(simhost.Dir, "repaired")
-			if err := os.WriteFile(repairedFile, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			input.Hooks = hooks.Commands{}
-			// A snapshot can become unreadable after a successful check
-			// but before recovery selects another name.
-			if tc.prepared {
-				if _, err := m.PrepareRestart("wg0", input); err != nil {
-					t.Fatal(err)
-				}
-			}
-			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-new")
-			if tc.preDown != corrupt {
-				if err := os.WriteFile(snapshot, []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			err = m.Recover("wg-new", true)
-			if tc.unrepaired {
-				if !errors.Is(err, io.ErrUnexpectedEOF) {
-					t.Fatalf("unrepaired snapshot accepted: %v", err)
-				}
-				if err := m.Recover("wg-new", true); !errors.Is(err, io.ErrUnexpectedEOF) {
-					t.Fatalf("retry ignored the failed repair: %v", err)
-				}
-				if tc.closeBeforeRepair {
-					if err := m.Close(); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-						t.Fatal(err)
-					}
-					m = NewManager(simhost.Dir)
-					t.Cleanup(func() {
-						if err := m.Close(); err != nil {
-							t.Error(err)
-						}
-					})
-				}
-				if err := os.Rename(repairedFile, snapshot); err != nil {
-					t.Fatal(err)
-				}
-				err = m.Recover("wg-new", true)
-			}
-			if ran, readErr := os.ReadFile(filepath.Join(simhost.Dir, "hook")); readErr != nil || string(ran) != "{" {
-				t.Fatalf("hook did not see the unreadable snapshot exactly once: %q, %v (recovery: %v)", ran, readErr, err)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.StartTunnel("wg-new", vpn.WireGuard, input); err != nil {
-				t.Fatal(err)
-			}
-			hints.Peers[peer.PublicKey] = roamed
-			data, err = os.ReadFile(snapshot)
-			var got state.LearnedEndpoints
-			if err != nil || json.Unmarshal(data, &got) != nil || !maps.Equal(got.Peers, hints.Peers) {
-				t.Fatalf("renamed tunnel lost endpoint hints: %v (%v)", got.Peers, err)
-			}
-		})
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
 	}
+	check(filepath.Join(simhost.Dir, "post.conf"), serving, next.PublicKey)
+	check(public, staged, next.PublicKey)
 }
 
 func TestSuspendedDefaultOwner(t *testing.T) {

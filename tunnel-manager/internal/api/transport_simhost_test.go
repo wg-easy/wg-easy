@@ -73,6 +73,27 @@ func transportSettings() message {
 	return s
 }
 
+func TestPaddedAutomaticMTURequiresProposedClients(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	s := transportSettings()
+	s["kind"] = vpn.AmneziaWG
+	startServing(t, call, s)
+
+	// S4=145 fits the live IPv4 path but leaves only 1275 bytes on the fallback.
+	probe := message{"name": "wg0", "device": message{"amnezia": message{"S4": 145}}}
+	if r := call("tunnel.check", probe); !strings.Contains(r.Error, "clients") {
+		t.Fatalf("expected a missing clients error, got %+v", r)
+	}
+	probe["clients"] = []message{}
+	if r := call("tunnel.check", probe); !strings.Contains(r.Error, "below the IPv6 minimum") {
+		t.Fatalf("expected an empty proposal to use the fallback path, got %+v", r)
+	}
+	probe["clients"] = []message{{"publicKey": s["clients"].([]message)[0]["publicKey"], "serverEndpoint": nil}}
+	if r := call("tunnel.check", probe); r.Error != "" {
+		t.Fatalf("retained peer lost its learned endpoint: %s", r.Error)
+	}
+}
+
 func saveTransport(t *testing.T, call func(string, message) reply, s message, fault string) reply {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(simhost.Dir, "fault"), []byte(fault), 0600); err != nil {

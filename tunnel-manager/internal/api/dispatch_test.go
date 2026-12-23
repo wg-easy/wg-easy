@@ -136,7 +136,10 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 		{reconcileMethod, `{"intent":"restart"}`, "restart"},
 		{reconcileMethod, `{"intent":"restart","resume":{"operation":"activate"}}`, "restart"},
 		{reconcileMethod, `{"intent":"boot","resume":{"operation":"recover"}}`, "boot"},
+		{reconcileMethod, `{"unexpected":true,"intent":"save"}`, "save"},
 		{"tunnel.check", "", ""},
+		{verifyMethod, "", ""},
+		{"unknown", "", ""},
 	}
 	input := make(chan readResult, len(requests)+1)
 	for i, entry := range requests {
@@ -165,12 +168,12 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 		}
 		if entry.intent == "" {
 			if got.Outcome != nil {
-				t.Fatal("check returned a lifecycle outcome")
+				t.Fatalf("%s returned a lifecycle outcome", entry.method)
 			}
 			continue
 		}
 		o := got.Outcome
-		if o == nil || o.Operation != "reconcile" || string(o.Intent) != entry.intent || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || o.Next != "recover" {
+		if o == nil || o.Operation != "reconcile" || string(o.Intent) != entry.intent || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || !o.RestartRequired || o.Next != "recover" {
 			t.Errorf("canceled %s must not confirm any effects: %+v", entry.intent, o)
 		}
 	}

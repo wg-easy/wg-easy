@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
 )
@@ -31,14 +32,18 @@ func TestWithdrawalAtEOF(t *testing.T) {
 				output.Close()
 			}()
 			s := servingSettings()
-			s["hooks"] = message{"preDown": `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/down.json"`}
+			kept := pendingPeer()
+			delete(kept, "serverEndpoint")
+			s["clients"] = append(s["clients"].([]message), kept)
+			s["hooks"] = message{"preDown": `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/down.json" && cp "$CONFIG_FILE" "$WG_TEST_HOST/down.conf"`}
 			startServing(t, rpc(t, requests, replies), s)
 			// No final newline. The dispatcher receives this command and
 			// the read error together, before the lifecycle worker can accept it.
-			key := s["clients"].([]message)[0]["publicKey"]
+			key := s["clients"].([]message)[0]["publicKey"].(string)
 			intent := test
+			var readErr error
 			if test == "read-error" {
-				intent = "revoke"
+				intent, readErr = "revoke", io.ErrUnexpectedEOF
 			}
 			line, err := json.Marshal(message{"id": 1, "method": "tunnel.reconcile", "params": message{
 				"name": "wg0", "intent": intent, "revokedKeys": []any{key},
@@ -48,10 +53,6 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			}
 			if _, err := requests.Write(line); err != nil {
 				t.Fatal(err)
-			}
-			var readErr error
-			if test == "read-error" {
-				readErr = io.ErrUnexpectedEOF
 			}
 			requests.CloseWithError(readErr)
 			data, err := io.ReadAll(replies)
@@ -65,18 +66,39 @@ func TestWithdrawalAtEOF(t *testing.T) {
 				if len(data) != 0 {
 					t.Fatalf("unexpected reply after read failure: %s", data)
 				}
+				// Leave PreDown pending after the device withdrawal. The next
+				// process must recover the verified grants from the same volume.
+				path := os.Getenv("PATH")
+				t.Setenv("PATH", t.TempDir())
+				if err := m.Close(); !errors.Is(err, hooks.ErrNotStarted) {
+					t.Fatalf("expected unstarted PreDown: %v", err)
+				}
+				t.Setenv("PATH", path)
+				call, _ := session(t, managerOnCurrentHost(t))
+				begin(t, call, "boot", "cold")
 			} else {
 				var result reply
-				if err := json.Unmarshal(data, &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
+				if err := json.Unmarshal(data, &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed || string(result.Outcome.Intent) != intent {
 					t.Fatalf("canceled withdrawal reported success: %s", data)
 				}
-			}
-			if err := m.Close(); err != nil {
-				t.Fatal(err)
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			// Only revoke and maintain can carry removal targets.
-			if kept := len(observedPreDown(t).Device.Peers) != 0; kept != (intent == "restart" || intent == "save") {
+			want := 1
+			if intent == "restart" || intent == "save" {
+				want = 2
+			}
+			keptKey := kept["publicKey"].(string)
+			peers := observedPreDown(t).Device.Peers
+			if len(peers) != want || (want == 1 && peers[0].PublicKey.String() != keptKey) {
 				t.Fatalf("unexpected PreDown grants for canceled %s", intent)
+			}
+			conf, err := os.ReadFile(filepath.Join(simhost.Dir, "down.conf"))
+			if err != nil || strings.Count(string(conf), "[Peer]") != want ||
+				!strings.Contains(string(conf), keptKey) || strings.Contains(string(conf), key) != (want == 2) {
+				t.Fatalf("unexpected PreDown configuration for canceled %s: %v", intent, err)
 			}
 		})
 	}
@@ -209,6 +231,9 @@ func TestRejectedRestartPendingDefault(t *testing.T) {
 			report := r.Outcome.Terminal
 			if report == nil || report.Scope != "startup" || report.Rejection != "network" || report.State != "previous" {
 				t.Fatalf("lost the rejected network during reconciliation: %+v", report)
+			}
+			if path != "fallback" && report.RestartReason != network.ErrPendingDefaultRoutes.Error() {
+				t.Fatalf("replacement lost the pending default route: %+v", report)
 			}
 			if path == "already-reported" && r.Outcome.StagedOnly {
 				t.Fatalf("lost a reported gateway change: %+v", r)

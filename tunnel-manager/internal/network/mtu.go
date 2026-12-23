@@ -66,31 +66,24 @@ func (m *Manager) checkLiveEndpoints(ctx context.Context, name string, s tunnelC
 		return err
 	}
 	paths := routeEndpoints{listenPort: int(s.Device.ListenPort), firewallMark: device.FirewallMark, userspace: m.generation(name).runtime.daemon != nil}
-	peerCount := len(s.peers)
-	if s.peers == nil {
-		// A device-only save keeps every peer.
-		paths.endpoints = device.Endpoints()
-		peerCount = len(device.Peers)
-	} else {
-		var checkMTU func(netip.AddrPort) error
-		if staged {
-			link, err := m.activeLinkContext(ctx, name)
-			if err != nil {
-				return err
-			}
-			checkMTU = paths.stagedEndpointCheck(ctx, link, device, s.DisableIPv6)
+	var checkMTU func(netip.AddrPort) error
+	if staged {
+		link, err := m.activeLinkContext(ctx, name)
+		if err != nil {
+			return err
 		}
-		paths.endpoints = control.LiveEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
-			if err := paths.checkPoolEndpoint(ctx, m.generation(name).link.index, s.addresses, ep); err != nil || checkMTU == nil {
-				return err
-			}
-			return checkMTU(ep)
-		})
+		checkMTU = paths.stagedEndpointCheck(ctx, link, device, s.DisableIPv6)
 	}
+	paths.endpoints = control.LiveEndpoints(ctx, s.peers, device.Peers, func(ep netip.AddrPort) error {
+		if err := paths.checkPoolEndpoint(ctx, m.generation(name).link.index, s.addresses, ep); err != nil || checkMTU == nil {
+			return err
+		}
+		return checkMTU(ep)
+	})
 	if padding == 0 {
 		return nil
 	}
-	inputs := paths.mtuInputs(peerCount, padding)
+	inputs := paths.mtuInputs(len(s.peers), padding)
 	inputs.disableIPv6 = s.DisableIPv6
 	previous := m.generation(name).base.autoMTU
 	if padding != device.TransportPadding {

@@ -13,6 +13,7 @@ import { post } from '../helpers/request';
 import { simulatedManager } from '../helpers/simulatedManager';
 
 import updateDefaults from '#server/api/admin/userconfig.post';
+import updateClient from '#server/api/client/[clientId]/index.post';
 import createClientRoute from '#server/api/client/index.post';
 import { setDatabase } from '#db';
 import * as schema from '#db/schema';
@@ -103,10 +104,22 @@ async function upgrade(source: (typeof baselines)[number], changed = false) {
   };
 }
 
-test('retains fractional defaults on upgrade but requires repair before creating an AmneziaWG profile', async () => {
+test('preserves conflicting 15.5 junk sizes but requires valid defaults for new AmneziaWG profiles', async () => {
   const { store, readDevice } = await upgrade('quick');
   Object.assign(WG_ENV, { WG_KIND: 'amneziawg' });
   await vpn.start();
+  const rename = post('client/1', {
+    ...(await store.clients.getPublic(1)),
+    name: 'Renamed',
+  });
+  rename.context.params = { clientId: '1' };
+  await updateClient(rename);
+  expect(await store.clients.getPublic(1)).toMatchObject({
+    name: 'Renamed',
+    jMin: 10,
+    jMax: 9,
+  });
+
   const create = () =>
     createClientRoute(post('client', { name: 'New client', expiresAt: null }));
   const defaults = { ...(await store.userConfigs.get()), host: 'new.example' };
@@ -114,13 +127,13 @@ test('retains fractional defaults on upgrade but requires repair before creating
   const before = await readDevice();
   await expect(create()).rejects.toMatchObject({
     status: 422,
-    message: expect.stringMatching(/Jc.*Jmin.*Jmax/i),
+    message: expect.stringMatching(/Jc.*Jmin.*Jmax must be at least Jmin/),
   });
   expect(await store.userConfigs.get()).toMatchObject({
     host: 'new.example',
     defaultJC: 7.5,
     defaultJMin: 10.5,
-    defaultJMax: 900.5,
+    defaultJMax: null,
   });
   expect(await store.clients.getAll()).toHaveLength(2);
   expect(await readDevice()).toEqual(before);

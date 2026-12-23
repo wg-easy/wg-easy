@@ -86,7 +86,7 @@ func (m *Manager) planUpdate(request reconciliation, saved tunnelConfig, replaci
 	plan, err = g.planUpdate(request.Name, saved)
 	// Even a rejected restart can be the first observation of a changed
 	// gateway. A later grant read can be a restricted fallback.
-	if e := request.current; e != nil && e.step.input() != requestGrants && err == nil && plan.routeErr == nil {
+	if e := request.current; e.step.input() != requestGrants && err == nil && plan.routeErr == nil {
 		e.defaultsPending = new(plan.pending == ErrPendingDefaultRoutes)
 	}
 	return plan, err

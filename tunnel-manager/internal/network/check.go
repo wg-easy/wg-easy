@@ -80,11 +80,12 @@ func (m *Manager) Check(p SaveProbe) error {
 	if s.MTU != 0 || s.Device.TransportPadding() == 0 {
 		return nil
 	}
-	if p.Clients != nil {
-		s.peers = make([]vpn.Peer, len(p.Clients))
-		for i, client := range p.Clients {
-			s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
-		}
+	if p.Clients == nil {
+		return errors.New("padded automatic MTU check requires a clients array")
+	}
+	s.peers = make([]vpn.Peer, len(p.Clients))
+	for i, client := range p.Clients {
+		s.peers[i] = vpn.Peer{PublicKey: client.PublicKey, Endpoint: client.ServerEndpoint}
 	}
 	return withMTUGuidance(m.checkLiveEndpoints(ctx, r.Name, s, false))
 }
@@ -172,6 +173,13 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	}
 	defer j.Release()
 	link := &m.generation(record.Name).link
+	// A retained link can still roam or lose its last peer after a rejected
+	// restart. Leave an unreadable snapshot intact for inspection.
+	if link.hintsUncertain {
+		if _, err := j.ReadLearned(record.Name, record.Namespace); err != nil {
+			return err
+		}
+	}
 	err = saveLearned(j, record, peers)
 	if err == nil && link.hintsUncertain && len(peers) == 0 {
 		// A previous removal can be visible but still need a directory sync.

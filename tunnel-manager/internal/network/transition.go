@@ -173,13 +173,13 @@ func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error
 // even when a previous manager wrote it. After release the old interface is
 // no longer a valid selector, even when no PostDown command was armed.
 func (remaining lifecyclePlan) recheck(x *teardown, phase transitionPhase) error {
-	if !x.sameNamespace {
+	if !x.sameNamespace || x.record.Failed != "" {
 		return nil
 	}
 	if x.proposal == nil {
 		// A surviving inherited link needs the same removal checks. A
 		// shutdown or fail-closed stop must still retire the device.
-		if phase == afterPreDown && x.link != nil && x.replacement != "" && x.mode != shutdownTeardown && x.record.Failed == "" {
+		if phase == afterPreDown && x.link != nil && x.replacement != "" && x.mode != shutdownTeardown {
 			a := admission{m: x.m, ctx: x.m.cleanupContext, phase: phase, name: x.name, old: x.record, inherited: x.inherited}
 			if err := remaining.admit(&a); err != nil {
 				return errors.Join(err, x.m.suspendGeneration(x.name, x.record))

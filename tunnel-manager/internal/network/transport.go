@@ -47,7 +47,9 @@ func (a *admission) endpoints() error {
 		// Read eligible snapshots before persisting the admission result.
 		// Otherwise rewriting a cached hint makes it newer than a snapshot
 		// under a former name.
+		link := &m.generation(name).link
 		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil {
+			link.hintsUncertain = true
 			return err
 		}
 		live, err := m.recoveredStats(m.sessionContext, r)
@@ -57,7 +59,6 @@ func (a *admission) endpoints() error {
 		// A live observation wins over the journal, then the cached hint.
 		// Keep fresher hints for silent peers on the serving link if
 		// admission rejects the replacement.
-		link := &m.generation(name).link
 		inheritEndpoints(live, a.routes.learned)
 		inheritEndpoints(live, link.learned)
 		if !link.hintsSaved(a.routes.learned) {

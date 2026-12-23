@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
@@ -36,6 +38,29 @@ func simulatedTunnel(t *testing.T) (*Manager, Startup) {
 		Firewall: &firewall.Config{Enabled: new(false)}, RoutingTable: "off", Clients: []ClientSettings{},
 	}}
 	return m, input
+}
+
+func TestSessionEndStartsShutdownBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s := simulatedTunnel(t)
+		_, _, end := m.OpenSession()
+		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+		// If dispatch exits before receiving EOF, ending the session
+		// is itself the disconnect. Close cannot restart the clock.
+		end()
+		time.Sleep(8 * time.Second)
+		if err := m.Close(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("close after the shutdown budget expired: %v", err)
+		}
+		fresh := NewManager(simhost.Dir)
+		defer fresh.Close()
+		if err := fresh.Recover("wg0", false); err != nil {
+			t.Fatal(err)
+		}
+		if link, err := simhost.Read(); err != nil || link != nil {
+			t.Fatalf("recovered tunnel after interrupted shutdown: %+v, %v", link, err)
+		}
+	})
 }
 
 func TestRecoveryFinishesPrivateCleanupAfterPostDown(t *testing.T) {

@@ -40,7 +40,14 @@ func requireAmneziaS4(t *testing.T, m *network.Manager, name string) {
 }
 
 func deviceProbe(name string, s network.Startup) network.SaveProbe {
-	return network.SaveProbe{Name: name, Device: &network.ProbeDevice{Amnezia: s.Device.Amnezia}}
+	probe := network.SaveProbe{
+		Name: name, MTU: s.MTU, Device: &network.ProbeDevice{Amnezia: s.Device.Amnezia},
+		Clients: make([]network.ProbeClient, len(s.Clients)),
+	}
+	for i, c := range s.Clients {
+		probe.Clients[i] = network.ProbeClient{PublicKey: c.PublicKey, ServerEndpoint: c.ServerEndpoint}
+	}
+	return probe
 }
 
 func TestAmneziaCapabilityPreflight(t *testing.T) {
@@ -513,14 +520,7 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	}
 
 	// The admin save runs before SQLite publishes this setting to clients.
-	saveCheck := func() error {
-		probe := deviceProbe(name, s)
-		probe.MTU = s.MTU
-		for _, c := range s.Clients {
-			probe.Clients = append(probe.Clients, network.ProbeClient{PublicKey: c.PublicKey, ServerEndpoint: c.ServerEndpoint})
-		}
-		return m.Check(probe)
-	}
+	saveCheck := func() error { return m.Check(deviceProbe(name, s)) }
 	runCommand(t, "ip", "route", "add", "default", "dev", "narrow")
 	s.Device.Amnezia.S4 = new(100)
 	s.Clients[0].ServerEndpoint = new("10.8.0.77:51820")
@@ -541,12 +541,9 @@ func TestAmneziaMTUPreflightPreservesServingDevice(t *testing.T) {
 	// path and must reserve IPv6 outer headers for the unknown next endpoint.
 	s.Clients[0].ServerEndpoint = nil
 	s.Device.Amnezia.S4 = new(145)
-	deviceOnly := deviceProbe(name, s)
-	if err := m.Check(deviceOnly); err != nil {
-		t.Fatalf("device-only save dropped the live IPv4 path: %v", err)
-	}
-	deviceOnly.Clients = []network.ProbeClient{}
-	assertRejected(m.Check(deviceOnly))
+	empty := deviceProbe(name, s)
+	empty.Clients = []network.ProbeClient{}
+	assertRejected(m.Check(empty))
 	if err := saveCheck(); err != nil {
 		t.Fatalf("padding save dropped the learned IPv4 path: %v", err)
 	}

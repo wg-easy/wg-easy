@@ -269,58 +269,60 @@ test.each([
   }
 );
 
-test.each([null, 9])(
-  'preserves a legacy fractional minimum above %s only while both bounds are unchanged',
-  async (max) => {
+test.each([
+  [10, 9, 9, 9],
+  [10, null, 10, 11],
+  [10.5, 9, 10.5, 11],
+  [10.5, null, 0, null],
+] as const)(
+  'preserves legacy junk sizes (%s, %s) until repaired to (%s, %s)',
+  async (min, max, repairedMin, repairedMax) => {
     const store = await settingsFixture('amneziawg');
-    await store.clients.update(1, { jMin: 10.5, jMax: max });
-    await store.userConfigs.update({ defaultJMin: 10.5, defaultJMax: max });
+    await store.clients.update(1, { jMin: min, jMax: max });
+    await store.userConfigs.update({ defaultJMin: min, defaultJMax: max });
     const form = { ...(await store.clients.getPublic(1)), name: 'Renamed' };
     const defaults = {
       ...(await store.userConfigs.get()),
       host: 'new.example',
     };
-    const client = (jMax: number | null) => saveClient({ ...form, jMax });
-    const config = (defaultJMax: number | null) =>
-      updateDefaults(post('admin/userconfig', { ...defaults, defaultJMax }));
+    const client = (jMin: number, jMax: number | null) =>
+      saveClient({ ...form, jMin, jMax });
+    const config = (defaultJMin: number, defaultJMax: number | null) =>
+      updateDefaults(
+        post('admin/userconfig', { ...defaults, defaultJMin, defaultJMax })
+      );
 
-    await client(max);
-    await config(max);
+    await client(min, max);
+    await config(min, max);
     expect(await store.clients.getPublic(1)).toMatchObject({
       name: form.name,
-      jMin: 10.5,
+      jMin: min,
       jMax: max,
     });
     expect(await store.userConfigs.get()).toMatchObject({
       host: defaults.host,
-      defaultJMin: 10.5,
+      defaultJMin: min,
       defaultJMax: max,
     });
+
     for (const edit of [client, config]) {
-      await expect(edit(10)).rejects.toMatchObject({ status: 400 });
-      await edit(11);
-      await expect(edit(max)).rejects.toMatchObject({ status: 400 });
+      await expect(edit(11, max)).rejects.toMatchObject({ status: 400 });
+      await expect(edit(min, 8)).rejects.toMatchObject({ status: 400 });
+      await edit(repairedMin, repairedMax);
+      getCurrentUser.mockResolvedValueOnce({ id: 2, role: 2 });
+      await expect(edit(min, max)).rejects.toMatchObject({ status: 403 });
+      await expect(edit(min, max)).rejects.toMatchObject({ status: 400 });
     }
+    expect(await store.clients.getPublic(1)).toMatchObject({
+      jMin: repairedMin,
+      jMax: repairedMax,
+    });
+    expect(await store.userConfigs.get()).toMatchObject({
+      defaultJMin: repairedMin,
+      defaultJMax: repairedMax,
+    });
   }
 );
-
-test('requires repair of conflicting whole-number junk sizes on AmneziaWG edits', async () => {
-  const store = await settingsFixture('amneziawg');
-  await store.clients.update(1, { jMin: 10, jMax: 9 });
-  await store.userConfigs.update({ defaultJMin: 10, defaultJMax: 9 });
-  await expect(
-    saveClient(await store.clients.getPublic(1))
-  ).rejects.toMatchObject({
-    status: 400,
-    message: 'validation.junkSizeBounds',
-  });
-  await expect(
-    updateDefaults(post('admin/userconfig', await store.userConfigs.get()))
-  ).rejects.toMatchObject({
-    status: 400,
-    message: 'validation.junkSizeBounds',
-  });
-});
 
 test('reports invalid junk size bounds and packet defaults before contacting the tunnel manager', async () => {
   getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
@@ -349,6 +351,7 @@ test('reports invalid junk size bounds and packet defaults before contacting the
 
 test.each([
   ['jC', 0],
+  ['jMax', 9],
   ['h1', '0'],
   ['h4', '8-2147483648'],
 ] as const)(
@@ -357,7 +360,15 @@ test.each([
     getCurrentUser.mockResolvedValue({ id: 1, role: 1 });
     Object.assign(WG_ENV, { WG_KIND: 'amneziawg' });
     const { store } = await vpnFixture();
-    const valid = { jC: 1, h1: '5', h2: '6', h3: '7', h4: '8-2147483647' };
+    const valid = {
+      jC: 1,
+      jMin: 10,
+      jMax: 11,
+      h1: '5',
+      h2: '6',
+      h3: '7',
+      h4: '8-2147483647',
+    };
     const invalid = { ...valid, [field]: value };
     await store.interfaces.update(invalid);
     vi.spyOn(console, 'error').mockImplementation(() => {});

@@ -485,6 +485,7 @@ func TestFailedCloseReleasesLinkOwnership(t *testing.T) {
 	if closeErr == nil {
 		t.Fatal("close succeeded with an unsafe journal directory")
 	}
+	m = testManager(t, dir)
 	// Reacquiring the volume for a different name cannot reactivate the old link.
 	if err := m.Stop("wg-absent"); err != nil {
 		t.Fatal(err)

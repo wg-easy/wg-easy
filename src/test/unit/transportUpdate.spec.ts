@@ -181,9 +181,12 @@ test.each(['kernel', 'userspace'])(
   }
 );
 
-async function changingEndpoint(pathMtu: number) {
+async function changingEndpoint(
+  pathMtu: number,
+  protocol: 'amneziawg' | 'wireguard' = 'amneziawg'
+) {
   const host = await simulatedHost('', {
-    protocol: 'amneziawg',
+    protocol,
     serverEndpoint: 'peer.test:51821',
     dns: '198.51.100.76',
   });
@@ -218,6 +221,36 @@ test.each([
     });
   }
 );
+
+test('a firewall-only probe leaves the first DNS answer for the live update', async () => {
+  const { readDevice, store } = await changingEndpoint(1480, 'wireguard');
+  await saveInterface({
+    ...(await store.interfaces.get()),
+    firewallEnabled: true,
+  });
+  expect(await readDevice()).toMatchObject({ endpoint: '198.51.100.77:51821' });
+});
+
+test('padded automatic MTU ignores a disabled peer still on the device', async () => {
+  const { readDevice, store } = await simulatedHost('', {
+    protocol: 'amneziawg',
+    serverEndpoint: '198.51.100.1:51821',
+  });
+  const serving = await readDevice();
+  const saved = await store.interfaces.get();
+  await store.clients.setEnabled([1], false);
+
+  // S4=145 would fit the stale IPv4 path. The empty proposal needs IPv6 headroom.
+  await expect(saveInterface({ ...saved, mtu: null, s4: 145 })).rejects.toThrow(
+    /S4=145.*below the IPv6 minimum/
+  );
+  expect(await store.interfaces.get()).toEqual(saved);
+  expect(await readDevice()).toEqual(serving);
+
+  await saveInterface({ ...saved, mtu: null, s4: 140 });
+  expect(await store.interfaces.get()).toMatchObject({ mtu: null, s4: 140 });
+  expect(await readDevice()).toMatchObject({ peers: [], padding: 0 });
+});
 
 test('padded automatic MTU checks the proposed path before saving and resolves the live snapshot separately', async () => {
   const { control, readDevice, store } = await changingEndpoint(1360);

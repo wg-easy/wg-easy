@@ -11,7 +11,7 @@ import (
 )
 
 func (m *Manager) PrepareRestart(name string, input Startup) (*startPlan, error) {
-	return m.prepareRestart(reconciliation{Name: name}, input)
+	return m.prepareRestart(reconciliation{Name: name, Intent: restart, current: &event{step: replace}}, input)
 }
 
 // Start a verified, published generation before interrupting the next command.
@@ -97,7 +97,9 @@ func (m *Manager) runFixture(r *ReconcileRequest, kind string, s Startup, pause 
 	}
 }
 
+// Host fixtures can give an operation and final cleanup a short deadline.
 func (m *Manager) BeginSession(ctx context.Context) func() {
+	m.closeDeadline, _ = ctx.Deadline()
 	return m.beginSession(ctx)
 }
 

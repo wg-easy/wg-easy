@@ -522,6 +522,7 @@ func rejectedRoamingRestart(t *testing.T, roamBack bool) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
+	m = testManager(t, dir)
 	runCommand(t, "ip", "link", "add", "wan", "type", "dummy")
 	runCommand(t, "ip", "link", "set", "wan", "up")
 	runCommand(t, "ip", "route", "add", "default", "dev", "wan")

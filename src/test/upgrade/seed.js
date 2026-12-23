@@ -60,7 +60,7 @@ test('write a two-client installation using this revision', async () => {
       await store.userConfigs.update({
         defaultJC: 7.5,
         defaultJMin: 10.5,
-        defaultJMax: 900.5,
+        defaultJMax: null,
       });
     }
     await store.hooks.update({
@@ -85,6 +85,9 @@ test('write a two-client installation using this revision', async () => {
         userId: 1,
         interfaceId: 'wg0',
         name: 'Client ' + id,
+        ...(process.env.WG_PREVIOUS_MANAGER === 'quick' && id === 1
+          ? { jMin: 10, jMax: 9 }
+          : {}),
         enabled: true,
         ipv4Address: id === 1 ? '10.8.0.42' : '10.8.0.11',
         ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:' + (id + 1),

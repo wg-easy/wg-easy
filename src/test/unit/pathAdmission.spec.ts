@@ -3,10 +3,19 @@ import { join } from 'node:path';
 
 import { expect, onTestFinished, test } from 'vitest';
 
+import { vpnDatabaseFixture } from '../helpers/database';
 import { checkSequence, earlyConflict } from '../helpers/lifecycleModel';
-import { restartAndVerify, simulatedHost } from '../helpers/simulatedHost';
+import {
+  disableInHook,
+  restartAndVerify,
+  simulatedHost,
+  unpublishedAfterDown,
+} from '../helpers/simulatedHost';
+import { simulatedManager } from '../helpers/simulatedManager';
 import { testKey } from '../helpers/wireguardKeys';
 
+import { setDatabase } from '#db';
+import { createStore } from '#db/store';
 import * as lifecycle from '#server/features/vpn/lifecycle';
 import { WG_ENV } from '#server/utils/config';
 
@@ -22,14 +31,26 @@ async function readLink(dir: string) {
   return JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
 }
 
+async function roamedLink(dir: string) {
+  const link = await readLink(dir);
+  link.Device.Peers[0].Endpoint = { IP: '198.51.100.8', Port: 51821 };
+  return JSON.stringify(link);
+}
+
+function repairSnapshot(path: string, key: string, endpoint: string) {
+  const snapshot = { namespace: 'simulated', peers: { [key]: endpoint } };
+  return writeFile(path, JSON.stringify(snapshot) + '\n  ', { mode: 0o600 });
+}
+
 test.each([
-  ['none', '{', /wg0.*unexpected EOF/],
-  ['preDown', '{', /wg0.*unexpected EOF/],
-  ['postDown', '{', /wg0.*unexpected EOF/],
-  ['postDown', '{"namespace":"simhost","peers":{}}junk', /wg0.*trailing data/],
+  ['none', 'wg0', '{'],
+  ['preDown', 'wg0', '{'],
+  ['postDown', 'wg0', '{'],
+  ['postDown', 'wg0', '{"namespace":"simulated","peers":{}}junk'],
+  ['postDown', 'wg-old', '{"namespace":"simulated","peers":{}}\n{}'],
 ] as const)(
-  'rejects a corrupt endpoint snapshot before shutdown with hook %s and contents %s',
-  async (hook, contents, cause) => {
+  'rejects a corrupt endpoint snapshot before shutdown with hook %s for %s and contents %s',
+  async (hook, name, contents) => {
     const { dir, driver, store, observe, live } = await simulatedHost(
       hook === 'preDown' ? 'true' : '',
       {
@@ -38,12 +59,14 @@ test.each([
       }
     );
     const staged = await driver.step('save');
-    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    const snapshot = join(dir, '.wg-easy/go-learned-' + name);
     await writeFile(snapshot, contents, { mode: 0o600 });
     await store.clients.setEnabled([1], false);
 
     await expect(lifecycle.restart()).rejects.toMatchObject({
-      message: expect.stringMatching(cause),
+      message: expect.stringMatching(
+        new RegExp(`decode endpoint snapshot for ${name}: \\S`)
+      ),
       outcome: {
         generation: 'retained',
         ready: true,
@@ -65,6 +88,7 @@ test.each([
       restartRequired: true,
     });
 
+    expect(await readFile(snapshot, 'utf8')).toBe(contents);
     await unlink(snapshot);
     const next = await driver.step('restart');
     expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
@@ -76,6 +100,288 @@ test.each([
       publications: 1,
       hookRuns: hook === 'none' ? 0 : 1,
       restartRequired: false,
+    });
+  }
+);
+
+const recordAfterDeletion =
+  'test ! -e "$WG_TEST_HOST/link.json" && echo gone >> "$WG_TEST_HOST/post"';
+
+test.each([
+  ['absent', ''],
+  ['no-op', 'true'],
+  ['observable', recordAfterDeletion],
+] as const)(
+  'retains the link when PreDown leaves an unreadable snapshot with %s PostDown',
+  async (kind, postDown) => {
+    const { dir, driver, control, live, observe } = await simulatedHost(
+      disableInHook + ' && mkdir "$WG_TEST_HOST/.wg-easy/go-learned-wg0"',
+      { postDown }
+    );
+    const staged = await driver.step('save');
+    await control('post');
+    const post = () => readFile(join(dir, 'post'), 'utf8');
+
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      message: expect.stringMatching(/wg0.*unsafe/),
+      outcome: {
+        generation: 'retained',
+        ready: false,
+        accessConfirmed: true,
+        restartRequired: true,
+      },
+    });
+    expect(await live()).toEqual({
+      generation: driver.original,
+      port: 51820,
+      peers: [],
+    });
+    expect(await observe()).toMatchObject(unpublishedAfterDown(staged.profile));
+    expect(await post()).toBe('');
+
+    await rmdir(join(dir, '.wg-easy/go-learned-wg0'));
+    await restartAndVerify(driver, []);
+    expect(await post()).toBe(kind === 'observable' ? 'gone\n' : '');
+  }
+);
+
+test('uses a repaired snapshot for a silent peer and prefers a fresh observation on retry', async () => {
+  const { dir, driver, control } = await simulatedHost(
+    'mkdir "$WG_TEST_HOST/.wg-easy/go-learned-wg-old"',
+    { postDown: 'true' }
+  );
+  await driver.step('save');
+  await expect(lifecycle.restart()).rejects.toMatchObject({
+    message: expect.stringMatching(/wg-old.*unsafe/),
+    outcome: { generation: 'retained', ready: false },
+  });
+  const snapshot = join(dir, '.wg-easy/go-learned-wg-old');
+  await rmdir(snapshot);
+  await repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+  await control('link.json', await roamedLink(dir));
+  await restartAndVerify(driver);
+  expect((await readLink(dir)).Device.Peers[0].Endpoint).toBeNull();
+  const hints = await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8');
+  expect(JSON.parse(hints).peers[driver.key]).toBe('198.51.100.8:51821');
+});
+
+test.each(['missing', 'down'])(
+  'reports a %s link when a snapshot fails after PreDown',
+  async (state) => {
+    const change = state === 'missing' ? 'rm link.json' : 'mv down link.json';
+    const { dir, driver, control, observeDevice } = await simulatedHost(
+      'cd "$WG_TEST_HOST" && mkdir .wg-easy/go-learned-wg0 && ' + change,
+      { postDown: recordAfterDeletion }
+    );
+    await driver.step('save');
+    await control(
+      'down',
+      JSON.stringify({ ...(await readLink(dir)), Up: false })
+    );
+    await control('post');
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      message: expect.stringMatching(/wg0.*unsafe/),
+      outcome: {
+        generation: state === 'missing' ? 'absent' : 'unknown',
+        ready: false,
+        restartRequired: true,
+      },
+    });
+    expect(await observeDevice(false)).toMatchObject({
+      generation: state === 'missing' ? null : driver.original,
+    });
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe('');
+    await rmdir(join(dir, '.wg-easy/go-learned-wg0'));
+    await restartAndVerify(driver);
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe('gone\n');
+  }
+);
+
+const corruptSnapshot = `umask 077 && echo '{' > "$WG_TEST_HOST/.wg-easy/go-learned-wg0"`;
+
+test.each([
+  ['missing', 'false', null],
+  [
+    'corrupt',
+    corruptSnapshot + ' && false',
+    /decode endpoint snapshot for wg0/,
+  ],
+  [
+    'unsafe former',
+    'mkdir "$WG_TEST_HOST/.wg-easy/go-learned-wg-old" && false',
+    /wg-old.*unsafe/,
+  ],
+] as const)(
+  'finishes teardown and holds for inspection when PreDown fails (snapshot %s)',
+  async (kind, preDown, snapshotError) => {
+    const { dir, driver, observeDevice } = await simulatedHost(preDown, {
+      postDown: recordAfterDeletion,
+    });
+    await driver.step('save');
+    const restart = lifecycle.restart();
+    await expect(restart).rejects.toMatchObject({
+      message: expect.stringContaining('PreDown failed'),
+      outcome: { generation: 'absent', ready: false, inspectionHold: true },
+    });
+    if (snapshotError) {
+      await expect(restart).rejects.toThrow(snapshotError);
+    }
+    expect((await observeDevice()).generation).toBeNull();
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe('gone\n');
+    if (kind === 'corrupt') {
+      const path = join(dir, '.wg-easy/go-learned-wg0');
+      expect(await readFile(path, 'utf8')).toBe('{\n');
+      await unlink(path);
+    } else if (kind === 'unsafe former') {
+      await rmdir(join(dir, '.wg-easy/go-learned-wg-old'));
+    }
+    await restartAndVerify(driver);
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe('gone\n');
+  }
+);
+
+test.each([
+  ['maintenance', 'before'],
+  ['maintenance', 'during'],
+  ['shutdown', 'before'],
+  ['shutdown', 'during'],
+] as const)(
+  'preserves a corrupt snapshot through %s when a peer roams %s PreDown',
+  async (action, when) => {
+    const before = when === 'before';
+    const { dir, driver, control, live, observeDevice } = await simulatedHost(
+      before
+        ? 'true'
+        : 'cd "$WG_TEST_HOST" && mv roamed link.json && ' + corruptSnapshot,
+      { postDown: recordAfterDeletion }
+    );
+    const staged = await driver.step('save');
+    await control(before ? 'link.json' : 'roamed', await roamedLink(dir));
+    await control('post');
+    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    if (before) {
+      await writeFile(snapshot, '{\n', { mode: 0o600 });
+    }
+    const failure = /decode endpoint snapshot for wg0/;
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      message: expect.stringMatching(failure),
+      outcome: { generation: 'retained', ready: before },
+    });
+    expect(await live()).toEqual({
+      generation: driver.original,
+      port: 51820,
+      peers: staged.peers,
+    });
+    if (action === 'shutdown') {
+      await expect(lifecycle.stop()).rejects.toThrow(
+        'Tunnel manager exited (1)'
+      );
+      expect((await observeDevice()).generation).toBeNull();
+    } else {
+      await expect(lifecycle.maintain()).rejects.toThrow(failure);
+      expect((await live()).generation).toEqual(driver.original);
+    }
+    expect(await readFile(snapshot, 'utf8')).toBe('{\n');
+    await expect(lifecycle.restart()).rejects.toThrow(failure);
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe(
+      action === 'shutdown' ? 'gone\n' : ''
+    );
+    await repairSnapshot(snapshot, driver.key, '198.51.100.9:51821');
+    await restartAndVerify(driver);
+    expect(await readFile(join(dir, 'post'), 'utf8')).toBe('gone\n');
+    expect(JSON.parse(await readFile(snapshot, 'utf8')).peers[driver.key]).toBe(
+      action === 'shutdown' ? '198.51.100.9:51821' : '198.51.100.8:51821'
+    );
+  }
+);
+
+test.each([
+  'roaming',
+  'silent',
+  'roaming during PreDown',
+  'roaming during failed PreDown',
+])(
+  'recovers a peer after repairing a rename on a reopened volume (%s)',
+  async (peer) => {
+    const failedHook = peer === 'roaming during failed PreDown';
+    const duringHook = failedHook || peer === 'roaming during PreDown';
+    const { dir, control, interruptStats } = await simulatedManager();
+    const { db, store } = await vpnDatabaseFixture(
+      'file:' + join(dir, 'wg-easy.db')
+    );
+    const first = (await store.clients.get(1))!;
+    const other = testKey(79);
+    await store.clients.insert({
+      ...first,
+      id: 2,
+      name: 'B',
+      publicKey: other,
+      ipv4Address: '10.8.0.3',
+      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+    });
+    await control('runs');
+    const runs = () => readFile(join(dir, 'runs'), 'utf8');
+    await store.hooks.update({
+      preUp: '',
+      postUp: '',
+      preDown: duringHook
+        ? 'cd "$WG_TEST_HOST" && echo pre >> runs && mv roamed link.json && mkdir .wg-easy/go-learned-wg-new' +
+          (failedHook ? ' && false' : '')
+        : 'echo pre >> "$WG_TEST_HOST/runs"',
+      postDown:
+        'test ! -e "$WG_TEST_HOST/link.json" && echo gone >> "$WG_TEST_HOST/runs"',
+    });
+    await lifecycle.start();
+    if (peer !== 'silent') {
+      await control(duringHook ? 'roamed' : 'link.json', await roamedLink(dir));
+    }
+    await interruptStats();
+    await lifecycle.stop();
+    await store.hooks.update({ preDown: '', postDown: '' });
+    await store.interfaces.update({ name: 'wg-new' });
+    WG_ENV.WG_INTERFACE = 'wg-new';
+    setDatabase(createStore(db, 'wg-new'));
+    onTestFinished(() => {
+      WG_ENV.WG_INTERFACE = 'wg0';
+    });
+    const target = join(dir, '.wg-easy/go-learned-wg-new');
+    if (!duringHook) {
+      await writeFile(target, '{', { mode: 0o600 });
+    }
+    const restart = lifecycle.restart();
+    await expect(restart).rejects.toThrow(/wg-new: \S/);
+    expect(await lifecycle.tunnelReady()).toBe(false);
+    if (failedHook) {
+      await expect(restart).rejects.toMatchObject({
+        message: expect.stringContaining('PreDown failed'),
+        outcome: { generation: 'absent', inspectionHold: true },
+      });
+      expect(await runs()).toBe('pre\ngone\n');
+      await lifecycle.stop();
+      await rmdir(target);
+    } else if (duringHook) {
+      expect(await runs()).toBe('pre\n');
+      await expect(lifecycle.stop()).rejects.toThrow(
+        'Tunnel manager exited (1)'
+      );
+      expect(await runs()).toBe('pre\ngone\n');
+      await rmdir(target);
+    } else {
+      expect(await runs()).toBe('');
+      expect(await readFile(target, 'utf8')).toBe('{');
+      await lifecycle.stop();
+      // The inherited device can disappear before the next process opens the volume.
+      await unlink(join(dir, 'link.json'));
+    }
+    await repairSnapshot(target, other, '198.51.100.9:51821');
+    await lifecycle.restart();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+    expect(await runs()).toBe('pre\ngone\n');
+    expect((await readLink(dir)).Device.Name).toBe('wg-new');
+    expect(JSON.parse(await readFile(target, 'utf8')).peers).toEqual({
+      ...(peer === 'silent' ? {} : { [first.publicKey]: '198.51.100.8:51821' }),
+      [other]: '198.51.100.9:51821',
     });
   }
 );

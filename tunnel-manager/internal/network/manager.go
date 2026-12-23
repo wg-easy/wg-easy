@@ -55,7 +55,7 @@ type managedLink struct {
 	routes           routeState
 	learned          map[wgtypes.Key]netip.AddrPort // Still available to live saves while a passive peer is silent.
 	savedLearned     map[wgtypes.Key]netip.AddrPort // Most recently persisted hints for the next generation.
-	hintsUncertain   bool                           // Recovery or an unacknowledged write may have replaced the snapshot.
+	hintsUncertain   bool                           // Recovery or failed I/O invalidated the last known snapshot.
 }
 
 // A down hook may withdraw the main-table routes its generation's up hooks
@@ -157,34 +157,26 @@ const shutdownBudget = 8 * time.Second
 func (m *Manager) OpenSession() (ctx context.Context, disconnect context.CancelFunc, end func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	finish := m.beginSession(ctx)
-	disconnect = func() {
+	// EOF and a failed reply can both disconnect the same session.
+	disconnect = sync.OnceFunc(func() {
+		m.closeDeadline = time.Now().Add(shutdownBudget)
 		m.grantCommit.Lock()
 		defer m.grantCommit.Unlock()
 		cancel()
-	}
+	})
 	return ctx, disconnect, func() {
+		// Once drained, detach the grace timer before canceling the session.
 		finish()
 		disconnect()
 	}
 }
 
-// beginSession cancels lifecycle operations on disconnect. Final reads,
-// short cleanup grace and Close all spend the same shutdown budget.
+// An in-flight operation gets only the short cleanup grace on disconnect.
 func (m *Manager) beginSession(ctx context.Context) func() {
-	// Record disconnect while the lifecycle worker may still be busy.
-	disconnected := make(chan time.Time, 1)
-	stop := context.AfterFunc(ctx, func() { disconnected <- time.Now() })
 	cleanup, cancel := shutdown.WithGrace(ctx, context.WithoutCancel(ctx), shutdown.CleanupGrace)
 	m.sessionContext, m.cleanupContext = ctx, cleanup
 	return func() {
-		if !stop() {
-			m.closeDeadline = (<-disconnected).Add(shutdownBudget)
-			if deadline, ok := ctx.Deadline(); ok && deadline.Before(m.closeDeadline) {
-				m.closeDeadline = deadline
-			}
-		}
 		cancel()
-		// Close spends the remainder of the budget after the dispatcher exits.
 		m.sessionContext, m.cleanupContext = context.Background(), context.Background()
 	}
 }
@@ -448,26 +440,22 @@ func (link *Status) hasRecordMarker(record *state.HookRecord) bool {
 	return record.LinkGroup != 0 && link.group == record.LinkGroup
 }
 
-// Close finishes pending teardown, stops active links and releases the volume lease.
+// Close runs after the dispatcher drains. All final work shares the time
+// remaining since disconnect, including down hooks and daemon exit.
 func (m *Manager) Close() error {
 	defer m.peerDevices.Clear()
 
 	if !m.owner.Held() {
 		return nil
 	}
-	parent, previousCleanup := m.sessionContext, m.cleanupContext
 	deadline := m.closeDeadline
 	if deadline.IsZero() {
 		deadline = time.Now().Add(shutdownBudget)
 	}
-	ctx, cancel := context.WithDeadline(parent, deadline)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	// Close can also run before the session ends. Preserve its remaining
-	// disconnect grace for containment, even if a hook can no longer start.
-	cleanup, cancelCleanup := context.WithDeadline(previousCleanup, deadline)
-	defer cancelCleanup()
-	m.sessionContext, m.cleanupContext = ctx, cleanup
-	defer func() { m.sessionContext, m.cleanupContext = parent, previousCleanup }()
+	m.sessionContext, m.cleanupContext = ctx, ctx
+	defer func() { m.sessionContext, m.cleanupContext = context.Background(), context.Background() }()
 	err := m.closeFailure
 	for name, g := range m.generations {
 		if g.cleanup == nil {
@@ -484,6 +472,6 @@ func (m *Manager) Close() error {
 	}
 	clear(m.generations)
 	clear(m.controllers)
-	_, probeErr := m.recoverReplyProbe(cleanup)
+	_, probeErr := m.recoverReplyProbe(ctx)
 	return errors.Join(err, probeErr, m.owner.Close())
 }
