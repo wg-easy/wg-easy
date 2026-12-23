@@ -69,6 +69,132 @@ func TestRestorationRechecksDepartedGeneration(t *testing.T) {
 	}
 }
 
+func TestMaintenanceResumesInterruptedRestoration(t *testing.T) {
+	for _, phase := range []string{"creating", "post-up"} {
+		t.Run(phase, func(t *testing.T) {
+			call, _ := session(t, simulatedManager(t))
+			previous, resume := waitForPostDown(t, call)
+			grants := servingSettings()
+			delete(grants, "name")
+			grants["device"].(message)["listenPort"] = 51901
+			var failed *simhost.Link
+			if phase == "creating" {
+				interruptRestorationCreation(t, resume)
+			} else {
+				failed = interruptRestorationPostUp(t, previous, resume, grants)
+			}
+
+			token := begin(t, call, "maintain", "rebuild")
+			r := call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "resume": message{"token": token, "serving": grants}})
+			if r.Error != "" {
+				t.Fatalf("maintenance could not resume interrupted restoration: %s", r.Error)
+			}
+			token = requestToken(t, r, "grants")
+			if failed != nil {
+				if down := observedPreDown(t); down.Group != failed.Group || len(down.Device.Peers) != 0 {
+					t.Fatal("did not withdraw the interrupted restoration's grants before PreDown")
+				}
+				checkGrantGuards(t, true)
+			}
+			grants["clients"] = []message{}
+			r = call("tunnel.reconcile", message{"name": "wg0", "intent": "maintain", "resume": message{"token": token, "grants": grants}})
+			if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || r.Outcome.RestorePending || r.Outcome.Generation != network.Restored {
+				t.Fatalf("maintenance failed to restore the previous listener: %+v", r)
+			}
+			link, err := simhost.Read()
+			if err != nil || link == nil || link.Group == previous.Group || (failed != nil && link.Group == failed.Group) || link.Device.ListenPort != 51820 || len(link.Device.Peers) != 0 {
+				t.Fatalf("expected a fresh generation with refreshed grants on the previous port: %v", err)
+			}
+			checkGrantGuards(t, false)
+		})
+	}
+}
+
+func interruptRestorationPostUp(t *testing.T, previous *simhost.Link, resume func(message) reply, grants message) *simhost.Link {
+	t.Helper()
+	// PostUp completes, but the next link lookup fails during both
+	// verification and cleanup of the unpublished restoration.
+	grants["hooks"] = message{
+		"postUp":  `if [ ! -e "$WG_TEST_HOST/attempted" ]; then touch "$WG_TEST_HOST/attempted" && echo lookup > "$WG_TEST_HOST/fault"; fi`,
+		"preDown": `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/down.json"`,
+	}
+	r := resume(grants)
+	if err := os.Remove(filepath.Join(simhost.Dir, "fault")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Error, "lookup") || r.Outcome.Ready || r.Outcome.InspectionHold || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
+		t.Fatalf("expected an interrupted restoration: %+v", r)
+	}
+	failed, err := simhost.Read()
+	if err != nil || failed == nil || failed.Group == previous.Group || len(failed.Device.Peers) != 1 {
+		t.Fatalf("expected the unpublished restoration to survive: %v", err)
+	}
+	checkGrantGuards(t, true)
+	return failed
+}
+
+func TestRestorationTracksRenamedGeneration(t *testing.T) {
+	call, _ := session(t, simulatedManager(t))
+	previous, resume := waitForPostDown(t, call)
+	grants := servingSettings()
+	delete(grants, "name")
+	grants["device"].(message)["listenPort"] = 51901
+	failed := interruptRestorationPostUp(t, previous, resume, grants)
+	failed.Up, failed.Device.Name = false, "renamed"
+	if err := failed.Write(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		failed.Device.Name = "wg0"
+		if err := failed.Write(); err != nil {
+			t.Error(err)
+		}
+	})
+	key := grants["clients"].([]message)[0]["publicKey"].(string)
+	grants["clients"] = []message{}
+	r := call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "revokedKeys": []string{key}})
+	token := requestToken(t, r, "grants")
+	r = call("tunnel.reconcile", message{"name": "wg0", "intent": "revoke", "resume": message{"token": token, "grants": grants}})
+	if r.Error == "" || r.Outcome.Generation != network.Unknown || r.Outcome.AccessConfirmed || r.Outcome.AccessProof != nil {
+		t.Fatalf("confirmed removal on the original link while the restoration was still tracked: %+v", r)
+	}
+}
+
+func interruptRestorationCreation(t *testing.T, resume func(message) reply) {
+	t.Helper()
+	// Link creation fails after the intent is journaled. Block removal of
+	// that intent so the journal is the only evidence left for maintenance.
+	dir := filepath.Join(simhost.Dir, ".wg-easy", "down-configs")
+	if err := os.Rename(dir, dir+".held"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("before:create"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := resume(nil)
+	if !strings.Contains(r.Error, "before:create") || !r.Outcome.RestorePending || r.Outcome.Next != network.Rebuild {
+		t.Fatalf("expected a pending restoration: %+v", r)
+	}
+	journal, err := os.ReadFile(filepath.Join(simhost.Dir, ".wg-easy", "go-hooks-wg0"))
+	var record struct{ Phase string }
+	if err != nil || json.Unmarshal(journal, &record) != nil || record.Phase != "creating" {
+		t.Fatalf("expected an unfinished creation record: %v", err)
+	}
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir+".held", dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRestorationChecksThePreviousPortBeforeCreatingALink(t *testing.T) {
 	call, _ := session(t, simulatedManager(t))
 	_, resume := waitForPostDown(t, call)

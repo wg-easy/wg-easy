@@ -74,15 +74,13 @@ jobs:
       - run: docker load -i "$RUNNER_TEMP/runtime.tar"
       - name: Enable WireGuard in the runner kernel
         run: sudo modprobe wireguard
-      # Starting another Compose network on the same host can interrupt
-      # Chromium's requests. Give each shard its own runner and one worker.
+      # The userspace recovery suite also opens the admin UI.
+      - run: pnpm exec playwright install --with-deps chromium
       - name: Test the packaged application
         if: matrix.suite != 'network'
         env:
           E2E_WG_DRIVER: kernel
-        run: |
-          pnpm exec playwright install --with-deps chromium
-          pnpm test:e2e --workers=1 --shard=${{ matrix.suite }}/4
+        run: pnpm test:e2e --shard=${{ matrix.suite }}/4
       - name: Test the Go tunnel manager in isolated Linux network namespaces
         if: matrix.suite == 'network'
         working-directory: tunnel-manager

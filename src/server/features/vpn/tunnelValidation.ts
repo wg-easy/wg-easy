@@ -38,13 +38,12 @@ const peerFields = z.object({
   name: z.string(),
   ipv4Address: peer.ipv4Address,
   ipv6Address: peer.ipv6Address,
+  allowedIps: peer.allowedIps,
   serverAllowedIps: peer.serverAllowedIps,
   serverEndpoint: peer.serverEndpoint,
   firewallIps: peer.firewallIps,
   publicKey: nonzeroKey,
   preSharedKey: KeySchema,
-  // An empty saved list explicitly grants no firewall destinations.
-  allowedIps: z.array(AllowedIpEntrySchema).nullable(),
 });
 const prefixes = z.array(AllowedIpEntrySchema);
 

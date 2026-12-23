@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -17,6 +18,7 @@ import { profileAddresses, type Action, type Driver } from './lifecycleModel';
 import { testKey } from './wireguardKeys';
 import { requestEvent } from './request';
 
+import { ClientRepository } from '#db/repositories/client/repository';
 import health from '#server/api/health.get';
 import * as clients from '#server/features/vpn/clients';
 import * as lifecycle from '#server/features/vpn/lifecycle';
@@ -36,7 +38,23 @@ vi.mock('#server/utils/config', () => ({ WG_ENV: config }));
 export const disableInHook = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").exec("UPDATE clients_table SET enabled = 0 WHERE id=1")'`;
 export const expireInHook = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET expires_at = ? WHERE id=1").run(new Date().toISOString())'`;
 export const inspectPostUp = `node -e 'const link = require(process.env.WG_TEST_HOST + "/link.json"); console.log({{port}}, link.Device.Peers?.length ?? 0)' >> "$WG_TEST_HOST/up"`;
-export const breakGrantRead = `node -e 'new (require("node:sqlite").DatabaseSync)(process.env.WG_TEST_HOST + "/wg-easy.db").prepare("UPDATE clients_table SET server_allowed_ips=? WHERE id=1").run("[")'`;
+
+// Trigger a read failure at the hook boundary without changing saved clients.
+export const breakGrantRead = 'touch "$WG_TEST_HOST/fail-grants"';
+
+export function failGrantReadsAfterHook(dir: string) {
+  const read = ClientRepository.prototype.getTunnelPeers;
+  const spy = vi
+    .spyOn(ClientRepository.prototype, 'getTunnelPeers')
+    .mockImplementation(function (this: ClientRepository) {
+      if (existsSync(join(dir, 'fail-grants'))) {
+        throw new Error('Cannot read tunnel peers');
+      }
+      return read.call(this);
+    });
+  onTestFinished(() => spy.mockRestore());
+  return spy;
+}
 
 export async function expectPacketGuards(dir: string, blocked: boolean) {
   for (const table of ['iptables', 'ip6tables']) {
@@ -129,22 +147,6 @@ export async function simulatedHost(
   await store.clients.update(1, { ipv4Address: '10.8.0.42' });
   const peer = (await store.clients.get(1))!;
   const assignments = await watchAssignments(observer);
-  // A malformed grant prevents the normal client and profile reads.
-  const expectBrokenGrant = async (enabled: boolean) => {
-    const saved = await observer.execute(
-      'SELECT server_allowed_ips FROM clients_table WHERE id=1'
-    );
-    expect(saved.rows[0]?.server_allowed_ips).toBe('[');
-    expect(await assignments()).toEqual([
-      {
-        id: 1,
-        ipv4: '10.8.0.42',
-        ipv6: peer.ipv6Address,
-        enabled: Number(enabled),
-        writes: 0,
-      },
-    ]);
-  };
   if (serverEndpoint) {
     await store.clients.update(1, { serverEndpoint });
   }
@@ -386,6 +388,5 @@ export async function simulatedHost(
     crashBeforeReply,
     interruptStats,
     assignments,
-    expectBrokenGrant,
   };
 }

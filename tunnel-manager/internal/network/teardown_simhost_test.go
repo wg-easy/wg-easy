@@ -102,6 +102,45 @@ func TestRestartRetriesAdmissionAfterTeardownLookupFailure(t *testing.T) {
 	}
 }
 
+func TestRestorationRetriesFailedDepartureObservation(t *testing.T) {
+	m, input := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	input.Hooks.PostDown = `echo 51901 > "$WG_TEST_HOST/occupied"`
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+	request := reconciliation{Name: "wg0", Intent: restart}
+	a := m.begin(request, prepare, nil)
+	input.Device.ListenPort = 51901
+	input.Hooks.PostDown = ""
+	plan, err := m.prepareRestart(request, input)
+	if err != nil || plan == nil {
+		t.Fatalf("warm restart preparation: %v", err)
+	}
+	err = m.recover("wg0", true, plan)
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected a PostDown port conflict: %v", err)
+	}
+	// Departure was verified during teardown, but the final observation
+	// fails. Maintenance must still be able to check that same identity.
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.finish(&err)
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	if o := m.Outcome("wg0"); o.Generation != Unknown || !o.RestorePending || o.Ready {
+		t.Fatalf("unexpected outcome without a final observation: %+v", o)
+	}
+	if err := m.Maintain("wg0", input); err != nil {
+		t.Fatalf("maintenance could not recheck departure: %v", err)
+	}
+	link, err := simhost.Read()
+	if err != nil || link == nil || link.Device.ListenPort != 51820 || !m.ServingReady(t.Context(), "wg0") {
+		t.Fatalf("expected the original listener to be restored: %v", err)
+	}
+}
+
 func TestUnreadableJournalStillSuspendsWarmRestart(t *testing.T) {
 	m, original, _, proposal := prepareSimulatedRestart(t)
 	name := original.Name

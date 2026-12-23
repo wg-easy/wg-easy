@@ -75,7 +75,7 @@ test('sends one copy of each enabled client with its routing and firewall settin
   await store.interfaces.update({ firewallEnabled: true });
   await store.userConfigs.update({ defaultAllowedIps: ['0.0.0.0/0'] });
   await store.clients.update(1, {
-    allowedIps: [],
+    allowedIps: ['10.0.0.0/8'],
     firewallIps: ['10.8.0.1:443/tcp'],
     serverAllowedIps: ['192.0.2.0/24', '2001:db8::/64'],
     serverEndpoint: 'peer.example.com:51820',
@@ -105,7 +105,7 @@ test('sends one copy of each enabled client with its routing and firewall settin
       ipv4Address: '10.8.0.2',
       ipv6Address: client.ipv6Address,
       serverAllowedIps: ['192.0.2.0/24', '2001:db8::/64'],
-      allowedIps: [],
+      allowedIps: ['10.0.0.0/8'],
       firewallIps: ['10.8.0.1:443/tcp'],
     },
   ]);

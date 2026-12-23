@@ -185,6 +185,11 @@ func (a *attempt) observe() Generation {
 	r := g.runtime.record
 	if r == nil {
 		if a.before != nil {
+			// A failed start may still own a different, unpublished link.
+			// The previous generation's absence says nothing about that link.
+			if g.tracked() && (g.link.group != a.before.LinkGroup || g.link.index != a.before.Index) {
+				return Unknown
+			}
 			// Check the index too. An absent name can hide a renamed link.
 			link, same, err := m.linkForTeardown(m.cleanupContext, a.before)
 			if err == nil && same && link == nil {
@@ -317,7 +322,9 @@ func (a *attempt) finish(err *error) {
 	g := a.m.generation(a.Name)
 	if g.runtime.record != nil {
 		c.departed = nil
-	} else if generation == Absent && a.before != nil {
+	} else if a.before != nil && (generation == Absent || g.restore != nil) {
+		// PostDown verified departure before scheduling restoration. Keep
+		// the identity for a fresh check even if this lookup failed.
 		r := a.before
 		c.departed = &state.HookRecord{Name: r.Name, Namespace: r.Namespace, LinkGroup: r.LinkGroup, Index: r.Index}
 		c.departed.Env.Amnezia = r.Env.Amnezia

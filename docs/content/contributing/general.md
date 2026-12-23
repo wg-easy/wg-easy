@@ -49,6 +49,10 @@ To focus on one simulator case, pass its file and test name to Vitest. For seede
 (cd src && pnpm test:unit --coverage.enabled=false test/unit/portAdmission.spec.ts -t 'rejects a busy port twice')
 ```
 
+When adding a recovery test, interrupt the recovery itself. Try a failure before link creation, when only the journal exists, and another after creation, when the link may survive. Change a peer while recovery is pending, clear the fault and run maintenance. Compare the reported status with the actual listener and peers.
+
+For upgrade regressions, check the old release's write path before choosing test data. For example, v15 accepted invalid IP prefixes inside a list but still required the list to be an array. Test repairs one client at a time and verify that each save preserves the other clients' settings.
+
 ### Testing a packaged upgrade and rollback
 
 Run `pnpm test:upgrade` from `src` to check historical databases and profiles against the simulator. The runner needs Git, tar and both commits (`53d7a04d` and `0acec790`) locally. Linux also exercises the production volume lease.

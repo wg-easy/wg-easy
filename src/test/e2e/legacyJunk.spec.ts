@@ -47,10 +47,13 @@ test('preserves fractional junk settings on unrelated edits and requires integer
 
   // On reload, a fractional value attribute can become the browser's step base.
   await app.sqlite(
-    `db.exec('UPDATE user_configs_table SET default_persistent_keepalive=1.5');`
+    `db.exec('UPDATE user_configs_table SET default_persistent_keepalive=1.5, port=51820.5');`
   );
   await reload(page);
   const keepalive = page.locator('#defaultPersistentKeepalive');
+  const port = page.locator('#port');
+  await expect(port).toHaveValue('51820.5');
+  await port.fill('51820');
   await expect(keepalive).toHaveValue('1.5');
   await keepalive.fill('2');
   await count.fill('8.5');
@@ -62,5 +65,15 @@ test('preserves fractional junk settings on unrelated edits and requires integer
     .toMatchObject({
       defaultJC: 8,
       defaultPersistentKeepalive: 2,
+      port: 51820,
     });
+
+  await app.sqlite(`db.exec('UPDATE interfaces_table SET port=51820.5');`);
+  await goto(page, '/admin/interface');
+  await expect(port).toHaveValue('51820.5');
+  await port.fill('51820');
+  await save.click();
+  await expect
+    .poll(() => api.json('/api/admin/interface'))
+    .toMatchObject({ port: 51820 });
 });

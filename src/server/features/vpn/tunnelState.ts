@@ -82,7 +82,7 @@ export class TunnelState {
     ) {
       this.rejection = undefined;
     }
-    if (problems) {
+    if (problems && this.phase !== 'held') {
       this.startupFailure = problems.join('. ');
     }
   }
@@ -120,6 +120,11 @@ export class TunnelState {
     this.ready = !!this.current && outcome.ready;
     this.outcome = outcome;
     this.interruption = undefined;
+    // Neither inspection nor saved-data repair retries the old live update.
+    // Pending withdrawals are tracked separately and still need verification.
+    if (state === 'held' || state === 'repair') {
+      this.syncFailure = this.routeMaintenanceError = undefined;
+    }
     if (scope === 'idle') {
       return;
     }

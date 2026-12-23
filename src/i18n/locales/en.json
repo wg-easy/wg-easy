@@ -166,7 +166,7 @@
       },
       "serverAllowedIps": {
         "label": "Server Allowed IPs",
-        "description": "Which IPs the server routes to this client. Adding or removing a managed default route restarts the interface for all clients."
+        "description": "IPs the server routes to this client. After adding the first or removing the last managed default route for IPv4 or IPv6, select Restart Interface in the admin panel."
       },
       "allowedIps": {
         "description": "Which IPs will be routed through the VPN (overrides global config)"
@@ -411,7 +411,7 @@
       },
       "routingTable": {
         "label": "Routing Table",
-        "description": "Routing table for WireGuard routes. Set to auto, off, or a table number. Changing the table for a managed default route restarts the interface for all clients."
+        "description": "Set the WireGuard routing table to auto, off, or a table number. After changing the table for a managed default route, select Restart Interface."
       },
       "mtu": {
         "description": "MTU WireGuard will use. Leave empty for automatic detection"

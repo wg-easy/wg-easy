@@ -249,6 +249,13 @@ const mutations = [
     diagnostic: 'expired proof still accepted',
   },
   {
+    file: 'network/apply.go',
+    from: 'if err := m.stop(name, resumeRecordedTeardown); err != nil {',
+    to: 'if err := error(nil); err != nil {',
+    test: 'api/TestMaintenanceResumesInterruptedRestoration/post-up',
+    diagnostic: 'maintenance could not resume interrupted restoration',
+  },
+  {
     file: 'network/reconcile.go',
     from: 'return m.applyAccess(p.reconciliation, *grants)',
     to: 'p.revoked = nil\n\t\treturn m.applyAccess(p.reconciliation, *grants)',

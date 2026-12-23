@@ -7,6 +7,7 @@ import {
   breakGrantRead,
   disableInHook,
   expireInHook,
+  failGrantReadsAfterHook,
   inspectPostUp,
   restartAndVerify,
   simulatedHost,
@@ -169,18 +170,10 @@ test.each([
 
 test('a disable after a failed grant read preserves the previous network for restoration', async () => {
   const postDown = occupy + ' && ' + breakGrantRead;
-  const {
-    driver,
-    store,
-    observe,
-    observeDevice,
-    live,
-    control,
-    expectBrokenGrant,
-  } = await simulatedHost('', {
-    postDown,
-  });
+  const { driver, dir, observe, observeDevice, live, control } =
+    await simulatedHost('', { postDown });
   const original = await driver.step('save');
+  const grants = failGrantReadsAfterHook(dir);
   await expect(lifecycle.restart()).rejects.toMatchObject({
     message: expect.stringMatching(/listen port[\s\S]*access is pending/),
     outcome: {
@@ -191,8 +184,7 @@ test('a disable after a failed grant read preserves the previous network for res
     },
   });
   expect((await observeDevice()).generation).toBeNull();
-  await expectBrokenGrant(true);
-  await store.clients.update(1, { serverAllowedIps: [] });
+  grants.mockRestore();
   expect(await observe(true)).toMatchObject({
     ...unpublishedAfterDown(original.profile),
     enabled: true,

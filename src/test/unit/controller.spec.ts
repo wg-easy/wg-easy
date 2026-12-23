@@ -356,6 +356,10 @@ test('a failed live grant and PostDown hold prevent automatic rebuild', async ()
     postDown: 'false',
   });
   const staged = await driver.step('save');
+  await driver.step('failSync');
+  expect(
+    lifecycle.interfaceStatus(await store.interfaces.get()).syncReason
+  ).toContain('read-routes');
   await control('occupied', '51901');
   await expect(lifecycle.restart()).rejects.toThrow('listen port');
   await control('occupied');

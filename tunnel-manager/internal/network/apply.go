@@ -216,9 +216,14 @@ func (m *Manager) recoverServing(r reconciliation, input savedSettings) (err err
 	g := m.generation(name)
 	if restore := g.restore; restore != nil && !m.controller(name).last.InspectionHold {
 		a.restoring = true
+		a.before = m.controller(name).departed
+		// A failed restoration may leave a link or just a creation
+		// journal. Resume its cleanup before checking the original link.
+		if err := m.stop(name, resumeRecordedTeardown); err != nil {
+			return err
+		}
 		// SQLite ran outside this worker. A free name alone cannot rule
 		// out the original link under another name in the same namespace.
-		a.before = m.controller(name).departed
 		if a.before == nil || a.observe() != Absent {
 			return ErrForeignLink
 		}

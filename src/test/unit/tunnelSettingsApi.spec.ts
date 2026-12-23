@@ -67,21 +67,13 @@ test('requires a legacy peer to use valid routes, firewall destinations and an e
 });
 
 test.each(['wireguard', 'amneziawg'] as const)(
-  '%s preserves an existing empty Allowed IPs policy on endpoint repair',
+  '%s rejects an empty per-client Allowed IPs override',
   async (kind) => {
     const store = await settingsFixture(kind);
-    await store.clients.update(1, { allowedIps: [] });
     const form = {
       ...(await store.clients.getPublic(1)),
-      serverEndpoint: '192.0.2.10:51820',
-    };
-    await updateClient(post('client/1', form));
-    expect(await store.clients.getPublic(1)).toMatchObject({
       allowedIps: [],
-      serverEndpoint: form.serverEndpoint,
-    });
-
-    await store.clients.update(1, { allowedIps: null });
+    };
     await expect(updateClient(post('client/1', form))).rejects.toMatchObject({
       status: 400,
     });

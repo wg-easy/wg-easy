@@ -1,8 +1,8 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 
-import { eq, sql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { recordManager } from '../helpers/tunnelManager';
@@ -1051,19 +1051,14 @@ describe('client creation and settings', () => {
     expect(manager.check).not.toHaveBeenCalled();
   });
 
-  test('lets an admin repair malformed saved site lists across separate client saves', async () => {
+  test('lets an admin repair legacy site entries across separate client saves', async () => {
     await stop();
     manager.check.mockClear();
     vi.spyOn(console, 'error').mockImplementation(() => {});
     await db.update(schema.wgInterface).set({ firewallEnabled: true });
-    await db
-      .update(schema.client)
-      .set({ serverAllowedIps: sql`'{}'` })
-      .where(eq(schema.client.id, 1));
-    await db
-      .update(schema.client)
-      .set({ serverAllowedIps: sql`'null'` })
-      .where(eq(schema.client.id, 2));
+    // v15 accepted nonempty strings without checking the IP or prefix.
+    await clients.update(1, { serverAllowedIps: ['192.0.2.1:443'] });
+    await clients.update(2, { serverAllowedIps: ['192.0.2.0/33'] });
     manager.cold.mockClear();
     await start();
 
@@ -1073,7 +1068,7 @@ describe('client creation and settings', () => {
       );
     await saveSites(1, []);
     expect((await clients.get(1))?.serverAllowedIps).toEqual([]);
-    expect((await clients.get(2))?.serverAllowedIps).toBeNull();
+    expect((await clients.get(2))?.serverAllowedIps).toEqual(['192.0.2.0/33']);
     expect(manager.cold).not.toHaveBeenCalled();
     expect(manager.check).not.toHaveBeenCalled();
 
@@ -1098,6 +1093,42 @@ describe('client creation and settings', () => {
         '--ctdir REPLY'
       );
     }
+  });
+
+  test('allows incremental repairs during inspection without starting the tunnel', async () => {
+    await stop();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await writeFile(
+      join(manager.dir, '.wg-easy/failed-post-up'),
+      JSON.stringify({
+        name: 'wg0',
+        generation: 'wg-easy-7d479783-e113-ae0b-8fd6-6173e04735f3',
+      }),
+      { mode: 0o600 }
+    );
+    await clients.update(1, { serverEndpoint: 'missing-port' });
+    await clients.update(2, { serverEndpoint: 'missing-port' });
+    const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });
+    manager.cold.mockClear();
+    await start();
+    expect((await status()).restartReason).toContain('inspection');
+    const repair = async (id: number) =>
+      updateClient(
+        clientEvent(id, { ...(await clients.get(id)), serverEndpoint: null })
+      );
+    await repair(1);
+    expect((await clients.get(1))?.serverEndpoint).toBeNull();
+    expect((await status()).restartReason).toContain('inspection');
+    await expect(repair(2)).rejects.toMatchObject({
+      data: { committed: true },
+      outcome: { inspectionHold: true },
+    });
+    expect((await clients.get(2))?.serverEndpoint).toBeNull();
+    await maintain();
+    expect(await tunnelReady()).toBe(false);
+    expect(manager.cold).not.toHaveBeenCalled();
+    await restart();
+    expect(await tunnelReady()).toBe(true);
   });
 
   test('starts after the last endpoint repair when startup can replace another peer address', async () => {

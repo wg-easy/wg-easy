@@ -8,6 +8,7 @@ import {
   disableInHook,
   expireInHook,
   expectPacketGuards,
+  failGrantReadsAfterHook,
   inspectPostUp,
   restartAndVerify,
   simulatedHost,
@@ -116,8 +117,9 @@ test.each([
   'keeps a rejected $phase rebuild unready when the grant read fails (empty peer list $empty)',
   async ({ phase, down, up, empty }) => {
     const restored = phase === 'postDown';
-    const { dir, store, observe, readDevice, staged, expectBrokenGrant } =
+    const { dir, store, observe, readDevice, staged } =
       await interruptedRebuild(phase, down, up);
+    const grants = failGrantReadsAfterHook(dir);
     await expect(lifecycle.maintain()).rejects.toMatchObject({
       message: expect.stringMatching(
         /executable changed[\s\S]*access is pending/
@@ -139,10 +141,13 @@ test.each([
     if (!empty) {
       await expectPacketGuards(dir, true);
     }
-    await expectBrokenGrant(!empty);
-    // Repair the unreadable grant without advancing maintenance. The old
-    // device must still be unready until it can verify the removal.
-    await store.clients.update(1, { serverAllowedIps: [], enabled: false });
+    grants.mockRestore();
+    expect(await observe(true)).toMatchObject({
+      ...unpublishedAfterDown(staged.profile),
+      enabled: !empty,
+    });
+    // The device must stay unready until maintenance verifies the removal.
+    await store.clients.update(1, { enabled: false });
     expect(await observe(true)).toMatchObject({
       ...unpublishedAfterDown(staged.profile),
       enabled: false,

@@ -13,6 +13,7 @@
         <FormNumberField
           id="port"
           v-model="data.port"
+          :min="1"
           :label="$t('wireguard.fields.port')"
           :description="$t('admin.config.port.description')"
         />

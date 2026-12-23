@@ -6,28 +6,24 @@ import { defineAuthenticatedEventHandler } from '#server/utils/handler';
 import { validateZod, getValidatedRouterParams } from '#server/http/validation';
 import { savedJunk, validateTunnelUpdate } from '#server/http/tunnelSettings';
 import { ClientGetSchema, clientUpdateSchemas } from '#shared/contracts/client';
-import { AllowedIpEntrySchema, t } from '#shared/contracts/validation';
+import { t } from '#shared/contracts/validation';
 
-// Full forms echo legacy expiry strings and explicit empty route lists.
-// Validate a changed value against the authorized row in the transaction.
-const savedFields = {
+// Full forms echo legacy expiry strings. Validate changed values against
+// the authorized row in the transaction.
+const savedExpiry = {
   expiresAt: z
     .string({ message: t('validation.client.expiresAtInvalid') })
     .nullable(),
-  allowedIps: z
-    .array(AllowedIpEntrySchema, { message: t('validation.allowedIps') })
-    .nullable(),
 };
 const updateSchemas = {
-  wireguard: clientUpdateSchemas.wireguard.extend(savedFields),
-  amneziawg: clientUpdateSchemas.amneziawg.safeExtend(savedFields),
+  wireguard: clientUpdateSchemas.wireguard.extend(savedExpiry),
+  amneziawg: clientUpdateSchemas.amneziawg.safeExtend(savedExpiry),
   savedAmnezia: clientUpdateSchemas.amneziawg.safeExtend({
-    ...savedFields,
+    ...savedExpiry,
     ...savedJunk,
   }),
 };
 const changedExpiry = clientUpdateSchemas.wireguard.pick({ expiresAt: true });
-const changedRoutes = clientUpdateSchemas.wireguard.pick({ allowedIps: true });
 
 export default defineAuthenticatedEventHandler(async ({ event, user }) => {
   const { clientId } = await getValidatedRouterParams(
@@ -43,12 +39,6 @@ export default defineAuthenticatedEventHandler(async ({ event, user }) => {
   await clients.update(user, clientId, data, async (saved) => {
     if (data.expiresAt !== saved.expiresAt) {
       await validateZod(changedExpiry, event)(data);
-    }
-    if (
-      data.allowedIps?.length === 0 &&
-      !(Array.isArray(saved.allowedIps) && saved.allowedIps.length === 0)
-    ) {
-      await validateZod(changedRoutes, event)(data);
     }
     await checkSaved?.(saved);
   });

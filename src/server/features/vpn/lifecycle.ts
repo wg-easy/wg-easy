@@ -59,9 +59,9 @@ export function runningSettings(saved: InterfaceType) {
 
 export function isRepairingSavedSettings() {
   const host = hosts.get(getDatabase());
-  // Both saved-data validation and Go's startup checks can leave client
-  // addresses awaiting the next cold start's renumbering.
-  return host?.state.phase === 'repair' || host?.state.phase === 'starting';
+  // Without a serving network, validate repairs against the next cold start.
+  // A hook inspection hold still requires an explicit restart.
+  return !!host && !host.state.current;
 }
 
 export function stageCidrs(cidrs: InterfaceCidrUpdateType) {
