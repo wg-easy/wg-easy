@@ -166,7 +166,7 @@ func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error
 	if err := a.validate(); err != nil {
 		return err
 	}
-	return m.rememberLearned(old, plan.routes.learned)
+	return m.rememberLearned(old, plan.routes.learned, nil)
 }
 
 // Recheck only the consumers still ahead. A hook checkpoint is authoritative

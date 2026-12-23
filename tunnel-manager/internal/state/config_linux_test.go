@@ -30,6 +30,31 @@ func TestRetryDirectorySync(t *testing.T) {
 	if err := removeAndSync(f, "missing.conf"); !errors.Is(err, unix.EBADF) {
 		t.Errorf("absent file skipped sync: %v", err)
 	}
+	snapshot := filepath.Join(dir, learnedPrefix+"wg0")
+	if err := os.WriteFile(snapshot, []byte(`{"namespace":"local","peers":{"key":"192.0.2.1:51820"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	empty := LearnedEndpoints{Namespace: "local"}
+	for _, step := range []string{"remove last endpoint", "retry absent snapshot"} {
+		if err := j.SaveLearned("wg0", empty); !errors.Is(err, unix.EBADF) {
+			t.Errorf("%s skipped directory sync: %v", step, err)
+		}
+		if _, err := os.Stat(snapshot); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left a snapshot: %v", step, err)
+		}
+	}
+	writable, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writable.Close()
+	retry := HookJournal{File: writable, path: fdPath(writable)}
+	if err := retry.SaveLearned("wg0", empty); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful retry restored a deleted snapshot: %v", err)
+	}
 	for _, file := range []string{"retired-wg-easy-test", "retired-wg-easy-test.conf", filepath.Join(downConfigs, "wg0.conf")} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte("[Interface]\n"), 0600); err != nil {
 			t.Fatal(err)

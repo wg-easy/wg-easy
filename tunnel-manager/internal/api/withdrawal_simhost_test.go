@@ -19,7 +19,7 @@ import (
 )
 
 func TestWithdrawalAtEOF(t *testing.T) {
-	for _, test := range []string{"revoke", "maintain", "save", "restart", "read-error"} {
+	for _, test := range []string{"revoke", "maintain", "save", "restart", "malformed", "read-error"} {
 		t.Run(test, func(t *testing.T) {
 			m := simulatedManager(t)
 			input, requests := io.Pipe()
@@ -45,9 +45,13 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			if test == "read-error" {
 				intent, readErr = "revoke", io.ErrUnexpectedEOF
 			}
-			line, err := json.Marshal(message{"id": 1, "method": "tunnel.reconcile", "params": message{
-				"name": "wg0", "intent": intent, "revokedKeys": []any{key},
-			}})
+			params := message{"name": "wg0", "revokedKeys": []any{key}}
+			if test == "malformed" {
+				intent = "revoke"
+				params["mtu"] = "bad"
+			}
+			params["intent"] = intent
+			line, err := json.Marshal(message{"id": 1, "method": "tunnel.reconcile", "params": params})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -85,9 +89,9 @@ func TestWithdrawalAtEOF(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// Only revoke and maintain can carry removal targets.
+			// Only valid revoke and maintain commands can carry removal targets.
 			want := 1
-			if intent == "restart" || intent == "save" {
+			if intent == "restart" || intent == "save" || test == "malformed" {
 				want = 2
 			}
 			keptKey := kept["publicKey"].(string)

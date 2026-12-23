@@ -166,7 +166,7 @@ func (link *managedLink) hintsSaved(peers map[wgtypes.Key]netip.AddrPort) bool {
 	return !link.hintsUncertain && maps.Equal(peers, link.savedLearned)
 }
 
-func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
+func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort, live []vpn.PeerStat) error {
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
 	if err != nil {
 		return err
@@ -175,16 +175,20 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	link := &m.generation(record.Name).link
 	// A retained link can still roam or lose its last peer after a rejected
 	// restart. Leave an unreadable snapshot intact for inspection.
-	if link.hintsUncertain {
-		if _, err := j.ReadLearned(record.Name, record.Namespace); err != nil {
-			return err
+	saved, err := j.ConsolidateLearned(record.Name, record.Namespace)
+	if err != nil {
+		return err
+	}
+	// A second peer's roam can trigger a write before a repaired snapshot
+	// is used for admission. Only a live endpoint outranks that repair.
+	for _, peer := range live {
+		if peer.Endpoint == nil && link.routePlan.passive[peer.PublicKey] {
+			if addr, ok := saved[peer.PublicKey.String()]; ok {
+				peers[peer.PublicKey] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+			}
 		}
 	}
 	err = saveLearned(j, record, peers)
-	if err == nil && link.hintsUncertain && len(peers) == 0 {
-		// A previous removal can be visible but still need a directory sync.
-		err = j.Sync()
-	}
 	link.hintsUncertain = err != nil
 	if err != nil {
 		link.savedLearned = nil

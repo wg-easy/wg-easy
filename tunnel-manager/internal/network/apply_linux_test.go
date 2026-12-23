@@ -1308,19 +1308,28 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 				t.Fatalf("first observation: %s (%v)", original, err)
 			}
 			roam(second)
-			if err := os.Remove(path); err != nil {
+			// Leave the snapshot readable so the failure reaches the atomic
+			// write. This pass only writes the new endpoint observation.
+			var limit unix.Rlimit
+			if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &limit); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Mkdir(path, 0700); err != nil {
+			short := limit
+			short.Cur = uint64(len(original) - 1)
+			if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &short); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.MaintainRoutes(name); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
+			err = m.MaintainRoutes(name)
+			if restore := unix.Setrlimit(unix.RLIMIT_FSIZE, &limit); restore != nil {
+				t.Fatal(restore)
+			}
+			if !errors.Is(err, unix.EFBIG) {
 				t.Fatalf("failed hint write: %v", err)
 			}
-			// Model an error after rename, when the new value is already visible.
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+				t.Fatalf("failed write changed the previous snapshot: %s (%v)", got, err)
 			}
+			// Model an error after rename, when the new value is already visible.
 			if err := os.WriteFile(path, bytes.ReplaceAll(original, []byte(first), []byte(second)), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -1352,7 +1361,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 	}
 }
 
-func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
+func TestBlockedDefaultAfterHintReadFailure(t *testing.T) {
 	enterNetworkNamespace(t)
 	const name, site = "wg-sites", "192.0.2.0/24"
 	dir := t.TempDir()
@@ -1371,8 +1380,8 @@ func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.RoutingTable = "200"
-	if err := m.ApplySettings(name, s); !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EEXIST) {
-		t.Fatalf("expected the hint write to fail: %v", err)
+	if err := m.ApplySettings(name, s); err == nil || !strings.Contains(err.Error(), "read endpoint snapshot for "+name) {
+		t.Fatalf("expected the unsafe snapshot to block the hint read: %v", err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -1390,7 +1399,7 @@ func TestBlockedDefaultAfterHintWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if hints, err := os.ReadFile(path); err != nil || !bytes.Contains(hints, []byte("10.8.0.99:51821")) {
-		t.Fatalf("failed hint write was not retried: %s (%v)", hints, err)
+		t.Fatalf("missing live endpoint after snapshot read failure: %s (%v)", hints, err)
 	}
 }
 

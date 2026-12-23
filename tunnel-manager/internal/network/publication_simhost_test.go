@@ -91,10 +91,18 @@ func recoverAfterPublisherLoss(t *testing.T) {
 }
 
 func TestPublicationBarrier(t *testing.T) {
-	for _, change := range []string{
-		"link-down", "changed-peers", "expired",
-		"shutdown", "interrupted-shutdown", "read-only-shutdown", "worker-loss",
+	for _, tc := range []struct {
+		change               string
+		corrupt, interrupted bool
+	}{
+		{change: "link-down"}, {change: "changed-peers"}, {change: "expired"},
+		{change: "shutdown"},
+		{change: "corrupt-snapshot", corrupt: true},
+		{change: "interrupted-shutdown", interrupted: true},
+		{change: "corrupt-interrupted-shutdown", corrupt: true, interrupted: true},
+		{change: "read-only-shutdown"}, {change: "worker-loss"},
 	} {
+		change := tc.change
 		t.Run(change, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, s := simulatedTunnel(t)
@@ -138,18 +146,40 @@ func TestPublicationBarrier(t *testing.T) {
 					if err := m.Close(); err != nil {
 						t.Fatal(err)
 					}
-				case "interrupted-shutdown":
+				case "corrupt-snapshot", "interrupted-shutdown", "corrupt-interrupted-shutdown":
+					file := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
 					fault := filepath.Join(simhost.Dir, "fault")
-					if err := os.WriteFile(fault, []byte("before:peers"), 0600); err != nil {
-						t.Fatal(err)
+					if tc.corrupt {
+						if err := os.WriteFile(file, []byte("{"), 0600); err != nil {
+							t.Fatal(err)
+						}
 					}
-					if err := m.Close(); !errors.Is(err, ErrAccessPending) {
-						t.Fatalf("expected a pending withdrawal: %v", err)
+					if tc.interrupted {
+						if err := os.WriteFile(fault, []byte("before:peers"), 0600); err != nil {
+							t.Fatal(err)
+						}
 					}
-					if err := os.Remove(fault); err != nil {
-						t.Fatal(err)
+					err := m.Close()
+					if tc.corrupt {
+						if err == nil || !strings.Contains(err.Error(), "endpoint snapshot for wg0") {
+							t.Fatalf("expected shutdown snapshot error: %v", err)
+						}
+						if err := os.Remove(file); err != nil {
+							t.Fatal(err)
+						}
 					}
-					recoverAfterPublisherLoss(t)
+					if tc.interrupted {
+						if !errors.Is(err, ErrAccessPending) {
+							t.Fatalf("expected a pending withdrawal: %v", err)
+						}
+						if err := os.Remove(fault); err != nil {
+							t.Fatal(err)
+						}
+						recoverAfterPublisherLoss(t)
+					}
+					if link, err := simhost.Read(); err != nil || link != nil {
+						t.Fatalf("expected unpublished link removal: %v", err)
+					}
 				case "read-only-shutdown":
 					// Allow journal reads but block writes before rename.
 					dir := filepath.Join(simhost.Dir, ".wg-easy")

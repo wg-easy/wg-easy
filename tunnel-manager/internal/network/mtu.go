@@ -308,12 +308,7 @@ func (m *Manager) MaintainRoutes(name string) error {
 	if link.watchSites {
 		routeErr = errors.Join(m.syncRoutePlanWithStats(name, link.routePlan, r.Gateway, device))
 	} else if watchPeers {
-		inheritEndpoints(device, link.learned)
-		hints := link.routePlan.durableHints(device.Peers)
-		m.generation(name).link.learned = hints
-		if !link.hintsSaved(hints) {
-			routeErr = m.rememberLearned(r, hints)
-		}
+		routeErr = m.updateLearned(name, device.Peers)
 	}
 	if inputs != nil {
 		var updated *mtuInputs

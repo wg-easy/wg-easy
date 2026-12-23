@@ -24,12 +24,20 @@ import (
 )
 
 type request struct {
-	reconcile   network.ReconcileRequest
-	verifyToken string
-	rejected    bool
-	ID          uint64            `json:"id"`
-	Method      string            `json:"method"`
-	Params      network.SaveProbe `json:"params"`
+	ID     uint64 `json:"id"`
+	Method string `json:"method"`
+	Params struct {
+		Name   string         `json:"name"`
+		Intent network.Intent `json:"intent"`
+	} `json:"params"`
+
+	rejected  bool
+	reconcile network.ReconcileRequest
+	check     network.SaveProbe
+	verify    struct {
+		Name  string `json:"name"`
+		Token string `json:"token"`
+	}
 }
 
 type response struct {
@@ -62,7 +70,7 @@ func (req *request) outcome(manager *network.Manager) *network.Outcome {
 	}
 	if manager == nil {
 		return &network.Outcome{
-			Operation: "reconcile", Intent: req.reconcile.Intent,
+			Operation: "reconcile", Intent: req.Params.Intent,
 			Generation: network.Unknown, RestartRequired: true, Next: network.Recover,
 		}
 	}
@@ -95,15 +103,14 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 	if !read && req.Method != reconcileMethod && req.Method != verifyMethod && manager.AwaitingResponse() {
 		return nil, network.ErrInvalidReconcile
 	}
-	if req.ID == 0 || req.Method == "" {
+	if req.ID == 0 || req.Method == "" || (read && req.rejected) {
 		return nil, errors.New("invalid request")
 	}
-	p := &req.Params
 	switch req.Method {
 	case peerStatsMethod:
-		return readPeerStats(ctx, manager, p.Name)
+		return readPeerStats(ctx, manager, req.Params.Name)
 	case readyMethod:
-		return manager.ServingReady(ctx, p.Name), nil
+		return manager.ServingReady(ctx, req.Params.Name), nil
 
 	case reconcileMethod:
 		if req.rejected {
@@ -114,12 +121,12 @@ func (req *request) execute(ctx context.Context, manager *network.Manager) (any,
 		if req.rejected {
 			return nil, network.ErrInvalidReconcile
 		}
-		return manager.VerifyPublication(p.Name, req.verifyToken)
+		return manager.VerifyPublication(req.verify.Name, req.verify.Token)
 	case "tunnel.check":
 		if req.rejected {
 			return nil, errors.New("invalid tunnel check")
 		}
-		return true, manager.Check(*p)
+		return true, manager.Check(req.check)
 
 	default:
 		return nil, errors.New("unknown method")
@@ -168,49 +175,46 @@ type readResult struct {
 	err error
 }
 
-// The reconciliation envelope has its own strict schema. A permissive Startup
-// decode could silently drop a token or address plan from a grant response.
+// Collect the exact wire labels even after a type error. An unexpected
+// field such as "Intent" must not overwrite "intent" on a rejected request.
 func decodeRequest(line []byte) *request {
 	req := new(request)
-	if json.Unmarshal(line, req) != nil {
-		req.Method = ""
+	if jsonv2.Unmarshal(line, req, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false)) != nil {
+		if req.isReconcile() {
+			req.rejected = true
+		} else {
+			req.Method = ""
+		}
 		return req
 	}
-	if req.Method == "tunnel.check" {
-		req.rejected = jsonv2.Unmarshal(line, req, jsonv2.RejectUnknownMembers(true)) != nil
-	} else if req.Method == verifyMethod {
-		var probe struct {
-			ID     uint64 `json:"id"`
-			Method string `json:"method"`
-			Params struct {
-				Name  string `json:"name"`
-				Token string `json:"token"`
-			} `json:"params"`
+	switch req.Method {
+	case peerStatsMethod, readyMethod:
+		var poll struct {
+			Name string `json:"name"`
 		}
-		req.rejected = jsonv2.Unmarshal(line, &probe, jsonv2.RejectUnknownMembers(true)) != nil
-		req.verifyToken = probe.Params.Token
-	} else if req.Method == reconcileMethod {
-		var command struct {
-			ID     uint64                   `json:"id"`
-			Method string                   `json:"method"`
-			Params network.ReconcileRequest `json:"params"`
-		}
-		req.rejected = jsonv2.Unmarshal(line, &command, jsonv2.RejectUnknownMembers(true)) != nil
-		req.reconcile = command.Params
-		if req.rejected && req.reconcile.Intent == "" {
-			// Strict decoding may stop before the intent. Read only the
-			// label for the rejection, without accepting any command.
-			var label struct {
-				Params struct {
-					Intent network.Intent `json:"intent"`
-				} `json:"params"`
-			}
-			if jsonv2.Unmarshal(line, &label) == nil {
-				req.reconcile.Intent = label.Params.Intent
-			}
-		}
+		req.rejected = !decodeCommand(line, &poll)
+	case "tunnel.check":
+		req.rejected = !decodeCommand(line, &req.check)
+	case verifyMethod:
+		req.rejected = !decodeCommand(line, &req.verify)
+	case reconcileMethod:
+		req.rejected = !decodeCommand(line, &req.reconcile)
 	}
 	return req
+}
+
+// Validate the full envelope and only keep parameters from a valid command.
+func decodeCommand[T any](line []byte, params *T) bool {
+	var command struct {
+		ID     uint64 `json:"id"`
+		Method string `json:"method"`
+		Params T      `json:"params"`
+	}
+	if jsonv2.Unmarshal(line, &command, jsonv2.RejectUnknownMembers(true)) != nil {
+		return false
+	}
+	*params = command.Params
+	return true
 }
 
 // A failed reply or daemon exit can stop dispatch during delivery. Shutdown

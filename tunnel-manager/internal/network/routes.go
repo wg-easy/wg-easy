@@ -255,24 +255,46 @@ func inheritEndpoints(device *vpn.DeviceStats, learned map[wgtypes.Key]netip.Add
 // for every passive peer until it is removed or gets a configured endpoint.
 func (link *managedLink) retainPassiveHints(peers []vpn.PeerStat) {
 	if link.routePlan != nil {
-		link.learned = link.routePlan.durableHints(peers)
+		link.learned = durableHints(peers, nil, link.routePlan.isPassive)
 	}
 }
 
-func (p *routePlan) durableHints(peers []vpn.PeerStat) map[wgtypes.Key]netip.AddrPort {
+func (p *routePlan) isPassive(key wgtypes.Key) bool { return p.passive[key] }
+
+func durableHints(peers []vpn.PeerStat, fallback map[wgtypes.Key]netip.AddrPort, keep func(wgtypes.Key) bool) map[wgtypes.Key]netip.AddrPort {
 	hints := make(map[wgtypes.Key]netip.AddrPort)
 	for _, peer := range peers {
-		if peer.Endpoint != nil && p.passive[peer.PublicKey] {
+		if !keep(peer.PublicKey) {
+			continue
+		}
+		if peer.Endpoint != nil {
 			hints[peer.PublicKey] = *peer.Endpoint
+		} else if addr, ok := fallback[peer.PublicKey]; ok {
+			hints[peer.PublicKey] = addr
 		}
 	}
 	return hints
 }
 
+func (m *Manager) updateLearned(name string, peers []vpn.PeerStat) error {
+	g := m.generation(name)
+	link := &g.link
+	link.learned = durableHints(peers, link.learned, link.routePlan.isPassive)
+	if g.runtime.record == nil {
+		link.savedLearned = link.learned // Startup publishes these with its open journal.
+		return nil
+	}
+	if link.hintsSaved(link.learned) {
+		return nil
+	}
+	return m.rememberLearned(g.runtime.record, link.learned, peers)
+}
+
 // A hook or previous withdrawal can remove a peer. An access write may
 // recreate the same key without its endpoint, so check presence before the
 // write. Roaming and DNS changes never invalidate a configured address.
-func (p *routePlan) retainEndpointPolicy(peers []wgtypes.Peer) {
+func (link *managedLink) retainEndpointPolicy(peers []wgtypes.Peer) {
+	p := link.routePlan
 	if p == nil {
 		return
 	}
@@ -283,10 +305,13 @@ func (p *routePlan) retainEndpointPolicy(peers []wgtypes.Peer) {
 	maps.DeleteFunc(p.configuredEndpoints, func(key wgtypes.Key, _ string) bool {
 		return !present[key]
 	})
-	maps.DeleteFunc(p.passive, func(key wgtypes.Key, _ bool) bool {
-		_, ok := present[key]
-		return !ok
-	})
+	for key := range p.passive {
+		if _, ok := present[key]; !ok {
+			// A prior withdrawal still needs to retire any repaired hint.
+			delete(p.passive, key)
+			link.hintsUncertain = true
+		}
+	}
 }
 
 // Access-only updates leave configured endpoints in place on retained peers.
@@ -312,6 +337,13 @@ func (p *routePlan) observeConfiguredEndpoints(peers []wgtypes.Peer) map[wgtypes
 // Leave the shutdown window available for down hooks and daemon exit.
 const shutdownHintTimeout = 250 * time.Millisecond
 
+// Keep a configured endpoint only when a prepared replacement needs it.
+// An earlier save can still contain an observation pending retirement.
+func (link *managedLink) keepShutdownHint(key wgtypes.Key) bool {
+	_, prepared := link.savedLearned[key]
+	return link.routePlan == nil || link.routePlan.passive[key] || prepared && !link.hintsUncertain
+}
+
 // The next startup may use a pool that was staged only in the database. Keep
 // all passive endpoints across shutdown so that startup can check its own routes.
 func (m *Manager) saveShutdownHints(name string, link managedLink) error {
@@ -322,25 +354,16 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	}
 	ctx, cancel := context.WithTimeout(m.sessionContext, shutdownHintTimeout)
 	defer cancel()
-	device, err := m.routingStats(ctx, name)
+	device, err := m.readDeviceStats(ctx, name)
 	if err != nil {
 		// If the device is already gone, teardown still uses the saved hints.
 		slog.Warn("could not refresh endpoint hints before shutdown", "interface", name, "error", err)
 		return nil
 	}
-	hints := make(map[wgtypes.Key]netip.AddrPort, len(link.savedLearned))
-	maps.Copy(hints, link.savedLearned)
-	for _, peer := range device.Peers {
-		// A prepared restart may also need a currently configured endpoint.
-		_, prepared := link.savedLearned[peer.PublicKey]
-		if peer.Endpoint != nil && (prepared || link.routePlan.passive[peer.PublicKey]) {
-			hints[peer.PublicKey] = *peer.Endpoint
-		}
-	}
-	if link.hintsSaved(hints) {
-		return nil
-	}
-	return m.rememberLearned(r, hints)
+	// A repaired snapshot can differ from the last successful save even
+	// when the live endpoints match the cache, including after withdrawal.
+	hints := durableHints(device.Peers, link.learned, link.keepShutdownHint)
+	return m.rememberLearned(r, hints, device.Peers)
 }
 
 func (routes routeState) hasMainSite() bool {
@@ -373,7 +396,7 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 	var paths routeEndpoints
 	g := m.generation(name)
 	current := &g.link
-	var durable map[wgtypes.Key]netip.AddrPort
+	var peers []vpn.PeerStat
 	// A site in the main table or a connected pool can capture a
 	// peer's transport. A save can also remove the last inherited hint.
 	checkSites := desired.table.id == mainTable && len(desired.entries) > 0
@@ -384,39 +407,43 @@ func (m *Manager) syncRoutePlanWithStats(name string, desired *routePlan, gatewa
 				return nil, err
 			}
 		}
-		inheritEndpoints(device, current.learned)
-		durable = desired.durableHints(device.Peers)
-		if checkSites {
-			paths = m.deviceEndpoints(name, device)
+		peers = device.Peers
+	}
+	// A silent peer can have a repaired hint that is not in the cache yet.
+	if prior := current.routePlan; prior != nil && prior != desired {
+		for key := range prior.passive {
+			if !desired.passive[key] {
+				current.hintsUncertain = true
+				break
+			}
 		}
+	}
+	current.routePlan = desired
+	hintErr := m.updateLearned(name, peers)
+	if checkSites {
+		inheritEndpoints(device, current.learned)
+		paths = m.deviceEndpoints(name, device)
 	}
 	pending, err = desired.syncRoutes(link, current.routes, entries, paths)
 	// Peer changes have taken effect. Even a failed route batch can leave
 	// some of their sites installed. Maintenance must follow this plan.
-	current.learned, current.routePlan = durable, desired
 	current.watchSites = err != nil || desired.table.id == mainTable && (pending != nil || len(desired.explicitSites) > 0 || current.routes.hasMainSite())
 	if err != nil {
-		return pending, err
+		return pending, errors.Join(err, hintErr)
 	}
 	// The kernel is already serving these routes, even if persisting their hints fails.
-	r := g.runtime.record
-	if r == nil {
-		current.savedLearned = durable // Startup publishes these with its open journal.
-	} else {
+	if g.runtime.record != nil {
 		// During activation the baseline may still belong to a pending restoration.
 		g.base.table = desired.table
 	}
-	if r != nil && !current.hintsSaved(durable) {
-		return pending, m.rememberLearned(r, durable)
-	}
-	return pending, nil
+	return pending, hintErr
 }
 
 // A hook or peer roam can change the path after the initial installation.
 func (x *startup) reconcileRoutes(device *vpn.DeviceStats) error {
 	paths := x.m.deviceEndpoints(x.name, device)
 	// Keep the observation even when a pool conflict rolls back startup.
-	if hints := x.routes.durableHints(device.Peers); len(hints) > 0 {
+	if hints := durableHints(device.Peers, nil, x.routes.isPassive); len(hints) > 0 {
 		if err := saveLearned(x.journal, x.record, hints); err != nil {
 			return err
 		}

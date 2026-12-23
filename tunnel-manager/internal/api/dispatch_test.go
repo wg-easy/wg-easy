@@ -137,6 +137,12 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 		{reconcileMethod, `{"intent":"restart","resume":{"operation":"activate"}}`, "restart"},
 		{reconcileMethod, `{"intent":"boot","resume":{"operation":"recover"}}`, "boot"},
 		{reconcileMethod, `{"unexpected":true,"intent":"save"}`, "save"},
+		{reconcileMethod, `{"intent":"restart","unexpected":true}`, "restart"},
+		{reconcileMethod, `{"clients":false,"intent":"boot"}`, "boot"},
+		{reconcileMethod, `{"intent":"boot","clients":false}`, "boot"},
+		{reconcileMethod, `{"mtu":"bad","intent":"save"}`, "save"},
+		{reconcileMethod, `{"intent":"save","mtu":"bad"}`, "save"},
+		{reconcileMethod, `{"name":false,"intent":"restart"}`, "restart"},
 		{"tunnel.check", "", ""},
 		{verifyMethod, "", ""},
 		{"unknown", "", ""},
@@ -172,9 +178,9 @@ func TestEOFBeforeDispatchPreservesLifecycleOutcomes(t *testing.T) {
 			}
 			continue
 		}
-		o := got.Outcome
-		if o == nil || o.Operation != "reconcile" || string(o.Intent) != entry.intent || o.Generation != "unknown" || o.Ready || o.AccessConfirmed || !o.RestartRequired || o.Next != "recover" {
-			t.Errorf("canceled %s must not confirm any effects: %+v", entry.intent, o)
+		want := network.Outcome{Operation: "reconcile", Intent: network.Intent(entry.intent), Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
+		if got.Outcome == nil || *got.Outcome != want {
+			t.Errorf("canceled %s must not confirm any effects: %+v", entry.params, got.Outcome)
 		}
 	}
 }

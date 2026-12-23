@@ -31,9 +31,9 @@ async function readLink(dir: string) {
   return JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
 }
 
-async function roamedLink(dir: string) {
+async function roamedLink(dir: string, peer = 0) {
   const link = await readLink(dir);
-  link.Device.Peers[0].Endpoint = { IP: '198.51.100.8', Port: 51821 };
+  link.Device.Peers[peer].Endpoint = { IP: '198.51.100.8', Port: 51821 };
   return JSON.stringify(link);
 }
 
@@ -142,6 +142,140 @@ test.each([
     await rmdir(join(dir, '.wg-easy/go-learned-wg0'));
     await restartAndVerify(driver, []);
     expect(await post()).toBe(kind === 'observable' ? 'gone\n' : '');
+  }
+);
+
+test.each([
+  ['immediate retry', 'wg0', false],
+  ['maintenance', 'wg0', false],
+  ['clean shutdown', 'wg0', false],
+  ['clean shutdown', 'wg-old', false],
+  ['maintenance', 'wg0', true],
+  ['maintenance', 'wg-old', true],
+  ['clean shutdown', 'wg0', true],
+] as const)(
+  'checks a silent peer’s repair after %s (%s, another peer roams=%s)',
+  async (action, name, roam) => {
+    const { dir, driver, control, store } = await simulatedHost('', {
+      learned: roam || name === 'wg-old' ? '198.51.100.9:51821' : '',
+    });
+    const other = testKey(79);
+    if (roam) {
+      await store.clients.insert({
+        ...(await store.clients.get(1))!,
+        id: 2,
+        name: 'B',
+        publicKey: other,
+        ipv4Address: '10.8.0.3',
+        ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+      });
+    }
+    await driver.step('save');
+    const snapshot = join(dir, '.wg-easy/go-learned-' + name);
+    await writeFile(snapshot, '{', { mode: 0o600 });
+    await expect(lifecycle.restart()).rejects.toThrow(
+      'decode endpoint snapshot for ' + name
+    );
+    const conflict = '10.91.0.99:51821';
+    await repairSnapshot(snapshot, driver.key, conflict);
+    if (roam) {
+      await control('link.json', await roamedLink(dir, 1));
+    }
+    if (action === 'maintenance') {
+      await lifecycle.maintain();
+    } else if (action === 'clean shutdown') {
+      await lifecycle.stop();
+    }
+
+    const current = join(dir, '.wg-easy/go-learned-wg0');
+    expect(JSON.parse(await readFile(current, 'utf8')).peers).toEqual({
+      [driver.key]: conflict,
+      ...(roam ? { [other]: '198.51.100.8:51821' } : {}),
+    });
+    await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+    await repairSnapshot(current, driver.key, '198.51.100.9:51821');
+    await lifecycle.restart();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+  }
+);
+
+test('uses the live endpoint after shutdown even if it matches the last save before a repair', async () => {
+  const { dir, driver, control } = await simulatedHost('', {
+    noDownHook: true,
+  });
+  await driver.step('save');
+  const link = await readLink(dir);
+  link.Device.Peers[0].Endpoint = { IP: '10.91.0.99', Port: 51821 };
+  await control('link.json', JSON.stringify(link));
+  await lifecycle.maintain();
+
+  const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+  expect(JSON.parse(await readFile(snapshot, 'utf8')).peers[driver.key]).toBe(
+    '10.91.0.99:51821'
+  );
+  await writeFile(snapshot, '{', { mode: 0o600 });
+  await expect(lifecycle.restart()).rejects.toThrow(
+    /endpoint snapshot for wg0/
+  );
+  await repairSnapshot(snapshot, driver.key, '198.51.100.9:51821');
+  await lifecycle.stop();
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+});
+
+test.each([1, 2])(
+  'retires a withdrawn peer’s repaired endpoint on shutdown after %i rejected restart attempts',
+  async (attempts) => {
+    const { dir, driver, store, live } = await simulatedHost();
+    await driver.step('save');
+    await store.clients.setEnabled([1], false);
+    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    await writeFile(snapshot, '{', { mode: 0o600 });
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      await expect(lifecycle.restart()).rejects.toThrow(
+        /endpoint snapshot for wg0/
+      );
+      expect((await live()).peers).toEqual([]);
+    }
+    await repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+    await lifecycle.stop();
+    await expect(readFile(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+);
+
+test.each(['disabled', 'configured', 'configured with a corrupt snapshot'])(
+  'retires the last repaired endpoint when its peer is %s',
+  async (change) => {
+    const corrupt = change === 'configured with a corrupt snapshot';
+    const { dir, driver } = await simulatedHost('', {
+      learned: corrupt ? '198.51.100.9:51821' : '',
+    });
+    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    const repair = () =>
+      repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+    const update = () =>
+      change === 'disabled'
+        ? driver.step('disable')
+        : lifecycle.commit(
+            (tx) =>
+              tx.clients.update(1, { serverEndpoint: '198.51.100.8:51821' }),
+            'peer'
+          );
+    if (corrupt) {
+      await writeFile(snapshot, '{', { mode: 0o600 });
+      await expect(update()).rejects.toThrow(
+        /decode endpoint snapshot for wg0/
+      );
+      expect(await readFile(snapshot, 'utf8')).toBe('{');
+      await repair();
+    } else {
+      await repair();
+      await update();
+      await expect(readFile(snapshot)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    }
+    await lifecycle.stop();
+    await expect(readFile(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
   }
 );
 

@@ -253,10 +253,22 @@ type LearnedEndpoints struct {
 
 const learnedPrefix = "go-learned-"
 
+func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+	hints, err := j.ConsolidateLearned(name, namespace)
+	if err != nil {
+		return nil, err
+	}
+	// A retry may see no obsolete names after a failed directory sync.
+	return hints, j.Sync()
+}
+
+// ConsolidateLearned moves eligible observations to the current name.
+// Finish with SaveLearned or Sync to make obsolete name removals durable.
+//
 // The application runs one interface per volume. After a clean stop its hook
 // journal is gone, but its last observation still applies after WG_INTERFACE
 // changes. Older versions can have snapshots under several former names.
-func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+func (j *HookJournal) ConsolidateLearned(name, namespace string) (map[string]netip.AddrPort, error) {
 	entries, err := os.ReadDir(j.path)
 	if err != nil {
 		return nil, err
@@ -309,8 +321,7 @@ func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.A
 			return nil, err
 		}
 	}
-	// A retry may see no obsolete names after a failed directory sync.
-	return hints, j.Sync()
+	return hints, nil
 }
 
 func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.AddrPort, error) {

@@ -49,7 +49,6 @@ func (a *admission) endpoints() error {
 		// under a former name.
 		link := &m.generation(name).link
 		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil {
-			link.hintsUncertain = true
 			return err
 		}
 		live, err := m.recoveredStats(m.sessionContext, r)

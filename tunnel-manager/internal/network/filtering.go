@@ -171,7 +171,7 @@ func (m *Manager) applyPeerAccess(name string, policy grantSettings, beforePeers
 	defer cancel()
 	device, err := vpn.OpenDevice(ctx, m, name)
 	if err == nil {
-		m.generation(name).link.routePlan.retainEndpointPolicy(device.Peers)
+		m.generation(name).link.retainEndpointPolicy(device.Peers)
 		err = device.ApplyPeerAccess(policy.peers, beforePeers, retainedOnly)
 		device.Release()
 	}

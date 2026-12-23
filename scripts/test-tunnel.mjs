@@ -110,7 +110,7 @@ const mutations = [
   },
   {
     file: 'network/filtering.go',
-    from: 'm.generation(name).link.routePlan.retainEndpointPolicy(device.Peers)',
+    from: 'm.generation(name).link.retainEndpointPolicy(device.Peers)',
     to: '',
     test: 'api/TestAccessAfterPeerLoss/lost-endpoint',
     diagnostic: 'peer loss did not schedule a full sync',

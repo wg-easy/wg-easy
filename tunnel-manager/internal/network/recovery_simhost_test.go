@@ -3,9 +3,12 @@
 package network
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/firewall"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/simhost"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
 )
 
@@ -443,4 +447,85 @@ func TestSuspendedDefaultOwner(t *testing.T) {
 		}
 	}
 	t.Fatal("suspended rebuild lost the retained gateway")
+}
+
+func TestInterruptedRenameFinishesPostDownBeforeRepair(t *testing.T) {
+	for _, tc := range []struct {
+		intent   Intent
+		observed bool
+	}{{boot, false}, {boot, true}, {restart, false}, {restart, true}} {
+		t.Run(fmt.Sprintf("%s/observed=%t", tc.intent, tc.observed), func(t *testing.T) {
+			m, input := simulatedTunnel(t)
+			t.Setenv("WG_TEST_HOST", simhost.Dir)
+			input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2"), simulatedPeer(2, "10.8.0.3", "fd08::3")}
+			input.Hooks.PostDown = `test ! -e "$WG_TEST_HOST/link.json" && echo "$INTERFACE" >> "$WG_TEST_HOST/runs"`
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
+			endpoint := netip.MustParseAddrPort("192.0.2.1:51820")
+			if tc.observed {
+				link, err := simhost.Read()
+				if err != nil || link == nil {
+					t.Fatalf("serving link: %v", err)
+				}
+				link.Device.Peers[0].Endpoint = net.UDPAddrFromAddrPort(endpoint)
+				if err := link.Write(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The manager deletes the link but cannot launch the saved command.
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", simhost.Dir)
+			if err := m.Close(); !errors.Is(err, hooks.ErrNotStarted) {
+				t.Fatalf("interrupt before PostDown: %v", err)
+			}
+			t.Setenv("PATH", path)
+			if link, err := simhost.Read(); err != nil || link != nil {
+				t.Fatalf("expected link removal: %v", err)
+			}
+			input.Hooks.PostDown = ""
+			dest := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-new")
+			if err := os.WriteFile(dest, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fresh := NewManager(simhost.Dir)
+			_, err := fresh.runFixture(&ReconcileRequest{Name: "wg-new", Intent: tc.intent}, vpn.WireGuard, input, "")
+			if err == nil || !strings.Contains(err.Error(), "endpoint snapshot for wg-new") || fresh.Outcome("wg-new").Ready {
+				t.Errorf("expected blocked startup: %v", err)
+			}
+			if link, err := simhost.Read(); err != nil || link != nil {
+				t.Errorf("started with corrupt destination: %v", err)
+			}
+			checkRuns := func() {
+				t.Helper()
+				if data, err := os.ReadFile(filepath.Join(simhost.Dir, "runs")); err != nil || string(data) != "wg0\n" {
+					t.Errorf("PostDown effects: %q, %v", data, err)
+				}
+			}
+			checkRuns()
+			if err := fresh.Close(); err == nil || !strings.Contains(err.Error(), "endpoint snapshot for wg-new") {
+				t.Fatalf("shutdown lost the pending merge error: %v", err)
+			}
+
+			first, second := input.Clients[0].PublicKey, input.Clients[1].PublicKey
+			want := map[string]netip.AddrPort{
+				first:  netip.MustParseAddrPort("192.0.2.2:51820"),
+				second: netip.MustParseAddrPort("192.0.2.3:51820"),
+			}
+			writeSimulatedHints(t, dest, want)
+			if tc.observed {
+				want[first] = endpoint
+			}
+			repaired := NewManager(simhost.Dir)
+			defer repaired.Close()
+			StartPublishedForTest(t, repaired, "wg-new", vpn.WireGuard, input)
+			checkRuns()
+			data, err := os.ReadFile(dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got state.LearnedEndpoints
+			if err := json.Unmarshal(data, &got); err != nil || !maps.Equal(got.Peers, want) {
+				t.Fatalf("merged endpoints: %v, want %v (%v)", got.Peers, want, err)
+			}
+		})
+	}
 }

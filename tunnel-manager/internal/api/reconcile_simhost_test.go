@@ -215,6 +215,15 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		}
 		checkPeers(1)
 	}
+	// Even a matching token must not consume the pending grant request
+	// or remove the peer when the surrounding command is malformed.
+	malformed := resume("wg0", token, base)
+	malformed["clients"] = false
+	want := network.Outcome{Operation: "reconcile", Intent: "restart", Generation: network.Unknown, RestartRequired: true, Next: network.Recover}
+	if r := call("tunnel.reconcile", malformed); r.Error == "" || r.Outcome != want {
+		t.Fatalf("malformed grant response: %+v", r)
+	}
+	checkPeers(1)
 	for _, field := range []string{"addressPlan", "ticket", "addressChanges"} {
 		base[field] = "unexpected"
 		if r := call("tunnel.reconcile", resume("wg0", token, base)); r.Error == "" {

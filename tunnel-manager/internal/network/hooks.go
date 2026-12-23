@@ -312,21 +312,21 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			return err
 		}
 	}
-	if len(peers) == 0 && r.Name == replacement && proposal == nil {
+	renameNow := r.Name != replacement && !x.pendingRename
+	if len(peers) == 0 && !renameNow && proposal == nil {
 		return nil
 	}
 	var hints map[string]netip.AddrPort
 	var err error
-	if proposal != nil {
-		// PreDown can leave a newer snapshot under a former name. Check
-		// it while the old link is still available.
+	if proposal != nil || mode == shutdownTeardown && !x.pendingRename {
+		// A former name can hold a newer repair, even after PreDown.
+		// A pending rename still needs both snapshots for its merge.
 		hints, err = j.RestoreLearned(r.Name, r.Namespace)
 	} else {
 		hints, err = j.ReadLearned(r.Name, r.Namespace)
 	}
 	if err != nil {
 		if proposal != nil {
-			m.generation(r.Name).link.hintsUncertain = true
 			err = prerequisiteFailure{cause: err, shared: true}
 		}
 		return x.snapshotFailure(err)
@@ -339,6 +339,9 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 		for i := range peers {
 			peer := &peers[i]
 			key := peer.PublicKey.String()
+			if mode == shutdownTeardown && !serving.keepShutdownHint(peer.PublicKey) {
+				continue
+			}
 			if peer.Endpoint != nil {
 				hints[key] = *peer.Endpoint
 			} else if addr, ok := hints[key]; ok {
@@ -357,27 +360,17 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			serving.hintsUncertain = true
 			serving.retainPassiveHints(peers)
 			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
-				return err
+				return x.snapshotFailure(err)
 			}
 		}
 	}
 	if proposal != nil {
 		x.hints, x.servingPort = hints, servingPort
 	}
-	if r.Name == replacement {
-		return nil
-	}
-	// Even a failed PreDown or an interrupted deletion can hand this
-	// work to Close. Keep the destination until both snapshots are merged.
-	m.generation(r.Name).renameTarget = replacement
-	if mode == shutdownTeardown || mode == resumeRecordedTeardown {
-		// Finishing cleanup takes priority over merging the destination.
-		// The source and its journal survive if the merge fails at release.
-		x.pendingRename = hints
-		return nil
-	}
-	if err := x.saveRenamedEndpoints(hints); err != nil {
-		return x.snapshotFailure(err)
+	if renameNow {
+		if err := x.saveRenamedEndpoints(hints); err != nil {
+			return x.snapshotFailure(err)
+		}
 	}
 	return nil
 }
@@ -385,7 +378,7 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 // After a failed PreDown or at shutdown there is no replacement to admit.
 // Report the snapshot error but finish deletion and PostDown.
 func (x *teardown) snapshotFailure(err error) error {
-	if x.record.Phase == state.HookDeleting && (x.record.Failed != "" || x.mode == shutdownTeardown) {
+	if x.mode == shutdownTeardown || x.record.Phase == state.HookDeleting && x.record.Failed != "" {
 		x.snapshotErr = err
 		return nil
 	}
@@ -444,7 +437,7 @@ type teardown struct {
 	hadPreDown       bool
 	snapshotErr      error
 	hints            map[string]netip.AddrPort
-	pendingRename    map[string]netip.AddrPort
+	pendingRename    bool
 	servingPort      int
 	previousDriver   *restartDriver
 	noLowerBroadcast bool
@@ -521,6 +514,9 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	// after resolving any outcome known to this manager.
 	failure := teardownFailure(record)
 	defer func() {
+		if x.snapshotErr != nil {
+			err = errors.Join(err, x.snapshotErr)
+		}
 		// A known PreDown failure can be followed by a cleanup failure in
 		// this call. A pending checkpoint can also contain a known success.
 		if record.Failed != "" {
@@ -568,6 +564,13 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 	}
 	x.link, x.sameNamespace = link, sameNamespace
+	if sameNamespace && replacement != "" && replacement != name {
+		// Close may have to finish this rename. Once the journal and
+		// link both confirm deletion, no admission check may block PostDown.
+		m.generation(name).renameTarget = replacement
+		x.pendingRename = mode == shutdownTeardown || mode == resumeRecordedTeardown ||
+			record.Phase == state.HookDeleting && link == nil
+	}
 	if link != nil && link.inheritedTUN {
 		// A public listener can belong to a different namespace. Bind
 		// teardown to its private alias across guard installation and hooks.
@@ -607,8 +610,7 @@ func (x *teardown) execute(steps lifecyclePlan) (err error) {
 		}
 		return journal.Remove(name)
 	}
-	err = steps.teardown(x)
-	return errors.Join(err, x.snapshotErr)
+	return steps.teardown(x)
 }
 
 // From here on, only the journal can identify the remaining cleanup.
@@ -832,8 +834,12 @@ func (x *teardown) delete() error {
 
 func (x *teardown) release() error {
 	m, name, journal, record := x.m, x.name, x.journal, x.record
-	if x.pendingRename != nil {
-		if err := x.saveRenamedEndpoints(x.pendingRename); err != nil {
+	if x.pendingRename {
+		hints, err := journal.ReadLearned(name, record.Namespace)
+		if err != nil {
+			return err
+		}
+		if err := x.saveRenamedEndpoints(hints); err != nil {
 			return err
 		}
 	}

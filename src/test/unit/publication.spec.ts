@@ -448,12 +448,13 @@ test.each([
   'shutdown',
   'shutdown after discard',
 ])(
-  'remembers a roaming endpoint before withdrawing unpublished grants during %s',
+  'withdraws unpublished grants for a roaming peer during %s',
   async (scenario) => {
     const managed = scenario.startsWith('shutdown');
-    const { driver, dir, control, teardown } = await interrupted(
+    const { driver, dir, control, teardown, observeDevice } = await interrupted(
       managed ? undefined : 'activation'
     );
+    const withdrawn = [{ address: '10.8.0.42', peers: 0, configPeers: 0 }];
     const link = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
     link.Device.Peers[0].Endpoint = { IP: '10.91.0.99', Port: 51821 };
     await control('link.json', JSON.stringify(link));
@@ -475,13 +476,19 @@ test.each([
           await expect(lifecycle.stop()).rejects.toThrow(
             'Tunnel manager exited (1)'
           );
+          expect((await observeDevice()).generation).toBeNull();
+          expect(await teardown()).toEqual(withdrawn);
+          await expect(lifecycle.restart()).rejects.toThrow(/wg0.*unsafe/);
+        } else {
+          await expect(teardown()).rejects.toMatchObject({ code: 'ENOENT' });
+          const held = JSON.parse(
+            await readFile(join(dir, 'link.json'), 'utf8')
+          );
+          expect(held.Up).toBe(false);
+          expect(held.Device.Peers?.[0]?.Endpoint).toMatchObject(
+            link.Device.Peers[0].Endpoint
+          );
         }
-        await expect(teardown()).rejects.toMatchObject({ code: 'ENOENT' });
-        const held = JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
-        expect(held.Up).toBe(false);
-        expect(held.Device.Peers?.[0]?.Endpoint).toMatchObject(
-          link.Device.Peers[0].Endpoint
-        );
       } finally {
         await rmdir(journal);
       }
@@ -490,13 +497,13 @@ test.each([
       (tx) => tx.clients.update(1, { name: 'Updated' }),
       'peer'
     );
-    expect(await teardown()).toEqual([
-      { address: '10.8.0.42', peers: 0, configPeers: 0 },
-    ]);
-    const hints = JSON.parse(
-      await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
-    );
-    expect(hints.peers[driver.key]).toBe('10.91.0.99:51821');
+    expect(await teardown()).toEqual(withdrawn);
+    if (!managed) {
+      const hints = JSON.parse(
+        await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+      );
+      expect(hints.peers[driver.key]).toBe('10.91.0.99:51821');
+    }
   }
 );
 
