@@ -180,11 +180,7 @@ type readResult struct {
 func decodeRequest(line []byte) *request {
 	req := new(request)
 	if jsonv2.Unmarshal(line, req, json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false)) != nil {
-		if req.isReconcile() {
-			req.rejected = true
-		} else {
-			req.Method = ""
-		}
+		req.rejected = true
 		return req
 	}
 	switch req.Method {

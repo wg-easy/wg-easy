@@ -1284,10 +1284,23 @@ func TestBlockedDefaultKeepsServingSiteTable(t *testing.T) {
 }
 
 func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
-	for _, retry := range []string{"apply", "maintain", "shutdown", "empty"} {
-		t.Run(retry, func(t *testing.T) {
+	for _, tc := range []struct {
+		retry     string
+		migration bool
+	}{
+		{retry: "apply"},
+		{retry: "maintain"},
+		{retry: "maintain", migration: true},
+		{retry: "shutdown"},
+		{retry: "empty"},
+	} {
+		scenario := tc.retry
+		if tc.migration {
+			scenario = "migration"
+		}
+		t.Run(scenario, func(t *testing.T) {
 			enterNetworkNamespace(t)
-			const name, first, second = "wg-hint-retry", "192.0.2.5:51821", "192.0.2.6:51821"
+			const name, first, second = "wg-hint-retry", "192.0.2.1:51820", "192.0.2.2:51820"
 			dir := t.TempDir()
 			m := testManager(t, dir)
 			s := testStartup(t)
@@ -1306,6 +1319,16 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 			original, err := os.ReadFile(path)
 			if err != nil || !bytes.Contains(original, []byte(first)) {
 				t.Fatalf("first observation: %s (%v)", original, err)
+			}
+			former := filepath.Join(dir, ".wg-easy", "go-learned-wg-old")
+			if tc.migration {
+				then := time.Unix(1, 0)
+				if err := os.Chtimes(path, then, then); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(former, bytes.ReplaceAll(original, []byte(first), []byte("192.0.2.3:51820")), 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			roam(second)
 			// Leave the snapshot readable so the failure reaches the atomic
@@ -1334,7 +1357,7 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 				t.Fatal(err)
 			}
 			roam(first)
-			switch retry {
+			switch tc.retry {
 			case "empty":
 				s.Clients = s.Clients[:0]
 				if err := m.ApplySettings(name, s); err != nil {
@@ -1356,6 +1379,20 @@ func TestHintWriteFailureInvalidatesCachedObservation(t *testing.T) {
 			}
 			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 				t.Fatalf("retry left %s (%v), want %s", got, err, original)
+			}
+			if tc.migration {
+				if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("maintenance left the former snapshot: %v", err)
+				}
+				if err := m.Close(); err != nil {
+					t.Fatal(err)
+				}
+				m = testManager(t, dir)
+				s.Network.IPv4CIDR = "192.0.2.0/24"
+				s.Clients[0].IPv4Address = "192.0.2.4"
+				if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrRouteConflict) || !strings.Contains(err.Error(), "192.0.2.1") {
+					t.Fatalf("reopened volume lost the live endpoint: %v", err)
+				}
 			}
 		})
 	}

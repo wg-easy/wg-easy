@@ -467,8 +467,7 @@ func (m *Manager) Close() error {
 		if !g.tracked() {
 			continue
 		}
-		link := g.link
-		err = errors.Join(err, m.saveShutdownHints(name, link), m.teardown(name, shutdownTeardown, name, nil))
+		err = errors.Join(err, m.saveShutdownHints(name), m.teardown(name, shutdownTeardown, name, nil))
 	}
 	clear(m.generations)
 	clear(m.controllers)

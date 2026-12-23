@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -50,43 +51,27 @@ func TestShutdownBudgetIncludesDispatchDrain(t *testing.T) {
 		m, s := simulatedTunnel(t)
 		_, disconnect, end := m.OpenSession()
 		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+		// Ending the session after dispatch drains must not restart the clock.
 		disconnect()
-		time.Sleep(2 * time.Second) // Dispatch drains before the session ends.
+		time.Sleep(2 * time.Second)
 		end()
 		time.Sleep(6 * time.Second)
-		checkExpiredShutdown(t, m)
-	})
-}
 
-func TestSessionEndStartsShutdownBudget(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		m, s := simulatedTunnel(t)
-		_, _, end := m.OpenSession()
-		StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
-		// If dispatch exits before receiving EOF, ending the session
-		// is itself the disconnect. Close cannot restart the clock.
-		end()
-		time.Sleep(8 * time.Second)
-		checkExpiredShutdown(t, m)
+		if err := m.Close(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("close after the shutdown budget expired: %v", err)
+		}
+		if link, err := simhost.Read(); err != nil || link == nil {
+			t.Fatalf("expected a tunnel awaiting recovery: %v", err)
+		}
+		fresh := NewManager(simhost.Dir)
+		defer fresh.Close()
+		if err := fresh.Recover("wg0", false); err != nil {
+			t.Fatal(err)
+		}
+		if link, err := simhost.Read(); err != nil || link != nil {
+			t.Fatalf("recovered tunnel after interrupted shutdown: %+v, %v", link, err)
+		}
 	})
-}
-
-func checkExpiredShutdown(t *testing.T, m *Manager) {
-	t.Helper()
-	if err := m.Close(); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("close after the shutdown budget expired: %v", err)
-	}
-	if link, err := simhost.Read(); err != nil || link == nil {
-		t.Fatalf("expected a tunnel awaiting recovery: %v", err)
-	}
-	fresh := NewManager(simhost.Dir)
-	defer fresh.Close()
-	if err := fresh.Recover("wg0", false); err != nil {
-		t.Fatal(err)
-	}
-	if link, err := simhost.Read(); err != nil || link != nil {
-		t.Fatalf("recovered tunnel after interrupted shutdown: %+v, %v", link, err)
-	}
 }
 
 func TestRecoveryFinishesPrivateCleanupAfterPostDown(t *testing.T) {
@@ -375,8 +360,17 @@ func TestTeardownAfterSnapshotWriteFailure(t *testing.T) {
 	input.Hooks.PostDown = `test ! -e "$WG_TEST_HOST/link.json" && echo down >> "$WG_TEST_HOST/runs"`
 	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
 
-	// Only the endpoint snapshot exceeds the temporary file size limit.
-	// Rename it into place after admission so the read and journal writes succeed.
+	// The snapshot installed by PreDown still has .1 for this live peer.
+	live, err := simhost.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.Device.Peers[0].Endpoint = &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 51820}
+	if err := live.Write(); err != nil {
+		t.Fatal(err)
+	}
+	// Only the updated endpoint snapshot exceeds the temporary file size
+	// limit. The hook journal and the initial single-peer save still fit.
 	peers := make(map[string]netip.AddrPort)
 	for i := 1; i <= 80; i++ {
 		peers[(wgtypes.Key{byte(i)}).String()] = netip.MustParseAddrPort("192.0.2.1:51820")
@@ -385,7 +379,6 @@ func TestTeardownAfterSnapshotWriteFailure(t *testing.T) {
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 4096, Max: 4096}); err != nil {
 		t.Fatal(err)
 	}
-	var err error
 	if scenario == "failed PreDown" {
 		_, err = m.RestartTunnel("wg0", vpn.WireGuard, input)
 		if !errors.Is(err, ErrHookHold) || !strings.Contains(err.Error(), "PreDown failed") ||

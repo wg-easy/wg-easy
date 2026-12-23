@@ -318,7 +318,8 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 	}
 	var hints map[string]netip.AddrPort
 	var err error
-	if proposal != nil || mode == shutdownTeardown && !x.pendingRename {
+	restored := proposal != nil || mode == shutdownTeardown && !x.pendingRename
+	if restored {
 		// A former name can hold a newer repair, even after PreDown.
 		// A pending rename still needs both snapshots for its merge.
 		hints, err = j.RestoreLearned(r.Name, r.Namespace)
@@ -333,6 +334,9 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 	}
 	if len(peers) > 0 {
 		serving := &m.generation(r.Name).link
+		// RestoreLearned also completes directory syncs. A plain read
+		// during recovery cannot prove that the source is durable.
+		saveSource := !restored || serving.hintsUncertain
 		if hints == nil {
 			hints = make(map[string]netip.AddrPort)
 		}
@@ -343,6 +347,7 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 				continue
 			}
 			if peer.Endpoint != nil {
+				saveSource = saveSource || hints[key] != *peer.Endpoint
 				hints[key] = *peer.Endpoint
 			} else if addr, ok := hints[key]; ok {
 				// A silent peer can have a newer observation under a former name.
@@ -350,6 +355,10 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			} else if addr, ok := serving.learned[peer.PublicKey]; ok {
 				// The proposal's journal can omit a still-serving passive peer.
 				peer.Endpoint = &addr
+				if mode == shutdownTeardown {
+					hints[key] = addr
+					saveSource = true
+				}
 			}
 		}
 		// If recovery is interrupted, the original journal must still point
@@ -359,8 +368,10 @@ func (x *teardown) saveRecoveredEndpoints(link *Status, proposal *startPlan) err
 			// Keep its passive hints current for maintenance and shutdown.
 			serving.hintsUncertain = true
 			serving.retainPassiveHints(peers)
-			if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
-				return x.snapshotFailure(err)
+			if saveSource {
+				if err := j.SaveLearned(r.Name, state.LearnedEndpoints{Namespace: r.Namespace, Peers: hints}); err != nil {
+					return x.snapshotFailure(err)
+				}
 			}
 		}
 	}

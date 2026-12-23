@@ -42,6 +42,7 @@ type startup struct {
 	cancel          context.CancelFunc
 	journal         *state.HookJournal
 	record          *state.HookRecord
+	selection       *state.LearnedSelection
 	preUpMark       uint32
 	deferred        []netip.Prefix
 	finishBroadcast func()
@@ -114,10 +115,6 @@ func (x *startup) restoreEndpoints() error {
 	if err != nil {
 		return err
 	}
-	if err := x.routes.restoreLearned(x.journal, name, namespace); err != nil {
-		return err
-	}
-	m.generation(name).link.learned = x.routes.learned
 	record := &state.HookRecord{
 		// PostUp can add peers even if the initial set was empty. Down
 		// hooks need verified grants independently of the packet guards.
@@ -143,6 +140,19 @@ func (x *startup) restoreEndpoints() error {
 	}
 
 	x.record = record
+	return x.selectLearned()
+}
+
+// Each up hook can repair or move a snapshot. Keep the selection used for
+// route checks until the next hook or publication, including empty starts.
+func (x *startup) selectLearned() error {
+	selected, err := x.journal.SelectLearned(x.name, x.record.Namespace)
+	if err != nil {
+		return err
+	}
+	x.selection = selected
+	x.routes.rememberSnapshot(selected.Peers)
+	x.m.generation(x.name).link.learned = x.routes.learned
 	return nil
 }
 
@@ -173,7 +183,7 @@ func (x *startup) preUp() error {
 		return err
 	}
 	x.preUpMark = uint32(stats.FirewallMark)
-	return nil
+	return x.selectLearned()
 }
 
 func (x *startup) installRoutes() error {
@@ -220,6 +230,11 @@ func (x *startup) verify() error {
 	}
 	if postUp {
 		if err := x.checkPostUpSources(); err != nil {
+			return err
+		}
+		// A peer may have roamed before the hook and fallen silent since.
+		x.routes.learned = x.m.generation(x.name).link.learned
+		if err := x.selectLearned(); err != nil {
 			return err
 		}
 	}
@@ -278,8 +293,12 @@ func (x *startup) publish() error {
 	if s.Hooks.PreUp != "" {
 		base.preUpDigest = s.preUpDigest()
 	}
-	if err := saveLearned(x.journal, x.record, g.link.savedLearned); err != nil {
-		return err
+	// Route verification already saved the nonempty observation. Retire
+	// stale hints here even when there were no peers to verify.
+	if len(g.link.savedLearned) == 0 {
+		if err := x.saveLearned(nil); err != nil {
+			return err
+		}
 	}
 	// Renumbering keeps its proposal until the publication checkpoint.
 	if x.addressPlan == "" && s.Hooks != (hooks.Commands{}) && !x.record.HasDownHooks() {

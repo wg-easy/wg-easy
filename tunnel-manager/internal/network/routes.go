@@ -280,11 +280,7 @@ func (m *Manager) updateLearned(name string, peers []vpn.PeerStat) error {
 	g := m.generation(name)
 	link := &g.link
 	link.learned = durableHints(peers, link.learned, link.routePlan.isPassive)
-	if g.runtime.record == nil {
-		link.savedLearned = link.learned // Startup publishes these with its open journal.
-		return nil
-	}
-	if link.hintsSaved(link.learned) {
+	if g.runtime.record == nil || link.hintsSaved(link.learned) {
 		return nil
 	}
 	return m.rememberLearned(g.runtime.record, link.learned, peers)
@@ -346,8 +342,9 @@ func (link *managedLink) keepShutdownHint(key wgtypes.Key) bool {
 
 // The next startup may use a pool that was staged only in the database. Keep
 // all passive endpoints across shutdown so that startup can check its own routes.
-func (m *Manager) saveShutdownHints(name string, link managedLink) error {
-	r := m.generation(name).runtime.record
+func (m *Manager) saveShutdownHints(name string) error {
+	g := m.generation(name)
+	r, link := g.runtime.record, &g.link
 	// Teardown snapshots unpublished grants immediately before withdrawal.
 	if r == nil || hasUnpublishedGrants(r) || link.routePlan == nil || (len(link.routePlan.passive) == 0 && link.hintsSaved(nil)) {
 		return nil
@@ -362,8 +359,9 @@ func (m *Manager) saveShutdownHints(name string, link managedLink) error {
 	}
 	// A repaired snapshot can differ from the last successful save even
 	// when the live endpoints match the cache, including after withdrawal.
-	hints := durableHints(device.Peers, link.learned, link.keepShutdownHint)
-	return m.rememberLearned(r, hints, device.Peers)
+	// Keep the merged observation available if PreDown removes the file.
+	link.learned = durableHints(device.Peers, link.learned, link.keepShutdownHint)
+	return m.rememberLearned(r, link.learned, device.Peers)
 }
 
 func (routes routeState) hasMainSite() bool {
@@ -444,7 +442,7 @@ func (x *startup) reconcileRoutes(device *vpn.DeviceStats) error {
 	paths := x.m.deviceEndpoints(x.name, device)
 	// Keep the observation even when a pool conflict rolls back startup.
 	if hints := durableHints(device.Peers, nil, x.routes.isPassive); len(hints) > 0 {
-		if err := saveLearned(x.journal, x.record, hints); err != nil {
+		if err := x.saveLearned(hints); err != nil {
 			return err
 		}
 	}

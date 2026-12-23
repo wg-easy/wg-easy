@@ -175,7 +175,7 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	link := &m.generation(record.Name).link
 	// A retained link can still roam or lose its last peer after a rejected
 	// restart. Leave an unreadable snapshot intact for inspection.
-	saved, err := j.ConsolidateLearned(record.Name, record.Namespace)
+	selected, err := j.SelectLearned(record.Name, record.Namespace)
 	if err != nil {
 		return err
 	}
@@ -183,12 +183,17 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	// is used for admission. Only a live endpoint outranks that repair.
 	for _, peer := range live {
 		if peer.Endpoint == nil && link.routePlan.passive[peer.PublicKey] {
-			if addr, ok := saved[peer.PublicKey.String()]; ok {
+			if addr, ok := selected.Peers[peer.PublicKey.String()]; ok {
 				peers[peer.PublicKey] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 			}
 		}
 	}
-	err = saveLearned(j, record, peers)
+	return link.publishLearned(selected, peers)
+}
+
+func (link *managedLink) publishLearned(selected *state.LearnedSelection, peers map[wgtypes.Key]netip.AddrPort) error {
+	// Either the replacement or a removal can be visible before its sync.
+	err := selected.Publish(snapshotPeers(peers))
 	link.hintsUncertain = err != nil
 	if err != nil {
 		link.savedLearned = nil
@@ -200,10 +205,14 @@ func (m *Manager) rememberLearned(record *state.HookRecord, peers map[wgtypes.Ke
 	return nil
 }
 
-func saveLearned(j *state.HookJournal, record *state.HookRecord, peers map[wgtypes.Key]netip.AddrPort) error {
-	learned := state.LearnedEndpoints{Namespace: record.Namespace, Peers: make(map[string]netip.AddrPort, len(peers))}
+func (x *startup) saveLearned(peers map[wgtypes.Key]netip.AddrPort) error {
+	return x.m.generation(x.name).link.publishLearned(x.selection, peers)
+}
+
+func snapshotPeers(peers map[wgtypes.Key]netip.AddrPort) map[string]netip.AddrPort {
+	snapshot := make(map[string]netip.AddrPort, len(peers))
 	for key, addr := range peers {
-		learned.Peers[key.String()] = addr
+		snapshot[key.String()] = addr
 	}
-	return j.SaveLearned(record.Name, learned)
+	return snapshot
 }

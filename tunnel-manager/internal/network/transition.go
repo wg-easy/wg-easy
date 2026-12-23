@@ -146,11 +146,12 @@ type admission struct {
 	previousPort     int
 	mark             uint32 // Predicted socket selector for this admission only.
 	peers            []vpn.PeerStat
+	journal          *state.HookJournal
+	selection        *state.LearnedSelection
 	configured       []netip.AddrPort
 	initialAddresses []netip.Prefix
 	// PostDown has released the old link and its port.
 	departed         *state.HookRecord
-	journal          *state.HookJournal
 	noLowerBroadcast bool
 }
 
@@ -162,11 +163,17 @@ func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error
 	}
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
-	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan}
+	j, err := m.owner.OpenHookJournal(m.sessionContext)
+	if err != nil {
+		return err
+	}
+	defer j.Release()
+	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan, journal: j}
 	if err := a.validate(); err != nil {
 		return err
 	}
-	return m.rememberLearned(old, plan.routes.learned, nil)
+	// No hook runs between endpoint admission and saving the proposal.
+	return m.generation(old.Name).link.publishLearned(a.selection, plan.routes.learned)
 }
 
 // Recheck only the consumers still ahead. A hook checkpoint is authoritative

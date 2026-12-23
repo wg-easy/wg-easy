@@ -50,6 +50,8 @@ func TestServeContinuesAfterInvalidRequest(t *testing.T) {
 		{`{"id":15,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"restart","mtu":"bad"}}`, 15, nil, invalid, 409, "restart"},
 		{`{"id":16,"method":"tunnel.reconcile","params":{"name":"wg0","clients":false,"intent":"save"}}`, 16, nil, invalid, 409, "save"},
 		{`{"id":17,"method":"tunnel.reconcile","params":{"name":"wg0","intent":"save","serving":{}}}`, 17, nil, invalid, 409, "save"},
+		{`{"id":18,"method":"tunnel.check","params":{"name":"wg0","intent":false}}`, 18, nil, "invalid tunnel check", 0, ""},
+		{`{"params":{"name":"wg0","intent":false},"method":"tunnel.verifyPublication","id":19}`, 19, nil, invalid, 409, ""},
 		{`{"id":3,"method":"tunnel.ready","params":{"name":"wg0"}}`, 3, false, "", 0, ""},
 	} {
 		if _, err := io.WriteString(client, tt.line+"\n"); err != nil {

@@ -254,29 +254,40 @@ type LearnedEndpoints struct {
 const learnedPrefix = "go-learned-"
 
 func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.AddrPort, error) {
-	hints, err := j.ConsolidateLearned(name, namespace)
+	selected, err := j.SelectLearned(name, namespace)
 	if err != nil {
 		return nil, err
 	}
-	// A retry may see no obsolete names after a failed directory sync.
-	return hints, j.Sync()
+	if selected.migrate {
+		return selected.Peers, selected.Publish(selected.Peers)
+	}
+	// A previous attempt can leave the replacement visible before its
+	// directory sync, or finish unlinking the last obsolete name.
+	if err := j.Sync(); err != nil {
+		return nil, err
+	}
+	return selected.Peers, selected.retire()
 }
 
-// ConsolidateLearned moves eligible observations to the current name.
-// Finish with SaveLearned or Sync to make obsolete name removals durable.
-//
+// A LearnedSelection is valid while the journal is pinned and no hook runs.
+type LearnedSelection struct {
+	Peers           map[string]netip.AddrPort
+	journal         *HookJournal
+	name, namespace string
+	migrate         bool
+	obsolete        []string
+}
+
 // The application runs one interface per volume. After a clean stop its hook
 // journal is gone, but its last observation still applies after WG_INTERFACE
 // changes. Older versions can have snapshots under several former names.
-func (j *HookJournal) ConsolidateLearned(name, namespace string) (map[string]netip.AddrPort, error) {
+func (j *HookJournal) SelectLearned(name, namespace string) (*LearnedSelection, error) {
 	entries, err := os.ReadDir(j.path)
 	if err != nil {
 		return nil, err
 	}
-	var newest string
+	selected := &LearnedSelection{journal: j, name: name, namespace: namespace}
 	var written time.Time
-	var hints map[string]netip.AddrPort
-	var obsolete []string
 	for _, entry := range entries {
 		old, ok := strings.CutPrefix(entry.Name(), learnedPrefix)
 		if !ok || old == "" {
@@ -301,27 +312,43 @@ func (j *HookJournal) ConsolidateLearned(name, namespace string) (map[string]net
 		if err != nil {
 			return nil, err
 		}
-		if newest == "" || info.ModTime().After(written) || (info.ModTime().Equal(written) && old == name) {
-			newest, written, hints = old, info.ModTime(), peers
+		if selected.Peers == nil || info.ModTime().After(written) || (info.ModTime().Equal(written) && old == name) {
+			written, selected.Peers, selected.migrate = info.ModTime(), peers, old != name
 		}
 		if old != name {
-			obsolete = append(obsolete, old)
+			selected.obsolete = append(selected.obsolete, entry.Name())
 		}
 	}
-	// Publish before removing any older copy. A failed start can retry under
-	// this name or another name. An empty later generation cannot resurrect
-	// a stale observation under a previous name.
-	if newest != "" && newest != name {
-		if err := j.SaveLearned(name, LearnedEndpoints{Namespace: namespace, Peers: hints}); err != nil {
-			return nil, err
+	return selected, nil
+}
+
+// Publish makes the final observation durable before retiring former names.
+// For an empty result retire former names first, so none can restore a hint
+// after the current snapshot disappears.
+func (s *LearnedSelection) Publish(peers map[string]netip.AddrPort) error {
+	record := LearnedEndpoints{Namespace: s.namespace, Peers: peers}
+	if len(peers) == 0 {
+		if err := s.retire(); err != nil {
+			return err
+		}
+		return s.journal.SaveLearned(s.name, record)
+	}
+	if err := s.journal.SaveLearned(s.name, record); err != nil {
+		return err
+	}
+	return s.retire()
+}
+
+func (s *LearnedSelection) retire() error {
+	if len(s.obsolete) == 0 {
+		return nil
+	}
+	for _, file := range s.obsolete {
+		if err := os.Remove(filepath.Join(s.journal.path, file)); err != nil {
+			return err
 		}
 	}
-	for _, old := range obsolete {
-		if err := os.Remove(filepath.Join(j.path, learnedPrefix+old)); err != nil {
-			return nil, err
-		}
-	}
-	return hints, nil
+	return s.journal.Sync()
 }
 
 func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.AddrPort, error) {

@@ -14,12 +14,16 @@ func (routes *routePlan) restoreLearned(journal *state.HookJournal, name, namesp
 	if err != nil {
 		return err
 	}
+	routes.rememberSnapshot(remembered)
+	return nil
+}
+
+func (routes *routePlan) rememberSnapshot(remembered map[string]netip.AddrPort) {
 	for key := range routes.passive {
 		if addr, ok := remembered[key.String()]; ok {
 			routes.rememberEndpoint(key, addr)
 		}
 	}
-	return nil
 }
 
 // Learned addresses are routing hints only for peers without a saved endpoint.
@@ -44,13 +48,13 @@ func (a *admission) endpoints() error {
 		}
 		return m.restoreStartupEndpoints(a.routes, name, ns)
 	case beforeDown:
-		// Read eligible snapshots before persisting the admission result.
-		// Otherwise rewriting a cached hint makes it newer than a snapshot
-		// under a former name.
-		link := &m.generation(name).link
-		if err := m.restoreStartupEndpoints(a.routes, name, r.Namespace); err != nil {
+		selected, err := a.journal.SelectLearned(name, r.Namespace)
+		if err != nil {
 			return err
 		}
+		a.selection = selected
+		a.routes.rememberSnapshot(selected.Peers)
+		link := &m.generation(name).link
 		live, err := m.recoveredStats(m.sessionContext, r)
 		if err != nil {
 			return err

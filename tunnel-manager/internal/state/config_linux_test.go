@@ -68,6 +68,28 @@ func TestRetryDirectorySync(t *testing.T) {
 	if _, err := j.RestoreLearned("wg0", "local"); !errors.Is(err, unix.EBADF) {
 		t.Errorf("completed migration skipped sync: %v", err)
 	}
+	former := filepath.Join(dir, learnedPrefix+"wg-old")
+	if err := os.WriteFile(former, []byte(`{"namespace":"local","peers":{"key":"192.0.2.3:51820"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The first rename succeeds. Its visible result must not let a retry
+	// discard the only durable copy while directory sync still fails.
+	for range 2 {
+		if _, err := j.RestoreLearned("wg0", "local"); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("migration skipped sync: %v", err)
+		}
+		for _, path := range []string{snapshot, former} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("lost snapshot during interrupted migration: %v", err)
+			}
+		}
+	}
+	if _, err := retry.RestoreLearned("wg0", "local"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(former); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful retry left the former snapshot: %v", err)
+	}
 	d, err := os.OpenFile(filepath.Join(dir, downConfigs), unix.O_PATH|unix.O_DIRECTORY, 0)
 	if err != nil {
 		t.Fatal(err)

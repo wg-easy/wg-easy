@@ -42,6 +42,24 @@ function repairSnapshot(path: string, key: string, endpoint: string) {
   return writeFile(path, JSON.stringify(snapshot) + '\n  ', { mode: 0o600 });
 }
 
+async function snapshotPeers(path: string): Promise<Record<string, string>> {
+  return JSON.parse(await readFile(path, 'utf8')).peers;
+}
+
+const stagedPath = {
+  endpoint: '10.91.0.99:51821',
+  uplink: JSON.stringify({ prefix: '10.91.0.99/32', mtu: 1500 }),
+  remove: 'cd "$WG_TEST_HOST" && rm .wg-easy/go-learned-wg0 uplink',
+};
+
+const secondPeer = {
+  id: 2,
+  name: 'B',
+  publicKey: testKey(79),
+  ipv4Address: '10.8.0.3',
+  ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+};
+
 test.each([
   ['none', 'wg0', '{'],
   ['preDown', 'wg0', '{'],
@@ -159,15 +177,10 @@ test.each([
     const { dir, driver, control, store } = await simulatedHost('', {
       learned: roam || name === 'wg-old' ? '198.51.100.9:51821' : '',
     });
-    const other = testKey(79);
     if (roam) {
       await store.clients.insert({
         ...(await store.clients.get(1))!,
-        id: 2,
-        name: 'B',
-        publicKey: other,
-        ipv4Address: '10.8.0.3',
-        ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+        ...secondPeer,
       });
     }
     await driver.step('save');
@@ -176,8 +189,7 @@ test.each([
     await expect(lifecycle.restart()).rejects.toThrow(
       'decode endpoint snapshot for ' + name
     );
-    const conflict = '10.91.0.99:51821';
-    await repairSnapshot(snapshot, driver.key, conflict);
+    await repairSnapshot(snapshot, driver.key, stagedPath.endpoint);
     if (roam) {
       await control('link.json', await roamedLink(dir, 1));
     }
@@ -188,9 +200,9 @@ test.each([
     }
 
     const current = join(dir, '.wg-easy/go-learned-wg0');
-    expect(JSON.parse(await readFile(current, 'utf8')).peers).toEqual({
-      [driver.key]: conflict,
-      ...(roam ? { [other]: '198.51.100.8:51821' } : {}),
+    expect(await snapshotPeers(current)).toEqual({
+      [driver.key]: stagedPath.endpoint,
+      ...(roam ? { [secondPeer.publicKey]: '198.51.100.8:51821' } : {}),
     });
     await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
     await repairSnapshot(current, driver.key, '198.51.100.9:51821');
@@ -198,6 +210,84 @@ test.each([
     expect(await lifecycle.tunnelReady()).toBe(true);
   }
 );
+
+test('keeps a silent peer’s endpoint through restart and a later startup conflict', async () => {
+  const { endpoint, uplink, remove } = stagedPath;
+  const { dir, driver, control, store, observeDevice } = await simulatedHost(
+    'true',
+    { learned: endpoint }
+  );
+  await driver.step('save');
+  await control('uplink', uplink);
+  await restartAndVerify(driver);
+  const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+  expect(await snapshotPeers(snapshot)).toEqual({ [driver.key]: endpoint });
+  await lifecycle.stop();
+
+  // Force verification to preserve the observation before rollback removes
+  // the silent device. The next attempt has neither the hook nor the route.
+  await store.hooks.update({ postUp: remove });
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+  expect((await observeDevice()).generation).toBeNull();
+  expect(await snapshotPeers(snapshot)).toEqual({ [driver.key]: endpoint });
+  await store.hooks.update({ postUp: '' });
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+});
+
+test('checks a silent peer’s repaired endpoint after PostUp', async () => {
+  const { dir, driver, store } = await simulatedHost('', {
+    learned: '198.51.100.9:51821',
+  });
+  await driver.step('save');
+  await lifecycle.stop();
+  await repairSnapshot(join(dir, 'repair'), driver.key, stagedPath.endpoint);
+  await store.hooks.update({
+    postUp: 'cd "$WG_TEST_HOST" && mv repair .wg-easy/go-learned-wg0',
+  });
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+  await store.hooks.update({ postUp: '' });
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+});
+
+test.each(['none', 'preUp', 'postUp'])(
+  'retires stale hints when starting without peers (snapshot moved by %s)',
+  async (hook) => {
+    const { dir, store } = await simulatedHost('', {
+      learned: '198.51.100.8:51821',
+    });
+    await lifecycle.stop();
+    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    expect(await readFile(snapshot, 'utf8')).toContain('198.51.100.8:51821');
+
+    await store.clients.setEnabled([1], false);
+    if (hook !== 'none') {
+      await store.hooks.update({
+        [hook]:
+          'cd "$WG_TEST_HOST/.wg-easy" && mv go-learned-wg0 go-learned-wg-old',
+      });
+    }
+    await lifecycle.restart();
+    expect(await lifecycle.tunnelReady()).toBe(true);
+    await expect(readFile(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      readFile(join(dir, '.wg-easy/go-learned-wg-old'))
+    ).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  }
+);
+
+test('keeps a silent peer’s repair when PreDown removes the snapshot at shutdown', async () => {
+  const { dir, driver } = await simulatedHost(
+    'rm "$WG_TEST_HOST/.wg-easy/go-learned-wg0"',
+    { learned: '198.51.100.9:51821' }
+  );
+  await driver.step('save');
+  const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+  await repairSnapshot(snapshot, driver.key, stagedPath.endpoint);
+  await lifecycle.stop();
+  await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
+});
 
 test('uses the live endpoint after shutdown even if it matches the last save before a repair', async () => {
   const { dir, driver, control } = await simulatedHost('', {
@@ -210,9 +300,7 @@ test('uses the live endpoint after shutdown even if it matches the last save bef
   await lifecycle.maintain();
 
   const snapshot = join(dir, '.wg-easy/go-learned-wg0');
-  expect(JSON.parse(await readFile(snapshot, 'utf8')).peers[driver.key]).toBe(
-    '10.91.0.99:51821'
-  );
+  expect((await snapshotPeers(snapshot))[driver.key]).toBe(stagedPath.endpoint);
   await writeFile(snapshot, '{', { mode: 0o600 });
   await expect(lifecycle.restart()).rejects.toThrow(
     /endpoint snapshot for wg0/
@@ -236,7 +324,7 @@ test.each([1, 2])(
       );
       expect((await live()).peers).toEqual([]);
     }
-    await repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+    await repairSnapshot(snapshot, driver.key, stagedPath.endpoint);
     await lifecycle.stop();
     await expect(readFile(snapshot)).rejects.toMatchObject({ code: 'ENOENT' });
   }
@@ -251,7 +339,7 @@ test.each(['disabled', 'configured', 'configured with a corrupt snapshot'])(
     });
     const snapshot = join(dir, '.wg-easy/go-learned-wg0');
     const repair = () =>
-      repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+      repairSnapshot(snapshot, driver.key, stagedPath.endpoint);
     const update = () =>
       change === 'disabled'
         ? driver.step('disable')
@@ -291,13 +379,13 @@ test('uses a repaired snapshot for a silent peer and prefers a fresh observation
   });
   const snapshot = join(dir, '.wg-easy/go-learned-wg-old');
   await rmdir(snapshot);
-  await repairSnapshot(snapshot, driver.key, '10.91.0.99:51821');
+  await repairSnapshot(snapshot, driver.key, stagedPath.endpoint);
   await expect(lifecycle.restart()).rejects.toThrow(/conflicting route/);
   await control('link.json', await roamedLink(dir));
   await restartAndVerify(driver);
   expect((await readLink(dir)).Device.Peers[0].Endpoint).toBeNull();
-  const hints = await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8');
-  expect(JSON.parse(hints).peers[driver.key]).toBe('198.51.100.8:51821');
+  const hints = await snapshotPeers(join(dir, '.wg-easy/go-learned-wg0'));
+  expect(hints[driver.key]).toBe('198.51.100.8:51821');
 });
 
 test.each(['missing', 'down'])(
@@ -333,6 +421,19 @@ test.each(['missing', 'down'])(
 );
 
 const corruptSnapshot = `umask 077 && echo '{' > "$WG_TEST_HOST/.wg-easy/go-learned-wg0"`;
+
+test('preserves a corrupt snapshot written by PostUp when starting without peers', async () => {
+  const { dir, store } = await simulatedHost();
+  await lifecycle.stop();
+  await store.clients.setEnabled([1], false);
+  await store.hooks.update({ postUp: corruptSnapshot });
+  await expect(lifecycle.restart()).rejects.toThrow(
+    /decode endpoint snapshot for wg0/
+  );
+  expect(await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')).toBe(
+    '{\n'
+  );
+});
 
 test.each([
   ['missing', 'false', null],
@@ -424,7 +525,7 @@ test.each([
     await repairSnapshot(snapshot, driver.key, '198.51.100.9:51821');
     await restartAndVerify(driver);
     expect(await readFile(join(dir, 'post'), 'utf8')).toBe('gone\n');
-    expect(JSON.parse(await readFile(snapshot, 'utf8')).peers[driver.key]).toBe(
+    expect((await snapshotPeers(snapshot))[driver.key]).toBe(
       action === 'shutdown' ? '198.51.100.9:51821' : '198.51.100.8:51821'
     );
   }
@@ -445,15 +546,7 @@ test.each([
       'file:' + join(dir, 'wg-easy.db')
     );
     const first = (await store.clients.get(1))!;
-    const other = testKey(79);
-    await store.clients.insert({
-      ...first,
-      id: 2,
-      name: 'B',
-      publicKey: other,
-      ipv4Address: '10.8.0.3',
-      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
-    });
+    await store.clients.insert({ ...first, ...secondPeer });
     await control('runs');
     const runs = () => readFile(join(dir, 'runs'), 'utf8');
     await store.hooks.update({
@@ -508,14 +601,14 @@ test.each([
       // The inherited device can disappear before the next process opens the volume.
       await unlink(join(dir, 'link.json'));
     }
-    await repairSnapshot(target, other, '198.51.100.9:51821');
+    await repairSnapshot(target, secondPeer.publicKey, '198.51.100.9:51821');
     await lifecycle.restart();
     expect(await lifecycle.tunnelReady()).toBe(true);
     expect(await runs()).toBe('pre\ngone\n');
     expect((await readLink(dir)).Device.Name).toBe('wg-new');
-    expect(JSON.parse(await readFile(target, 'utf8')).peers).toEqual({
+    expect(await snapshotPeers(target)).toEqual({
       ...(peer === 'silent' ? {} : { [first.publicKey]: '198.51.100.8:51821' }),
-      [other]: '198.51.100.9:51821',
+      [secondPeer.publicKey]: '198.51.100.9:51821',
     });
   }
 );
@@ -535,11 +628,7 @@ test.each(['warm restart', 'cold start', 'cold start with PreUp'])(
     await store.clients.update(1, { serverEndpoint: 'peer.test:51821' });
     await store.clients.insert({
       ...(await store.clients.get(1))!,
-      id: 2,
-      name: 'B',
-      publicKey: testKey(79),
-      ipv4Address: '10.8.0.3',
-      ipv6Address: 'fdcc:ad94:bacf:61a4::cafe:3',
+      ...secondPeer,
       serverEndpoint: 'peer.test:51822',
     });
     // Only the second peer uses this narrow uplink. A second lookup would
@@ -638,9 +727,7 @@ test.each([
   'retains a silent peer hint after $phase removes its journal and host route',
   async ({ phase, seed }) => {
     await checkSequence(seed, earlyConflict, async () => {
-      const endpoint = '10.91.0.99:51821';
-      const route = JSON.stringify({ prefix: '10.91.0.99/32', mtu: 1500 });
-      const remove = 'cd "$WG_TEST_HOST" && rm .wg-easy/go-learned-wg0 uplink';
+      const { endpoint, uplink, remove } = stagedPath;
       const { driver, dir, control } = await simulatedHost(
         phase === 'preDown' ? remove : '',
         {
@@ -649,22 +736,22 @@ test.each([
           rejectMessage: 'conflicting route',
         }
       );
-      await control('uplink', route);
+      await control('uplink', uplink);
       return {
         ...driver,
         conflict: phase,
         async step(action) {
           if (action === 'release') {
-            await control('uplink', route);
+            await control('uplink', uplink);
           }
           const result = await driver.step(action);
           const link = await readLink(dir);
           expect(link.Device.Peers[0].Endpoint).toBeNull();
           if (result.publications) {
-            const hints = JSON.parse(
-              await readFile(join(dir, '.wg-easy/go-learned-wg0'), 'utf8')
+            const hints = await snapshotPeers(
+              join(dir, '.wg-easy/go-learned-wg0')
             );
-            expect(hints.peers[driver.key]).toBe(endpoint);
+            expect(hints[driver.key]).toBe(endpoint);
           }
           return result;
         },
