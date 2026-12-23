@@ -101,12 +101,26 @@ export async function sessionUser(id: number) {
   return user ? publicUser(user) : undefined;
 }
 
-export async function authenticateBasic(username: string, password: string) {
-  assertPasswordEnabled();
-  const user = await getDatabase().users.getByUsername(username);
+async function verifiedPasswordUser(username: string, password: string) {
+  const { users } = getDatabase();
+  const user = await users.getByUsername(username);
   // Verify missing users against the dummy hash as well.
   const valid = await isPasswordValid(password, user?.password ?? null);
-  if (!user || !valid || user.totpVerified) {
+  if (!user || !valid) {
+    return;
+  }
+  // Password verification can overlap VPN startup. Leave SQLite's writer
+  // available and recheck credentials and account state after the slow hash.
+  const current = await users.getByUsername(username);
+  if (current?.id === user.id && current.password === user.password) {
+    return current;
+  }
+}
+
+export async function authenticateBasic(username: string, password: string) {
+  assertPasswordEnabled();
+  const user = await verifiedPasswordUser(username, password);
+  if (!user || user.totpVerified) {
     throw createError({ status: 401, statusText: 'Session failed' });
   }
   if (!user.enabled) {
@@ -121,10 +135,8 @@ export function login(
   remember = false
 ): Promise<PasswordLoginResult> {
   assertPasswordEnabled();
-  return getDatabase().transaction(async ({ users }) => {
-    const user = await users.getByUsername(username);
-    const valid = await isPasswordValid(password, user?.password ?? null);
-    if (!user || !valid) {
+  return verifiedPasswordUser(username, password).then((user) => {
+    if (!user) {
       return { success: false, error: 'INCORRECT_CREDENTIALS' };
     }
     if (!user.enabled) {

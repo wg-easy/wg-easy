@@ -38,7 +38,6 @@ export default withNuxt([
             'nuxt/server',
             '#server/utils/config',
             '#server/utils/wgHelper',
-            '#server/utils/cmd',
           ],
           patterns: [
             {

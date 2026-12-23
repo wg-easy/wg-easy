@@ -10,35 +10,123 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 defaults:
   run:
     working-directory: src
 
 jobs:
-  test:
+  image:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Build one runtime image for all tests
+        working-directory: .
+        run: |
+          docker build -t wg-easy-e2e:local .
+          docker save -o "$RUNNER_TEMP/runtime.tar" wg-easy-e2e:local
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime
+          path: ${{ runner.temp }}/runtime.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  checks:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [network, "1", "2", "3", "4"]
+    env:
+      E2E_SKIP_BUILD: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The upgrade tests run the two previous managers' migrations and repositories.
+          fetch-depth: ${{ matrix.suite == 'network' && '0' || '1' }}
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "lts/krypton"
+          node-version-file: .node-version
           cache: pnpm
           cache-dependency-path: src/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:unit
-      - run: pnpm test:e2e:typecheck
-      - run: pnpm exec playwright install --with-deps chromium
+      - name: Test tunnel recovery, application and upgrades
+        if: matrix.suite == 'network'
+        run: |
+          node ../scripts/test-tunnel.mjs --go-only --full
+          bash ../scripts/test-simulator.sh
+          pnpm test:unit
+          pnpm test:upgrade
+          pnpm test:e2e:typecheck
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: runtime
+          path: ${{ runner.temp }}
+      - run: docker load -i "$RUNNER_TEMP/runtime.tar"
       - name: Enable WireGuard in the runner kernel
         run: sudo modprobe wireguard
-      - run: pnpm test:e2e
+      # The userspace recovery suite also opens the admin UI.
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Test the packaged application
+        if: matrix.suite != 'network'
+        env:
+          E2E_WG_DRIVER: kernel
+        run: pnpm test:e2e --shard=${{ matrix.suite }}/4
+      - name: Test the Go tunnel manager in isolated Linux network namespaces
+        if: matrix.suite == 'network'
+        working-directory: tunnel-manager
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/state.test" ./internal/state
+          for filter in '' '~statx'; do
+            sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \
+              -p AmbientCapabilities=CAP_LINUX_IMMUTABLE -p CapabilityBoundingSet=CAP_LINUX_IMMUTABLE \
+              -p PrivateTmp=yes -p "SystemCallFilter=$filter" -p SystemCallErrorNumber=ENOSYS \
+              -E WG_TEST_CONFIG_ATTRIBUTES=1 "$RUNNER_TEMP/state.test" -test.v -test.run='^TestConfigExportAttributes$'
+          done
+          sudo systemd-run --quiet --wait --collect --pipe -p "User=$(id -un)" \
+            -p AmbientCapabilities=CAP_CHOWN -p CapabilityBoundingSet=CAP_CHOWN -p PrivateTmp=yes \
+            -p 'SystemCallFilter=~faccessat2' -p SystemCallErrorNumber=ENOSYS -E WG_TEST_STICKY_EXPORT=1 \
+            "$RUNNER_TEMP/state.test" -test.v -test.run='^TestConfigExport(DirectoryAccess|StickyDirectory)$'
+          bash ../scripts/test-network.sh
+      - name: Test WireGuard and AmneziaWG lifecycle and recovery without kernel drivers
+        if: matrix.suite == 'network'
+        env:
+          E2E_WG_DRIVER: userspace
+          E2E_AWG_DRIVER: userspace
+        run: |
+          config=/etc/modprobe.d/wg-easy-e2e.conf
+          restore_awg=false
+          if grep -q '^amneziawg ' /proc/modules; then restore_awg=true; fi
+          trap 'sudo rm -f "$config" && sudo modprobe wireguard; if "$restore_awg"; then sudo modprobe amneziawg; fi' EXIT
+          printf 'install %s /bin/false\n' wireguard amneziawg | sudo tee "$config" >/dev/null
+          if "$restore_awg"; then sudo modprobe -r amneziawg; fi
+          sudo modprobe -r wireguard
+          bash ../scripts/test-network.sh
+          pnpm test:e2e --grep '(^| )a?wg (daemon recovery|starts, syncs, restarts and stops)|refuses a collision with (missing record|unsafe permissions)|free staged port|an occupied port before PreDown|new subnet and port|blocks the port|port taken during|wins the bind|previous listen port'
       - name: Upload browser traces, screenshots and container logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: e2e-results
+          name: e2e-results-${{ matrix.suite }}
           path: |
             src/playwright-report/
             src/test-results/
           retention-days: 7
+
+  # Keep a single required check for the entire matrix, including image failures.
+  test:
+    if: always()
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - working-directory: .
+        run: test "${{ needs.checks.result }}" = success

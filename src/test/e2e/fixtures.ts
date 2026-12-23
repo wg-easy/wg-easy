@@ -11,7 +11,7 @@ const composeFile = fileURLToPath(
   new URL('../../../docker-compose.test.yml', import.meta.url)
 );
 
-type App = {
+export type App = {
   url: string;
   peers: () => Promise<string[]>;
   publicKey: (privateKey: string) => Promise<string>;
@@ -19,15 +19,18 @@ type App = {
   restart: () => Promise<string>;
   recreateContainer: () => Promise<string>;
   startProcess: (disableIpv6?: boolean) => Promise<string>;
+  startNative: () => Promise<string>;
+  stopNative: (signal: 'TERM' | 'KILL') => Promise<string>;
   stopProcess: (signal: 'KILL' | 'TERM') => Promise<void>;
   logs: () => Promise<string>;
   connectClient: (configuration: string, index?: number) => Promise<void>;
   execClient: (args: string[], index?: number) => Promise<string>;
   execServer: (args: string[]) => Promise<string>;
+  sqlite: (script: string, ...args: string[]) => Promise<string>;
+  volumeCli: (args: string[]) => Promise<string>;
   shell: (script: string) => Promise<string>;
   read: (path: string) => Promise<string>;
   show: (field: string) => Promise<string>;
-  overrideIp: (script: string) => Promise<string>;
   pingFromClient: (address: string, index?: number) => Promise<boolean>;
 };
 
@@ -59,26 +62,35 @@ export const test = base.extend<{
   app: App;
   initialized: boolean;
   keepNamespace: boolean;
-  userspace: boolean;
+  native: boolean;
+  networkMtu: number;
   strictReversePath: boolean;
   ipv6: boolean;
+  disableNewIPv6: boolean;
   backend: 'wg' | 'awg';
+  interfaceName: string;
 }>({
   strictReversePath: [false, { option: true }],
-  userspace: [false, { option: true }],
   keepNamespace: [false, { option: true }],
+  native: [false, { option: true }],
+  networkMtu: [1500, { option: true }],
   initialized: [true, { option: true }],
   ipv6: [false, { option: true }],
+  disableNewIPv6: [false, { option: true }],
   backend: ['wg', { option: true }],
+  interfaceName: ['wg0', { option: true }],
   app: [
     async (
       {
         initialized,
         ipv6,
+        disableNewIPv6,
         backend,
+        interfaceName,
         keepNamespace,
+        native,
+        networkMtu,
         strictReversePath,
-        userspace,
       },
       use,
       testInfo
@@ -89,8 +101,19 @@ export const test = base.extend<{
       }
 
       const project = `wg-easy-e2e-${randomUUID()}`;
-      const profile = keepNamespace ? 'recovery' : userspace ? 'userspace' : '';
-      const server = profile ? 'wg-easy-' + profile : 'wg-easy';
+      const profile = native
+        ? 'recovery,upgrade'
+        : keepNamespace
+          ? 'recovery'
+          : '';
+      const server = profile ? 'wg-easy-recovery' : 'wg-easy';
+      function assertRestartable() {
+        if (native) {
+          throw new Error(
+            'Use stopNative() and startNative() to restart the native application.'
+          );
+        }
+      }
       // Fixture teardown can be skipped when startup is interrupted.
       const marker = `${runDir}/${project}`;
       await writeFile(marker, '');
@@ -112,16 +135,20 @@ export const test = base.extend<{
               ...process.env,
               COMPOSE_PROFILES: profile,
               E2E_BACKEND: backend,
+              E2E_INTERFACE: interfaceName,
+              E2E_NETWORK_MTU: String(networkMtu),
               E2E_RP_FILTER: strictReversePath ? '1' : '0',
               E2E_INITIALIZED: String(initialized),
               E2E_DISABLE_IPV6: String(!ipv6),
+              E2E_DISABLE_NEW_IPV6: disableNewIPv6 ? '1' : '0',
             },
             timeout: 120_000,
             maxBuffer: 4 * 1024 * 1024,
           }
         );
         command.child.stdin?.end(input);
-        return (await command).stdout.trim();
+        const { stdout, stderr } = await command;
+        return (args[0] === 'logs' ? stdout + stderr : stdout).trim();
       }
       const wg = (args: string[], input?: string) =>
         compose(['exec', '-T', server, backend, ...args], input);
@@ -137,9 +164,17 @@ export const test = base.extend<{
         compose(['exec', '-T', server, ...args], input);
       const shell = (script: string, input?: string) =>
         execServer(['sh', '-ec', script], input);
-      const show = (field: string) => wg(['show', 'wg0', field]);
+      const show = (field: string) => wg(['show', interfaceName, field]);
       const waitForServer = () =>
-        compose(['up', '-d', '--wait', '--wait-timeout', '90', server]);
+        compose([
+          'up',
+          '-d',
+          '--no-recreate',
+          '--wait',
+          '--wait-timeout',
+          '90',
+          server,
+        ]);
       const startProcess = (disableIpv6 = !ipv6) =>
         compose([
           'exec',
@@ -147,17 +182,33 @@ export const test = base.extend<{
           '-d',
           '-e',
           'DISABLE_IPV6=' + String(disableIpv6),
+          '-e',
+          'DEBUG=VPN:queue',
           server,
           'sh',
           '-ec',
           'echo $$ > /tmp/e2e-node.pid; exec iptables-backend node server/index.mjs >/proc/1/fd/1 2>/proc/1/fd/2',
         ]);
+      const startNative = () =>
+        compose([
+          'up',
+          '-d',
+          '--no-deps',
+          '--pull',
+          'never',
+          '--wait',
+          '--wait-timeout',
+          '90',
+          'wg-easy-native',
+        ]);
       try {
-        if (keepNamespace) {
+        if (profile) {
           await compose(['up', '-d', server]);
-          await startProcess();
+          if (!native) {
+            await startProcess();
+          }
         }
-        await waitForServer();
+        await (native ? startNative() : waitForServer());
         await use({
           url: await getUrl(),
           peers: async () => (await show('peers')).split(/\s+/).filter(Boolean),
@@ -165,15 +216,42 @@ export const test = base.extend<{
           serverPublicKey: () => show('public-key'),
           execClient,
           execServer,
+          // Maintenance can briefly own the SQLite writer. Run these scripts
+          // independently of hooks, which must never wait on their caller.
+          sqlite: (script, ...args) =>
+            execServer([
+              'node',
+              '-e',
+              `const db = new (require("node:sqlite").DatabaseSync)("/etc/wireguard/wg-easy.db", { timeout: 5000 });
+               ${script}`,
+              '--',
+              ...args,
+            ]),
+          volumeCli: (args) =>
+            compose([
+              'run',
+              '--rm',
+              '--no-deps',
+              '-T',
+              'volume-cli',
+              'timeout',
+              '-s',
+              'KILL',
+              '30',
+              'cli',
+              ...args,
+            ]),
           shell,
           read: (path) => execServer(['cat', path]),
           show,
-          overrideIp: (script) =>
-            shell(
-              'cat > /usr/local/bin/ip && chmod +x /usr/local/bin/ip',
-              `#!/bin/sh\n${script}\n`
-            ),
           startProcess,
+          startNative,
+          stopNative: (signal) =>
+            compose(
+              signal === 'KILL'
+                ? ['kill', 'wg-easy-native']
+                : ['stop', '-t', '20', 'wg-easy-native']
+            ),
           stopProcess: async (signal) => {
             await execServer([
               'sh',
@@ -183,6 +261,7 @@ export const test = base.extend<{
           },
           logs: () => compose(['logs', '--no-color', server]),
           recreateContainer: async () => {
+            assertRestartable();
             await compose(['up', '-d', '--force-recreate', server]);
             if (keepNamespace) {
               await startProcess();
@@ -229,6 +308,7 @@ ${backend}-quick up wg0`,
             }
           },
           restart: async () => {
+            assertRestartable();
             await compose(['restart', server]);
             if (keepNamespace) {
               await startProcess();

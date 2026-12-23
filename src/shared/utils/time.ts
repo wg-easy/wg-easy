@@ -1,3 +1,7 @@
+export function isExpired(expiresAt: string | null, now: number) {
+  return expiresAt !== null && Date.parse(expiresAt) <= now;
+}
+
 export function isPeerConnected(
   client: { latestHandshakeAt: Date | null },
   now = Date.now()

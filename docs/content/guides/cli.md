@@ -22,7 +22,7 @@ docker run --rm -it \
 
 ### Reset Password
 
-If you want to reset the password for the admin user, you can run the following command:
+The `db:admin:reset` command changes the password for the first administrator (user ID 1) and clears the account’s two-factor authentication settings. Use at least 12 characters. After signing in, [set up 2FA again](./2fa.md).
 
 #### By Prompt
 
@@ -31,16 +31,16 @@ cd /etc/docker/containers/wg-easy
 docker compose exec -it wg-easy cli db:admin:reset
 ```
 
-You are asked to provide the new password
+Enter your new password when prompted.
 
 #### By Argument
 
 ```shell
 cd /etc/docker/containers/wg-easy
-docker compose exec -it wg-easy cli db:admin:reset --password <new_password>
+docker compose exec -it wg-easy cli db:admin:reset --password 'your-new-password'
 ```
 
-This will reset the password for the admin user to the new password you provided. If you include special characters in the password, make sure to escape them properly.
+Replace the example password with your own. Use the prompt to keep the password out of your shell history.
 
 ### Show Clients
 
@@ -58,7 +58,9 @@ Use this command when wg-easy manages the client's private key. Scan the QR code
 cli clients:qr <client_id>
 ```
 
-Replace `<client_id>` with the actual client ID you want to show the QR code for.
+Replace `<client_id>` with the actual client ID. The CLI reads the client's saved interface. If you set `WG_INTERFACE` for the CLI, it must match that interface.
+
+By default, the CLI uses the running server's protocol, including from a separate container that shares the configuration volume. With the server stopped, the CLI uses its own AmneziaWG settings and available modules. To force a protocol, set `EXPERIMENTAL_AWG=true` with `OVERRIDE_AUTO_AWG=wg` or `OVERRIDE_AUTO_AWG=awg`. Setting `EXPERIMENTAL_AWG=false` always selects WireGuard.
 
 /// warning | IPv6 Support
 

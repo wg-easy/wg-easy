@@ -10,12 +10,14 @@ Each client card shows its name, VPN address, connection status, last handshake,
 
 - **Enabled** means the client is allowed to connect. The switch on the card saves immediately.
 - **Online** means an enabled client has completed a handshake within the last 10 minutes. This is based on handshake activity, not a continuous connectivity check.
-- **Offline** means an enabled client has no handshake within that window. Disabled clients have a separate status.
+- **Offline** means the running tunnel reports the enabled peer and its last handshake was at least 10 minutes ago, or it has never completed a handshake.
+- **Expired** appears when an enabled client passes its expiry time and wg-easy can read tunnel statistics. Maintenance runs every 60 seconds to disable expired clients and remove their peers from the tunnel.
+- **Live status unavailable** means wg-easy could not read statistics for the enabled client. This can happen while the tunnel is down or while a peer is waiting for its endpoint to resolve.
 
 ### Search, Filter, and Sort
 
 - **Search clients** matches names, IPv4 addresses, and IPv6 addresses across the whole list.
-- **Status** filters by enabled, disabled, online, or offline clients.
+- **Status** filters by enabled, disabled, online, or offline clients. The **Online** and **Offline** filters require live statistics. Use **Enabled** to include clients whose live status is unavailable.
 - **Expiry** filters by **Never expires**, **Expires in 7 days**, or **Expired**. The seven-day filter includes future expirations within the next seven days.
 - **Sort by** orders clients by name, creation time, IPv4 address, or expiration in either direction. Clients without an expiration appear last when sorting by expiry.
 - **Clear filters** resets the search, status, and expiry filters.
@@ -81,6 +83,7 @@ List fields use one entry per row. Use **Add**, the remove button, and the up/do
 - **IPv4**: The IPv4 address of the client.
 - **IPv6**: The IPv6 address of the client.
 - **Endpoint**: The most recently observed address and port from which the client connected. This is read-only.
+- **Configured peer endpoint** lets an administrator set the address the server uses to reach this peer. If a saved endpoint prevents startup, correct its host and port here and save. Use brackets around IPv6 addresses. Clear the field for a roaming client that initiates its own connection.
 
 Client addresses must be within the interface's configured CIDRs and must not use reserved addresses or an address assigned to another client. IPv6 addresses are normalized when saved, so alternate spellings cannot bypass the duplicate-address check.
 
@@ -88,21 +91,11 @@ Client addresses must be within the interface's configured CIDRs and must not us
 
 The destination IPs and networks routed through the VPN by the client's configuration. Leave the list empty to use **Admin Panel → Config → Allowed IPs**. Adding entries overrides that global list for this client.
 
-This will not prevent the user from modifying it locally and accessing IP ranges that they should not be able to access.
-
-Use the Firewall Allowed IPs feature to prevent access to IP ranges that the user should not be able to access.
+Clients can change these routes on their own devices. To restrict access on the server, use **Firewall Allowed IPs**.
 
 ### Firewall Allowed IPs
 
-/// note | Attention
-
-This field only appears when **Per-Client Firewall** is enabled in the Admin Panel → Interface settings.
-
-///
-
-Server-side firewall rules that restrict which destinations the client can access, regardless of their local configuration.
-
-Unlike "Allowed IPs" which only controls routing on the client side, these rules are enforced by the server using iptables/ip6tables and cannot be bypassed by the client.
+Enable **Per-Client Firewall** under **Admin Panel → Interface** to enforce these rules. They control which destinations the client can reach even if the client edits its local routes. You can edit an existing firewall override while filtering is off.
 
 **Supported Formats:**
 
@@ -149,7 +142,9 @@ Enter each comma-separated value below as a separate row in the form.
 
 ### Server Allowed IPs
 
-Additional IPs and networks the server routes to this client, such as a LAN behind the client. The client's own VPN addresses are included automatically. Adding the first or withdrawing the last enabled gateway for `0.0.0.0/0` or `::/0` automatically restarts the server interface when wg-easy manages routes. This also applies when a gateway is enabled, disabled, deleted, or expires. See the [routed setup guide](../examples/tutorials/routed.md) for an example.
+Enter networks the server can reach through this client, such as a LAN behind it. wg-easy includes each enabled client's own VPN addresses automatically. If several clients list the same network, the last one in the server configuration receives traffic for it. Each client's assigned VPN address still belongs to that client.
+
+If wg-easy manages routes, select **Admin Panel → Interface → Restart Interface** after adding the first or removing the last gateway for `0.0.0.0/0` or `::/0`. Disabling or expiring a gateway revokes access immediately. If it was the last gateway, traffic can still follow the old route until you restart. [Server routing settings](./admin.md#routing-through-a-client)
 
 ### DNS
 
@@ -158,7 +153,7 @@ The DNS servers included in the client's configuration. Leave the list empty to 
 ### Advanced
 
 - **MTU**: The maximum transmission unit for the client. Leave empty to use automatic MTU detection.
-- **Persistent Keepalive**: The interval in seconds for sending keepalive packets to the server. Set to `0` to disable keepalives.
+- **Persistent Keepalive**: Enter the interval in whole seconds (0–65535). Use `0` to disable keepalives.
 
 ### AmneziaWG
 
@@ -166,7 +161,7 @@ When AmneziaWG is active, an **AmneziaWG Obfuscation Parameters** section provid
 
 ### Hooks
 
-These commands are included in the client configuration and run on the client device. They are for clients using `wg-quick`; leave them empty for apps that do not support hooks.
+These commands are included in the client configuration and run on the client device. Each command is exported on one line, with line breaks replaced by spaces. [Server hooks](./admin.md#hooks) preserve line breaks. They are for clients using `wg-quick`; leave them empty for apps that do not support hooks.
 
 - **PreUp**: Commands to run before the interface is brought up.
 - **PostUp**: Commands to run after the interface is brought up.
@@ -188,6 +183,8 @@ After changing the preshared key, update the configuration on the device to reco
 
 - **Rotate Key Pair** generates a new key pair in wg-easy. Import the new configuration on the device to reconnect.
 - **Replace Public Key** is available when the device holds the private key. Generate a new key pair on the device and enter its public key in wg-easy. Once confirmed, only the new key pair can connect as this client.
+
+If a key change is still pending when you disable or delete a client, or when it expires, wg-easy withdraws both current and earlier keys. If you have reused one of those keys for another client, that client may lose access until maintenance confirms removal and applies the new assignment.
 
 #### Switch where the private key is stored
 

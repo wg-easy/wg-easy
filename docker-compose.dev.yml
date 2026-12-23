@@ -7,7 +7,7 @@ services:
       - /app/.nuxt
     volumes:
       - /lib/modules:/lib/modules:ro
-      # - ./data/:/etc/wireguard
+      - /etc/wireguard # Keep development data when Compose rebuilds the container.
     ports:
       - "51820:51820/udp"
       - "51821:51821/tcp"
@@ -23,6 +23,11 @@ services:
 
     develop:
       watch:
+        - action: rebuild
+          path: ./tunnel-manager
+          ignore:
+            - "**/*_test.go"
+            - README.md
         - action: sync
           path: ./src
           target: /app

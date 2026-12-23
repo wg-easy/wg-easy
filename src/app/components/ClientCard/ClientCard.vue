@@ -22,11 +22,9 @@
               <span class="size-1.5 rounded-full bg-current" />
               {{
                 $t(
-                  !client.enabled
-                    ? 'clients.status.disabled'
-                    : connected
-                      ? 'clients.status.online'
-                      : 'clients.status.offline'
+                  client.connectionStatus === 'expired'
+                    ? 'clients.filters.expiry.options.expired'
+                    : `clients.status.${client.connectionStatus}`
                 )
               }}
             </span>
@@ -35,8 +33,10 @@
           <div
             class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-subtle"
           >
-            <ClientCardLastSeen :client="client" />
-            <span aria-hidden="true">·</span>
+            <template v-if="client.statsAvailable">
+              <ClientCardLastSeen :client="client" />
+              <span aria-hidden="true">·</span>
+            </template>
             <ClientCardExpireDate :client="client" />
           </div>
         </div>
@@ -70,17 +70,5 @@
 <script setup lang="ts">
 const props = defineProps<{ client: LocalClient; selected?: boolean }>();
 const globalStore = useGlobalStore();
-const now = useHydrationTime();
-const connected = computed(
-  () =>
-    props.client.enabled &&
-    isPeerConnected(
-      {
-        latestHandshakeAt: props.client.latestHandshakeAt
-          ? new Date(props.client.latestHandshakeAt)
-          : null,
-      },
-      now()
-    )
-);
+const connected = computed(() => props.client.connectionStatus === 'online');
 </script>

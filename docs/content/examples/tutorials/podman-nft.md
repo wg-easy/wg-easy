@@ -97,7 +97,7 @@ In the Admin Panel of your WireGuard server, go to the `Hooks` tab and add the f
     nft delete table inet wg_table_{{interface}}
     ```
 
-If you don't have iptables loaded on your server, you could see many errors in the logs or in the UI. You can ignore them.
+These hooks use nftables. wg-easy still needs [iptables support](../../advanced/migrate/from-15.5-to-15.6.md#firewall) for filtering, renumbering and recovery. The image tries `iptables-legacy` first and falls back to `iptables-nft`. Resolve any reported errors before restarting the interface.
 
 ## Restart the Container
 

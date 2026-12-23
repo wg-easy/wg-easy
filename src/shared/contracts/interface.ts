@@ -1,5 +1,6 @@
 import z from 'zod';
 import isCidr from 'is-cidr';
+import { parseCidr } from 'cidr-tools';
 
 import {
   AwgRangeSchema,
@@ -15,9 +16,13 @@ import {
   PortSchema,
   RoutingTableSchema,
   SSchema,
+  checkHeaderRanges,
+  checkJunkSizes,
   safeStringRefine,
   t,
 } from '#shared/contracts/validation';
+import { zeroWireGuardKey } from '#shared/utils/wireguard';
+import { gatewayNumber } from '#shared/utils/ip';
 
 const device = z
   .string({ message: t('validation.interface.device') })
@@ -27,18 +32,33 @@ const device = z
 const cidr4 = z
   .string({ message: t('validation.interface.cidr') })
   .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v4(value), {
+  .refine((value) => isCidr.v4(value) && value !== '0.0.0.0/32', {
     message: t('validation.interface.cidrValid'),
   })
   .pipe(safeStringRefine);
 
-const cidr6 = z
-  .string({ message: t('validation.interface.cidr') })
-  .min(1, { message: t('validation.interface.cidr') })
-  .refine((value) => isCidr.v6(value), {
-    message: t('validation.interface.cidrValid'),
-  })
-  .pipe(safeStringRefine);
+function cidr6(enableIpv6: boolean) {
+  return z
+    .string({ message: t('validation.interface.cidr') })
+    .min(1, { message: t('validation.interface.cidr') })
+    .refine(
+      (value) => {
+        if (value.includes('%') || !isCidr.v6(value)) {
+          return false;
+        }
+        const gateway = gatewayNumber(parseCidr(value));
+        // Linux rejects IPv6 loopback and multicast (ff00::/8) on a VPN link.
+        return (
+          gateway !== 0n &&
+          (!enableIpv6 || (gateway !== 1n && gateway >> 120n !== 0xffn))
+        );
+      },
+      {
+        message: t('validation.interface.cidrValid'),
+      }
+    )
+    .pipe(safeStringRefine);
+}
 
 /**
  * Header protection uses the first 12 bytes of every junk prefix as the nonce
@@ -46,12 +66,17 @@ const cidr6 = z
  */
 const HEADER_PROTECTION_MIN_JUNK_SIZE = 12;
 
-export const InterfaceUpdateSchema = z
-  .object({
-    device: device,
-    port: PortSchema,
-    mtu: MtuSchema,
-    routingTable: RoutingTableSchema,
+const wireGuardInterfaceUpdateSchema = z.object({
+  device: device,
+  port: PortSchema,
+  mtu: MtuSchema,
+  routingTable: RoutingTableSchema,
+  enabled: EnabledSchema,
+  firewallEnabled: EnabledSchema,
+});
+
+export const InterfaceUpdateSchema = wireGuardInterfaceUpdateSchema
+  .extend({
     jC: JcSchema,
     jMin: JminSchema,
     jMax: JmaxSchema,
@@ -68,7 +93,10 @@ export const InterfaceUpdateSchema = z
     i3: ISchema,
     i4: ISchema,
     i5: ISchema,
-    headerProtectionKey: KeySchema,
+    headerProtectionKey: KeySchema.refine(
+      (key) => key !== zeroWireGuardKey,
+      t('validation.interface.headerProtectionZeroKey')
+    ),
     contentPaddingAddition: AwgRangeSchema,
     rekeyAfterTime: AwgRangeSchema,
     rekeyTimeout: AwgRangeSchema,
@@ -77,11 +105,10 @@ export const InterfaceUpdateSchema = z
     maxHandshakeAttempts: AwgRangeSchema,
     randomTrailers: z.boolean().nullable(),
     disableCookies: z.boolean().nullable(),
-
-    enabled: EnabledSchema,
-    firewallEnabled: EnabledSchema,
   })
   .superRefine((data, ctx) => {
+    checkJunkSizes(data.jMin, data.jMax, ctx);
+    checkHeaderRanges([data.h1, data.h2, data.h3, data.h4], ctx);
     if (data.headerProtectionKey === null) {
       return;
     }
@@ -99,15 +126,36 @@ export const InterfaceUpdateSchema = z
     }
   });
 
-export const InterfaceCidrUpdateSchema = z.object({
+const ipv4OnlyCidrs = z.object({
   ipv4Cidr: cidr4,
-  ipv6Cidr: cidr6,
+  ipv6Cidr: cidr6(false),
 });
+export const InterfaceCidrUpdateSchema = ipv4OnlyCidrs.extend({
+  ipv6Cidr: cidr6(true),
+});
+
+export function interfaceCidrSchema(enableIpv6: boolean) {
+  return enableIpv6 ? InterfaceCidrUpdateSchema : ipv4OnlyCidrs;
+}
 
 export const DualStackInterfaceUpdateSchema = InterfaceUpdateSchema.safeExtend({
   mtu: Ipv6MtuSchema,
 });
 
-export type InterfaceUpdateType = z.infer<typeof InterfaceUpdateSchema>;
+export const interfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema,
+  amneziawg: InterfaceUpdateSchema,
+};
+
+export const dualStackInterfaceUpdateSchemas = {
+  wireguard: wireGuardInterfaceUpdateSchema.extend({
+    mtu: Ipv6MtuSchema,
+  }),
+  amneziawg: DualStackInterfaceUpdateSchema,
+};
+
+export type InterfaceUpdateType = z.infer<
+  typeof wireGuardInterfaceUpdateSchema | typeof InterfaceUpdateSchema
+>;
 
 export type InterfaceCidrUpdateType = z.infer<typeof InterfaceCidrUpdateSchema>;

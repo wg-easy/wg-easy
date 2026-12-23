@@ -1,15 +1,16 @@
 import z from 'zod';
 
 import {
-  AllowedIpsSchema,
+  AllowedIpEntrySchema,
   DnsSchema,
-  ISchema,
+  ClientISchema,
   JcSchema,
   JmaxSchema,
   JminSchema,
   MtuSchema,
   PersistentKeepaliveSchema,
   PortSchema,
+  checkJunkSizes,
   safeStringRefine,
   t,
 } from '#shared/contracts/validation';
@@ -24,22 +25,36 @@ export const UserConfigSetupSchema = z.object({
   port: PortSchema,
 });
 
-export const UserConfigUpdateSchema = z.object({
-  port: PortSchema,
+const wireGuardUserConfigUpdateSchema = UserConfigSetupSchema.extend({
   defaultMtu: MtuSchema,
   defaultPersistentKeepalive: PersistentKeepaliveSchema,
   defaultGeneratePreSharedKey: z.boolean(),
   defaultDns: DnsSchema,
-  defaultAllowedIps: AllowedIpsSchema,
-  defaultJC: JcSchema,
-  defaultJMin: JminSchema,
-  defaultJMax: JmaxSchema,
-  defaultI1: ISchema,
-  defaultI2: ISchema,
-  defaultI3: ISchema,
-  defaultI4: ISchema,
-  defaultI5: ISchema,
-  host: host,
+  defaultAllowedIps: z.array(AllowedIpEntrySchema, {
+    message: t('validation.allowedIps'),
+  }),
 });
 
-export type UserConfigUpdateType = z.infer<typeof UserConfigUpdateSchema>;
+export const UserConfigUpdateSchema = wireGuardUserConfigUpdateSchema
+  .extend({
+    defaultJC: JcSchema,
+    defaultJMin: JminSchema,
+    defaultJMax: JmaxSchema,
+    defaultI1: ClientISchema,
+    defaultI2: ClientISchema,
+    defaultI3: ClientISchema,
+    defaultI4: ClientISchema,
+    defaultI5: ClientISchema,
+  })
+  .superRefine(({ defaultJMin, defaultJMax }, ctx) =>
+    checkJunkSizes(defaultJMin, defaultJMax, ctx, 'defaultJMax')
+  );
+
+export const userConfigUpdateSchemas = {
+  wireguard: wireGuardUserConfigUpdateSchema,
+  amneziawg: UserConfigUpdateSchema,
+};
+
+export type UserConfigUpdateType = z.infer<
+  typeof wireGuardUserConfigUpdateSchema | typeof UserConfigUpdateSchema
+>;

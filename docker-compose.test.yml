@@ -1,11 +1,11 @@
 services:
   wg-easy:
     image: ${E2E_IMAGE:-wg-easy-e2e:local}
-    environment:
+    environment: &server-environment
       INSECURE: "true"
       EXPERIMENTAL_AWG: "true"
       OVERRIDE_AUTO_AWG: ${E2E_BACKEND:-wg}
-      WG_ENDPOINT_RESOLUTION_RETRIES: "0"
+      WG_INTERFACE: ${E2E_INTERFACE:-wg0}
       DISABLE_IPV6: ${E2E_DISABLE_IPV6:-true}
       DISABLE_VERSION_CHECK: "true"
       DEBUG: ""
@@ -34,27 +34,42 @@ services:
       # No server process can execute a quick script, including on its first start.
       - /dev/null:/usr/bin/wg-quick:ro
       - /dev/null:/usr/bin/awg-quick:ro
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - >-
-          ${E2E_BACKEND:-wg} show wg0 public-key >/dev/null &&
-          node -e "fetch('http://127.0.0.1:51821/api/information').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+    healthcheck: &server-health
+      start_period: 3s
+      start_interval: 500ms
       interval: 2s
       timeout: 5s
       retries: 33
 
-  wg-easy-userspace:
-    extends: wg-easy
-    profiles: [userspace]
-    volumes:
-      - ./src/test/e2e/userspace-ip.sh:/usr/local/bin/ip:ro
-
   wg-easy-recovery:
     extends: wg-easy
     profiles: [recovery]
+    sysctls:
+      net.ipv6.conf.default.disable_ipv6: "${E2E_DISABLE_NEW_IPV6:-0}"
     # Keep the network namespace alive when the test kills the server process.
     command: ["dumb-init", "sleep", "infinity"]
+
+  # Each manager takes its turn on the same volume and Linux network.
+  wg-easy-native:
+    profiles: [upgrade]
+    image: ${E2E_NATIVE_IMAGE:-wg-easy-e2e:native}
+    environment: *server-environment
+    network_mode: service:wg-easy-recovery
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - wireguard:/etc/wireguard
+    healthcheck: *server-health
+
+  # CLI reads only the mounted volume, without a server's environment.
+  volume-cli:
+    profiles: [cli]
+    image: ${E2E_IMAGE:-wg-easy-e2e:local}
+    network_mode: none
+    volumes:
+      - wireguard:/etc/wireguard
 
   vpn-client:
     image: ${E2E_IMAGE:-wg-easy-e2e:local}
@@ -67,6 +82,11 @@ services:
       net.ipv4.conf.all.src_valid_mark: "1"
     healthcheck:
       disable: true
+
+networks:
+  default:
+    driver_opts:
+      com.docker.network.driver.mtu: "${E2E_NETWORK_MTU:-1500}"
 
 volumes:
   wireguard:

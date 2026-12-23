@@ -1,13 +1,14 @@
 import { randomInt } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
+import { LibsqlError } from '@libsql/client';
 import { createError } from 'nuxt/server';
 
 import { authorizeClient, isExpired, type Actor } from './policies';
-import { generateClientConfig } from './configuration';
+import { generateClientConfig, InvalidClientHook } from './configuration';
 
 import { WG_ENV } from '#server/utils/config';
 import { getDatabase } from '#db';
-import type { ClientType } from '#db/repositories/client/types';
 import type { Repositories } from '#db/store';
 
 const tokenAlphabet =
@@ -36,29 +37,41 @@ export function filenames(name: string, id: number, template: boolean) {
   };
 }
 
-async function configuration(tx: Repositories, client: ClientType) {
-  const network = await tx.interfaces.get();
-  const defaults = await tx.userConfigs.get();
+type Profile = NonNullable<
+  Awaited<ReturnType<Repositories['clients']['getProfile']>>
+>;
+
+function configuration(client: Profile) {
+  const network = client.interface;
+  if (!network || network.name !== WG_ENV.WG_INTERFACE) {
+    throw new Error('Interface not found');
+  }
+  const defaults = network.userConfig;
+  if (!defaults) {
+    throw new Error('User config not found');
+  }
   const isTemplate = !client.privateKey;
-  return {
-    ...filenames(client.name, client.id, isTemplate),
-    isTemplate,
-    contents: generateClientConfig(network, defaults, client, {
+  try {
+    const contents = generateClientConfig(network, defaults, client, {
       enableIpv6: !WG_ENV.DISABLE_IPV6,
-      amnezia: WG_ENV.WG_EXECUTABLE === 'awg',
-    }),
-  };
+      amnezia: WG_ENV.WG_KIND === 'amneziawg',
+    });
+    return {
+      ...filenames(client.name, client.id, isTemplate),
+      isTemplate,
+      contents,
+    };
+  } catch (error) {
+    if (error instanceof InvalidClientHook) {
+      throw createError({ status: 422, message: error.message });
+    }
+    throw error;
+  }
 }
 
-export function download(actor: Actor, clientId: number) {
-  return getDatabase().transaction(async (tx) => {
-    const client = authorizeClient(
-      actor,
-      'view',
-      await tx.clients.get(clientId)
-    );
-    return configuration(tx, client);
-  });
+export async function download(actor: Actor, clientId: number) {
+  const client = await getDatabase().clients.getProfile(clientId);
+  return configuration(authorizeClient(actor, 'view', client));
 }
 
 export function generateOneTimeLink(actor: Actor, clientId: number) {
@@ -76,33 +89,62 @@ export function generateOneTimeLink(actor: Actor, clientId: number) {
   });
 }
 
-export function redeemOneTimeLink(token: string) {
-  return getDatabase().transaction(async (tx) => {
-    const link = await tx.oneTimeLinks.getByToken(token);
-    if (!link) {
-      throw createError({
-        status: 404,
-        statusText: 'Invalid One Time Link',
+export async function redeemOneTimeLink(token: string) {
+  const database = getDatabase();
+  // Publication can briefly own SQLite's writer. Yield so it can commit,
+  // then read the current grant and profile together under the same lock.
+  for (let attempt = 0; ; attempt++) {
+    let entered = false;
+    try {
+      return await database.linkTransaction(async (tx) => {
+        entered = true;
+        return redeem(tx, token);
       });
+    } catch (error) {
+      // Retry only acquisition. Never repeat a transaction after entry.
+      if (
+        entered ||
+        !(error instanceof LibsqlError) ||
+        error.code !== 'SQLITE_BUSY'
+      ) {
+        throw error;
+      }
+      if (attempt === 20) {
+        throw createError({
+          status: 503,
+          statusText: 'Profile temporarily unavailable',
+        });
+      }
+      await delay(50);
     }
-    const now = Date.now();
-    if (isExpired(link.expiresAt, now)) {
-      throw createError({
-        status: 410,
-        statusText: 'One Time Link has expired',
-      });
-    }
-    const client = await tx.clients.get(link.id);
-    if (!client) {
-      throw createError({
-        status: 404,
-        statusText: 'Invalid One Time Link',
-      });
-    }
-    const result = await configuration(tx, client);
-    // Downloads may shorten the lifetime, but must never extend it.
-    const expiresAt = Math.min(Date.parse(link.expiresAt), now + 10_000);
-    await tx.oneTimeLinks.setExpiry(link.id, new Date(expiresAt).toISOString());
-    return result;
-  });
+  }
+}
+
+async function redeem(tx: Repositories, token: string) {
+  const link = await tx.oneTimeLinks.getByToken(token);
+  if (!link) {
+    throw createError({
+      status: 404,
+      statusText: 'Invalid One Time Link',
+    });
+  }
+  const now = Date.now();
+  if (isExpired(link.expiresAt, now)) {
+    throw createError({
+      status: 410,
+      statusText: 'One Time Link has expired',
+    });
+  }
+  const client = await tx.clients.getProfile(link.id);
+  if (!client) {
+    throw createError({
+      status: 404,
+      statusText: 'Invalid One Time Link',
+    });
+  }
+  const result = configuration(client);
+  // Downloads may shorten the lifetime, but must never extend it.
+  const expiresAt = Math.min(Date.parse(link.expiresAt), now + 10_000);
+  await tx.oneTimeLinks.setExpiry(link.id, new Date(expiresAt).toISOString());
+  return result;
 }

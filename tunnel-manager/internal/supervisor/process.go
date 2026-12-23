@@ -1,0 +1,104 @@
+// Package supervisor owns the lifetime and control socket of a userspace VPN.
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+// controlName is the manager's private UAPI socket basename. A colon is
+// illegal in a Linux interface name, keeping these names distinct.
+func controlName(socketID string) string { return ":" + socketID[1:] }
+
+// wg(8) and awg(8) use the public socket. The manager connects through
+// the private socket so an edit cannot follow a reused public name.
+func socketPaths(name, kind, control string) (staging, private, public string) {
+	private = vpn.UserspaceSocketPath(kind, controlName(control))
+	dir := filepath.Dir(private)
+	return filepath.Join(dir, ".wg-easy", control), private, filepath.Join(dir, name+".sock")
+}
+
+// RecoveryControl identifies the same published socket a cold manager found
+// at the primary name and returns the private control used for peer reads.
+func RecoveryControl(name, kind, id string) (vpn.Control, func() error, error) {
+	_, private, public := socketPaths(name, kind, id)
+	inode, err := os.Lstat(private)
+	if err != nil {
+		return vpn.Control{}, nil, err
+	}
+	check := func() error {
+		for _, path := range []string{private, public} {
+			if err := checkControlAlias(path, inode); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return vpn.Control{}, nil, err
+	}
+	return vpn.Control{Name: controlName(id), Kind: kind, Userspace: true, SocketInode: inode}, check, nil
+}
+
+type Process struct {
+	Kind        string
+	ControlName string
+	handle      processHandle
+	lifetime    context.Context
+	cleanup     func() error
+	staging     string
+	socket      os.FileInfo
+}
+
+// Control binds each UAPI request to the listener inherited by this daemon.
+func (p *Process) Control() vpn.Control {
+	return vpn.Control{
+		Name: p.ControlName, Kind: p.Kind, Userspace: true, SocketInode: p.socket,
+	}
+}
+
+// CheckControl rejects a replaced private name. A supervised process can
+// still be stopped by its handle after the alias has already been removed.
+func (p *Process) CheckControl() error {
+	err := checkControlAlias(vpn.UserspaceSocketPath(p.Kind, p.ControlName), p.socket)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func checkControlAlias(path string, inode os.FileInfo) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 || !os.SameFile(info, inode) {
+		return fmt.Errorf("userspace control socket changed at %s", path)
+	}
+	return nil
+}
+
+func checkInactiveSocket(ctx context.Context, path string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("unexpected file at %s", path)
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", path)
+	if err == nil {
+		return errors.Join(fmt.Errorf("userspace control socket %s is still active", path), conn.Close())
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return nil
+	}
+	return err
+}
+
+func (p *Process) Lifetime() context.Context { return p.lifetime }

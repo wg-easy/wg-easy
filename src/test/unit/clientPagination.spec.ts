@@ -5,7 +5,10 @@ import { computed, ref, type ComputedRef } from 'vue';
 import { useClientsStore } from '../../app/stores/clients';
 import type { LocalClient } from '../../app/utils/client';
 
-type Client = Pick<LocalClient, 'id' | 'name' | 'transferRx' | 'transferTx'>;
+type Client = Pick<
+  LocalClient,
+  'id' | 'name' | 'publicKey' | 'transferRx' | 'transferTx' | 'statsAvailable'
+>;
 type Query = {
   page: number;
   pageSize: number;
@@ -40,6 +43,8 @@ function page(pageNumber = 1, total = 51, pageSize = 25): Page {
       (_, index) => ({
         id: start + index + 1,
         name: `Client ${start + index + 1}`,
+        publicKey: `public-${start + index + 1}`,
+        statsAvailable: true,
         transferRx: 100,
         transferTx: 200,
       })
@@ -227,20 +232,32 @@ describe('client list pagination', () => {
 
     data.value = page(2);
     data.value.clients[0]!.transferRx = 150;
+    data.value.clients[0]!.transferTx = 280;
     await store.refresh({ updateCharts: true });
     expect(params.value.page).toBe(2);
     expect(store.pagination.page).toBe(2);
     expect(store.clients?.[0]?.transferRxCurrent).toBe(50);
+    expect(store.clients?.[0]?.transferTxCurrent).toBe(80);
 
     data.value = page();
     data.value.clients[0]!.transferRx = 10000;
+    data.value.clients[0]!.transferTx = 20000;
     await store.setPage(1);
-    expect(store.clients?.[0]?.transferRxCurrent).toBe(0);
+    expect(store.clients?.[0]).toMatchObject({
+      transferRxCurrent: 0,
+      transferTxCurrent: 0,
+      transferRxSeries: [],
+      transferTxSeries: [],
+    });
     expect(store.clients).toHaveLength(25);
   });
 
   test('retains traffic baselines by client ID when sorting changes their order', async () => {
     const store = useClientsStore();
+    data.value = page(1, 2);
+    Object.assign(data.value.clients[0]!, { transferRx: 90, transferTx: 180 });
+    Object.assign(data.value.clients[1]!, { transferRx: 70, transferTx: 160 });
+    await store.refresh();
     data.value = page(1, 2);
     await store.refresh({ updateCharts: true });
 
@@ -260,6 +277,15 @@ describe('client list pagination', () => {
     ).toEqual([
       [2, 80, 40],
       [1, 30, 70],
+    ]);
+    expect(
+      store.clients?.map((client) => [
+        client.transferRxSeries[0]!.data.at(-1),
+        client.transferTxSeries[0]!.data.at(-1),
+      ])
+    ).toEqual([
+      [30, 40],
+      [10, 20],
     ]);
   });
 
@@ -293,11 +319,40 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferRxSeries[0]?.data.at(-1)).toBe(20);
   });
 
-  test('starts with zero traffic for a new client without live status', async () => {
+  test.each([
+    ['Rx decreases', { transferRx: 12, transferTx: 250 }],
+    ['Tx decreases', { transferRx: 130, transferTx: 0 }],
+    [
+      'the peer key changes',
+      { publicKey: 'replacement', transferRx: 110, transferTx: 280 },
+    ],
+  ] as const)('starts both counters fresh when %s', async (_, next) => {
     const store = useClientsStore();
     data.value = page(1, 1);
-    data.value.clients[0]!.transferRx = null;
-    data.value.clients[0]!.transferTx = null;
+    await store.refresh();
+    const peer = data.value.clients[0]!;
+    Object.assign(peer, next);
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!).toMatchObject({
+      transferRxCurrent: 0,
+      transferTxCurrent: 0,
+    });
+    peer.transferRx! += 10;
+    peer.transferTx! += 20;
+    await store.refresh({ updateCharts: true });
+    expect(store.clients![0]!.transferRxSeries[0]!.data.slice(-2)).toEqual([
+      0, 10,
+    ]);
+    expect(store.clients![0]!.transferTxSeries[0]!.data.slice(-2)).toEqual([
+      0, 20,
+    ]);
+  });
+
+  test('starts counting traffic when a new peer has reported zero counters', async () => {
+    const store = useClientsStore();
+    data.value = page(1, 1);
+    data.value.clients[0]!.transferRx = 0;
+    data.value.clients[0]!.transferTx = 0;
     await store.refresh();
     expect(store.clients![0]!.transferRxCurrent).toBe(0);
     expect(store.clients![0]!.transferRxSeries).toEqual([]);
@@ -306,6 +361,116 @@ describe('client list pagination', () => {
     expect(store.clients![0]!.transferRxCurrent).toBe(100);
     expect(store.clients![0]!.transferTxCurrent).toBe(200);
   });
+
+  test.each([true, false])(
+    'resumes without counting an entire session after absent counters (status available: %s)',
+    async (statsAvailable) => {
+      const store = useClientsStore();
+      data.value = page(1, 1);
+      const peer = data.value.clients[0]!;
+      for (const [total, delta, lastSample] of [
+        [100, 0, 0],
+        [110, 10, 10],
+        [null, null, 10],
+        [900, 0, 0],
+        [905, 5, 5],
+      ] as const) {
+        peer.statsAvailable = total !== null || statsAvailable;
+        peer.transferRx = total;
+        peer.transferTx = total;
+        await store.refresh({ updateCharts: true });
+        const client = store.clients![0]!;
+        if (delta === null) {
+          expect(client).toMatchObject({
+            statsAvailable,
+            transferRx: null,
+            transferTx: null,
+          });
+        } else {
+          expect(client).toMatchObject({
+            statsAvailable: true,
+            transferRxCurrent: delta,
+            transferTxCurrent: delta,
+          });
+        }
+        expect(client.transferRxSeries[0]!.data.at(-1)).toBe(lastSample);
+        expect(client.transferTxSeries[0]!.data.at(-1)).toBe(lastSample);
+      }
+    }
+  );
+
+  test.each(['throw', 'error ref'])(
+    'starts a fresh traffic baseline after a failed filtered poll (%s)',
+    async (failure) => {
+      const store = useClientsStore();
+      data.value = page(1, 1);
+      await store.updateQuery({ status: 'online' });
+      const peer = data.value.clients[0]!;
+      Object.assign(peer, { transferRx: 130, transferTx: 270 });
+      await store.refresh({ updateCharts: true });
+      store.selectClient(peer.id, true);
+      const displayed = store.clients;
+
+      if (failure === 'throw') {
+        refresh.mockRejectedValueOnce(new Error('Network failure'));
+        await expect(store.refresh()).rejects.toThrow('Network failure');
+      } else {
+        error.value = new Error('Network failure');
+        await store.refresh();
+        error.value = null;
+      }
+      expect(store.clients).toBe(displayed);
+      expect(store.selectedIds).toEqual([peer.id]);
+      expect(store.pagination).toMatchObject({ page: 1, total: 1 });
+
+      Object.assign(peer, { transferRx: 500, transferTx: 800 });
+      await store.refresh({ updateCharts: true });
+      const recovered = store.clients![0]!;
+      expect(recovered).toMatchObject({
+        transferRxCurrent: 0,
+        transferTxCurrent: 0,
+      });
+      expect(recovered.transferRxSeries[0]!.data.slice(-2)).toEqual([30, 0]);
+      expect(recovered.transferTxSeries[0]!.data.slice(-2)).toEqual([70, 0]);
+
+      Object.assign(peer, { transferRx: 510, transferTx: 820 });
+      await store.refresh({ updateCharts: true });
+      expect(store.clients![0]!).toMatchObject({
+        transferRxCurrent: 10,
+        transferTxCurrent: 20,
+      });
+    }
+  );
+
+  test.each(['throw', 'error ref'])(
+    'ignores a superseded poll failure when sampling traffic (%s)',
+    async (failure) => {
+      const store = useClientsStore();
+      data.value = page(1, 1);
+      const peer = data.value.clients[0]!;
+      const request = Promise.withResolvers<undefined>();
+      refresh.mockReturnValueOnce(request.promise);
+      const oldPoll = store.refresh();
+      await store.refresh();
+
+      if (failure === 'throw') {
+        request.reject(new Error('Network failure'));
+        await expect(oldPoll).rejects.toThrow('Network failure');
+      } else {
+        error.value = new Error('Network failure');
+        request.resolve(undefined);
+        await oldPoll;
+        error.value = null;
+      }
+
+      Object.assign(peer, { transferRx: 140, transferTx: 250 });
+      await store.refresh({ updateCharts: true });
+      expect(store.clients![0]!).toMatchObject({
+        transferRxCurrent: 40,
+        transferTxCurrent: 50,
+      });
+    }
+  );
 
   test.each(['throw', 'error ref'])(
     'preserves the displayed page on fetch failure (%s) and allows retry',

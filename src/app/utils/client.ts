@@ -25,7 +25,7 @@ function sampleTraffic(
 ) {
   const current =
     previousTotal === undefined ? 0 : (total ?? 0) - (previousTotal ?? 0);
-  if (!updateCharts) {
+  if (!updateCharts || total === null) {
     return { current, series: previousSeries };
   }
 
@@ -36,7 +36,8 @@ function sampleTraffic(
 export function toLocalClients(
   clients: ApiClient[],
   previousClients: LocalClient[] | null,
-  updateCharts: boolean
+  updateCharts: boolean,
+  hasTrafficBaseline: boolean
 ): LocalClient[] {
   // Only the displayed page supplies baselines; returning to a page starts fresh.
   const previousById = new Map(
@@ -44,17 +45,30 @@ export function toLocalClients(
   );
   return clients.map((client) => {
     const previous = previousById.get(client.id);
+    // A decrease in either counter signals a reset of the whole peer.
+    const baseline =
+      hasTrafficBaseline &&
+      previous &&
+      previous.publicKey === client.publicKey &&
+      previous.transferRx !== null &&
+      previous.transferTx !== null &&
+      client.transferRx !== null &&
+      client.transferTx !== null &&
+      client.transferRx >= previous.transferRx &&
+      client.transferTx >= previous.transferTx
+        ? previous
+        : undefined;
     const rx = sampleTraffic(
       'Rx',
       client.transferRx,
-      previous?.transferRx,
+      baseline?.transferRx,
       previous?.transferRxSeries,
       updateCharts
     );
     const tx = sampleTraffic(
       'Tx',
       client.transferTx,
-      previous?.transferTx,
+      baseline?.transferTx,
       previous?.transferTxSeries,
       updateCharts
     );

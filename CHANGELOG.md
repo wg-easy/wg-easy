@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Before updating, follow the [15.5 upgrade guide](docs/content/advanced/migrate/from-15.5-to-15.6.md) and back up the entire configuration volume with wg-easy stopped. [Development images](docs/content/advanced/migrate/index.md#development-images) require a clean shutdown. Finish any pending cleanup with the image that created the recovery files.
+
+### Added
+
+- The redesigned [client dashboard](docs/content/guides/clients.md) supports pagination, status and expiry filters, more sort options, and bulk enable, disable and delete actions.
+- Clients can keep their private key on the device and download a [configuration template](docs/content/guides/clients.md#share-a-configuration). You can rotate key pairs, replace device public keys and add, rotate or remove preshared keys.
+- Set an expiration time as well as a date, choose an explicit VPN gateway address, or leave the MTU blank for automatic detection.
+- Read OAuth client secrets and the unattended setup password from [mounted files](docs/content/advanced/config/optional-config.md#docker-and-podman-secrets).
+- [Prometheus and JSON metrics](docs/content/advanced/metrics/prometheus.md#when-live-statistics-are-unavailable) now expose `wireguard_stats_available` so monitoring can distinguish unavailable statistics from offline clients.
+- Added Hungarian and European Portuguese translations.
+
+### Changed
+
+- **Unstable API** — [`GET /api/client`](docs/content/advanced/api.md#list-clients) returns a page of clients and a total count. Scripts that expect an array must read `clients` and request subsequent pages.
+- A Go manager now runs WireGuard and AmneziaWG directly. Changes to the listen port, uplink, address ranges, server hooks and some gateway or AmneziaWG settings [require an interface restart](docs/content/guides/admin.md#save-or-restart). [`GET /api/health`](docs/content/advanced/api.md#tunnel-status) reports tunnel readiness.
+- [Server hooks](docs/content/guides/admin.md#hooks) run in separate Bash shells, preserve line breaks and receive a private `$CONFIG_FILE`. Review comments and file paths before upgrading.
+- The [per-client firewall](docs/content/guides/admin.md#per-client-firewall) also filters access to services on the VPN server. It requires conntrack reply matching for each enabled IP family, even without routed sites.
+- The container falls back to `iptables-nft` when `iptables-legacy` is unavailable.
+- wg-easy validates saved routes, endpoints and AmneziaWG settings more strictly. You can [repair invalid peer settings](docs/content/guides/admin.md#repair-invalid-peer-settings) in the client editor while the tunnel is down.
+
+### Security
+
+- With `TRUSTED_PROXIES` configured, [origin checks](docs/content/advanced/api.md#csrf-protection) apply to all writes, including scripts using Basic Authentication.
+- [Setup](docs/content/guides/setup.md) requires administrator sign-in before configuring the endpoint or importing a v14 backup. Imports validate all clients, addresses and key pairs before saving.
+- Pending client access removals survive process restarts, including keys from unconfirmed rotations.
+
+### Deprecated
+
+- Use [server hook placeholders](docs/content/guides/admin.md#hooks) and direct commands in new hooks. The documented `wg-quick` helpers still work.
+- Custom images should put `wireguard-go` or `amneziawg-go` on `PATH`. The `WG_QUICK_USERSPACE_IMPLEMENTATION` override is deprecated.
+
+### Fixed
+
+- A [rejected restart](docs/content/guides/admin.md#when-a-change-needs-attention) preserves client access changes on the retained or restored tunnel. Independent live changes are retried separately.
+- Site routes update when peers change. More specific site routes stay in the tunnel, and the firewall allows established replies from routed subnets.
+- Recovery omits malformed peer endpoints and site prefixes from generated server configurations while preserving the original values for repair.
+- Automatic MTU detection respects the interface in scoped IPv6 endpoints such as `[fe80::1%eth1]:51820`.
+- OAuth registration handles duplicate usernames, and a failed release check no longer prevents the app from loading server information.
+- Clients imported from v14 inherit the global DNS and Allowed IPs settings.
+- Configuration downloads preserve non-ASCII client names. Repeat downloads no longer extend a one-time link's expiry.
+
 ## [15.5.0] - 2026-10-24
 
 ### Added

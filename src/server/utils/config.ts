@@ -1,11 +1,12 @@
 import { isUtf8 } from 'node:buffer';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 import { createDebug } from 'obug';
 import packageJson from '@@/package.json';
 
-import { exec } from '#server/utils/cmd';
 import { parseInterfaceName } from '#server/utils/interfaceName';
+import { runningTunnelKind } from '#server/utils/serverLock';
 import { parseTrustedProxies } from '#server/utils/trustedProxy';
 import type { OAuthProvider } from '#shared/contracts/identity';
 
@@ -20,25 +21,53 @@ export const OLD_ENV = {
   PASSWORD_HASH: process.env.PASSWORD_HASH,
 };
 
-const detectAwg = async (): Promise<'awg' | 'wg'> => {
-  /** TODO: delete on next major version */
-  if (process.env.EXPERIMENTAL_AWG === 'true') {
-    const OVERRIDE_AUTO_AWG = process.env.OVERRIDE_AUTO_AWG?.toLowerCase();
-
-    if (
-      OVERRIDE_AUTO_AWG === ('wg' as const) ||
-      OVERRIDE_AUTO_AWG === ('awg' as const)
-    ) {
-      return OVERRIDE_AUTO_AWG;
-    } else {
-      return await exec('modinfo amneziawg')
-        .then(() => 'awg' as const)
-        .catch(() => 'wg' as const);
-    }
-  } else {
-    return 'wg';
+function configuredTunnelKind(): 'wireguard' | 'amneziawg' | undefined {
+  // TODO: Enable automatic detection by default in v16.
+  if (process.env.EXPERIMENTAL_AWG !== 'true') {
+    return 'wireguard';
   }
-};
+  switch (process.env.OVERRIDE_AUTO_AWG?.toLowerCase()) {
+    case 'awg':
+      return 'amneziawg';
+    case 'wg':
+      return 'wireguard';
+  }
+}
+
+type TunnelKind = NonNullable<ReturnType<typeof configuredTunnelKind>>;
+const configuredKind = configuredTunnelKind();
+let selectedKind = configuredKind;
+let detection: Promise<TunnelKind> | undefined;
+
+export function resolveTunnelKind() {
+  if (selectedKind) {
+    return Promise.resolve(selectedKind);
+  }
+  detection ??= new Promise<TunnelKind>((resolve) => {
+    execFile(
+      'tunnel-manager',
+      ['--detect-kind'],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+      },
+      (error, stdout) => {
+        selectedKind =
+          !error && stdout.trim() === 'amneziawg' ? 'amneziawg' : 'wireguard';
+        resolve(selectedKind);
+      }
+    );
+  });
+  return detection;
+}
+
+export async function cliTunnelKind(interfaceName: string) {
+  // A standalone CLI can mount a serving volume without the server's environment.
+  const override =
+    process.env.EXPERIMENTAL_AWG === undefined ? undefined : configuredKind;
+  return override ?? runningTunnelKind(interfaceName) ?? resolveTunnelKind();
+}
 
 export type OAuthConfig = {
   friendlyName: string;
@@ -124,7 +153,12 @@ export const WG_ENV = {
   DISABLE_IPV6: process.env.DISABLE_IPV6 === 'true',
   /** Name of the WireGuard interface */
   WG_INTERFACE: parseInterfaceName(process.env.WG_INTERFACE),
-  WG_EXECUTABLE: await detectAwg(),
+  get WG_KIND() {
+    if (!selectedKind) {
+      throw new Error('Tunnel kind not yet resolved');
+    }
+    return selectedKind;
+  },
   DISABLE_VERSION_CHECK: process.env.DISABLE_VERSION_CHECK === 'true',
   /** List of enabled and configured OAuth providers */
   OAUTH_PROVIDERS: oauthProviders,
@@ -153,18 +187,18 @@ Auto launch OAuth provider: ${WG_ENV.OAUTH_AUTO_LAUNCH ?? 'None'}
 `);
 }
 
+const initialDns = process.env.INIT_DNS;
+
 export const WG_INITIAL_ENV = {
   ENABLED: process.env.INIT_ENABLED === 'true',
   USERNAME: process.env.INIT_USERNAME,
   PASSWORD: readSecret('INIT_PASSWORD'),
-  DNS: process.env.INIT_DNS?.split(',').map((x) => x.trim()),
+  DNS: initialDns === '' ? [] : initialDns?.split(',').map((x) => x.trim()),
   IPV4_CIDR: process.env.INIT_IPV4_CIDR,
   IPV6_CIDR: process.env.INIT_IPV6_CIDR,
   ALLOWED_IPS: process.env.INIT_ALLOWED_IPS?.split(',').map((x) => x.trim()),
   HOST: process.env.INIT_HOST,
-  PORT: process.env.INIT_PORT
-    ? Number.parseInt(process.env.INIT_PORT, 10)
-    : undefined,
+  PORT: process.env.INIT_PORT ? Number(process.env.INIT_PORT) : undefined,
 };
 
 function readSecret(name: string): string | undefined {

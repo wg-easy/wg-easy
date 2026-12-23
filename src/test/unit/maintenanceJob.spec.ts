@@ -19,10 +19,12 @@ test('a failed run does not prevent the next scheduled run or clean shutdown', a
 
   await vi.advanceTimersByTimeAsync(0);
   expect(operation).toHaveBeenCalledOnce();
+  expect(operation).toHaveBeenLastCalledWith('startup');
   expect(log).toHaveBeenCalledWith('Running VPN maintenance failed:', failure);
 
   await vi.advanceTimersByTimeAsync(1000);
   expect(operation).toHaveBeenCalledTimes(2);
+  expect(operation).toHaveBeenLastCalledWith('scheduled');
   await stop();
   await vi.advanceTimersByTimeAsync(3000);
   expect(operation).toHaveBeenCalledTimes(2);

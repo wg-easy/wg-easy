@@ -18,7 +18,7 @@ export async function information() {
     latestRelease,
     updateAvailable: isGreaterThan(latestRelease.version, RELEASE),
     insecure: WG_ENV.INSECURE,
-    isAwg: WG_ENV.WG_EXECUTABLE === 'awg',
+    isAwg: WG_ENV.WG_KIND === 'amneziawg',
     firewallEnabled: network.firewallEnabled,
   };
 }

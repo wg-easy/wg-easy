@@ -1,0 +1,233 @@
+package network
+
+import (
+	"errors"
+	"net/netip"
+
+	"github.com/Jipok/wgctrl-go/wgtypes"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/state"
+	"github.com/wg-easy/wg-easy/tunnel-manager/internal/vpn"
+)
+
+func (routes *routePlan) restoreLearned(journal *state.HookJournal, name, namespace string) error {
+	remembered, err := journal.RestoreLearned(name, namespace)
+	if err != nil {
+		return err
+	}
+	routes.rememberSnapshot(remembered)
+	return nil
+}
+
+func (routes *routePlan) rememberSnapshot(remembered map[string]netip.AddrPort) {
+	for key := range routes.passive {
+		if addr, ok := remembered[key.String()]; ok {
+			routes.rememberEndpoint(key, addr)
+		}
+	}
+}
+
+// Learned addresses are routing hints only for peers without a saved endpoint.
+func (routes *routePlan) rememberEndpoint(key wgtypes.Key, addr netip.AddrPort) {
+	if !routes.passive[key] {
+		return
+	}
+	if routes.learned == nil {
+		routes.learned = make(map[wgtypes.Key]netip.AddrPort)
+	}
+	// An IPv4-mapped address uses the IPv4 socket and routing policy.
+	routes.learned[key] = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+}
+
+func (a *admission) endpoints() error {
+	m, name, r := a.m, a.name, a.old
+	switch a.phase {
+	case coldStart:
+		ns, err := networkNamespace()
+		if err != nil {
+			return err
+		}
+		return m.restoreStartupEndpoints(a.routes, name, ns)
+	case beforeDown:
+		selected, err := a.journal.SelectLearned(name, r.Namespace)
+		if err != nil {
+			return err
+		}
+		a.selection = selected
+		a.routes.rememberSnapshot(selected.Peers)
+		link := &m.generation(name).link
+		live, err := m.recoveredStats(m.sessionContext, r)
+		if err != nil {
+			return err
+		}
+		// A live observation wins over the journal, then the cached hint.
+		// Keep fresher hints for silent peers on the serving link if
+		// admission rejects the replacement.
+		inheritEndpoints(live, a.routes.learned)
+		inheritEndpoints(live, link.learned)
+		if !link.hintsSaved(a.routes.learned) {
+			link.hintsUncertain = true
+		}
+		link.retainPassiveHints(live.Peers)
+		a.previousPort = live.ListenPort
+		for _, peer := range live.Peers {
+			if peer.Endpoint != nil {
+				a.routes.rememberEndpoint(peer.PublicKey, *peer.Endpoint)
+			}
+		}
+	case afterPostDown:
+		// Carry the observation checked at release across the snapshot
+		// reread. A missing journal at activation cannot erase it.
+		return a.routes.restoreLearned(a.journal, name, a.departed.Namespace)
+	}
+	return nil
+}
+
+func (m *Manager) restoreStartupEndpoints(routes *routePlan, name, namespace string) error {
+	journal, err := m.owner.OpenHookJournal(m.sessionContext)
+	if err != nil {
+		return err
+	}
+	defer journal.Release()
+	return routes.restoreLearned(journal, name, namespace)
+}
+
+// Warm restarts resolve while the serving device is still available. Keep
+// each answer on its peer through the up hooks and the device write. A cold
+// PreUp can instead establish DNS before the first configuration.
+func (a *admission) configuredEndpoints() error {
+	if a.phase == coldStart && !a.due(throughPreUp) {
+		return nil
+	}
+	s := a.next
+	if a.phase == coldStart || a.phase == beforeDown {
+		control := vpn.Control{Kind: s.driver.kind, Userspace: s.driver.executable != nil}
+		control.ResolveEndpoints(a.ctx, s.peers, a.devicePaths().futureInterface)
+	}
+	var err error
+	a.configured, err = vpn.ConfiguredEndpoints(s.peers)
+	if err != nil || a.phase == coldStart {
+		return err
+	}
+	// A down hook may have removed a zone even outside every pool.
+	return a.routeFailure(a.devicePaths().checkZones(a.ctx))
+}
+
+func (a *admission) departingIndex() int {
+	if a.old != nil {
+		return a.old.Index
+	}
+	// The old index can already have been reused after deletion.
+	return 0
+}
+
+func (a *admission) routeFailure(err error) error {
+	if a.phase == afterPostDown && errors.Is(err, ErrRouteConflict) {
+		return proposalBlocker(err)
+	}
+	return err
+}
+
+// Start each prediction with the selected device and configured endpoints.
+// Only a currently serving generation can contribute disappearing policy.
+func (a *admission) devicePaths() routeEndpoints {
+	paths := routeEndpoints{
+		replacementRoutes: a.routes, userspace: a.next.driver.executable != nil,
+		listenPort: int(a.next.Device.ListenPort), firewallMark: int(a.mark),
+		endpoints: a.configured, noLowerBroadcast: a.noLowerBroadcast,
+	}
+	if a.old != nil {
+		paths.departingGateway = a.old.Gateway
+		paths.departingIndex = a.old.Index
+		paths.noLowerBroadcast = a.m.generation(a.old.Name).link.noLowerBroadcast
+	} else if a.phase == coldStart {
+		paths.futureInterface = a.name
+	}
+	return paths
+}
+
+func (a *admission) poolPaths() routeEndpoints {
+	paths := a.devicePaths()
+	for _, ep := range a.routes.learned {
+		paths.endpoints = append(paths.endpoints, ep)
+	}
+	return paths
+}
+
+// Address assignment precedes gateway setup. A remembered peer can
+// leave an entire pool unassigned until PostUp supplies a host route.
+func (a *admission) initialPools() error {
+	s := a.next
+	if a.phase == coldStart {
+		if !a.due(throughPreUp) || len(a.routes.learned) == 0 || s.Hooks.PostUp == "" {
+			return nil
+		}
+		paths := a.poolPaths()
+		paths.replacementRoutes = nil
+		var err error
+		a.initialAddresses, _, err = s.initialAddresses(a.ctx, 0, paths)
+		return err
+	}
+	if !s.hasRestartHooks(a.old) {
+		// With stable policy the gateway's planned mark can protect a peer.
+		return nil
+	}
+	// Hooks can remove policy or change the socket mark. Only a
+	// surviving uplink route can protect a warm restart through teardown.
+	return a.checkPools(true)
+}
+
+func (a *admission) checkPools(hooks bool) error {
+	paths := a.poolPaths()
+	var history hookRouteChanges
+	if a.old != nil && hooks {
+		history = a.m.generation(a.old.Name).link.hookRoutes
+	}
+	if hooks {
+		paths.listenPort, paths.firewallMark = 0, 0
+		paths.replacementRoutes = nil
+	}
+	return a.routeFailure(checkPoolRoutes(a.ctx, a.departingIndex(), a.next.addresses, paths, hooks, history))
+}
+
+func (a *admission) transportRoutes() error {
+	hooks := a.next.hasRestartHooks(a.old)
+	if !hooks {
+		if err := a.checkPools(false); err != nil {
+			return err
+		}
+	}
+	if a.old == nil || len(a.routes.learned) == 0 {
+		return nil
+	}
+	paths := a.devicePaths()
+	paths.endpoints = nil
+	for _, ep := range a.routes.learned {
+		paths.endpoints = append(paths.endpoints, ep)
+	}
+	var history hookRouteChanges
+	if hooks {
+		paths.listenPort, paths.firewallMark = 0, 0
+		history = a.m.generation(a.old.Name).link.hookRoutes
+	}
+	return a.routes.checkLearnedSites(a.ctx, a.old.Index, paths, history)
+}
+
+// The initial MTU is selected before PostUp. Passive hints never become
+// device endpoints, so those peers still need the roaming fallback.
+func (a *admission) initialMTU() error {
+	s, paths := a.next, a.devicePaths()
+	if a.old != nil {
+		return proposalBlocker(s.checkRestartMTU(a.ctx, a.old, paths))
+	}
+	if !a.due(throughPreUp) {
+		return nil
+	}
+	if a.initialAddresses != nil {
+		s.addresses = a.initialAddresses
+	}
+	err := s.checkColdMTU(a.ctx, a.name, paths, a.routes)
+	if a.phase == afterPostDown && errors.Is(err, ErrAutomaticMTU) {
+		return proposalBlocker(err)
+	}
+	return err
+}

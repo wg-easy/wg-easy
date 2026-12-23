@@ -38,4 +38,4 @@ docker run -d \
   ghcr.io/wg-easy/wg-easy:15
 ```
 
-The Web UI will now be available at <http://0.0.0.0:51821>.
+Open <http://localhost:51821> on the host or use the host’s LAN address. This example enables HTTP. [Restrict access to your local network](./reverse-proxyless.md) or configure a reverse proxy and remove `INSECURE=true`.

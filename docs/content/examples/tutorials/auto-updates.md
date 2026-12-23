@@ -2,6 +2,8 @@
 title: Auto Updates
 ---
 
+Before enabling automatic updates, read the [migration guide](../../advanced/migrate/index.md). Pause automatic updates for the move to 15.6 so you can review hooks and back up the stopped volume.
+
 ## Docker Compose
 
 With Docker Compose `wg-easy` can be updated with a single command:
@@ -56,7 +58,7 @@ sudo docker compose up -d
 ```shell
 sudo docker stop wg-easy
 sudo docker rm wg-easy
-sudo docker pull ghcr.io/wg-easy/wg-easy
+sudo docker pull ghcr.io/wg-easy/wg-easy:15
 ```
 
 And then run the `docker run -d \ ...` command from [Docker Run][docker-run] again.

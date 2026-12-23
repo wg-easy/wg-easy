@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, test, vi, onTestFinished } from 'vitest';
 
 import { databaseFixture } from '../helpers/database';
@@ -11,9 +15,13 @@ vi.mock('#server/utils/config', () => ({ WG_ENV: {} }));
 const actor = { id: 1, role: roles.ADMIN };
 
 async function fixture(
-  options: { passwordEnabled?: boolean; oauthAutoRegister?: boolean } = {}
+  options: {
+    passwordEnabled?: boolean;
+    oauthAutoRegister?: boolean;
+    url?: string;
+  } = {}
 ) {
-  const { store } = await databaseFixture();
+  const { store } = await databaseFixture(options.url);
   await store.general.update({ setupStep: 0 });
   const crypto = resetCryptoMocks();
   await store.users.insert({
@@ -34,6 +42,25 @@ async function fixture(
 }
 
 describe('identity', () => {
+  test('leaves the SQLite writer available during password verification and rejects a replaced password', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wg-login-'));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const { store, crypto } = await fixture({
+      url: 'file:' + join(dir, 'wg.db'),
+    });
+    crypto.isPasswordValid.mockImplementationOnce(async () => {
+      // VPN startup takes this same writer while the login is in flight.
+      await store.transaction((tx) =>
+        tx.users.update(1, { password: 'hash:new-password' })
+      );
+      return true;
+    });
+    expect(await identity.login('admin', 'old-password')).toEqual({
+      success: false,
+      error: 'INCORRECT_CREDENTIALS',
+    });
+  });
+
   test('verifies missing users against the dummy-hash path and returns the same failure', async () => {
     const { crypto } = await fixture();
     expect(await identity.login('missing', 'bad')).toEqual({

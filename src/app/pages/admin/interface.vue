@@ -1,7 +1,21 @@
 <template>
   <div v-if="data">
-    <p v-if="data.restartRequired" role="status" class="callout mb-4">
-      {{ $t('admin.interface.restartRequired') }}
+    <p v-if="status?.restartRequired" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.restartRequired') }}</span>
+      <span v-if="status.restartReason" class="block">
+        {{ status.restartReason }}
+      </span>
+      <span v-if="pendingSettings" class="block">
+        {{
+          $t('admin.interface.applyOnRestart', { settings: pendingSettings })
+        }}
+      </span>
+    </p>
+    <p v-if="retrying" role="status" class="callout mb-4">
+      <span>{{ $t('admin.interface.retryingChanges') }}</span>
+      <span v-if="status?.syncReason" class="block">
+        {{ status.syncReason }}
+      </span>
     </p>
     <FormElement @submit.prevent="submit">
       <FormGroup>
@@ -14,6 +28,7 @@
         <FormNumberField
           id="port"
           v-model="data.port"
+          :min="1"
           :label="$t('wireguard.fields.port')"
           :description="$t('admin.interface.port.description')"
         />
@@ -240,13 +255,48 @@ import { $fetch } from '#imports';
 
 const globalStore = useGlobalStore();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 
 const { data: _data, refresh } = await useFetch(`/api/admin/interface`, {
   method: 'get',
 });
 
 const data = toRef(_data.value);
+// Refresh the notice while maintenance retries, preserving the editable form.
+const status = computed(() => _data.value ?? data.value);
+const retrying = computed(
+  () => status.value?.syncPending || !!status.value?.syncReason
+);
+const pendingSettings = computed(() => {
+  const labels = {
+    port: 'wireguard.fields.port',
+    device: 'admin.interface.device.label',
+    ipv4Cidr: 'admin.interface.ipv4Pool',
+    ipv6Cidr: 'admin.interface.ipv6Pool',
+  } as const;
+  return new Intl.ListFormat(locale.value).format(
+    status.value?.pendingFields.map((field) => t(labels[field])) ?? []
+  );
+});
+const { pause, resume } = useTimeoutPoll(() => refresh(), 5000, {
+  immediate: false,
+});
+onMounted(() => {
+  watch(
+    () => {
+      const current = status.value;
+      // Startup can require a restart before the manager reports a reason.
+      // Staged settings alone wait for an explicit restart.
+      return (
+        retrying.value ||
+        !!current?.restartReason ||
+        (current?.restartRequired && current.pendingFields.length === 0)
+      );
+    },
+    (pending) => (pending ? resume() : pause()),
+    { immediate: true }
+  );
+});
 
 const _submit = useSubmit(
   (data) =>
@@ -255,12 +305,9 @@ const _submit = useSubmit(
       body: data,
     }),
   {
-    revert: async (success) => {
-      await revert();
-      if (success) {
-        // Refresh global store information after successful save
-        await globalStore.refreshInformation();
-      }
+    revert: async () => {
+      // The firewall setting can commit even when the live update fails.
+      await Promise.all([revert(), globalStore.refreshInformation()]);
     },
   }
 );

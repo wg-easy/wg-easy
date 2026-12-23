@@ -5,6 +5,7 @@ import { createDebug } from 'obug';
 import { eq } from 'drizzle-orm';
 
 import * as schema from '#db/schema';
+import { HooksRepository } from '#db/repositories/hooks/repository';
 import { createStore } from '#db/store';
 import type { DBType } from '#db/types';
 
@@ -14,7 +15,8 @@ export async function connect(options: {
   interfaceName: string;
   disableIpv6: boolean;
 }) {
-  const client = createClient({ url: 'file:/etc/wireguard/wg-easy.db' });
+  const url = 'file:/etc/wireguard/wg-easy.db';
+  const client = createClient({ url });
   const db = drizzle({ client, schema });
   try {
     await migrate(db);
@@ -23,7 +25,7 @@ export async function connect(options: {
       await disableIpv6(db, options.interfaceName);
     }
     return {
-      store: createStore(db, options.interfaceName),
+      store: createStore(db, options.interfaceName, { url, client }),
       close: () => client.close(),
     };
   } catch (error) {
@@ -74,13 +76,8 @@ async function disableIpv6(db: DBType, interfaceName: string) {
     ' ip6tables -t nat -D POSTROUTING -s {{ipv6Cidr}} -o {{device}} -j MASQUERADE; ip6tables -D INPUT -p udp -m udp --dport {{port}} -j ACCEPT; ip6tables -D FORWARD -i {{interface}} -j ACCEPT; ip6tables -D FORWARD -o {{interface}} -j ACCEPT;';
 
   await db.transaction(async (tx) => {
-    const hooks = await tx.query.hooks.findFirst({
-      where: eq(schema.hooks.id, interfaceName),
-    });
-
-    if (!hooks) {
-      throw new Error('Hooks not found');
-    }
+    const repository = new HooksRepository(tx, interfaceName);
+    const hooks = await repository.get();
 
     const postUp = hooks.postUp.replace(postUpMatch, '');
     const postDown = hooks.postDown.replace(postDownMatch, '');
@@ -90,9 +87,6 @@ async function disableIpv6(db: DBType, interfaceName: string) {
     }
 
     DB_DEBUG('Disabling IPv6 hooks...');
-    await tx
-      .update(schema.hooks)
-      .set({ postUp, postDown })
-      .where(eq(schema.hooks.id, interfaceName));
+    await repository.update({ postUp, postDown });
   });
 }

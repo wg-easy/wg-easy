@@ -10,6 +10,7 @@ describe('parseInterfaceName', () => {
 
   test('accepts names compliant with wg-quick', () => {
     expect(parseInterfaceName('wg1')).toBe('wg1');
+    expect(parseInterfaceName('wg+1')).toBe('wg+1');
     expect(parseInterfaceName('wg-home')).toBe('wg-home');
     expect(parseInterfaceName('a'.repeat(15))).toBe('a'.repeat(15));
   });
@@ -20,6 +21,10 @@ describe('parseInterfaceName', () => {
     );
     expect(() => parseInterfaceName('wg0; id')).toThrow();
     expect(() => parseInterfaceName('wg/0')).toThrow();
+    expect(() => parseInterfaceName('wg+')).toThrow('cannot end in +');
+    expect(() => parseInterfaceName('+')).toThrow('cannot end in +');
+    expect(() => parseInterfaceName('.')).toThrow();
+    expect(() => parseInterfaceName('..')).toThrow();
     expect(() => parseInterfaceName('a'.repeat(16))).toThrow();
   });
 });

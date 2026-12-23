@@ -8,6 +8,13 @@ import { getDatabase } from '#db';
 import type { SetupStepType } from '#shared/contracts/general';
 import { createPasswordUser } from '#server/features/identity/accounts';
 import { assertPasswordEnabled } from '#server/features/identity';
+import { interfaceCidrSchema } from '#shared/contracts/interface';
+import { WG_ENV } from '#server/utils/config';
+import {
+  DnsSchema,
+  AllowedIpsSchema,
+  PortSchema,
+} from '#shared/contracts/validation';
 import { getIpInformation } from '#server/utils/ip';
 
 export type SetupAction = 2 | 4 | 'migrate';
@@ -82,16 +89,28 @@ export function initialize(config: InitialSetup) {
       return;
     }
     if (config.ipv4Cidr && config.ipv6Cidr) {
-      await changeCidr(tx, {
-        ipv4Cidr: config.ipv4Cidr,
-        ipv6Cidr: config.ipv6Cidr,
-      });
+      await changeCidr(
+        tx,
+        interfaceCidrSchema(!WG_ENV.DISABLE_IPV6).parse({
+          ipv4Cidr: config.ipv4Cidr,
+          ipv6Cidr: config.ipv6Cidr,
+        })
+      );
     }
     if (config.dns) {
-      await tx.userConfigs.update({ defaultDns: config.dns });
+      await tx.userConfigs.update({ defaultDns: DnsSchema.parse(config.dns) });
     }
     if (config.allowedIps) {
-      await tx.userConfigs.update({ defaultAllowedIps: config.allowedIps });
+      await tx.userConfigs.update({
+        defaultAllowedIps:
+          config.allowedIps.length === 0 ||
+          (config.allowedIps.length === 1 && config.allowedIps[0] === '')
+            ? []
+            : AllowedIpsSchema.parse(config.allowedIps),
+      });
+    }
+    if (config.port !== undefined) {
+      PortSchema.parse(config.port);
     }
     if (config.username && config.password && config.host && config.port) {
       await createPasswordUser(tx.users, config.username, config.password);

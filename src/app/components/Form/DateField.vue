@@ -4,6 +4,7 @@
     :id="id"
     :model-value="formattedDate"
     :name="id"
+    :disabled="disabled"
     type="datetime-local"
     max="9999-12-31T23:59"
     @update:model-value="updateDate"
@@ -11,7 +12,12 @@
 </template>
 
 <script lang="ts" setup>
-defineProps<{ id: string; label: string; description?: string }>();
+defineProps<{
+  id: string;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+}>();
 
 const data = defineModel<string | null>();
 const mounted = useMounted();
@@ -42,11 +48,27 @@ const updateDate = (value: unknown) => {
 
   if (temp === '' || temp === null) {
     data.value = null;
-  } else {
-    const date = new Date(temp);
-    if (!Number.isNaN(date.getTime())) {
-      data.value = date.toISOString();
+    return;
+  }
+
+  const date = new Date(temp);
+  if (Number.isNaN(date.getTime())) {
+    return;
+  }
+
+  if (data.value) {
+    // At a fall-back transition, the edited clock time can have two offsets.
+    const previousOffset = new Date(data.value).getTimezoneOffset();
+    if (previousOffset !== date.getTimezoneOffset()) {
+      const candidate = new Date(
+        Date.parse(temp + 'Z') + previousOffset * 60_000
+      );
+      if (candidate.getTimezoneOffset() === previousOffset) {
+        data.value = candidate.toISOString();
+        return;
+      }
     }
   }
+  data.value = date.toISOString();
 };
 </script>

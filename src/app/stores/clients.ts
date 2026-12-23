@@ -101,6 +101,7 @@ export const useClientsStore = defineStore('Clients', () => {
   }
 
   let refreshId = 0;
+  let hasTrafficBaseline = false;
   let appliedQuery: ClientListQuery | undefined;
 
   async function refresh({ updateCharts = false } = {}) {
@@ -108,6 +109,7 @@ export const useClientsStore = defineStore('Clients', () => {
       return;
     }
     const id = ++refreshId;
+    let sampled = false;
     const requestedQuery = query.value;
     isUpdatingList.value = requestedQuery !== appliedQuery;
     try {
@@ -126,8 +128,10 @@ export const useClientsStore = defineStore('Clients', () => {
       clients.value = toLocalClients(
         result.clients,
         clients.value,
-        updateCharts
+        updateCharts,
+        hasTrafficBaseline
       );
+      sampled = true;
       const remainingIds = selectedIds.value.filter((id) =>
         result.clients.some((client) => client.id === id)
       );
@@ -145,6 +149,7 @@ export const useClientsStore = defineStore('Clients', () => {
       appliedQuery = query.value;
     } finally {
       if (id === refreshId) {
+        hasTrafficBaseline = sampled;
         isUpdatingList.value = false;
       }
     }

@@ -14,6 +14,8 @@ Before you can get started with deploying your own VPN, there are some requireme
 2. You need to have a domain name or a public IP address
 3. You need an arm64 host or an x86_64 (amd64) host with SSE3 and SSE4.1
 
+On x86_64 Linux, check the CPU flags with `grep -m1 ^flags /proc/cpuinfo`. Look for `pni` (SSE3) and `sse4_1`.
+
 ### Host Setup
 
 There are a few requirements for a suitable host system:
@@ -43,23 +45,22 @@ To understand which tags you should use, read this section carefully. [Our CI][g
 
 All workflows are using the tagging convention listed below. It is subsequently applied to all images.
 
-| tag           | Type                            | Example                                                       | Description                                                                   |
-| ------------- | ------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `15`          | latest minor for that major tag | `ghcr.io/wg-easy/wg-easy:15`                                  | latest features for specific major versions, no breaking changes, recommended |
-| `15.0`        | latest patch for that minor tag | `ghcr.io/wg-easy/wg-easy:15.0`                                | latest patches for specific minor version                                     |
-| `15.0.0`      | specific tag                    | `ghcr.io/wg-easy/wg-easy:15.0.0`                              | specific release, no updates                                                  |
-| `edge`        | push to `master`                | `ghcr.io/wg-easy/wg-easy:edge`                                | mostly unstable, gets frequent package and code updates                       |
-| `development` | pull requests                   | `ghcr.io/wg-easy/wg-easy:development`                         | used for development, testing code from PRs                                   |
-| `latest`      | latest tag                      | `ghcr.io/wg-easy/wg-easy:latest` or `ghcr.io/wg-easy/wg-easy` | points to the v14 release, should be avoided                                  |
+| tag           | Type                            | Example                                                       | Description                                             |
+| ------------- | ------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `15`          | latest minor for that major tag | `ghcr.io/wg-easy/wg-easy:15`                                  | follows new releases in the 15.x series (recommended)   |
+| `15.0`        | latest patch for that minor tag | `ghcr.io/wg-easy/wg-easy:15.0`                                | latest patches for specific minor version               |
+| `15.0.0`      | specific tag                    | `ghcr.io/wg-easy/wg-easy:15.0.0`                              | specific release, no updates                            |
+| `edge`        | push to `master`                | `ghcr.io/wg-easy/wg-easy:edge`                                | mostly unstable, gets frequent package and code updates |
+| `development` | manual build                    | `ghcr.io/wg-easy/wg-easy:development`                         | published manually for testing                          |
+| `latest`      | latest tag                      | `ghcr.io/wg-easy/wg-easy:latest` or `ghcr.io/wg-easy/wg-easy` | points to the v14 release, should be avoided            |
 
 <!-- ref: major version (check links too) -->
 
-When publishing a tag we follow the [Semantic Versioning][semver] specification. Pin to the latest major version to avoid breaking changes (e.g. `15`), avoid using the `latest` tag.
+Use `15` to follow v15 releases, or pin an exact version to control when you upgrade. Review the [migration guide](./advanced/migrate/index.md) before updating. The `latest` tag does not track v15.
 
 [github-ci]: https://github.com/wg-easy/wg-easy/actions
 [ghcr-image]: https://github.com/wg-easy/wg-easy/pkgs/container/wg-easy
 [codeberg-image]: https://codeberg.org/wg-easy/-/packages/container/wg-easy/15
-[semver]: https://semver.org/
 
 ### Follow tutorials
 
@@ -67,10 +68,4 @@ When publishing a tag we follow the [Semantic Versioning][semver] specification.
 - [Simple Installation with Docker Run](./examples/tutorials/docker-run.md)
 - [Advanced Installation with Podman](./examples/tutorials/podman-nft.md)
 
-/// danger | Use the Correct Commands For Stopping and Starting `wg-easy`
-
-**Use `sudo docker compose up / down`, not `sudo docker compose start / stop`**. Otherwise, the container is not properly destroyed and you may experience problems during startup because of inconsistent state.
-
-///
-
-**That's it! It really is that easy**.
+When replacing the container, use `docker compose down` followed by `docker compose up -d`. Keep the configuration volume. Adding `-v` to `down` removes the named volume in the example Compose file, including your clients and keys.

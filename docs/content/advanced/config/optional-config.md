@@ -101,9 +101,15 @@ implications and the planned default enforcement in the next major release.
 
 ## WireGuard Interface
 
-Set `WG_INTERFACE` to specify a custom interface name, useful if you are running multiple wg-easy instances on the same host with `network_mode: host`:
+Reserve `WG_INTERFACE` (default `wg0`) exclusively for wg-easy. On startup and restart, wg-easy can **delete and recreate an existing kernel WireGuard or AmneziaWG tunnel** with this name. This includes a tunnel in the default interface group (0) with no recovery record. In a shared network namespace, including `network_mode: host`, choose a name that no other service uses. Stop wg-easy before another program reconfigures, renames or replaces the interface.
+
+wg-easy's lifecycle hooks can configure the interface while they run, for example to set its MTU. A background process that continues to reconfigure the interface after its hook returns counts as an independent program. Other services can manage their own routes through the interface and must reinstall those routes if a tunnel restart removes them.
 
 ```yaml
 environment:
     - WG_INTERFACE=wg1
 ```
+
+Use 1–15 ASCII letters, digits or the characters `_`, `=`, `+`, `.` and `-`. wg-easy rejects `.`, `..` and names ending in `+`.
+
+If your current name ends in `+`, stop wg-easy, set `WG_INTERFACE` to an unused name and start it with the same volume. Update any custom hooks or host rules that use the old name.
