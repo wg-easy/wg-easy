@@ -46,7 +46,6 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 	t.Run("cold renumber check", func(t *testing.T) {
 		enterNetworkNamespace(t)
 		setNamespaceSysctl(t, "sys/net/ipv6/conf/default/disable_ipv6", "1")
-		m := testManager(t, t.TempDir())
 		s := testStartup(t)
 		for _, tc := range []struct {
 			preUp, postUp     string
@@ -57,6 +56,7 @@ func TestRestartChecksNewLinkIPv6(t *testing.T) {
 			{"true", "", false, true},
 			{"", "", true, true},
 		} {
+			m := testManager(t, t.TempDir())
 			s.DisableIPv6, s.Hooks.PreUp, s.Hooks.PostUp = tc.ipv4Only, tc.preUp, tc.postUp
 			// Require the prepared cold path even when no peers need renumbering.
 			type response struct {

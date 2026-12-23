@@ -280,7 +280,7 @@ func (j *HookJournal) RestoreLearned(name, namespace string) (map[string]netip.A
 		}
 		peers, err := j.ReadLearned(old, namespace)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read endpoint snapshot for %s: %w", old, err)
 		}
 		if peers == nil {
 			continue
@@ -322,7 +322,14 @@ func (j *HookJournal) ReadLearned(name, namespace string) (map[string]netip.Addr
 		return nil, err
 	}
 	var record LearnedEndpoints
-	if err := errors.Join(json.NewDecoder(file).Decode(&record), file.Close()); err != nil {
+	decoder := json.NewDecoder(file)
+	err = decoder.Decode(&record)
+	if err == nil {
+		if _, tail := decoder.Token(); tail != io.EOF {
+			err = errors.Join(errors.New("trailing data after endpoint snapshot"), tail)
+		}
+	}
+	if err := errors.Join(err, file.Close()); err != nil {
 		return nil, err
 	}
 	if record.Namespace != namespace {

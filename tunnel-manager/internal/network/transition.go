@@ -144,7 +144,6 @@ type admission struct {
 	inherited        vpn.Control
 	pending          hookSet // remaining commands before the current consumer
 	previousPort     int
-	deferredSnapshot bool
 	mark             uint32 // Predicted socket selector for this admission only.
 	peers            []vpn.PeerStat
 	configured       []netip.AddrPort
@@ -164,7 +163,7 @@ func (m *Manager) admitReplacement(old *state.HookRecord, plan *startPlan) error
 	ctx, cancel := m.operationContext(m.lifetime(old.Name))
 	defer cancel()
 	a := admission{m: m, ctx: ctx, phase: beforeDown, name: old.Name, old: old, startPlan: plan}
-	if err := a.validate(); err != nil || a.deferredSnapshot {
+	if err := a.validate(); err != nil {
 		return err
 	}
 	return m.rememberLearned(old, plan.routes.learned)

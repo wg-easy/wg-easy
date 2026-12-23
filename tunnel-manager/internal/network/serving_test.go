@@ -144,8 +144,9 @@ func (m *Manager) StartForPublication(name, kind string, s Startup) (*Status, er
 	return m.runFixture(&ReconcileRequest{Name: name, Intent: boot}, kind, s, requestPublish)
 }
 
-func (m *Manager) Recover(name string, manual bool, keys ...string) error {
-	return m.recoverJournal(reconciliation{Name: name, revoked: retiredKeys(keys)}, manual)
+// Inspect the journal alone, without requesting a subsequent start.
+func (m *Manager) Recover(name string, manual bool) error {
+	return m.recover(name, manual, nil)
 }
 
 func (m *Manager) Maintain(name string, s Startup, keys ...string) error {
@@ -178,6 +179,6 @@ func (m *Manager) Revoke(name string, s Startup, keys ...string) error {
 }
 
 // Isolate the grant-only write for malformed grants or missing host resources.
-func (m *Manager) ReconcileAccess(name string, s Startup, keys ...string) error {
-	return m.applyAccess(reconciliation{Name: name, revoked: retiredKeys(keys)}, savedSettings{Settings: s.Settings})
+func (m *Manager) ReconcileAccess(name string, s Startup) error {
+	return m.applyAccess(reconciliation{Name: name, current: &event{step: restrict}}, savedSettings{Settings: s.Settings})
 }

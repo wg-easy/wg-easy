@@ -3,7 +3,6 @@
 package api_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"testing/iotest"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/api"
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/network"
@@ -23,11 +21,18 @@ func TestWithdrawalAtEOF(t *testing.T) {
 	for _, test := range []string{"revoke", "maintain", "save", "restart", "read-error"} {
 		t.Run(test, func(t *testing.T) {
 			m := simulatedManager(t)
-			call, end := session(t, m)
+			input, requests := io.Pipe()
+			defer requests.Close()
+			replies, output := io.Pipe()
+			defer replies.Close()
+			done := make(chan error, 1)
+			go func() {
+				done <- api.Serve(input, output, m)
+				output.Close()
+			}()
 			s := servingSettings()
 			s["hooks"] = message{"preDown": `cp "$WG_TEST_HOST/link.json" "$WG_TEST_HOST/down.json"`}
-			startServing(t, call, s)
-			end()
+			startServing(t, rpc(t, requests, replies), s)
 			// No final newline. The dispatcher receives this command and
 			// the read error together, before the lifecycle worker can accept it.
 			key := s["clients"].([]message)[0]["publicKey"]
@@ -41,19 +46,29 @@ func TestWithdrawalAtEOF(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var output bytes.Buffer
+			if _, err := requests.Write(line); err != nil {
+				t.Fatal(err)
+			}
+			var readErr error
 			if test == "read-error" {
-				input := io.MultiReader(bytes.NewReader(line), iotest.ErrReader(io.ErrUnexpectedEOF))
-				if err := api.Serve(io.NopCloser(input), &output, m); !errors.Is(err, io.ErrUnexpectedEOF) || output.Len() != 0 {
-					t.Fatalf("read failure returned %v with output %q", err, output.String())
+				readErr = io.ErrUnexpectedEOF
+			}
+			requests.CloseWithError(readErr)
+			data, err := io.ReadAll(replies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; !errors.Is(err, readErr) {
+				t.Fatalf("Serve returned %v, want %v", err, readErr)
+			}
+			if readErr != nil {
+				if len(data) != 0 {
+					t.Fatalf("unexpected reply after read failure: %s", data)
 				}
 			} else {
-				if err := api.Serve(io.NopCloser(bytes.NewReader(line)), &output, m); err != nil {
-					t.Fatal(err)
-				}
 				var result reply
-				if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
-					t.Fatalf("canceled withdrawal reported success: %s", output.String())
+				if err := json.Unmarshal(data, &result); err != nil || result.Error == "" || result.Outcome.AccessConfirmed {
+					t.Fatalf("canceled withdrawal reported success: %s", data)
 				}
 			}
 			if err := m.Close(); err != nil {

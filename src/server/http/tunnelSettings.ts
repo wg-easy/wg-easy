@@ -4,6 +4,7 @@ import { z, type ZodType } from 'zod';
 import { validateZod } from '#server/http/validation';
 import { WG_ENV } from '#server/utils/config';
 import type { CheckSavedSettings } from '#server/features/vpn/tunnelSettings';
+import { validJunkSizes } from '#shared/contracts/validation';
 
 // Older forms allowed fractional junk settings on clients and defaults.
 // Use only with validateTunnelUpdate's authorized, unchanged-value check.
@@ -12,6 +13,10 @@ export const savedJunk = {
   jMin: z.number().max(1279).nullable(),
   jMax: z.number().max(1280).nullable(),
 };
+
+type JunkBounds =
+  | { jMin: number | null; jMax: number | null }
+  | { defaultJMin: number | null; defaultJMax: number | null };
 
 type SettingsSchema<T> = ZodType<T> & { shape: Record<string, unknown> };
 
@@ -22,7 +27,7 @@ export function validateTunnelUpdate<
   schemas: {
     wireguard: SettingsSchema<Common>;
     amneziawg: SettingsSchema<Full>;
-    savedAmnezia?: ZodType<Full>;
+    savedAmnezia?: ZodType<Full & JunkBounds>;
   },
   event: RequestEvent
 ) {
@@ -37,9 +42,23 @@ export function validateTunnelUpdate<
     if (WG_ENV.WG_KIND === 'amneziawg') {
       const legacy = schemas.savedAmnezia?.safeParse(input);
       if (legacy?.success) {
+        const { data } = legacy;
         const fields = full.error.issues.map((issue) => String(issue.path[0]));
+        // 15.5 accepted the bounds independently. A fractional bound
+        // skips Zod's size comparison, so verify both before retaining it.
+        const defaults = 'defaultJMin' in data;
+        const min = defaults ? data.defaultJMin : data.jMin;
+        const max = defaults ? data.defaultJMax : data.jMax;
+        if (!validJunkSizes(min, max)) {
+          if (Number.isInteger(min ?? 0) && Number.isInteger(max ?? 0)) {
+            return { data: await validateFull(input) };
+          }
+          fields.push(
+            ...(defaults ? ['defaultJMin', 'defaultJMax'] : ['jMin', 'jMax'])
+          );
+        }
         return {
-          data: legacy.data,
+          data,
           async checkSaved(saved) {
             if (
               fields.some(

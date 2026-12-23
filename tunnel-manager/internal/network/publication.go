@@ -14,7 +14,7 @@ import (
 )
 
 // Check the journal before running any hooks or deleting the link that can
-// prove activation. No previous session's token can authorize this retry.
+// prove activation. A retry always needs a fresh publication token.
 func (m *Manager) recoverPublication(p *continuation) error {
 	j, err := m.publicationJournal(p.Name)
 	if err != nil || j == nil {
@@ -160,7 +160,7 @@ func (m *Manager) consumePublication(name string, a *verifiedActivation) (*publi
 	}
 	runtime := &m.generation(name).runtime
 	// Recovery immediately syncs the latest settings. Never replay a
-	// candidate export from the earlier session over a subsequent edit.
+	// candidate export from the earlier attempt over a subsequent edit.
 	if a.operation != recoverOperation && runtime.pendingExport != "" {
 		if err := m.owner.WriteConfig(name, runtime.pendingExport); err != nil {
 			return nil, err

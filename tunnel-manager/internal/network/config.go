@@ -235,13 +235,37 @@ func writePeer(b *strings.Builder, name string, p vpn.Peer, allowedIPs []string)
 	b.WriteByte('\n')
 }
 
-// The first field emitted by writePeer identifies this block. A legacy
-// key can contain line breaks flattened by writeConfigLine.
-func downPeerKey(block string) (wgtypes.Key, string, error) {
-	line, rest, _ := strings.Cut(block, "\n")
-	value, _ := strings.CutPrefix(line, "PublicKey = ")
-	key, err := wgtypes.ParseKey(strings.ReplaceAll(value, " ", ""))
-	return key, rest, err
+// These are private blocks emitted by writePeer. Unlike imported SQLite
+// rows, both keys must have their exact generated spelling. Always check
+// the syntax, even when a pinned PostDown file outlives the device.
+func downPeer(block string, owners vpn.SourceOwners) (key, psk wgtypes.Key, ok bool) {
+	field := func(prefix string) string {
+		line, rest, _ := strings.Cut(block, "\n")
+		block = rest
+		value, found := strings.CutPrefix(line, prefix)
+		if !found {
+			return ""
+		}
+		return value
+	}
+	public, shared := field("PublicKey = "), field("PresharedKey = ")
+	key, keyErr := wgtypes.ParseKey(public)
+	psk, pskErr := wgtypes.ParseKey(shared)
+	if keyErr != nil || pskErr != nil || key.String() != public || psk.String() != shared {
+		return
+	}
+	for source := range strings.SplitSeq(field("AllowedIPs = "), ", ") {
+		prefix, err := iputil.ParsePrefix(source)
+		if err != nil || owners != nil && owners[prefix] != key {
+			return
+		}
+	}
+	if block != "\n" {
+		if _, _, err := vpn.SplitEndpoint(field("Endpoint = ")); err != nil {
+			return
+		}
+	}
+	return key, psk, block == "\n"
 }
 
 // A shutdown file can describe only a subset of a peer's sites after a
@@ -260,23 +284,8 @@ func retainDownPeers(j *state.HookJournal, r *state.HookRecord, peers []wgtypes.
 		}
 	}
 	return j.RetainDownPeers(r, func(block string) bool {
-		key, block, keyErr := downPeerKey(block)
-		field := func(prefix string) string {
-			line, rest, _ := strings.Cut(block, "\n")
-			block = rest
-			value, _ := strings.CutPrefix(line, prefix)
-			return value
-		}
-		psk, pskErr := wgtypes.ParseKey(strings.ReplaceAll(field("PresharedKey = "), " ", ""))
-		if current, ok := keys[key]; keyErr != nil || pskErr != nil || !ok || psk != current {
-			return false
-		}
-		for source := range strings.SplitSeq(field("AllowedIPs = "), ", ") {
-			prefix, err := iputil.ParsePrefix(source)
-			if err != nil || owners[prefix] != key {
-				return false
-			}
-		}
-		return true
+		key, psk, valid := downPeer(block, owners)
+		current, ok := keys[key]
+		return valid && ok && psk == current
 	})
 }

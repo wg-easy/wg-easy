@@ -135,6 +135,10 @@ func testColdRecoveryProbe(t *testing.T, limited bool) {
 
 	// A responsive public socket can still identify the generation so the
 	// accepted recovery can complete its journaled teardown after EOF.
+	if err := m.owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m = NewManager(m.owner.Dir)
 	retry, closeInput := context.WithCancel(t.Context())
 	closeInput()
 	defer m.BeginSession(retry)()

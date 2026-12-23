@@ -10,7 +10,6 @@ import { ClientUpdateSchema } from '#shared/contracts/client';
 import {
   interfaceCidrSchema,
   InterfaceUpdateSchema,
-  savedAmneziaInterface,
 } from '#shared/contracts/interface';
 import { AllowedIpEntrySchema, KeySchema } from '#shared/contracts/validation';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
@@ -61,7 +60,7 @@ function* savedIssues(error: z.ZodError | undefined, subject: string) {
 }
 
 export function serverAmnezia(network: InterfaceType) {
-  const validated = savedAmneziaInterface.safeParse(network);
+  const validated = InterfaceUpdateSchema.safeParse(network);
   if (!validated.success) {
     throw invalid(
       savedIssues(validated.error, 'AmneziaWG settings').next().value!
@@ -120,7 +119,7 @@ export function* savedValidationProblems(
   }
   if (amnezia) {
     yield* savedIssues(
-      savedAmneziaInterface.safeParse(network).error,
+      InterfaceUpdateSchema.safeParse(network).error,
       'AmneziaWG settings'
     );
   }

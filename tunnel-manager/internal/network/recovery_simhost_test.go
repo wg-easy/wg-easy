@@ -131,10 +131,9 @@ func TestHeldJournalSurvivesRestartAndRename(t *testing.T) {
 			t.Fatalf("startup of %s did not report the inspection hold: %v", name, err)
 		}
 	}
-	if err := fresh.Recover("wg-new", true); err != nil {
-		t.Fatal(err)
+	if _, err := fresh.RestartTunnel("wg-new", vpn.WireGuard, input); err != nil || !fresh.ServingReady(t.Context(), "wg-new") {
+		t.Fatalf("manual acknowledgement did not restore service: %v", err)
 	}
-	StartPublishedForTest(t, fresh, "wg-new", vpn.WireGuard, input)
 	if data, err := os.ReadFile(filepath.Join(simhost.Dir, "post")); err != nil || string(data) != "ran\n" {
 		t.Fatalf("unexpected PostDown effects: %s (%v)", data, err)
 	}
@@ -147,7 +146,8 @@ func TestRecoveryArchivesForeignHookConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte(strings.Replace(string(record), "simulated", "other namespace", 1)), 0600); err != nil {
+	foreign := []byte(strings.Replace(string(record), "simulated", "other namespace", 1))
+	if err := os.WriteFile(file, foreign, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := simhost.Remove(); err != nil {
@@ -166,6 +166,28 @@ func TestRecoveryArchivesForeignHookConfig(t *testing.T) {
 	if err != nil || len(archives) != 1 {
 		t.Fatalf("expected the archived shutdown configuration: %v (%v)", archives, err)
 	}
+	checkPending := func(reason string) {
+		t.Helper()
+		req := ReconcileRequest{Name: "wg0", Intent: maintain, RevokedKeys: []string{(wgtypes.Key{1}).String()}}
+		_, err := fresh.Reconcile(req)
+		o := fresh.Outcome(req.Name)
+		if err == nil || !strings.Contains(err.Error(), reason) || o.Terminal == nil || o.Generation != Unknown || o.AccessConfirmed || o.AccessProof != nil {
+			t.Fatalf("expected unverified withdrawal after %s: %+v (%v)", reason, o, err)
+		}
+	}
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkPending("lookup")
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the crash window after archiving but before removing the journal.
+	if err := os.WriteFile(file, foreign, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkPending("other namespace")
 }
 
 func TestRecoverUnmarkedKernelTunnel(t *testing.T) {
@@ -225,14 +247,14 @@ func TestStagedAutoRoutingPreservesOnlyServingDefaultOwners(t *testing.T) {
 			if err := os.WriteFile(fault, []byte("read-device"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			a := m.begin(reconciliation{Name: "wg0"}, apply, input.Clients)
-			if a.observe() != Unknown {
-				t.Fatal("expected an inconclusive observation")
+			input.RoutingTable = "auto"
+			err := m.ApplySettings("wg0", input)
+			if o := m.Outcome("wg0"); err == nil || o.Terminal == nil || o.Generation != Unknown {
+				t.Fatalf("expected an inconclusive observation: %+v (%v)", o, err)
 			}
 			if err := os.Remove(fault); err != nil {
 				t.Fatal(err)
 			}
-			input.RoutingTable = "auto"
 			for _, step := range []struct {
 				name          string
 				first, second []string
@@ -386,30 +408,21 @@ func TestPartialTableMovePublishesVerifiedDownConfig(t *testing.T) {
 	check(public, "200", "1400", next.PublicKey)
 }
 
-func TestPostDownRepairsServingEndpointSnapshot(t *testing.T) {
+func TestEndpointSnapshotCorruptedByPreDown(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		duringPreDown, fix bool
+		name, command string
+		repaired      bool
 	}{
-		{"repair existing", false, true},
-		{"leave existing unreadable", false, false},
-		{"repair after PreDown", true, true},
-		{"leave unreadable after PreDown", true, false},
+		{"repaired by PostDown", "mv", true},
+		{"unrepaired by PostDown", "cp", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, input := simulatedTunnel(t)
 			t.Setenv("WG_TEST_HOST", simhost.Dir)
 			input.Clients = []ClientSettings{simulatedPeer(1, "10.8.0.2", "fd08::2")}
 			const path = `"$WG_TEST_HOST/.wg-easy/go-learned-wg0"`
-			input.Hooks.PreDown = "true"
-			if tc.duringPreDown {
-				input.Hooks.PreDown = `umask 077 && mv "$WG_TEST_HOST/roamed" "$WG_TEST_HOST/link.json" && echo '{' > ` + path
-			}
-			command := "cp"
-			if tc.fix {
-				command = "mv"
-			}
-			input.Hooks.PostDown = command + " " + path + ` "$WG_TEST_HOST/post-down"`
+			input.Hooks.PreDown = `umask 077 && mv "$WG_TEST_HOST/roamed" "$WG_TEST_HOST/link.json" && echo '{' > ` + path
+			input.Hooks.PostDown = tc.command + " " + path + ` "$WG_TEST_HOST/post-down"`
 			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, input)
 			original, err := simhost.Read()
 			if err != nil || original == nil || len(original.Device.Peers) != 1 {
@@ -418,23 +431,14 @@ func TestPostDownRepairsServingEndpointSnapshot(t *testing.T) {
 			endpoint := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 8), Port: 51821}
 			original.Device.Peers[0].Endpoint = endpoint
 			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg0")
-			if tc.duringPreDown {
-				// The initial admission sees a silent peer. Only the final
-				// device read can carry its address past the failed snapshot.
-				roamed, err := json.Marshal(original)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(simhost.Dir, "roamed"), roamed, 0600); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				if err := original.Write(); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(snapshot, []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
+			// The initial admission sees a silent peer. Only the final
+			// device read can carry its address past the failed snapshot.
+			roamed, err := json.Marshal(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(simhost.Dir, "roamed"), roamed, 0600); err != nil {
+				t.Fatal(err)
 			}
 			input.Hooks = hooks.Commands{}
 			input.Device.ListenPort = 51901
@@ -442,7 +446,7 @@ func TestPostDownRepairsServingEndpointSnapshot(t *testing.T) {
 			if data, readErr := os.ReadFile(filepath.Join(simhost.Dir, "post-down")); readErr != nil || strings.TrimSpace(string(data)) != "{" {
 				t.Fatalf("PostDown did not receive the unreadable snapshot: %v (restart: %v)", readErr, err)
 			}
-			if !tc.fix {
+			if !tc.repaired {
 				if replacement != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "endpoints") {
 					t.Fatalf("unrepaired snapshot authorized replacement: %t, %v", replacement != nil, err)
 				}
@@ -502,12 +506,6 @@ func TestRecoverRenamedEndpointSnapshot(t *testing.T) {
 			if err := original.Write(); err != nil {
 				t.Fatal(err)
 			}
-			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-new")
-			if tc.preDown != corrupt {
-				if err := os.WriteFile(snapshot, []byte("{"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
 			hints := state.LearnedEndpoints{Namespace: original.Namespace, Peers: map[string]netip.AddrPort{
 				other.PublicKey: netip.MustParseAddrPort("198.51.100.9:51821"),
 			}}
@@ -520,10 +518,16 @@ func TestRecoverRenamedEndpointSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			input.Hooks = hooks.Commands{}
-			// A previously admitted proposal can still be present when
-			// recovery selects another name. No proposal survives that change.
+			// A snapshot can become unreadable after a successful check
+			// but before recovery selects another name.
 			if tc.prepared {
 				if _, err := m.PrepareRestart("wg0", input); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snapshot := filepath.Join(simhost.Dir, ".wg-easy", "go-learned-wg-new")
+			if tc.preDown != corrupt {
+				if err := os.WriteFile(snapshot, []byte("{"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}

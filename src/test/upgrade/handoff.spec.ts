@@ -9,8 +9,11 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 
 import { watchAssignments } from '../helpers/database';
 import { profileAddresses } from '../helpers/lifecycleModel';
+import { post } from '../helpers/request';
 import { simulatedManager } from '../helpers/simulatedManager';
 
+import updateDefaults from '#server/api/admin/userconfig.post';
+import createClientRoute from '#server/api/client/index.post';
 import { setDatabase } from '#db';
 import * as schema from '#db/schema';
 import { createStore } from '#db/store';
@@ -19,6 +22,12 @@ import { WG_ENV } from '#server/utils/config';
 import { download, redeemOneTimeLink } from '#server/features/vpn/provisioning';
 import { roles } from '#shared/utils/permissions';
 
+vi.mock('#server/features/identity/session', () => ({
+  getCurrentUser: async () => admin,
+}));
+vi.mock('#server/http/translation', () => ({
+  useRequestTranslation: () => (key: string) => key,
+}));
 vi.mock('#server/utils/config', () => ({
   WG_ENV: {
     WG_INTERFACE: 'wg0',
@@ -93,6 +102,44 @@ async function upgrade(source: (typeof baselines)[number], changed = false) {
     expectOffline,
   };
 }
+
+test('retains fractional defaults on upgrade but requires repair before creating an AmneziaWG profile', async () => {
+  const { store, readDevice } = await upgrade('quick');
+  Object.assign(WG_ENV, { WG_KIND: 'amneziawg' });
+  await vpn.start();
+  const create = () =>
+    createClientRoute(post('client', { name: 'New client', expiresAt: null }));
+  const defaults = { ...(await store.userConfigs.get()), host: 'new.example' };
+  await updateDefaults(post('admin/userconfig', defaults));
+  const before = await readDevice();
+  await expect(create()).rejects.toMatchObject({
+    status: 422,
+    message: expect.stringMatching(/Jc.*Jmin.*Jmax/i),
+  });
+  expect(await store.userConfigs.get()).toMatchObject({
+    host: 'new.example',
+    defaultJC: 7.5,
+    defaultJMin: 10.5,
+    defaultJMax: 900.5,
+  });
+  expect(await store.clients.getAll()).toHaveLength(2);
+  expect(await readDevice()).toEqual(before);
+
+  await updateDefaults(
+    post('admin/userconfig', {
+      ...defaults,
+      defaultJC: 8,
+      defaultJMin: 11,
+      defaultJMax: 901,
+    })
+  );
+  const { clientId } = await create();
+  expect((await readDevice()).peers).toHaveLength(3);
+  const { contents } = await download(admin, clientId);
+  expect(contents.split('\n')).toEqual(
+    expect.arrayContaining(['Jc = 8', 'Jmin = 11', 'Jmax = 901'])
+  );
+});
 
 const quickFilter = [
   '-N WG_CLIENTS_wg0',

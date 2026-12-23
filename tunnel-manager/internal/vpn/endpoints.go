@@ -44,7 +44,8 @@ func validEndpointHost(host string, bracketed bool) bool {
 	return true
 }
 
-func splitEndpoint(endpoint string) (string, uint16, error) {
+// SplitEndpoint validates the configured host and port without resolving DNS.
+func SplitEndpoint(endpoint string) (string, uint16, error) {
 	host, port, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return "", 0, err
@@ -84,7 +85,7 @@ func lookupEndpointHosts(ctx context.Context, peers []Peer, lookup lookupIP) end
 		if peer.Endpoint == nil || peer.resolved != nil {
 			continue
 		}
-		host, _, err := splitEndpoint(*peer.Endpoint)
+		host, _, err := SplitEndpoint(*peer.Endpoint)
 		if err != nil || answers[host] != nil {
 			continue
 		}
@@ -226,7 +227,7 @@ func (c Control) LiveEndpoints(ctx context.Context, peers []Peer, live []PeerSta
 }
 
 func resolveEndpoint(endpoint string, hosts endpointHosts) (netip.AddrPort, error) {
-	host, port, err := splitEndpoint(endpoint)
+	host, port, err := SplitEndpoint(endpoint)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}

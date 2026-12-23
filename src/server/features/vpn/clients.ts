@@ -20,16 +20,19 @@ import {
   type Actor,
 } from './policies';
 
+import { WG_ENV } from '#server/utils/config';
 import { wg } from '#server/utils/wgHelper';
 import { getDatabase } from '#db';
 import type { Repositories } from '#db/store';
-import type {
-  ClientBulkType,
-  ClientCreateType,
-  ClientKeyModeChange,
-  ClientPublicKeyChange,
-  UpdateClientType,
+import {
+  AmneziaClientFields,
+  type ClientBulkType,
+  type ClientCreateType,
+  type ClientKeyModeChange,
+  type ClientPublicKeyChange,
+  type UpdateClientType,
 } from '#shared/contracts/client';
+import { validJunkSizes } from '#shared/contracts/validation';
 import type { UserConfigType } from '#db/repositories/userConfig/types';
 import {
   assertSubnetCapacity,
@@ -68,6 +71,25 @@ export function clientDefaults(config: UserConfigType) {
   };
 }
 
+function assertAmneziaDefaults(defaults: ReturnType<typeof clientDefaults>) {
+  const { error } = AmneziaClientFields.safeParse(defaults);
+  const fields =
+    error?.issues.map((issue) => {
+      const field = issue.path.join('.');
+      return field.charAt(0).toUpperCase() + field.slice(1).toLowerCase();
+    }) ?? [];
+  // Report the bounds even when a fractional field would skip a Zod refinement.
+  if (!validJunkSizes(defaults.jMin, defaults.jMax)) {
+    fields.push('Jmax must be at least Jmin');
+  }
+  if (fields.length) {
+    throw createError({
+      status: 422,
+      message: `Invalid AmneziaWG client defaults (${fields.join(', ')}). Correct them in Admin Panel → Config.`,
+    });
+  }
+}
+
 function staleClientKeys() {
   return createError({
     status: 409,
@@ -98,10 +120,14 @@ async function assertDevicePublicKey(
 export async function create(actor: Actor, data: ClientCreateType) {
   authorize(actor, 'clients', 'create');
   assertClientEnabled(true, data.expiresAt);
+  const config = await getDatabase().userConfigs.get();
+  const defaults = clientDefaults(config);
+  if (WG_ENV.WG_KIND === 'amneziawg') {
+    assertAmneziaDefaults(defaults);
+  }
   const keys = data.publicKey
     ? { publicKey: data.publicKey, privateKey: null }
     : await wg.generateKeyPair();
-  const config = await getDatabase().userConfigs.get();
   const preSharedKey = config.defaultGeneratePreSharedKey
     ? await wg.generatePreSharedKey()
     : null;
@@ -116,7 +142,7 @@ export async function create(actor: Actor, data: ClientCreateType) {
     // A peer created while a subnet change is pending must fit after restart.
     assertSubnetCapacity(saved, clients.length + 1);
     const [created] = await tx.clients.insert({
-      ...clientDefaults(config),
+      ...defaults,
       ...data,
       // Preserve existing ownership until user assignment is introduced.
       userId: 1,

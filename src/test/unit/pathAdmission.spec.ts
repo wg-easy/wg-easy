@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { expect, onTestFinished, test } from 'vitest';
@@ -21,6 +21,64 @@ function ipv4Only() {
 async function readLink(dir: string) {
   return JSON.parse(await readFile(join(dir, 'link.json'), 'utf8'));
 }
+
+test.each([
+  ['none', '{', /wg0.*unexpected EOF/],
+  ['preDown', '{', /wg0.*unexpected EOF/],
+  ['postDown', '{', /wg0.*unexpected EOF/],
+  ['postDown', '{"namespace":"simhost","peers":{}}junk', /wg0.*trailing data/],
+] as const)(
+  'rejects a corrupt endpoint snapshot before shutdown with hook %s and contents %s',
+  async (hook, contents, cause) => {
+    const { dir, driver, store, observe, live } = await simulatedHost(
+      hook === 'preDown' ? 'true' : '',
+      {
+        noDownHook: hook === 'none',
+        postDown: hook === 'postDown' ? 'true' : '',
+      }
+    );
+    const staged = await driver.step('save');
+    const snapshot = join(dir, '.wg-easy/go-learned-wg0');
+    await writeFile(snapshot, contents, { mode: 0o600 });
+    await store.clients.setEnabled([1], false);
+
+    await expect(lifecycle.restart()).rejects.toMatchObject({
+      message: expect.stringMatching(cause),
+      outcome: {
+        generation: 'retained',
+        ready: true,
+        accessConfirmed: true,
+        restartRequired: true,
+      },
+    });
+    expect(await live()).toEqual({
+      generation: driver.original,
+      port: 51820,
+      peers: [],
+    });
+    expect(await observe()).toMatchObject({
+      ready: true,
+      address: staged.address,
+      profile: staged.profile,
+      publications: 0,
+      hookRuns: 0,
+      restartRequired: true,
+    });
+
+    await unlink(snapshot);
+    const next = await driver.step('restart');
+    expect(next.generation.linkGroup).not.toBe(driver.original.linkGroup);
+    expect(next).toMatchObject({
+      port: 51901,
+      address: '10.91.0.2',
+      peers: [],
+      ready: true,
+      publications: 1,
+      hookRuns: hook === 'none' ? 0 : 1,
+      restartRequired: false,
+    });
+  }
+);
 
 test.each(['warm restart', 'cold start', 'cold start with PreUp'])(
   '%s uses one DNS answer for both peer ports and the route MTU',
@@ -189,7 +247,7 @@ test.each(['preDown', 'postDown'])(
       });
     const narrow = `echo '${uplink(100)}' > "$WG_TEST_HOST/uplink"`;
     const retained = phase === 'preDown';
-    const { dir, driver, control } = await simulatedHost(
+    const { dir, driver, control, observe } = await simulatedHost(
       retained ? narrow : '',
       {
         postDown: retained ? '' : narrow,
@@ -211,6 +269,15 @@ test.each(['preDown', 'postDown'])(
     }
     const original = await driver.step('save');
     await expectTransport(1440);
+
+    // Repairing a snapshot under a former name must still leave the
+    // hook free to change the route on the next attempt.
+    const snapshot = join(dir, '.wg-easy/go-learned-wg-old');
+    await mkdir(snapshot);
+    await expect(lifecycle.restart()).rejects.toThrow(/wg-old.*unsafe/);
+    expect(await observe()).toMatchObject({ ready: true, hookRuns: 0 });
+    await rmdir(snapshot);
+
     let generation: typeof driver.original | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       const current = await driver.step('restart');

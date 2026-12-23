@@ -1,14 +1,27 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
+import { post } from '../helpers/request';
 import { simulatedHost } from '../helpers/simulatedHost';
 
+import updateInterface from '#server/api/admin/interface/index.post';
 import * as clients from '#server/features/vpn/clients';
 import { InterfaceUpdateSchema } from '#shared/contracts/interface';
 import { roles } from '#shared/utils/permissions';
 import * as lifecycle from '#server/features/vpn/lifecycle';
+
+vi.mock('#server/features/identity/session', () => ({
+  getCurrentUser: async () => ({ id: 1, role: roles.ADMIN }),
+}));
+vi.mock('#server/http/translation', () => ({
+  useRequestTranslation: () => (key: string) => key,
+}));
+
+function saveInterface(body: unknown) {
+  return updateInterface(post('admin/interface', body));
+}
 
 test('a departing PostUp MTU override stays with the serving transport', async () => {
   const { store, readDevice } = await simulatedHost('', {
@@ -167,3 +180,60 @@ test.each(['kernel', 'userspace'])(
     });
   }
 );
+
+async function changingEndpoint(pathMtu: number) {
+  const host = await simulatedHost('', {
+    protocol: 'amneziawg',
+    serverEndpoint: 'peer.test:51821',
+    dns: '198.51.100.76',
+  });
+  await host.control(
+    'uplink',
+    JSON.stringify({ prefix: '198.51.100.77/32', mtu: pathMtu })
+  );
+  await host.control('dns', '198.51.100.77');
+  await host.control('next-dns', '198.51.100.78');
+  return host;
+}
+
+test.each([
+  { mtu: 1400, s4: null, liveMtu: 1400 },
+  { mtu: 1440, s4: 16, liveMtu: 1420 },
+  { mtu: null, s4: 0, liveMtu: 1420 },
+])(
+  'AmneziaWG save with MTU $mtu and S4=$s4 applies the first DNS answer per snapshot',
+  async ({ mtu, s4, liveMtu }) => {
+    // This path fits the serving MTU exactly. Staged S4 and MTU must wait.
+    const { readDevice, store } = await changingEndpoint(1480);
+    const form = { ...(await store.interfaces.get()), mtu, s4 };
+    await saveInterface(form);
+    expect(await readDevice()).toMatchObject({
+      endpoint: '198.51.100.77:51821',
+      mtu: liveMtu,
+      padding: 0,
+    });
+    await saveInterface({ ...form, port: 51901 });
+    expect(await readDevice()).toMatchObject({
+      endpoint: '198.51.100.78:51821',
+    });
+  }
+);
+
+test('padded automatic MTU checks the proposed path before saving and resolves the live snapshot separately', async () => {
+  const { control, readDevice, store } = await changingEndpoint(1360);
+  const serving = await readDevice();
+  const saved = await store.interfaces.get();
+  const form = { ...saved, mtu: null, s4: 32 };
+  await expect(saveInterface(form)).rejects.toThrow(
+    /S4=32.*below the IPv6 minimum/
+  );
+  expect(await store.interfaces.get()).toEqual(saved);
+  expect(await readDevice()).toEqual(serving);
+
+  await control('next-dns', '198.51.100.79');
+  await saveInterface(form);
+  expect(await readDevice()).toEqual({
+    ...serving,
+    endpoint: '198.51.100.79:51821',
+  });
+});

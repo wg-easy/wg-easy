@@ -257,10 +257,8 @@ func (handoff *requestHandoff) readRequests(input io.Reader, requests chan<- rea
 
 // Serve keeps lifecycle operations in input order on the caller's OS thread.
 // Readiness and peer statistics each have a worker in the same network namespace.
-// Serve closes input when the session ends. Callers that reuse the process
-// must supply an input whose Close interrupts a pending Read. If output
-// does not support write deadlines, a stalled Write can outlive Serve.
-// Such output must be discarded on error and never reused for a new session.
+// Serve owns the process's only session and closes input on exit. A stalled
+// Write can outlive Serve when output does not support write deadlines.
 func Serve(input io.ReadCloser, output io.Writer, manager *network.Manager) (err error) {
 	defer func() { err = errors.Join(err, input.Close()) }()
 	ctx, cancelSession, endSession := manager.OpenSession()

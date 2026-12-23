@@ -351,14 +351,9 @@ func (a *attempt) finish(err *error) {
 		preDownCompleted: g.runtime.preDownCompleted, pendingRoutes: g.runtime.pendingRoutes,
 		rebuild: g.base.rebuild,
 	}
-	if e := a.current; e != nil {
-		// Journal recovery may itself withdraw grants. Report both attempts,
-		// including partial effects, before the next command is chosen.
-		e.observations = append(e.observations, f)
-		return
-	}
-	// Direct host operations have no enclosing reconciliation command.
-	c.last = c.last.observed(f)
+	// Journal recovery may itself withdraw grants. Report both attempts,
+	// including partial effects, before the next command is chosen.
+	a.current.observations = append(a.current.observations, f)
 }
 
 type observation struct {

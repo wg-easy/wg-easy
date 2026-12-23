@@ -504,7 +504,10 @@ fi`
 		t.Fatal(err)
 	}
 	runCommand(t, "wg", "set", name, "private-key", path)
-	if err := m.ReconcileAccess(name, s); !errors.Is(err, syscall.ENOTEMPTY) || !errors.Is(err, network.ErrRebuildRequired) {
+	// Invalid routing forces a grant-only update on the serving transport.
+	invalid := s
+	invalid.RoutingTable = "invalid"
+	if err := m.ApplySettings(name, invalid); !errors.Is(err, syscall.ENOTEMPTY) || !errors.Is(err, network.ErrRebuildRequired) {
 		t.Fatalf("expected unfinished teardown after peer access failure: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {

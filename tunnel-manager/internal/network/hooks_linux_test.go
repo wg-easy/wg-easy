@@ -1086,10 +1086,7 @@ func TestStartupFailureAfterPreUpRequiresInspection(t *testing.T) {
 			if got, err := os.ReadFile(hookConfigPath(dir, name) + ".log"); err != nil || string(got) != "PreUp\n" {
 				t.Fatalf("hook effects before acknowledgement: %q (%v)", got, err)
 			}
-			if err := m.Recover(name, true); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := m.StartTunnel(name, "wireguard", testStartup(t)); err != nil {
+			if _, err := m.RestartTunnel(name, "wireguard", testStartup(t)); err != nil {
 				t.Fatalf("corrected startup after acknowledgement: %v", err)
 			}
 		})
@@ -1098,7 +1095,8 @@ func TestStartupFailureAfterPreUpRequiresInspection(t *testing.T) {
 
 func TestInvalidSavedHookRecovery(t *testing.T) {
 	enterNetworkNamespace(t)
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
+	m := testManager(t, dir)
 	const name, invalid = "wg-invalid", "true\x00false"
 	s := testStartup(t)
 	s.Hooks.PostUp = invalid
@@ -1112,20 +1110,21 @@ func TestInvalidSavedHookRecovery(t *testing.T) {
 	if _, err := m.StartTunnel(name, "wireguard", s); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Stop(name); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown and PostDown") {
+	if err := m.Close(); !errors.Is(err, network.ErrHookHold) || !strings.Contains(err.Error(), "PreDown and PostDown") {
 		t.Fatalf("invalid recorded down hooks should require inspection: %v", err)
 	}
-	if err := m.Recover(name, false, testKey(t).PublicKey().String()); !errors.Is(err, network.ErrHookHold) {
-		t.Fatalf("revocation acknowledged the hold: %v", err)
+	m = testManager(t, dir)
+	if err := network.BootHeldForTest(t, m, name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
+		t.Fatalf("boot acknowledged the hold: %v", err)
 	}
-	if o := m.Outcome(name); !o.AccessConfirmed || o.Generation != network.Absent || o.Next != network.Hold {
-		t.Fatalf("completed teardown did not confirm access removal: %+v", o)
-	}
-	if err := m.Recover(name, true); err != nil {
+	if err := m.Maintain(name, s, testKey(t).PublicKey().String()); err != nil {
 		t.Fatal(err)
 	}
+	if o := m.Outcome(name); o.Terminal == nil || o.Terminal.State != "held" || o.AccessProof == nil || o.Generation != network.Absent || o.Next != network.Hold {
+		t.Fatalf("completed teardown did not confirm access removal while held: %+v", o)
+	}
 	s.Hooks = hooks.Commands{}
-	link, err := m.StartTunnel(name, "wireguard", s)
+	link, err := m.RestartTunnel(name, "wireguard", s)
 	if err != nil {
 		t.Fatal(err)
 	}

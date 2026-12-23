@@ -137,16 +137,20 @@ const wireGuardClientUpdateSchema = z.object({
   dns: DnsSchema.nullable(),
 });
 
+export const AmneziaClientFields = z.object({
+  jC: JcSchema,
+  jMin: JminSchema,
+  jMax: JmaxSchema,
+  i1: ClientISchema,
+  i2: ClientISchema,
+  i3: ClientISchema,
+  i4: ClientISchema,
+  i5: ClientISchema,
+});
+
 export const ClientUpdateSchema = wireGuardClientUpdateSchema
   .extend({
-    jC: JcSchema,
-    jMin: JminSchema,
-    jMax: JmaxSchema,
-    i1: ClientISchema,
-    i2: ClientISchema,
-    i3: ClientISchema,
-    i4: ClientISchema,
-    i5: ClientISchema,
+    ...AmneziaClientFields.shape,
     contentPaddingAddition: AwgRangeSchema,
     rekeyAfterTime: AwgRangeSchema,
     rekeyTimeout: AwgRangeSchema,

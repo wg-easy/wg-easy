@@ -168,20 +168,9 @@ func TestRestorationWithdrawal(t *testing.T) {
 	}
 }
 
-// Interrupt shutdown before it can touch the peers and recover the same link.
 func inheritRestoration(t *testing.T, m *network.Manager) *network.Manager {
 	t.Helper()
-	fault := filepath.Join(simhost.Dir, "fault")
-	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Close(); err == nil || !strings.Contains(err.Error(), "lookup") {
-		t.Fatalf("expected interrupted teardown: %v", err)
-	}
-	if err := os.Remove(fault); err != nil {
-		t.Fatal(err)
-	}
-	fresh := network.NewManager(simhost.Dir)
+	fresh := managerAfterCrash(t, m)
 	call, end := session(t, fresh)
 	begin(t, call, "boot", "cold")
 	end()

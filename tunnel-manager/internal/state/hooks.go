@@ -236,9 +236,6 @@ func (j *HookJournal) CompletedTeardown() (*HookRecord, bool) {
 	}
 	var held *HookRecord
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "retired-wg-easy-") {
-			return nil, false
-		}
 		name, ok := strings.CutPrefix(entry.Name(), hookPrefix)
 		if !ok {
 			continue

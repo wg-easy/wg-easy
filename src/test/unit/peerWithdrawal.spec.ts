@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,7 +9,7 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { vpnFixture } from '../helpers/vpn';
 import { keyPair, testKey } from '../helpers/wireguardKeys';
 
-import { setDatabase } from '#db';
+import { getDatabase, setDatabase } from '#db';
 import * as schema from '#db/schema';
 import { createStore } from '#db/store';
 import * as clients from '#server/features/vpn/clients';
@@ -37,6 +37,17 @@ async function fixture() {
   return { store, manager, observer, reopen };
 }
 
+function stopAfterCommit() {
+  const store = getDatabase();
+  // Drop the application immediately after COMMIT, before it can even
+  // construct the first manager request or handle a missing reply.
+  const transaction = store.transaction;
+  store.transaction = async (run) => {
+    await transaction(run);
+    throw new Error('Stopped after commit');
+  };
+}
+
 test.each(['disable', 'delete', 'expire'] as const)(
   'replays all possible keys after the app stops between %s commit and enforcement',
   async (action) => {
@@ -50,13 +61,7 @@ test.each(['disable', 'delete', 'expire'] as const)(
     if (action === 'expire') {
       await store.clients.update(1, { expiresAt: '2000-01-01' });
     }
-    // Drop the application immediately after COMMIT, before it can even
-    // construct the first manager request or handle a missing reply.
-    const transaction = store.transaction;
-    store.transaction = async (run) => {
-      await transaction(run);
-      throw new Error('Stopped after commit');
-    };
+    stopAfterCommit();
     manager.begin.mockClear();
     await expect(
       action === 'expire' ? vpn.maintain() : clients.apply(admin, 1, action)
@@ -413,8 +418,8 @@ test('shutdown immediately after COMMIT withdraws the peer before PreDown', asyn
   ]);
 });
 
-test('a pending withdrawal still allows manual recovery in a new namespace', async () => {
-  const { manager, reopen } = await fixture();
+test('manual namespace recovery retains its archive without blocking later withdrawal replay', async () => {
+  const { manager, reopen } = await observePreDown();
   await manager.crashBeforeReply('"kind":"serving"', () =>
     expect(clients.apply(admin, 1, 'disable')).rejects.toMatchObject({
       status: 503,
@@ -434,4 +439,36 @@ test('a pending withdrawal still allows manual recovery in a new namespace', asy
   expect(await vpn.tunnelReady()).toBe(true);
   expect((await manager.live()).peers).toEqual([]);
   expect(await reopen()).toMatchObject([{ intent: 'boot' }]);
+
+  const dir = join(manager.dir, '.wg-easy');
+  const archives = (await readdir(dir)).filter((name) =>
+    name.startsWith('retired-wg-easy-')
+  );
+  expect(archives).toHaveLength(2);
+  const archive = archives.find((name) => !name.endsWith('.conf'))!;
+  const readArchive = () => readFile(join(dir, archive), 'utf8');
+  const readConfig = () => readFile(join(dir, archive + '.conf'), 'utf8');
+  const original = await readArchive();
+  expect(JSON.parse(original)).toMatchObject({ namespace: 'previous' });
+  const config = await readConfig();
+  expect(config).toContain(testKey(31));
+
+  await clients.apply(admin, 1, 'enable');
+  expect((await manager.live()).peers[0]).toContain(testKey(31));
+  stopAfterCommit();
+  await expect(clients.apply(admin, 1, 'disable')).rejects.toThrow(
+    'Stopped after commit'
+  );
+  expect(await getDatabase().peerWithdrawals.list()).toEqual([
+    { id: 1, publicKey: testKey(31) },
+  ]);
+  expect(await reopen()).toMatchObject([
+    { revokedKeys: [testKey(31)] },
+    { intent: 'boot' },
+  ]);
+  expect(await vpn.tunnelReady()).toBe(true);
+  expect(await getDatabase().peerWithdrawals.list()).toEqual([]);
+  expect((await manager.live()).peers).toEqual([]);
+  expect(await readArchive()).toBe(original);
+  expect(await readConfig()).toBe(config);
 });

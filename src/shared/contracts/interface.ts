@@ -19,7 +19,6 @@ import {
   checkHeaderRanges,
   checkJunkSizes,
   safeStringRefine,
-  rangeSchema,
   t,
 } from '#shared/contracts/validation';
 import { zeroWireGuardKey } from '#shared/utils/wireguard';
@@ -143,20 +142,9 @@ export const DualStackInterfaceUpdateSchema = InterfaceUpdateSchema.safeExtend({
   mtu: Ipv6MtuSchema,
 });
 
-// Existing rows can retain a disabled junk count and full uint32 headers.
-const savedHeader = rangeSchema(0, 0xffffffff);
-export const savedAmneziaInterface = InterfaceUpdateSchema.safeExtend({
-  jC: JcSchema.or(z.literal(0)),
-  h1: savedHeader,
-  h2: savedHeader,
-  h3: savedHeader,
-  h4: savedHeader,
-});
-
 export const interfaceUpdateSchemas = {
   wireguard: wireGuardInterfaceUpdateSchema,
   amneziawg: InterfaceUpdateSchema,
-  savedAmnezia: savedAmneziaInterface,
 };
 
 export const dualStackInterfaceUpdateSchemas = {
@@ -164,7 +152,6 @@ export const dualStackInterfaceUpdateSchemas = {
     mtu: Ipv6MtuSchema,
   }),
   amneziawg: DualStackInterfaceUpdateSchema,
-  savedAmnezia: savedAmneziaInterface.safeExtend({ mtu: Ipv6MtuSchema }),
 };
 
 export type InterfaceUpdateType = z.infer<

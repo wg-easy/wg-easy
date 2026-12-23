@@ -75,6 +75,11 @@ func (m *Manager) Check(p SaveProbe) error {
 	s := tunnelConfig{addresses: base.addresses}
 	s.MTU, s.DisableIPv6 = p.MTU, r.Env.DisableIPv6
 	s.Device = &vpn.DeviceSettings{ListenPort: base.port, Amnezia: p.Device.Amnezia}
+	// Only padded automatic MTU can reject a save based on its paths.
+	// The live update validates endpoints against its own snapshot.
+	if s.MTU != 0 || s.Device.TransportPadding() == 0 {
+		return nil
+	}
 	if p.Clients != nil {
 		s.peers = make([]vpn.Peer, len(p.Clients))
 		for i, client := range p.Clients {

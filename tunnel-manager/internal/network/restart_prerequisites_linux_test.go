@@ -332,24 +332,24 @@ func TestDownHookChangesDriver(t *testing.T) {
 	}
 }
 
-// Restrict one ioctl on this test thread only. Keep the extra lock so Go
+// Restrict one syscall on this test thread only. Keep the extra lock so Go
 // discards the thread, and its filter, after leaving the network namespace.
-func denyTUNIoctl(t *testing.T, request uint32) {
+func denySyscallArgument(t *testing.T, call, argument, value uint32) {
 	t.Helper()
 	runtime.LockOSThread()
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	// The second 64-bit syscall argument starts at byte 24 of seccomp_data.
-	offset := uint32(24)
+	// The 64-bit syscall arguments start at byte 16 of seccomp_data.
+	offset := 16 + 8*argument
 	if binary.NativeEndian.Uint16([]byte{0, 1}) == 1 {
 		offset += 4
 	}
 	filter := []unix.SockFilter{
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
-		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.SYS_IOCTL, Jf: 3},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: call, Jf: 3},
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offset},
-		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: request, Jf: 1},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: value, Jf: 1},
 		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)},
 		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
 	}
@@ -377,7 +377,7 @@ func TestRestartRequiresTUNCreation(t *testing.T) {
 			s := testStartup(t)
 			s.Clients = testClients(testKey(t))
 			original := startPreparedDriver(t, m, name, kind, s)
-			denyTUNIoctl(t, tc.ioctl)
+			denySyscallArgument(t, unix.SYS_IOCTL, 1, tc.ioctl)
 			_, err := m.RestartTunnel(name, kind, s)
 			if tc.ioctl != unix.TUNGETFEATURES {
 				if !errors.Is(err, unix.EPERM) {
@@ -420,11 +420,33 @@ func TestActivationReleasesPartiallyCreatedTUN(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The driver has the descriptor but hasn't marked the new link yet.
-	denyTUNIoctl(t, unix.TUNSETOWNER)
+	denySyscallArgument(t, unix.SYS_IOCTL, 1, unix.TUNSETOWNER)
 	if _, err := prepared(); !errors.Is(err, unix.EPERM) {
 		t.Fatalf("creation after permission was withdrawn: %v", err)
 	}
 	if link, err := m.Status(name); err != nil || link != nil {
 		t.Fatalf("partial TUN survived failed creation: %+v (%v)", link, err)
+	}
+}
+
+func TestPreparedStartReportsDriverInspectionFailure(t *testing.T) {
+	for _, path := range []string{"filtering", "address change"} {
+		t.Run(path, func(t *testing.T) {
+			enterNetworkNamespace(t)
+			m := testManager(t, t.TempDir())
+			s := testStartup(t)
+			if path == "filtering" {
+				s.Firewall.Enabled = new(true)
+			} else {
+				s.Clients = testClients(testKey(t))
+				s.AddressChanges = []network.AddressChange{{ID: 1, IPv4Address: new("10.8.0.3")}}
+			}
+			t.Setenv("WG_QUICK_USERSPACE_IMPLEMENTATION", "/missing-vpn-driver")
+			denySyscallArgument(t, unix.SYS_SOCKET, 2, unix.NETLINK_GENERIC)
+			_, err := m.StartTunnel("wg-driver", "wireguard", s)
+			if !errors.Is(err, unix.EPERM) || errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("driver inspection denied: %v", err)
+			}
+		})
 	}
 }

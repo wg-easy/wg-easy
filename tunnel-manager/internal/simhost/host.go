@@ -208,7 +208,7 @@ func Fault(name string) error {
 	if fault == name {
 		return errors.New("simulated failure: " + name)
 	}
-	if name == "probe" && fault == "lookup-after-probe" {
+	if name == "probe" && fault == "lookup-after-probe" || name == "lookup-index" && fault == "lookup-after-index" {
 		return os.WriteFile(filepath.Join(Dir, "fault"), []byte("lookup"), 0600)
 	}
 	if (name == "read-addresses" && fault == "change-peer-on-address-read") ||

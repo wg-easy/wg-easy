@@ -5,9 +5,11 @@ package api_test
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"maps"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -38,7 +40,12 @@ func simulatedManager(t *testing.T) *network.Manager {
 	previous := simhost.Dir
 	simhost.Dir = dir
 	t.Cleanup(func() { simhost.Dir = previous })
-	m := network.NewManager(dir)
+	return managerOnCurrentHost(t)
+}
+
+func managerOnCurrentHost(t *testing.T) *network.Manager {
+	t.Helper()
+	m := network.NewManager(simhost.Dir)
 	t.Cleanup(func() {
 		if err := m.Close(); err != nil {
 			t.Error(err)
@@ -47,12 +54,27 @@ func simulatedManager(t *testing.T) *network.Manager {
 	return m
 }
 
+// Interrupt shutdown before it can touch the peers and recover the same link.
+func managerAfterCrash(t *testing.T, m *network.Manager) *network.Manager {
+	t.Helper()
+	fault := filepath.Join(simhost.Dir, "fault")
+	if err := os.WriteFile(fault, []byte("lookup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err == nil || !strings.Contains(err.Error(), "lookup") {
+		t.Fatalf("expected interrupted teardown: %v", err)
+	}
+	if err := os.Remove(fault); err != nil {
+		t.Fatal(err)
+	}
+	return managerOnCurrentHost(t)
+}
+
 func session(t *testing.T, m *network.Manager) (func(string, message) reply, func()) {
 	t.Helper()
 	server, client := net.Pipe()
 	done := make(chan error, 1)
 	go func() { done <- api.Serve(server, server, m) }()
-	enc, reader := json.NewEncoder(client), bufio.NewReader(client)
 	closeSession := func() {
 		if client != nil {
 			client.Close()
@@ -63,6 +85,12 @@ func session(t *testing.T, m *network.Manager) (func(string, message) reply, fun
 		}
 	}
 	t.Cleanup(closeSession)
+	return rpc(t, client, client), closeSession
+}
+
+func rpc(t *testing.T, requests io.Writer, replies io.Reader) rpcCall {
+	t.Helper()
+	enc, reader := json.NewEncoder(requests), bufio.NewReader(replies)
 	return func(method string, params message) reply {
 		t.Helper()
 		// Reusing the RPC id must not grant authority to resume a different request.
@@ -78,7 +106,7 @@ func session(t *testing.T, m *network.Manager) (func(string, message) reply, fun
 			t.Fatal(err)
 		}
 		return r
-	}, closeSession
+	}
 }
 
 func requestToken(t *testing.T, r reply, kind string) string {
@@ -124,7 +152,7 @@ func startServing(t *testing.T, call func(string, message) reply, base message) 
 
 func TestRestartWaitsForCurrentGrants(t *testing.T) {
 	m := simulatedManager(t)
-	call, closeSession := session(t, m)
+	call, _ := session(t, m)
 	base := message{"name": "wg0", "kind": "wireguard",
 		"device":       message{"privateKey": "Hx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8fHx8=", "listenPort": 51820},
 		"network":      message{"ipv4Cidr": "10.8.0.0/24", "ipv6Cidr": "fd08::/64"},
@@ -219,15 +247,6 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 	if next == token {
 		t.Fatal("reused token")
 	}
-	closeSession()
-	call, _ = session(t, m)
-	base["clients"] = current
-	if r := call("tunnel.reconcile", resume("wg0", next, base)); r.Error == "" {
-		t.Fatal("accepted previous session")
-	}
-	checkPeers(0)
-	base["clients"] = []message{}
-	last := wait()
 	// The listener can change between the request and its answer. The
 	// previous observation must not authorize writes to an unverified link.
 	link, err := simhost.Read()
@@ -239,7 +258,7 @@ func TestRestartWaitsForCurrentGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	base["clients"] = current
-	r = call("tunnel.reconcile", resume("wg0", last, base))
+	r = call("tunnel.reconcile", resume("wg0", next, base))
 	if !strings.Contains(r.Error, "listen port") || strings.Contains(r.Error, "retaining") || r.Outcome.Generation != network.Unknown || r.Outcome.Ready || r.Outcome.AccessConfirmed || r.Outcome.Next != network.Recover {
 		t.Fatalf("unverified listener reported retained: %+v", r)
 	}

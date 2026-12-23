@@ -15,3 +15,11 @@ export function requestEvent(
     context: {},
   };
 }
+
+export function post(path: string, body: unknown) {
+  return requestEvent(`http://localhost/api/${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}

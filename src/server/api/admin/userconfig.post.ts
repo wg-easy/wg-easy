@@ -1,4 +1,5 @@
 import { readValidatedBody } from 'nuxt/server';
+import z from 'zod';
 
 import * as vpnSettings from '#server/features/vpn/interface';
 import { defineAuthenticatedEventHandler } from '#server/utils/handler';
@@ -7,7 +8,8 @@ import { userConfigUpdateSchemas } from '#shared/contracts/userConfig';
 
 const updateSchemas = {
   ...userConfigUpdateSchemas,
-  savedAmnezia: userConfigUpdateSchemas.amneziawg.safeExtend({
+  savedAmnezia: z.object({
+    ...userConfigUpdateSchemas.amneziawg.shape,
     defaultJC: savedJunk.jC,
     defaultJMin: savedJunk.jMin,
     defaultJMax: savedJunk.jMax,

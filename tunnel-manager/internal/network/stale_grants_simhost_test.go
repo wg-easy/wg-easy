@@ -148,6 +148,7 @@ func TestRecoverPublishedWithdrawal(t *testing.T) {
 			retired := simulatedPeer(1, "10.8.0.2", "fd08::2")
 			retired.ServerEndpoint = new("203.0.113.1:51820")
 			kept := simulatedPeer(2, "10.8.0.3", "fd08::3", "10.8.0.0/24")
+			kept.Name = "retained"
 			s.Clients = []ClientSettings{retired, kept}
 			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
 			fault := filepath.Join(simhost.Dir, "fault")
@@ -157,6 +158,22 @@ func TestRecoverPublishedWithdrawal(t *testing.T) {
 					t.Fatalf("expected interruption after PreDown: %v", err)
 				}
 				if err := os.Remove(fault); err != nil {
+					t.Fatal(err)
+				}
+				// The pinned PostDown file still needs syntax checks after PreDown.
+				path := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
+				file, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const label = "# Client: retained"
+				_, block, found := strings.Cut(string(file), label)
+				if !found {
+					t.Fatal("missing retained peer in pinned configuration")
+				}
+				input := string(file) + label + strings.Replace(block, "10.8.0.0/24", "broken", 1) +
+					label + strings.TrimSuffix(block, "\n") + "Endpoint = broken\n\n"
+				if err := os.WriteFile(path, []byte(input), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -221,7 +238,7 @@ func TestRecoverPublishedWithdrawal(t *testing.T) {
 			}
 			for _, name := range configs {
 				data := read(name)
-				if bytes.Contains(data, []byte(retired.PublicKey)) || !bytes.Contains(data, []byte(kept.PublicKey)) {
+				if bytes.Contains(data, []byte(retired.PublicKey)) || bytes.Count(data, []byte(kept.PublicKey)) != 1 {
 					t.Errorf("%s did not retain only the surviving peer", name)
 				}
 			}
@@ -242,25 +259,26 @@ func TestPendingWithdrawalAtDisconnect(t *testing.T) {
 			s.Hooks.PreDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/pre.conf"`
 			peer := simulatedPeer(1, "10.8.0.2", "fd08::2")
 			s.Clients = []ClientSettings{peer}
-			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
 			_, disconnect, end := m.OpenSession()
-			result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: revoke, RevokedKeys: []string{peer.PublicKey}})
+			StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+			if reenable {
+				// A live manager can finish the withdrawal and verify a new grant.
+				disabled := s
+				disabled.Clients = []ClientSettings{}
+				if err := m.Revoke("wg0", disabled, peer.PublicKey); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.ApplySettings("wg0", s); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: revoke, RevokedKeys: []string{peer.PublicKey}})
+				if data, ok := result.(dataRequest); err != nil || !ok || data.Kind != requestServing {
+					t.Fatalf("expected serving settings request: %v", err)
+				}
+			}
 			disconnect()
 			end()
-			if data, ok := result.(dataRequest); err != nil || !ok || data.Kind != requestServing {
-				t.Fatalf("expected serving settings request: %v", err)
-			}
-			if reenable {
-				// A later session may verify a new grant for the same key.
-				result, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save})
-				if err != nil {
-					t.Fatal(err)
-				}
-				resume := dataResponse{Token: result.(dataRequest).Token, Serving: &savedSettings{Settings: s.Settings, Kind: vpn.WireGuard}}
-				if _, err := m.Reconcile(ReconcileRequest{Name: "wg0", Intent: save, Resume: &resume}); err != nil {
-					t.Fatal(err)
-				}
-			}
 			if err := m.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -429,6 +447,57 @@ func TestWithdrawalDownConfig(t *testing.T) {
 	}
 }
 
+func TestShutdownFiltersPrivatePeerBlocks(t *testing.T) {
+	m, s := simulatedTunnel(t)
+	t.Setenv("WG_TEST_HOST", simhost.Dir)
+	s.Hooks.PreDown = `cp "$CONFIG_FILE" "$WG_TEST_HOST/at-hook"`
+	kept := simulatedPeer(1, "10.8.0.2", "fd08::2", "192.0.2.0/24")
+	kept.Name = "retained"
+	kept.ServerEndpoint = new("203.0.113.1:51820")
+	other := simulatedPeer(2, "10.8.0.3", "fd08::3")
+	other.Name = "stale"
+	other.PreSharedKey = &kept.PublicKey
+	s.Clients = []ClientSettings{kept, other}
+	StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
+
+	path := filepath.Join(simhost.Dir, ".wg-easy", "down-configs", "wg0.conf")
+	file, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, stale, found := strings.Cut(string(file), "# Client: stale")
+	if !found || !strings.Contains(want, "# Client: retained") {
+		t.Fatal("missing peer blocks in shutdown snapshot")
+	}
+	// Include stale credentials and grants as well as malformed copies
+	// that decode to the same bytes as the current device keys.
+	public, shared := other.PublicKey, *other.PreSharedKey
+	input := want
+	for _, edit := range [][2]string{
+		{"PublicKey = ", ""}, {"PresharedKey = ", ""},
+		{public, " " + public}, {shared, shared + " "},
+		{public, public[:42] + "B="}, {shared, shared + "\r"},
+		{shared, public}, {"10.8.0.3/32", "10.8.0.2/32"},
+		{"\n\n", "\nEndpoint = broken\n\n"},
+		{"\n\n", "\nPublicKey = " + public + "\n\n"},
+	} {
+		block := strings.Replace(stale, edit[0], edit[1], 1)
+		if block == stale {
+			t.Fatalf("missing field %q", edit[0])
+		}
+		input += "# Client: stale" + block
+	}
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(simhost.Dir, "at-hook")); err != nil || string(got) != want {
+		t.Fatalf("PreDown did not receive just the intact verified peer: %v", err)
+	}
+}
+
 func TestPostDownKeepsRemovedPrivatePath(t *testing.T) {
 	for _, published := range []bool{false, true} {
 		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
@@ -440,7 +509,7 @@ func TestPostDownKeepsRemovedPrivatePath(t *testing.T) {
 			if published {
 				StartPublishedForTest(t, m, "wg0", vpn.WireGuard, s)
 				s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
-				if err := m.ReconcileAccess("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
+				if err := m.ApplySettings("wg0", s); !errors.Is(err, ErrStaleSnapshot) {
 					t.Fatal(err)
 				}
 			} else {
@@ -490,14 +559,14 @@ func TestStaleGrantWithdrawalFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Clients[0].GrantExpiresAt = time.Now().UnixMilli()
-			err := m.ReconcileAccess("wg0", s)
+			err := m.ApplySettings("wg0", s)
 			if clear := os.Remove(path); clear != nil {
 				t.Fatal(clear)
 			}
 			if !errors.Is(err, ErrAccessPending) || !errors.Is(err, ErrStaleSnapshot) || !strings.Contains(err.Error(), fault) {
 				t.Fatalf("unverified expiry did not report failure: %v", err)
 			}
-			if o := m.Outcome("wg0"); o.Next != Rebuild || o.Ready || o.AccessConfirmed {
+			if o := m.Outcome("wg0"); o.Terminal == nil || o.Terminal.Scope != "live" || o.Next != Rebuild || o.Ready || o.AccessConfirmed {
 				t.Fatalf("unverified expiry did not require a rebuild: %+v", o)
 			}
 			if link, err := simhost.Read(); err != nil || link == nil || link.Up {

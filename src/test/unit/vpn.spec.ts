@@ -48,7 +48,8 @@ describe('VPN operations', () => {
   // The Go manager checks its own wall clock. Keep the fixture in its
   // future while stepping the application's clock across the deadline.
   const day = `${new Date().getUTCFullYear() + 1}-10-27`;
-  describe.each([day, `${day}T00:00:00.000Z`, `${day}T02:00:00+02:00`])(
+  const legacy = new Date(`${day}T00:00:00Z`).toUTCString();
+  describe.each([day, `${day}T00:00:00.000Z`, `${day}T02:00:00+02:00`, legacy])(
     'expiry represented as %s',
     (expiresAt) => {
       test.each([-1, 0, 1])(
@@ -240,25 +241,15 @@ describe('VPN operations', () => {
     );
     await vpn.stop();
     expect(manager.close).toHaveBeenCalledOnce();
-  });
 
-  test('preserves an explicit zero AmneziaWG header across application starts', async () => {
-    const { manager, store } = await vpnFixture();
-    vi.spyOn(WG_ENV, 'WG_KIND', 'get').mockReturnValue('amneziawg');
-    const headers = { h1: '0', h2: '6', h3: '7', h4: '8' };
-    await store.interfaces.update(headers);
-    for (let i = 0; i < 2; i++) {
-      await vpn.start();
-      expect(await store.interfaces.get()).toMatchObject(headers);
-      expect(manager.cold).toHaveBeenCalledTimes(i + 1);
-      expect(manager.cold.mock.lastCall?.[0].device.amnezia).toMatchObject({
-        H1: '0',
-        H2: '6',
-        H3: '7',
-        H4: '8',
-      });
-      await vpn.stop();
-    }
+    await vpn.start();
+    expect(await store.interfaces.get()).toMatchObject({
+      h1: initialized.h1,
+      h2: initialized.h2,
+      h3: initialized.h3,
+      h4: initialized.h4,
+    });
+    expect(await vpn.tunnelReady()).toBe(true);
   });
 
   test('preserves status codes when a client is missing', async () => {

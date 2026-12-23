@@ -120,7 +120,7 @@ func desiredPeers(peers []Peer, scope peerScope) (*desiredPeerSet, error) {
 		}
 		slices.SortFunc(p.prefixes, netip.Prefix.Compare)
 		if scope == fullPeerConfig && input.Endpoint != nil {
-			if _, _, err := splitEndpoint(*input.Endpoint); err != nil {
+			if _, _, err := SplitEndpoint(*input.Endpoint); err != nil {
 				return nil, input.invalid(i, "has an invalid endpoint")
 			}
 			p.endpoint = &peers[i]

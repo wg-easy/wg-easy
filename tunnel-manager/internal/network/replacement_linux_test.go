@@ -76,7 +76,8 @@ func TestSaveStagesGatewayWithoutTeardown(t *testing.T) {
 
 func TestRevocationAfterTeardown(t *testing.T) {
 	enterNetworkNamespace(t)
-	m := testManager(t, t.TempDir())
+	dir := t.TempDir()
+	m := testManager(t, dir)
 	const name = "wg-retired"
 	s := testStartup(t)
 	s.Clients = testClients(testKey(t))
@@ -88,11 +89,13 @@ func TestRevocationAfterTeardown(t *testing.T) {
 		t.Fatal(err)
 	}
 	end() // The caller lost its snapshot request after teardown.
+	closeTestResource(t, m)
+	m = testManager(t, dir)
 	remove := network.ReconcileRequest{Name: name, Intent: "revoke", RevokedKeys: []string{s.Clients[0].PublicKey}}
 	if result, err := m.Reconcile(remove); err != nil || result != true {
 		t.Fatalf("revocation after teardown: %v (%v)", result, err)
 	}
-	if o := m.Outcome(name); !o.AccessConfirmed || o.Generation != network.Absent || o.Next != network.Recover {
+	if o := m.Outcome(name); o.Terminal == nil || o.Terminal.Scope != "access" || o.AccessProof == nil || o.Generation != network.Absent || o.Next != network.Recover {
 		t.Fatalf("previous generation gone: %+v", o)
 	}
 	runCommand(t, "ip", "link", "add", name, "type", "dummy")

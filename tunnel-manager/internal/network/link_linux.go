@@ -106,7 +106,7 @@ func checkUserspaceDriver(kind string) (os.FileInfo, error) {
 
 // A family lookup requests the kernel module and reports which AmneziaWG
 // attributes it supports. The high-level genetlink client omits MaxAttr.
-func kernelFamily(ctx context.Context, kind string) (version, maxAttr uint32, err error) {
+func kernelFamily(ctx context.Context, kind string) (uint32, uint32, error) {
 	req := nl.NewNetlinkRequest(nl.GENL_ID_CTRL, 0)
 	req.AddData(&nl.Genlmsg{Command: nl.GENL_CTRL_CMD_GETFAMILY, Version: nl.GENL_CTRL_VERSION})
 	req.AddData(nl.NewRtAttr(nl.GENL_CTRL_ATTR_FAMILY_NAME, nl.ZeroTerminated(kind)))
@@ -114,6 +114,10 @@ func kernelFamily(ctx context.Context, kind string) (version, maxAttr uint32, er
 	if err != nil {
 		return 0, 0, err
 	}
+	return decodeKernelFamily(replies)
+}
+
+func decodeKernelFamily(replies [][]byte) (version, maxAttr uint32, err error) {
 	if len(replies) != 1 || len(replies[0]) < nl.SizeofGenlmsg {
 		return 0, 0, errors.New("invalid generic netlink family response")
 	}
@@ -121,6 +125,7 @@ func kernelFamily(ctx context.Context, kind string) (version, maxAttr uint32, er
 	if err != nil {
 		return 0, 0, err
 	}
+	var haveVersion, haveMaxAttr bool
 	for _, attr := range attrs {
 		if attr.Attr.Type != nl.GENL_CTRL_ATTR_VERSION && attr.Attr.Type != nl.GENL_CTRL_ATTR_MAXATTR {
 			continue
@@ -129,12 +134,21 @@ func kernelFamily(ctx context.Context, kind string) (version, maxAttr uint32, er
 			return 0, 0, errors.New("invalid generic netlink family attribute")
 		}
 		if attr.Attr.Type == nl.GENL_CTRL_ATTR_VERSION {
-			version = nl.NativeEndian().Uint32(attr.Value)
+			version, haveVersion = nl.NativeEndian().Uint32(attr.Value), true
 		} else {
-			maxAttr = nl.NativeEndian().Uint32(attr.Value)
+			maxAttr, haveMaxAttr = nl.NativeEndian().Uint32(attr.Value), true
 		}
 	}
+	if !haveVersion || !haveMaxAttr {
+		return 0, 0, errors.New("incomplete generic netlink family response")
+	}
 	return version, maxAttr, nil
+}
+
+// Generic netlink reports a missing family with ENOENT. Creating a
+// link of an unsupported kind reports EOPNOTSUPP.
+func kernelDriverUnavailable(err error) bool {
+	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP)
 }
 
 func newLinkDriver(ctx context.Context, kind string, settings *vpn.AmneziaSettings) (*restartDriver, error) {
@@ -155,6 +169,9 @@ func newLinkDriver(ctx context.Context, kind string, settings *vpn.AmneziaSettin
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !kernelDriverUnavailable(kernelErr) {
+		return nil, kernelErr
 	}
 	binary, err := checkUserspaceDriver(kind)
 	if err != nil {
@@ -229,7 +246,7 @@ func create(ctx context.Context, name, kind, control string, group uint32, drive
 	if errors.Is(err, unix.EEXIST) {
 		return nil, ErrLinkExists
 	}
-	if driver != nil || !errors.Is(err, unix.EOPNOTSUPP) {
+	if driver != nil || !kernelDriverUnavailable(err) {
 		return nil, err
 	}
 	return (&restartDriver{kind: kind}).createUserspace(ctx, name, control, group, crashes)

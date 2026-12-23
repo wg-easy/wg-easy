@@ -56,6 +56,13 @@ test('write a two-client installation using this revision', async () => {
       randomTrailers: false,
     });
     await store.userConfigs.update({ host: '2001:db8::1', port: 41500 });
+    if (process.env.WG_PREVIOUS_MANAGER === 'quick') {
+      await store.userConfigs.update({
+        defaultJC: 7.5,
+        defaultJMin: 10.5,
+        defaultJMax: 900.5,
+      });
+    }
     await store.hooks.update({
       preUp: '',
       postUp: '',

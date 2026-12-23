@@ -13,11 +13,12 @@ import (
 )
 
 func TestPreparedSnapshot(t *testing.T) {
-	t.Run("confirmed", func(t *testing.T) { preparedSnapshot(t, false) })
-	t.Run("lost reply", func(t *testing.T) { preparedSnapshot(t, true) })
+	for _, scenario := range []string{"confirmed", "live retry", "lost activation", "lost publication"} {
+		t.Run(scenario, func(t *testing.T) { preparedSnapshot(t, scenario) })
+	}
 }
 
-func preparedSnapshot(t *testing.T, loseReply bool) {
+func preparedSnapshot(t *testing.T, scenario string) {
 	m := simulatedManager(t)
 	call, closeSession := session(t, m)
 	id := strings.Repeat("a", 64)
@@ -28,6 +29,7 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		"routingTable": "off", "firewall": message{"enabled": false},
 		"clients":     []message{{"id": 1, "publicKey": "Hh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4=", "ipv4Address": "10.91.0.2", "ipv6Address": "fd08::2"}},
 		"fingerprint": id, "publishedFingerprint": published,
+		"hooks": message{"preDown": `echo cleanup >> "$WG_TEST_HOST/runs"`},
 	}
 	wait := func() string {
 		t.Helper()
@@ -48,13 +50,7 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	}
 	delete(proposal, "name")
 	proposal["fingerprint"] = id
-	previousSession := wait()
-	closeSession()
-	call, closeActivation := session(t, m)
 	token := wait()
-	if r := resume(previousSession, id); r.Error == "" {
-		t.Fatal("accepted a snapshot from a previous session")
-	}
 	if r := resume(token, strings.Repeat("b", 64)); !strings.Contains(r.Error, "settings changed") || r.Outcome.Generation != network.Absent || r.Outcome.Ready || r.Outcome.Operation != "activate" {
 		t.Fatalf("stale snapshot: %+v", r)
 	}
@@ -134,8 +130,26 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	if r := resume(link.Request.Token, id); r.Error == "" {
 		t.Fatal("snapshot accepted instead of publication")
 	}
+	commitPublication := func(operation, token, plan string) reply {
+		return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{
+			"token": token, "operation": operation, "publication": message{"addressPlan": plan, "status": "committed"},
+		}})
+	}
 	publish := func(plan string) reply {
-		return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": link.Request.Token, "operation": "activate", "publication": message{"addressPlan": plan, "status": "committed"}}})
+		return commitPublication("activate", link.Request.Token, plan)
+	}
+	recoveryToken := func(r reply, fingerprint string) string {
+		t.Helper()
+		var request struct{ Kind, Token, AddressPlan, PublishedFingerprint string }
+		if err := json.Unmarshal(r.Result, &request); err != nil || request.Kind != "publish" ||
+			request.AddressPlan != id || request.PublishedFingerprint != fingerprint || request.Token == "" || request.Token == link.Request.Token {
+			t.Fatalf("expected a fresh publication request: %s (%s)", r.Result, r.Error)
+		}
+		if r := publish(id); r.Error == "" {
+			t.Fatal("accepted a publication token from the previous attempt")
+		}
+		verify(request.Token)
+		return request.Token
 	}
 	if r := call("tunnel.reconcile", message{"name": "wg0", "serving": update}); r.Error == "" {
 		t.Fatal("serving update changed grants during publication")
@@ -143,39 +157,64 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 	if r := publish(strings.Repeat("b", 64)); r.Error == "" {
 		t.Fatal("accepted publication of another allocation")
 	}
-	if loseReply {
-		// Lose the activation reply before updating SQLite. Session state cannot
-		// grant a new publication, but a fresh proof of the same generation can.
+	switch scenario {
+	case "lost activation", "lost publication":
+		if scenario == "lost publication" {
+			if r := publish(id); r.Error != "" {
+				t.Fatalf("publication before reply loss: %s", r.Error)
+			}
+		}
+		closeSession()
+		call, _ = session(t, managerAfterCrash(t, m))
+		r := call("tunnel.reconcile", message{"name": "wg0", "intent": "boot"})
+		if scenario == "lost activation" {
+			// Only the journaled source fingerprint survives the manager.
+			if r.Outcome.Generation != network.Unknown || r.Outcome.Ready || r.Outcome.Terminal != nil {
+				t.Fatalf("expected a fresh journal proof: %s (%s)", r.Result, r.Error)
+			}
+			r = commitPublication("recover", recoveryToken(r, ""), id)
+		}
+		// Once committed, a fresh start must use saved addresses without
+		// asking the application to publish the same plan again.
+		token := requestToken(t, r, "cold")
+		cold := maps.Clone(update)
+		cold["fingerprint"] = published
+		r = call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": token, "cold": cold}})
+		var started struct{ Request struct{ Kind, Token string } }
+		if err := json.Unmarshal(r.Result, &started); err != nil || started.Request.Kind != "confirm" {
+			t.Fatalf("replayed publication after recovery: %s (%s)", r.Result, r.Error)
+		}
+		r = call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": started.Request.Token, "operation": "start", "snapshot": published}})
+		if r.Error != "" || r.Outcome.Terminal == nil || r.Outcome.Terminal.State != "published" || !r.Outcome.Ready {
+			t.Fatalf("fresh startup after reply loss: %+v", r)
+		}
+		if runs := hostLines(t, "runs"); len(runs) != 1 {
+			t.Fatalf("expected exactly one cleanup of the inherited generation: %v", runs)
+		}
+	case "live retry":
 		before, err := simhost.Read()
 		if err != nil || before == nil {
 			t.Fatalf("activated link: %v", err)
 		}
-		closeActivation()
-		call, _ = session(t, m)
-		recover := func() reply {
-			return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot"})
+		r := call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"token": link.Request.Token, "operation": "activate", "failure": "SQLite busy"}})
+		if r.Error == "" || r.Outcome.Terminal == nil || r.Outcome.Terminal.State != "unpublished" {
+			t.Fatalf("expected interrupted publication: %+v", r)
 		}
-		recovered := recover()
-		var request struct{ Kind, Token, AddressPlan, PublishedFingerprint string }
-		if err := json.Unmarshal(recovered.Result, &request); err != nil || request.Kind != "publish" ||
-			request.AddressPlan != id || request.PublishedFingerprint != published || request.Token == "" || request.Token == link.Request.Token ||
-			recovered.Outcome.Operation != "recover" || recovered.Outcome.Ready || recovered.Outcome.Generation != network.Retained {
+		recovered := call("tunnel.reconcile", message{"name": "wg0", "intent": "boot"})
+		if recovered.Outcome.Operation != "recover" || recovered.Outcome.Ready || recovered.Outcome.Generation != network.Retained {
 			t.Fatalf("recovery did not request verified publication: %s (%+v)", recovered.Result, recovered)
 		}
 		if r := call("tunnel.verifyPublication", message{"name": "wg0", "token": link.Request.Token}); r.Error == "" {
-			t.Fatal("accepted a publication token from a previous session")
+			t.Fatal("accepted a publication token from the previous attempt")
 		}
-		verify(request.Token)
-		if r := publish(id); r.Error == "" {
-			t.Fatal("accepted a publication token from another session")
-		}
+		fresh := recoveryToken(recovered, published)
 		finish := func(plan string) reply {
-			return call("tunnel.reconcile", message{"name": "wg0", "intent": "boot", "resume": message{"operation": "recover", "token": request.Token, "publication": message{"addressPlan": plan, "status": "committed"}}})
+			return commitPublication("recover", fresh, plan)
 		}
 		if r := finish(strings.Repeat("b", 64)); r.Error == "" {
 			t.Fatal("accepted a different recovered plan")
 		}
-		r := finish(id)
+		r = finish(id)
 		if r.Error != "" || r.Outcome.Generation != network.Retained || r.Outcome.Next != network.Sync || r.Outcome.RestartRequired {
 			t.Fatalf("recovered allocation: %+v", r)
 		}
@@ -191,8 +230,7 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		if after, err := simhost.Read(); err != nil || after == nil || after.Group != before.Group || after.Index != before.Index {
 			t.Fatalf("recovery replaced the managed link: %v", err)
 		}
-
-	} else {
+	case "confirmed":
 		r := publish(id)
 		if r.Error != "" || !r.Outcome.Ready || !r.Outcome.AccessConfirmed || r.Outcome.Generation != network.Started || r.Outcome.RestartRequired {
 			t.Fatalf("publication: %+v", r)
@@ -201,7 +239,8 @@ func preparedSnapshot(t *testing.T, loseReply bool) {
 		if r := publish(id); r.Error == "" {
 			t.Fatal("accepted duplicate publication")
 		}
-
+	default:
+		t.Fatalf("unknown publication scenario %q", scenario)
 	}
 	health("true")
 	// A warm allocation must explicitly account for active address changes,

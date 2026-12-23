@@ -29,6 +29,11 @@ func lookupContext(ctx context.Context, index int, name string) (*Status, error)
 	if err := simhost.Fault("lookup"); err != nil {
 		return nil, err
 	}
+	if index != 0 {
+		if err := simhost.Fault("lookup-index"); err != nil {
+			return nil, err
+		}
+	}
 	l, err := simhost.Read()
 	if err != nil || l == nil || (index != 0 && l.Index != index) || (index == 0 && l.Device.Name != name) {
 		return nil, err

@@ -206,7 +206,7 @@ func TestPendingTeardownRetriesOwnedFilter(t *testing.T) {
 	// Exercise the filter on the synthetic TUN without a serving generation.
 	m.generation(name).base = configuredTunnel{kind: "wireguard", rebuild: true}
 	input := Settings{Network: &NetworkSettings{IPv4CIDR: "10.8.0.0/24", IPv6CIDR: "fd00::/64"}, Device: &vpn.DeviceSettings{}, Clients: []ClientSettings{}, RoutingTable: "off", Firewall: &cfg}
-	if err := m.recoverServing(reconciliation{Name: name}, savedSettings{Settings: input}); !errors.Is(err, unix.ELOOP) {
+	if err := m.recoverServing(reconciliation{Name: name, current: &event{step: restore}}, savedSettings{Settings: input}); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("rebuild retry did not close the owned policy: %v", err)
 	}
 	assertBlockedFilter(t, name)

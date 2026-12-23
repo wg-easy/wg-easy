@@ -80,7 +80,7 @@ type restartDriver struct {
 // Failed teardown can leave a daemon or hook record to recover after Close.
 type tunnelRuntime struct {
 	// Keep the publication fingerprints with this exact managed generation across
-	// failed SQLite transactions and lost replies, including a new session.
+	// failed SQLite transactions and retries by this process.
 	unpublished      *activationSnapshot
 	pendingExport    string            // Private until SQLite commits the address plan.
 	consuming        *state.HookRecord // Expected journal after an unacknowledged proof removal.
@@ -152,7 +152,7 @@ func NewManager(configDir string) *Manager {
 
 const shutdownBudget = 8 * time.Second
 
-// OpenSession lets the dispatcher cancel work on EOF or a daemon exit.
+// OpenSession binds the manager to its single dispatcher until EOF or daemon exit.
 // The lifecycle worker calls end once all requests have stopped.
 func (m *Manager) OpenSession() (ctx context.Context, disconnect context.CancelFunc, end func()) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -171,15 +171,9 @@ func (m *Manager) OpenSession() (ctx context.Context, disconnect context.CancelF
 // beginSession cancels lifecycle operations on disconnect. Final reads,
 // short cleanup grace and Close all spend the same shutdown budget.
 func (m *Manager) beginSession(ctx context.Context) func() {
-	// A reused manager retains its journal checkpoints, but a new caller
-	// must prepare its own proposal from a fresh SQLite snapshot.
-	m.pending = nil
 	// Record disconnect while the lifecycle worker may still be busy.
-	// A new session starts with a fresh budget, even on a reused manager.
-	m.closeDeadline, m.closeFailure = time.Time{}, nil
 	disconnected := make(chan time.Time, 1)
 	stop := context.AfterFunc(ctx, func() { disconnected <- time.Now() })
-	parent, previousCleanup := m.sessionContext, m.cleanupContext
 	cleanup, cancel := shutdown.WithGrace(ctx, context.WithoutCancel(ctx), shutdown.CleanupGrace)
 	m.sessionContext, m.cleanupContext = ctx, cleanup
 	return func() {
@@ -190,8 +184,8 @@ func (m *Manager) beginSession(ctx context.Context) func() {
 			}
 		}
 		cancel()
-		m.pending = nil
-		m.sessionContext, m.cleanupContext = parent, previousCleanup
+		// Close spends the remainder of the budget after the dispatcher exits.
+		m.sessionContext, m.cleanupContext = context.Background(), context.Background()
 	}
 }
 
@@ -463,7 +457,6 @@ func (m *Manager) Close() error {
 	}
 	parent, previousCleanup := m.sessionContext, m.cleanupContext
 	deadline := m.closeDeadline
-	m.closeDeadline = time.Time{}
 	if deadline.IsZero() {
 		deadline = time.Now().Add(shutdownBudget)
 	}
@@ -476,7 +469,6 @@ func (m *Manager) Close() error {
 	m.sessionContext, m.cleanupContext = ctx, cleanup
 	defer func() { m.sessionContext, m.cleanupContext = parent, previousCleanup }()
 	err := m.closeFailure
-	m.closeFailure = nil
 	for name, g := range m.generations {
 		if g.cleanup == nil {
 			continue

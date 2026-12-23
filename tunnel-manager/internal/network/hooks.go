@@ -635,8 +635,8 @@ func (x *teardown) prepareDownConfig(retired removalTargets) error {
 		// PreDown preceded the edit. The link may already be gone, so
 		// filter just the targeted keys from the pinned PostDown input.
 		if err := x.journal.RetainDownPeers(r, func(block string) bool {
-			key, _, err := downPeerKey(block)
-			return err == nil && !retired[key]
+			key, _, valid := downPeer(block, nil)
+			return valid && !retired[key]
 		}); err != nil {
 			return err
 		}

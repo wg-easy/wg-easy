@@ -18,7 +18,8 @@ const savedExpiry = {
 const updateSchemas = {
   wireguard: clientUpdateSchemas.wireguard.extend(savedExpiry),
   amneziawg: clientUpdateSchemas.amneziawg.safeExtend(savedExpiry),
-  savedAmnezia: clientUpdateSchemas.amneziawg.safeExtend({
+  savedAmnezia: z.object({
+    ...clientUpdateSchemas.amneziawg.shape,
     ...savedExpiry,
     ...savedJunk,
   }),

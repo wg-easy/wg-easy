@@ -973,11 +973,11 @@ kill -KILL "$PPID"`
 	}
 	for range 2 {
 		fresh := network.NewManager(dir)
-		err := fresh.Recover(name, false)
+		err := network.BootHeldForTest(t, fresh, name, vpn.WireGuard, s)
 		outcome := fresh.Outcome(name)
 		closeTestResource(t, fresh)
 		if !errors.Is(err, hooks.ErrUnconfirmedGroup) || !errors.Is(err, network.ErrForeignLink) ||
-			!outcome.InspectionHold || outcome.Generation != network.Unknown || outcome.AccessConfirmed {
+			outcome.Terminal == nil || outcome.Terminal.State != "held" || outcome.Generation != network.Unknown || outcome.AccessConfirmed {
 			t.Errorf("recovery trusted the public socket after interruption: %+v (%v)", outcome, err)
 		}
 		link, err := netlink.LinkByName(name)

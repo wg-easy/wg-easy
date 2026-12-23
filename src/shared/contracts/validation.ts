@@ -59,13 +59,17 @@ export const JmaxSchema = z.int().min(0).max(1280).nullable();
 
 export const SSchema = z.int().min(0).max(1132).nullable();
 
+export function validJunkSizes(min: number | null, max: number | null) {
+  return (min ?? 0) <= (max ?? 0);
+}
+
 export function checkJunkSizes(
   min: number | null,
   max: number | null,
   ctx: z.RefinementCtx,
   maxField = 'jMax'
 ) {
-  if ((min ?? 0) > (max ?? 0)) {
+  if (!validJunkSizes(min, max)) {
     ctx.addIssue({
       code: 'custom',
       path: [maxField],
@@ -98,7 +102,7 @@ function parseRange(value: string) {
  * in amneziawg-tools). Values outside of `[min, max]` are silently truncated by
  * the parser, so they are rejected here instead.
  */
-export function rangeSchema(min: number, max: number) {
+function rangeSchema(min: number, max: number) {
   return z
     .string()
     .transform((v) => v.replace(/\s+/g, ''))

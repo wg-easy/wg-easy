@@ -220,7 +220,7 @@ func StartUserspaceForTest(m *Manager, name, kind string, input Startup) (*Statu
 func TestHeldTunnelGone(t *testing.T) {
 	for _, scenario := range []string{
 		"held", "new name", "name collision", "old name collision", "recorded index", "other namespace",
-		"legacy marker", "corrupt marker", "Node journal", "other Go journal", "unreadable journal", "retired generation",
+		"legacy marker", "corrupt marker", "Node journal", "other Go journal", "unreadable journal",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			EnterNetworkNamespace(t)
@@ -260,6 +260,11 @@ func TestHeldTunnelGone(t *testing.T) {
 			if err := j.Save(r, state.HookHeld); err != nil {
 				t.Fatal(err)
 			}
+			// A crash can leave the archive beside the active journal.
+			// The same absence and identity checks must still apply.
+			if err := j.ArchiveTeardown(r); err != nil {
+				t.Fatal(err)
+			}
 			var file, data string
 			switch scenario {
 			case "legacy marker":
@@ -275,8 +280,6 @@ func TestHeldTunnelGone(t *testing.T) {
 				}
 			case "unreadable journal":
 				file, data = "go-hooks-wg-bad", "{"
-			case "retired generation":
-				file = "retired-wg-easy-archive"
 			}
 			if file != "" {
 				if err := os.WriteFile(filepath.Join(dir, ".wg-easy", file), []byte(data), 0600); err != nil {
@@ -335,10 +338,16 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			if err := netlink.LinkAdd(foreign); err != nil {
 				t.Fatal(err)
 			}
-			if err := m.Recover(next, false); !errors.Is(err, ErrForeignLink) {
+			bootRequest := ReconcileRequest{Name: next, Intent: boot}
+			result, err := m.Reconcile(bootRequest)
+			if req, ok := result.(dataRequest); ok && req.Kind == requestHeld {
+				bootRequest.Resume = &dataResponse{Token: req.Token, Failure: "settings unavailable"}
+				_, err = m.Reconcile(bootRequest)
+			}
+			if !errors.Is(err, ErrForeignLink) {
 				t.Fatalf("recovered a foreign link: %v", err)
 			}
-			if o := m.Outcome(next); o.Generation != Unknown || o.Ready || o.AccessConfirmed {
+			if o := m.Outcome(next); o.Terminal == nil || o.Generation != Unknown || o.Ready || o.AccessConfirmed {
 				t.Fatalf("a free replacement name cannot prove the old tunnel is gone: %+v", o)
 			}
 			interrupted := phase != state.HookReady && phase != state.HookDeleting
@@ -347,10 +356,10 @@ func TestRecoverRenamedTunnelWithOnlySavedEndpoints(t *testing.T) {
 			}
 			// A save can still request revocation while cleanup is blocked.
 			const retired = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-			if err := m.ReconcileAccess(next, Startup{}, retired); !errors.Is(err, ErrAccessPending) {
+			if err := m.Maintain(next, Startup{}, retired); !errors.Is(err, ErrAccessPending) {
 				t.Fatalf("unverified removal: %v", err)
 			}
-			if o := m.Outcome(next); o.Generation != Unknown || o.AccessConfirmed || o.InspectionHold != interrupted {
+			if o := m.Outcome(next); o.Terminal == nil || o.Generation != Unknown || o.AccessConfirmed || o.InspectionHold != interrupted {
 				t.Fatalf("save forgot the unresolved generation: %+v", o)
 			}
 			if got, err := j.ReadLearned(next, ns); err != nil || !maps.Equal(got, newHints) {

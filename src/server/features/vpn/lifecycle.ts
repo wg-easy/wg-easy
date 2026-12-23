@@ -989,8 +989,7 @@ export function start() {
       await interfaces.update(await wg.generateKeyPair());
       network = await interfaces.get();
     }
-    // The migration seeded all four headers with zero. A single zero is a
-    // valid header on modern AmneziaWG devices.
+    // Only the migration's four-zero seed needs initialization.
     if (
       [network.h1, network.h2, network.h3, network.h4].every((h) => h === '0')
     ) {
