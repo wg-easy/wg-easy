@@ -107,49 +107,6 @@ func (j *HookJournal) RefreshPostDownConfig(name, contents string) error {
 	return j.WriteHookConfig(name, contents)
 }
 
-// PreserveLegacyDownConfig protects an older journal's public input before
-// replacing the export. Never recreate a missing private input from it.
-func (j *HookJournal) PreserveLegacyDownConfig(record *HookRecord) error {
-	if record.PrivateHookConfig {
-		return nil
-	}
-	name := record.Name
-	dir, err := j.openDownConfigs()
-	if err != nil {
-		return err
-	}
-	defer closeDirectory(dir)
-	if saved, err := durableSnapshot(dir, name+".conf"); err != nil {
-		return err
-	} else if saved {
-		return nil
-	}
-	file := name + ".conf"
-	f, err := j.openExport(file)
-	if err != nil {
-		return err
-	}
-	return writeAtomic(dir, j.owner, file, f)
-}
-
-func (j *HookJournal) openExport(file string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(j.Name()), file), os.O_RDONLY|ownerOpenFlags, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	if info.IsDir() {
-		return nil, errors.Join(syscall.EISDIR, f.Close())
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.Join(fmt.Errorf("cannot preserve non-regular configuration %s", file), f.Close())
-	}
-	return f, nil
-}
-
 // WithdrawDownPeers retains the original interface and cleanup commands
 // when recovery removes all unconfirmed grants. A new worker has no SQLite
 // snapshot for this generation, only the manager's rendered configuration.
@@ -158,22 +115,19 @@ func (j *HookJournal) WithdrawDownPeers(r *HookRecord) error {
 }
 
 func (j *HookJournal) openDownConfig(r *HookRecord) (*os.File, error) {
-	dir, err := j.downConfigDir(r)
+	dir, err := openPrivate(filepath.Join(j.path, downConfigs), true)
 	if err != nil {
 		return nil, err
 	}
-	if dir == filepath.Dir(j.Name()) {
-		return j.openExport(r.Name + ".conf")
-	}
-	return openPrivate(filepath.Join(dir, r.Name+".conf"), false)
+	defer closeDirectory(dir)
+	return openPrivate(filepath.Join(fdPath(dir), r.Name+".conf"), false)
 }
 
-// RetainDownPeers filters the generation's existing hook input. Even if it
-// still uses the public export, publish changes only to the private file.
+// RetainDownPeers filters the generation's private hook input.
 func (j *HookJournal) RetainDownPeers(r *HookRecord, keep func(string) bool) error {
 	f, err := j.openDownConfig(r)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EISDIR) {
-		return nil // No peer data. PreDown can repair a blocked export.
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // A hook can remove its own input.
 	}
 	if err != nil {
 		return err
@@ -214,25 +168,11 @@ func filterDownPeers(data []byte, keep func(string) bool) []byte {
 	return out
 }
 
-// SelectDownConfig also pins an older journal's private input at its first
-// down checkpoint. PreDown may remove it before PostDown is retried.
-func (j *HookJournal) SelectDownConfig(r *HookRecord) (string, error) {
-	dir, err := j.downConfigDir(r)
-	if err == nil && r.Phase == HookReady && dir == j.HookConfigDir() {
-		r.PrivateHookConfig = true
-	}
-	return dir, err
-}
-
-func (j *HookJournal) downConfigDir(r *HookRecord) (string, error) {
-	saved, err := j.hasHookConfig(r.Name)
-	if err != nil {
-		return "", err
-	}
-	if saved || r.PrivateHookConfig {
-		return j.HookConfigDir(), nil
-	}
-	return filepath.Dir(j.Name()), nil
+// CheckHookConfig finishes any pending snapshot sync before shutdown hooks.
+// A hook may have intentionally removed its input.
+func (j *HookJournal) CheckHookConfig(name string) error {
+	_, err := j.hasHookConfig(name)
+	return err
 }
 
 func (j *HookJournal) hasHookConfig(name string) (bool, error) {

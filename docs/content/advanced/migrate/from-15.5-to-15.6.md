@@ -4,7 +4,7 @@ title: Upgrade from 15.5 to 15.6
 
 Keep your existing `/etc/wireguard` volume. wg-easy upgrades the database on startup. Most devices can keep their profiles. Plan for a short disconnect while the container is replaced.
 
-Running `:edge`, `:development` or a pre-release build? Follow [Upgrade from a development image](./from-development-to-15.6.md).
+Running `:edge`, `:development` or a pre-release build? Check the [clean shutdown requirements](./index.md#development-images) first.
 
 ## Upgrade checklist
 
@@ -101,7 +101,7 @@ iptables -S | grep -F WG_CLIENTS_wg0
 
 Confirm the interface is gone. Version 15.5 used one `FORWARD` jump. The chain contains client ACCEPT rules with comments such as `client 1: laptop`, then a DROP. It can contain just the DROP.
 
-**Only remove rules you can confirm belong to the stopped instance.** If the chain is absent, skip that family. If ownership is uncertain, another service references the chain or you see a `WG_OWNER_` reference, leave it intact and resolve the conflict with the owner. For both `INPUT` and `FORWARD` jumps, see [development image cleanup](./from-development-to-15.6.md#wg-quick-and-awg-quick-development-image-cleanup).
+**Only remove rules you can confirm belong to the stopped instance.** If the chain is absent, skip that family. If ownership is uncertain, another service references the chain or you see a `WG_OWNER_` reference, leave it intact and resolve the conflict with the owner.
 
 If the following jump is the only reference, remove it and the chain together. If 15.5 stopped before attaching the jump and the chain has **no references**, omit the `-D FORWARD` line.
 

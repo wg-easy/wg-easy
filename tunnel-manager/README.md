@@ -43,7 +43,7 @@ Go enforces expiry during live updates and filters the shutdown configuration so
 
 ### Hook configuration
 
-Each generation with hooks gets a [private input](internal/state/config.go) at `.wg-easy/down-configs/<interface>.conf` (directory `0700`, file `0600`). All four hooks use `"$CONFIG_FILE"`. Startup hooks see the proposed network. The shutdown snapshot retains the original cleanup table and configured MTU and includes verified peer updates. Once the journal selects the private path, a missing file cannot redirect hooks to the public export.
+Each generation with hooks gets a [private input](internal/state/config.go) at `.wg-easy/down-configs/<interface>.conf` (directory `0700`, file `0600`). All four hooks use `"$CONFIG_FILE"`. Startup hooks see the proposed network. The shutdown snapshot retains the original cleanup table and configured MTU and includes verified peer updates. Hooks always receive the private path, even if a previous hook removed the file.
 
 The public export can include staged server settings. Client addresses in the export and downloads wait for verified publication.
 
@@ -51,9 +51,9 @@ The public export can include staged server settings. Client addresses in the ex
 
 The [hook journal](internal/network/hook_transition.go) records a command in flight before launch. The same manager can retry a checkpoint while it knows the result. Recovery resumes unfinished cleanup without repeating completed hooks. An uncertain command requires [inspection and explicit restart](../docs/content/guides/admin.md#if-a-hook-fails). Maintenance and process restarts cannot clear the hold.
 
-[Recovery](internal/network/hooks.go) matches the namespace, nonzero link group, index, protocol and any required private userspace socket. Only after resolving recorded generations can recovery remove an unmarked kernel VPN on the configured primary name. It leaves untracked TUN devices alone. Unsupported journals require [teardown by the originating build](../docs/content/advanced/migrate/from-development-to-15.6.md#go-development-image).
+[Recovery](internal/network/hooks.go) matches the namespace, nonzero link group, index, protocol and any required private userspace socket. Only after resolving recorded generations can recovery remove an unmarked kernel VPN on the configured primary name. It leaves untracked TUN devices alone.
 
-The manager reads legacy `failed-post-up` markers and creates none. Unexplained or malformed markers require inspection. A marker never proves ownership. Older managers may start over unfinished work. [Development rollback](../docs/content/advanced/migrate/from-development-to-15.6.md#rolling-back-to-a-development-image) requires a clean stop, verified host cleanup and the matching image and stopped-volume backup. Review revocations and key changes made since the backup before restoring access.
+The manager only recovers journals with the current format version. An unversioned or incompatible journal, an unfinished Node teardown or a nonempty `failed-post-up` file blocks startup and explicit restart. [Finish cleanup with the originating build](../docs/content/advanced/migrate/index.md#development-images) before upgrading.
 
 ## Testing the tunnel manager
 

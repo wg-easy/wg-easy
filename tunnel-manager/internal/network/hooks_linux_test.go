@@ -471,13 +471,16 @@ func TestRetireForeignPostDownWithoutConfig(t *testing.T) {
 		}
 	})
 	m := testManager(t, dir)
-	// An unsafe export must never be treated as a missing one.
-	export := filepath.Join(dir, name+".conf")
+	// An unsafe private input must never be treated as a missing one.
+	export := hookConfigPath(dir, name)
+	if err := os.Mkdir(filepath.Dir(export), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink("missing", export); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Recover(name, true); !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("unsafe export accepted for retirement: %v", err)
+		t.Fatalf("unsafe hook input accepted for retirement: %v", err)
 	}
 	if err := os.Remove(export); err != nil {
 		t.Fatal(err)
@@ -519,12 +522,12 @@ func TestRecoveryKeepsOtherNamespaceRecord(t *testing.T) {
 			const downConfig = "[Interface]\nListenPort = 51821\n"
 			withTestJournal(t, dir, func(j *state.HookJournal) {
 				r := &state.HookRecord{Name: name, Index: 42, LinkGroup: 17, Namespace: "previous namespace", Filtering: true, FilterID: 47, PostDown: "exit 1"}
+				if err := j.WriteHookConfig(name, downConfig); err != nil {
+					t.Fatal(err)
+				}
 				public := downConfig
 				if staged {
 					public = "replacement config"
-					if err := j.WriteHookConfig(name, downConfig); err != nil {
-						t.Fatal(err)
-					}
 				}
 				if err := os.WriteFile(filepath.Join(dir, name+".conf"), []byte(public), 0600); err != nil {
 					t.Fatal(err)
@@ -1203,51 +1206,6 @@ func TestDownHookKeepsOriginalSiteTable(t *testing.T) {
 	}
 }
 
-func TestLegacyHookHold(t *testing.T) {
-	enterNetworkNamespace(t)
-	dir := t.TempDir()
-	private := filepath.Join(dir, ".wg-easy")
-	if err := os.Mkdir(private, 0700); err != nil {
-		t.Fatal(err)
-	}
-	marker := filepath.Join(private, "failed-post-up")
-	if err := os.WriteFile(marker, []byte(`{"name":"old","failedDownHook":"PostDown"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	m := testManager(t, dir)
-	const name = "wg-new"
-	s := testStartup(t)
-	if err := m.Recover(name, false, testKey(t).PublicKey().String()); !errors.Is(err, network.ErrHookHold) || !errors.Is(err, network.ErrAccessPending) {
-		t.Fatalf("automatic recovery bypassed a legacy hold: %v", err)
-	}
-	if o := m.Outcome(name); !o.InspectionHold || !o.SyncPending || o.Next != network.Hold || o.AccessConfirmed {
-		t.Fatalf("automatic recovery must wait for inspection: %+v", o)
-	}
-	if _, err := m.StartTunnel(name, "wireguard", s); !errors.Is(err, network.ErrHookHold) {
-		t.Fatalf("direct startup bypassed a legacy hold: %v", err)
-	}
-	if err := m.SaveHeldConfig(name, s.Settings); err != nil {
-		t.Fatal(err)
-	}
-	runCommand(t, "ip", "link", "add", name, "type", "dummy")
-	if err := m.Recover(name, false); !errors.Is(err, network.ErrForeignLink) || !errors.Is(err, network.ErrHookHold) {
-		t.Fatalf("expected the interface collision and the outstanding marker: %v", err)
-	}
-	runCommand(t, "ip", "link", "del", name)
-	if err := m.Recover(name, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("manual restart did not clear the legacy marker: %v", err)
-	}
-	if err := os.WriteFile(marker, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Recover(name, false); err != nil {
-		t.Fatalf("truncated legacy marker blocked startup: %v", err)
-	}
-}
-
 func TestSuccessfulHookCheckpointRetry(t *testing.T) {
 	for _, phase := range []string{"PreUp", "PostUp", "PreDown", "PostDown"} {
 		t.Run(phase, func(t *testing.T) {
@@ -1405,9 +1363,6 @@ func TestCloseFinishesPendingFirewallTeardown(t *testing.T) {
 	withTestJournal(t, dir, func(j *state.HookJournal) {
 		if r, err := j.Read(name); err != nil || r != nil {
 			t.Errorf("journal after shutdown: %+v (%v)", r, err)
-		}
-		if pending, err := j.PendingLegacyHook(); err != nil || pending != nil {
-			t.Errorf("legacy marker after shutdown: %v (%v)", pending, err)
 		}
 		if r, err := j.Read(unrelated); err != nil || r == nil || r.Phase != state.HookDeleting {
 			t.Errorf("unrelated journal changed during shutdown: %+v (%v)", r, err)

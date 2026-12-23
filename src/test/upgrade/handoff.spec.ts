@@ -102,7 +102,7 @@ const quickFilter = [
 ].join('\n');
 
 test.each(['iptables', 'ip6tables'])(
-  'preserves the unmarked quick filter and identifies both parent chains in %s',
+  'preserves an unmarked filter with two parent chains in %s',
   async (tool) => {
     const {
       control,
@@ -116,8 +116,7 @@ test.each(['iptables', 'ip6tables'])(
     const before = await assignments();
     await control(tool, quickFilter);
     const reason = new RegExp(
-      tool +
-        ' filter chain WG_CLIENTS_wg0.*ownership cannot be verified.*INPUT and FORWARD.*quick'
+      tool + ' filter chain WG_CLIENTS_wg0.*ownership cannot be verified'
     );
     await blockedStart(reason);
     expect(await readFile(join(dir, tool), 'utf8')).toBe(quickFilter);
@@ -141,7 +140,7 @@ test.each(['iptables', 'ip6tables'])(
   }
 );
 
-test('leaves a foreign owner reference intact without suggesting quick cleanup', async () => {
+test('leaves a foreign owner reference intact without suggesting 15.5 cleanup', async () => {
   const { control, dir, store, blockedStart, assignments } =
     await upgrade('quick');
   const before = await assignments();
@@ -154,7 +153,7 @@ test('leaves a foreign owner reference intact without suggesting quick cleanup',
   await blockedStart(/ownership cannot be verified/);
   expect(
     vpn.interfaceStatus(await store.interfaces.get()).restartReason
-  ).not.toContain('wg-quick');
+  ).not.toContain('15.5');
   expect(await readFile(join(dir, 'iptables'), 'utf8')).toBe(marked);
   expect(await assignments()).toEqual(before);
 });
@@ -254,23 +253,29 @@ for (const source of baselines) {
   }
 }
 
-test.each(['wg0', 'wg-old'])(
-  'requires native teardown of %s in the original namespace even on explicit restart',
-  async (name) => {
+test.each([
+  ['wg0.json', 'wg0', 1, 'unfinished Node tunnel teardown'],
+  ['wg-old.json', 'wg-old', 1, 'unfinished Node tunnel teardown'],
+  ['go-hooks-wg-old', 'wg-old', undefined, 'unsupported tunnel journal'],
+  ['go-hooks-wg0', 'wg0', 999, 'unsupported tunnel journal'],
+] as const)(
+  'requires cleanup of %s in the original namespace even on explicit restart',
+  async (filename, name, version, problem) => {
     const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
       await upgrade('native');
     const before = await assignments();
     const path = join(dir, '.wg-easy');
     await mkdir(path, { mode: 0o700 });
-    const file = join(path, name + '.json');
+    const file = join(path, filename);
     const record = JSON.stringify({
-      version: 1,
+      version,
       name,
       phase: 'deleting',
     });
     await writeFile(file, record, { mode: 0o600 });
     const reason = new RegExp(
-      'unfinished Node tunnel teardown for ' +
+      problem +
+        ' for ' +
         name +
         '.*originating build.*original network namespace'
     );
@@ -282,6 +287,10 @@ test.each(['wg0', 'wg-old'])(
     expect(await readFile(file, 'utf8')).toBe(record);
     expect(await assignments()).toEqual(before);
 
+    await expect(readFile(join(path, 'go-link-owner'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+
     // The old manager removes the record only after finishing teardown.
     await unlink(file);
     await vpn.restart();
@@ -291,48 +300,35 @@ test.each(['wg0', 'wg-old'])(
   }
 );
 
-test.each(['cleared', 'failed'])(
-  'respects a %s native inspection marker without writing another',
-  async (state) => {
-    const { dir, assignments, readDevice, peers, blockedStart, expectOffline } =
+test.each(['', '{', '{"name":"wg-old","failedDownHook":"PostDown"}'])(
+  'requires the originating manager to clear a nonempty hook marker (%j)',
+  async (marker) => {
+    const { dir, assignments, blockedStart, expectOffline } =
       await upgrade('native');
     const before = await assignments();
     const path = join(dir, '.wg-easy');
     await mkdir(path, { mode: 0o700 });
     const file = join(path, 'failed-post-up');
-    const marker =
-      state === 'cleared'
-        ? ''
-        : JSON.stringify({
-            name: 'wg-old',
-            generation: 'wg-easy-12345678-1234-1234-1234-123456789012',
-            failedDownHook: 'PostDown',
-          });
     await writeFile(file, marker, { mode: 0o600 });
 
-    if (state === 'failed') {
-      await blockedStart(/hook failure marker/);
-      await vpn.maintain();
+    if (marker) {
+      const reason = /hook failure marker.*originating build/;
+      await blockedStart(reason);
+      await expect(vpn.maintain()).rejects.toThrow(reason);
+      await expect(vpn.restart()).rejects.toThrow(reason);
       await expectOffline();
       expect(await readFile(file, 'utf8')).toBe(marker);
       expect(await assignments()).toEqual(before);
+      // The old manager can also clear the marker by truncating it.
+      await writeFile(file, '');
       await vpn.restart();
     } else {
       await vpn.start();
     }
     expect(await vpn.tunnelReady()).toBe(true);
-    expect((await readDevice()).peers).toEqual(peers());
     expect(await assignments()).toEqual(before);
-    const checkMarker = async () => {
-      if (state === 'cleared') {
-        expect(await readFile(file, 'utf8')).toBe('');
-      } else {
-        await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
-      }
-    };
-    await checkMarker();
     await vpn.stop();
-    await checkMarker();
+    expect(await readFile(file, 'utf8')).toBe('');
   }
 );
 

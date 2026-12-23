@@ -39,11 +39,11 @@ const mutations = [
     diagnostic: "recovery claimed another installation's tunnel",
   },
   {
-    file: 'network/hooks.go',
-    from: 'current != nil && !current.SameHold(marker)',
-    to: 'current != nil && marker == nil',
-    test: 'network/TestRecoveryInspectsMarkerChangedByPostDown/manual_changed_matching_marker',
-    diagnostic: 'new inspection marker ignored',
+    file: 'state/hooks.go',
+    from: 'if r.Version != hookJournalVersion {',
+    to: 'if r.Version != 0 && r.Version != hookJournalVersion {',
+    test: 'network/TestRecoveryRejectsIncompatibleJournal/unversioned',
+    diagnostic: 'missing draft cleanup instructions',
   },
   {
     file: 'network/controller.go',

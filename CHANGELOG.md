@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-Before updating, follow the guide for [15.5](docs/content/advanced/migrate/from-15.5-to-15.6.md) or a [development image](docs/content/advanced/migrate/from-development-to-15.6.md). Back up the entire configuration volume with wg-easy stopped.
+Before updating, follow the [15.5 upgrade guide](docs/content/advanced/migrate/from-15.5-to-15.6.md) and back up the entire configuration volume with wg-easy stopped. [Development images](docs/content/advanced/migrate/index.md#development-images) require a clean shutdown. Finish any pending cleanup with the image that created the recovery files.
 
 ### Added
 

@@ -49,7 +49,7 @@ func (a *admission) commands() error {
 	return proposalBlocker(a.next.checkHookCommands(a.old))
 }
 
-func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command, configDir string, journal *state.HookJournal) error {
+func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, command string, journal *state.HookJournal) error {
 	ctx := m.cleanupContext
 	if record.Phase != state.HookPostDown {
 		var cancel context.CancelFunc
@@ -63,14 +63,12 @@ func (m *Manager) runHook(lifetime context.Context, record *state.HookRecord, co
 		finish := m.watchHookRoutes(record.Name)
 		defer finish()
 	}
-	return record.Env.Run(ctx, string(record.Phase), command, record.Name, configDir, journal.File)
+	return record.Env.Run(ctx, string(record.Phase), command, record.Name, journal.HookConfigDir(), journal.File)
 }
 
 var ErrRestartRejected = errors.New("replacement rejected")
 
 var ErrHookHold = errors.New("VPN hook needs inspection")
-
-var legacyHookHold = fmt.Errorf("the configuration volume has a hook failure marker. Check the hook's effects and explicitly restart the tunnel: %w", ErrHookHold)
 
 type teardownMode int
 
@@ -139,10 +137,6 @@ func (m *Manager) recover(name string, manual bool, fresh *startPlan) (err error
 	if _, err := m.recoverReplyProbe(m.sessionContext); err != nil {
 		slog.Warn("retry routed reply probe cleanup", "error", err)
 	}
-	marker, err := j.PendingLegacyHook()
-	if err != nil {
-		return err
-	}
 	names, err := j.Names()
 	if err != nil {
 		return err
@@ -155,40 +149,24 @@ func (m *Manager) recover(name string, manual bool, fresh *startPlan) (err error
 			}
 		}
 	}
-	if !manual {
-		ownedMarker := false
-		for _, old := range names {
-			r, err := j.Read(old)
-			if err != nil {
-				return err
+	// Validate every record before touching any generation, even on an
+	// explicit restart. Only current journals can be acknowledged here.
+	for _, old := range names {
+		r, err := j.Read(old)
+		if err != nil {
+			if m.generation(old).tracked() {
+				beforeTeardown = false
+				return m.journalFailure(old, err)
 			}
-			if r != nil {
-				matches := marker.MatchesActive(r)
-				if r.Phase == state.HookHeld {
-					// Release saves the hold before removing the private copy.
-					// Retry only that cleanup, never acknowledge the hold.
-					if marker == nil || matches {
-						err = j.ClearDownConfig(r.Name)
-						if err == nil {
-							m.generation(r.Name).cleanup = nil
-						}
-					}
-					return errors.Join(hookHold(r.Name, r.Failed), err)
-				}
-				ownedMarker = ownedMarker || matches
-			}
+			return err
 		}
-		if marker != nil && !ownedMarker {
-			// A missing journal can leave both a legacy marker and a foreign
-			// interface. The operator needs to address both before restarting.
-			link, err := m.Status(name)
-			if err != nil {
-				return errors.Join(err, legacyHookHold)
+		if !manual && r != nil && r.Phase == state.HookHeld {
+			// Retry cleanup after a crash between saving the hold and unlinking its input.
+			err := j.ClearDownConfig(r.Name)
+			if err == nil {
+				m.generation(r.Name).cleanup = nil
 			}
-			if link != nil && !link.Owned {
-				return errors.Join(fmt.Errorf("%s: %w", name, ErrForeignLink), legacyHookHold)
-			}
-			return legacyHookHold
+			return errors.Join(hookHold(r.Name, r.Failed), err)
 		}
 	}
 	currentMode, otherMode := automaticTeardown, automaticOtherNameTeardown
@@ -203,7 +181,7 @@ func (m *Manager) recover(name string, manual bool, fresh *startPlan) (err error
 		if old == name {
 			mode, proposal = currentMode, fresh
 		}
-		x := teardown{m: m, name: old, mode: mode, replacement: name, proposal: proposal, legacy: marker}
+		x := teardown{m: m, name: old, mode: mode, replacement: name, proposal: proposal}
 		err := x.execute(lifecycleSteps())
 		g := m.generation(old)
 		// An interrupted fail-closed stop still needs its previous network
@@ -216,28 +194,10 @@ func (m *Manager) recover(name string, manual bool, fresh *startPlan) (err error
 	if teardownErr != nil {
 		return teardownErr
 	}
-	// Recovery accounts for an old Go marker with its journal. Only manual
-	// recovery can acknowledge any other hold. Neither may clear a marker
-	// that a shutdown hook created or changed during teardown.
-	if len(names) != 0 {
-		current, err := j.PendingLegacyHook()
-		if err != nil {
-			return err
-		}
-		if current != nil && !current.SameHold(marker) {
-			return legacyHookHold
-		}
-		marker = current
-	}
 	// Only recover an unmarked predecessor on the configured name after
 	// every recorded generation has been recovered successfully.
 	if !slices.Contains(names, name) {
 		if err := m.teardown(name, currentMode, name, fresh); err != nil {
-			return err
-		}
-	}
-	if marker != nil {
-		if err := j.ClearLegacyHook(); err != nil {
 			return err
 		}
 	}
@@ -470,7 +430,6 @@ type teardown struct {
 	mode             teardownMode
 	replacement      string
 	proposal         *startPlan
-	legacy           *state.LegacyHookMarker
 	owner            string
 	journal          *state.HookJournal
 	record           *state.HookRecord
@@ -480,7 +439,6 @@ type teardown struct {
 	sameNamespace    bool
 	alreadyHeld      bool
 	hadPreDown       bool
-	configDir        string
 	hints            map[string]netip.AddrPort
 	pendingRename    map[string]netip.AddrPort
 	servingPort      int
@@ -498,7 +456,7 @@ func (m *Manager) teardown(name string, mode teardownMode, replacement string, p
 
 func (x *teardown) execute(steps lifecyclePlan) (err error) {
 	m, name, mode, replacement, proposal := x.m, x.name, x.mode, x.replacement, x.proposal
-	if !validStoredName(name) {
+	if !validName(name) {
 		return errInvalidName
 	}
 	defer func() {
@@ -660,18 +618,18 @@ func (m *Manager) unpublishForTeardown(name string) {
 
 // A worker can lose its journal write after the device accepted a removal.
 // Recheck the surviving generation before a hook can replay the old file.
-func (x *teardown) prepareDownConfig(retired removalTargets) (string, error) {
+func (x *teardown) prepareDownConfig(retired removalTargets) error {
 	r := x.record
 	if r.Phase == state.HookReady && !hasUnpublishedGrants(r) {
 		peers, err := x.downPeers()
 		if err != nil {
-			return "", err
+			return err
 		}
 		if len(retired) != 0 && slices.ContainsFunc(peers, func(peer wgtypes.Peer) bool { return retired[peer.PublicKey] }) {
-			return "", ErrAccessPending
+			return ErrAccessPending
 		}
 		if err := retainDownPeers(x.journal, r, peers); err != nil {
-			return "", err
+			return err
 		}
 	} else if len(retired) != 0 && r.PostDown != "" && (r.Phase == state.HookDeleting || r.Phase == state.HookPreDown) {
 		// PreDown preceded the edit. The link may already be gone, so
@@ -680,10 +638,10 @@ func (x *teardown) prepareDownConfig(retired removalTargets) (string, error) {
 			key, _, err := downPeerKey(block)
 			return err == nil && !retired[key]
 		}); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return x.journal.SelectDownConfig(r)
+	return x.journal.CheckHookConfig(r.Name)
 }
 
 func (x *teardown) downPeers() ([]wgtypes.Peer, error) {
@@ -733,14 +691,10 @@ func (x *teardown) guard() error {
 		}
 	}
 	x.alreadyHeld = record.Phase == state.HookHeld
-	x.configDir = m.owner.Dir
 	if sameNamespace && record.HasDownHooks() {
-		record.PinLegacyHook(x.legacy)
-		configDir, err := x.prepareDownConfig(retired)
-		if err != nil {
+		if err := x.prepareDownConfig(retired); err != nil {
 			return errors.Join(err, m.suspendGeneration(name, record))
 		}
-		x.configDir = configDir
 	}
 	x.hadPreDown = record.PreDown != "" || record.Phase == state.HookDeleting
 	if sameNamespace && proposal != nil {
@@ -768,7 +722,7 @@ func retireInterruptedPeers(r *state.HookRecord) bool {
 }
 
 func (x *teardown) preDown() error {
-	if err := x.m.beforeDelete(x.journal, x.record, x.sameNamespace, x.configDir); err != nil {
+	if err := x.m.beforeDelete(x.journal, x.record, x.sameNamespace); err != nil {
 		// The command was never launched without its marker. Keep the journal
 		// for retry, but suspend the verified link while teardown is incomplete.
 		if x.link != nil {
@@ -1097,7 +1051,7 @@ func teardownFailure(record *state.HookRecord) string {
 
 // Only a successful PostUp arms the down hooks. Never replay a command that
 // was already in flight when its manager disappeared.
-func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool, configDir string) error {
+func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRecord, sameNamespace bool) error {
 	switch record.Phase {
 	case state.HookCreating, state.HookHeld, state.HookDeleting:
 		return nil
@@ -1111,7 +1065,7 @@ func (m *Manager) beforeDelete(journal *state.HookJournal, record *state.HookRec
 			if ctx.Err() != nil {
 				ctx = context.Background()
 			}
-			return m.journalHook(ctx, journal, record, state.HookPreDown, record.PreDown, configDir)
+			return m.journalHook(ctx, journal, record, state.HookPreDown, record.PreDown)
 		}
 	}
 	record.Failed = teardownFailure(record)
@@ -1136,7 +1090,7 @@ func (x *teardown) postDown() error {
 	if err := x.m.checkLinkGone(x.name, "PostDown"); err != nil {
 		return err
 	}
-	return x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown, x.configDir)
+	return x.m.journalHook(context.Background(), x.journal, x.record, state.HookPostDown, x.record.PostDown)
 }
 
 // Another process can reuse the interface name between teardown steps.
@@ -1169,22 +1123,12 @@ func (m *Manager) SaveHeldConfig(name string, input Settings) error {
 		return err
 	}
 	defer j.Release()
-	r, err := j.Read(name)
-	if err != nil {
+	if _, err := j.Read(name); err != nil {
 		return err
 	}
-	// The controller requests this export on inspection, which can precede
-	// the held checkpoint or refer to a generation under a former name.
 	s, err := input.startConfig(name)
 	if err != nil {
 		return err
-	}
-	// A failed PreDown can leave PostDown waiting for firewall cleanup.
-	// Keep its generation's configuration before advancing the public file.
-	if r.HasDownHooks() {
-		if err := j.PreserveLegacyDownConfig(r); err != nil {
-			return err
-		}
 	}
 	return m.owner.WriteConfig(name, s.publicConfig)
 }

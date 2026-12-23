@@ -110,7 +110,7 @@ func TestClaimRemovesAbandonedConfigWrites(t *testing.T) {
 			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if name == ".go-tmp-789" || name == "wg0.conf" {
+			if name != ".go-tmp-"+id+"-123" {
 				keep = append(keep, path)
 			} else {
 				abandoned = append(abandoned, path)

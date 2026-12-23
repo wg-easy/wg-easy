@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/wg-easy/wg-easy/tunnel-manager/internal/hooks"
@@ -37,8 +35,12 @@ const (
 	HookHeld      HookPhase = "held"
 )
 
+// Only this format supports automatic recovery. Development journals were unversioned.
+const hookJournalVersion = 1
+
 type HookRecord struct {
-	Name string `json:"name"`
+	Version int    `json:"version"`
+	Name    string `json:"name"`
 	// Withdraw provisional grants before down hooks until publication or
 	// a post-restoration grant refresh confirms them.
 	Unpublished bool `json:"unpublished,omitempty"`
@@ -48,11 +50,6 @@ type HookRecord struct {
 	AddressProof   string         `json:"addressProof,omitempty"`
 	GrantsExpireAt int64          `json:"grantsExpireAt,omitempty"`
 	Gateways       []netip.Prefix `json:"gateways,omitempty"`
-	// New generations pin their input before startup hooks. Older workers
-	// selected a private copy, if present, only when teardown began.
-	PrivateHookConfig bool `json:"privateHookConfig,omitempty"`
-	// Keep the pre-hook observation across an interrupted teardown.
-	LegacyHookDigest string `json:"legacyHookDigest,omitempty"`
 
 	Owner       string            `json:"owner"`
 	Index       int               `json:"index"`
@@ -158,28 +155,12 @@ func openPrivate(path string, directory bool) (*os.File, error) {
 	return f, nil
 }
 
-// The previous Node manager used one volume-wide marker. An empty marker
-// means it cleared the failure by truncating the file instead of unlinking it.
-const legacyHookMarker = "failed-post-up"
-
-var legacyGeneration = regexp.MustCompile(`^wg-easy-[\da-f-]{36}$`)
-
-func failedDownHook(hook string) bool {
-	return hook == "PreDown" || hook == "PostDown" || hook == "PreDown and PostDown"
+func incompatibleState(reason string) error {
+	return fmt.Errorf("%s: finish cleanup with the originating build in its original network namespace before upgrading", reason)
 }
 
-// LegacyHookMarker is one observation of the previous manager's hold.
-// An invalid payload can block recovery but never identifies a generation.
-type LegacyHookMarker struct {
-	payload    string
-	Name       string `json:"name"`
-	Generation string `json:"generation"`
-	DownHook   string `json:"failedDownHook,omitempty"`
-	Retired    bool   `json:"retired,omitempty"`
-}
-
-// The Node manager removed its per-interface JSON file only after teardown.
-// Its policy tags and link ownership cannot be inferred from a Go journal.
+// Reject incompatible state before claiming the volume or confirming teardown.
+// Only the manager that left these records can finish cleanup.
 func readJournalEntries(dir *os.File) ([]fs.DirEntry, error) {
 	path := fdPath(dir)
 	entries, err := os.ReadDir(path)
@@ -187,8 +168,20 @@ func readJournalEntries(dir *os.File) ([]fs.DirEntry, error) {
 		return nil, err
 	}
 	for _, entry := range entries {
-		name, ok := strings.CutSuffix(entry.Name(), ".json")
-		if !ok || entry.IsDir() {
+		if entry.Name() == "failed-post-up" {
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			// The old manager sometimes cleared the marker by truncating it.
+			if !info.Mode().IsRegular() || info.Size() != 0 {
+				return nil, incompatibleState("unresolved hook failure marker (failed-post-up)")
+			}
+			continue
+		}
+		nodeName, nodeRecord := strings.CutSuffix(entry.Name(), ".json")
+		goName, goRecord := strings.CutPrefix(entry.Name(), hookPrefix)
+		if !nodeRecord && !goRecord {
 			continue
 		}
 		file, err := openPrivate(filepath.Join(path, entry.Name()), false)
@@ -203,104 +196,20 @@ func readJournalEntries(dir *os.File) ([]fs.DirEntry, error) {
 		if err := errors.Join(err, file.Close()); err != nil {
 			return nil, fmt.Errorf("read previous tunnel record %s: %w", entry.Name(), err)
 		}
-		if record.Version == 1 && record.Name == name {
-			return nil, fmt.Errorf("unfinished Node tunnel teardown for %s: finish cleanup with the originating build in its original network namespace before upgrading", name)
+		// A Go interface name can itself end in ".json".
+		if nodeRecord && record.Version == 1 && record.Name == nodeName {
+			return nil, incompatibleState("unfinished Node tunnel teardown for " + nodeName)
+		}
+		if goRecord && record.Version != hookJournalVersion {
+			return nil, incompatibleState("unsupported tunnel journal for " + goName)
 		}
 	}
 	return entries, nil
 }
 
-const legacyMarkerLimit = 4096
-
-// A missing or truncated marker is clear. Any other unreadable payload
-// requires inspection and cannot authorize cleanup of a Go generation.
-func (j *HookJournal) readLegacyHookMarker() (*LegacyHookMarker, error) {
-	file, err := openPrivate(filepath.Join(j.path, legacyHookMarker), false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	data, err := io.ReadAll(io.LimitReader(file, legacyMarkerLimit+1))
-	if err := errors.Join(err, file.Close()); err != nil {
-		return nil, err
-	}
-	if len(data) == 0 {
-		return nil, nil
-	}
-	var marker LegacyHookMarker
-	if len(data) > legacyMarkerLimit || jsonv2.Unmarshal(data, &marker, jsonv2.RejectUnknownMembers(true)) != nil ||
-		marker.Name == "" || !legacyGeneration.MatchString(marker.Generation) ||
-		marker.DownHook != "" && !failedDownHook(marker.DownHook) {
-		return &LegacyHookMarker{payload: string(data)}, nil
-	}
-	marker.payload = string(data)
-	return &marker, nil
-}
-
-// SameHold cannot acknowledge an oversized marker across teardown. A hook
-// could have changed the file beyond the bytes we read.
-func (marker *LegacyHookMarker) SameHold(previous *LegacyHookMarker) bool {
-	return previous != nil && len(marker.payload) <= legacyMarkerLimit && marker.payload == previous.payload
-}
-
-// A retired marker from a previous Go version is accounted for only
-// while the matching teardown record is still available for inspection.
-func (j *HookJournal) PendingLegacyHook() (*LegacyHookMarker, error) {
-	marker, err := j.readLegacyHookMarker()
-	if err != nil || marker == nil {
-		return nil, err
-	}
-	if marker.Retired {
-		r, err := j.readRecord("retired-"+marker.Generation, "")
-		if err != nil {
-			return nil, err
-		}
-		if r != nil && marker.matches(r) {
-			return nil, nil
-		}
-		// After the operator removes the archive, Restart Interface
-		// can acknowledge its remaining marker.
-	}
-	return marker, nil
-}
-
-func (j *HookJournal) ClearLegacyHook() error {
-	return removeAndSync(j.File, legacyHookMarker)
-}
-
 func (r *HookRecord) generation() string {
 	id := sha256.Sum256(fmt.Appendf(nil, "%s/%s/%s/%d/%d", r.Owner, r.Namespace, r.Name, r.Index, r.LinkGroup))
 	return fmt.Sprintf("wg-easy-%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:16])
-}
-
-// Older Go managers omitted "outcome unknown" from the failure in the marker.
-// A failure absent from the journal still needs inspection.
-func (marker *LegacyHookMarker) matches(r *HookRecord) bool {
-	return marker.Name == r.Name && marker.Generation == r.generation() &&
-		(marker.DownHook == "" || marker.DownHook == strings.ReplaceAll(r.Failed, " outcome unknown", ""))
-}
-
-// PinLegacyHook travels with the existing in-flight checkpoint. An empty
-// digest in an old journal means recovery has not yet observed the marker.
-func (r *HookRecord) PinLegacyHook(marker *LegacyHookMarker) {
-	if r.LegacyHookDigest == "" {
-		r.LegacyHookDigest = marker.digest()
-	}
-}
-
-func (marker *LegacyHookMarker) digest() string {
-	if marker == nil {
-		return "absent"
-	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(marker.payload)))
-}
-
-// MatchesActive accounts for an old marker. Device ownership still requires the Go journal.
-func (marker *LegacyHookMarker) MatchesActive(r *HookRecord) bool {
-	return marker != nil && !marker.Retired && marker.matches(r) &&
-		(r.LegacyHookDigest == "" || r.LegacyHookDigest == marker.digest())
 }
 
 func (j *HookJournal) Names() ([]string, error) {
@@ -342,18 +251,11 @@ func (j *HookJournal) CompletedTeardown() (*HookRecord, bool) {
 			return nil, false
 		}
 	}
-	marker, err := j.readLegacyHookMarker()
-	if held == nil {
-		return nil, err == nil && marker == nil
-	}
-	return held, err == nil && (marker == nil || marker.MatchesActive(held))
+	return held, true
 }
 
 func (j *HookJournal) Read(name string) (*HookRecord, error) {
-	return j.readRecord(hookPrefix+name, name)
-}
-
-func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
+	filename := hookPrefix + name
 	f, err := openPrivate(filepath.Join(j.path, filename), false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -361,10 +263,7 @@ func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var r struct {
-		HookRecord
-		PrivateDownConfig bool `json:"privateDownConfig"`
-	}
+	var r HookRecord
 	data, err := io.ReadAll(f)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
@@ -372,42 +271,21 @@ func (j *HookJournal) readRecord(filename, name string) (*HookRecord, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("decode hook record %s: %w", filename, err)
 	}
-	if name == "" {
-		name = r.Name
+	if r.Version != hookJournalVersion {
+		return nil, incompatibleState("unsupported tunnel journal for " + name)
 	}
 	if err := r.validate(name, j.owner); err != nil {
 		return nil, err
 	}
-	// An older manager could keep the flag after reverting a staged
-	// change and clearing its copy. Only a teardown in progress pinned it.
-	if r.PrivateDownConfig && r.Phase != HookReady {
-		r.PrivateHookConfig = true
-	}
-	return &r.HookRecord, nil
-}
-
-// Earlier development builds used alternate names for ownership, allowed
-// wildcard interface names and recorded different firewall cleanup rules.
-func (r *HookRecord) draft() bool {
-	if r.LinkGroup == 0 || strings.HasSuffix(r.Name, "+") || (r.Filtering || r.PostUpGuard) && r.FilterID == 0 {
-		return true
-	}
-	if r.Gateway != nil {
-		for _, rule := range r.Gateway.Filters {
-			if rule.Kind == "restore-mark" {
-				return true
-			}
-		}
-	}
-	return false
+	return &r, nil
 }
 
 func (r *HookRecord) validate(name, owner string) error {
-	if r.Name != name || r.Owner != owner || r.Namespace == "" {
+	if r.Name != name || r.Owner != owner || r.Namespace == "" || r.LinkGroup == 0 || strings.HasSuffix(r.Name, "+") {
 		return fmt.Errorf("invalid hook record for %s", name)
 	}
-	if r.draft() {
-		return fmt.Errorf("unsupported draft tunnel journal for %s: finish cleanup with the originating build in its original network namespace before upgrading", name)
+	if (r.Filtering || r.PostUpGuard) && r.FilterID == 0 {
+		return fmt.Errorf("missing firewall identity for %s", name)
 	}
 	if r.Phase == HookCreating {
 		// The kernel chooses the index when the link is created. This intent
@@ -435,7 +313,7 @@ func (r *HookRecord) validate(name, owner string) error {
 
 func (j *HookJournal) Save(r *HookRecord, phase HookPhase) error {
 	next := *r
-	next.Phase, next.Owner = phase, j.owner
+	next.Version, next.Phase, next.Owner = hookJournalVersion, phase, j.owner
 	if err := next.validate(r.Name, j.owner); err != nil {
 		return err
 	}

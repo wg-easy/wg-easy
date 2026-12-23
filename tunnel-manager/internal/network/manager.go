@@ -210,13 +210,7 @@ func (m *Manager) operationContext(lifetime context.Context) (context.Context, c
 func (m *Manager) Crashes() <-chan error { return m.crashes }
 
 func validName(name string) bool {
-	return validStoredName(name) && !strings.HasSuffix(name, "+")
-}
-
-// Permit reading a draft journal with a trailing '+' to explain how to
-// finish cleanup. The journal rejects it before any link operation.
-func validStoredName(name string) bool {
-	return interfaceName.MatchString(name) && name != "." && name != ".."
+	return interfaceName.MatchString(name) && name != "." && name != ".." && !strings.HasSuffix(name, "+")
 }
 
 // Keep the socket paths stable so recovery can clean up after an older daemon.
@@ -396,13 +390,6 @@ func (m *Manager) createDown(name, kind string, driver *restartDriver) error {
 		return err
 	}
 	defer journal.Release()
-	marker, err := journal.PendingLegacyHook()
-	if err != nil {
-		return err
-	}
-	if marker != nil {
-		return legacyHookHold
-	}
 	// An inspection hold follows the volume, including across a rename.
 	names, err := journal.Names()
 	if err != nil {

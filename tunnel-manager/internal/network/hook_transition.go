@@ -33,20 +33,10 @@ func hookSuccess(from, hook state.HookPhase) (state.HookPhase, error) {
 	return "", fmt.Errorf("cannot run %s from tunnel phase %s", hook, from)
 }
 
-func (m *Manager) journalHook(ctx context.Context, j *state.HookJournal, r *state.HookRecord, phase state.HookPhase, command, dir string) error {
-	err := m.generation(r.Name).transitionHook(r, phase, j.Save, func() error {
-		return m.runHook(ctx, r, command, dir, j)
+func (m *Manager) journalHook(ctx context.Context, j *state.HookJournal, r *state.HookRecord, phase state.HookPhase, command string) error {
+	return m.generation(r.Name).transitionHook(r, phase, j.Save, func() error {
+		return m.runHook(ctx, r, command, j)
 	})
-	if err != nil || phase != state.HookPreUp && phase != state.HookPostUp {
-		return err
-	}
-	// Startup must not publish over a new hold left by a hook. Down hooks
-	// are checked together once recovery finishes teardown.
-	marker, err := j.PendingLegacyHook()
-	if marker != nil {
-		return legacyHookHold
-	}
-	return err
 }
 
 type saveHook func(*state.HookRecord, state.HookPhase) error

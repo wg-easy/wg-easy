@@ -155,23 +155,16 @@ func (t table) checkOwnership(listing filterListing, id uint64) (bool, error) {
 	}
 	if listing.declared[t.chain()] || (id != 0 && listing.declared[anchor(id)]) {
 		err := fmt.Errorf("%s filter chain %s conflicts with an existing chain whose ownership cannot be verified", t.binary(), t.chain())
-		// The old managers left unmarked chains. Their jump patterns can
-		// suggest a cleanup guide, but cannot establish ownership.
+		// A 15.5 chain can suggest cleanup instructions without proving ownership.
 		rules := listing.rules[t.chain()]
 		if len(rules) > 0 && matchesRule(rules[len(rules)-1], []string{"-j", "DROP"}) &&
-			countRule(listing.rules["FORWARD"], t.jump()) == 1 {
-			// A different Go generation can have the same two jumps.
+			countRule(listing.rules["FORWARD"], t.jump()) == 1 && countRule(listing.rules["INPUT"], t.jump()) == 0 {
 			for parent, refs := range listing.rules {
 				if strings.HasPrefix(parent, ownerPrefix) && countRule(refs, []string{"-j", t.chain()}) > 0 {
 					return false, err
 				}
 			}
-			switch countRule(listing.rules["INPUT"], t.jump()) {
-			case 0:
-				return false, fmt.Errorf("%w. Version 15.5 can leave these rules after shutdown. See shared network namespace cleanup in the 15.5 to 15.6 upgrade guide", err)
-			case 1:
-				return false, fmt.Errorf("%w. INPUT and FORWARD both reference this chain. See the wg-quick and awg-quick development image cleanup instructions in the 15.5 to 15.6 upgrade guide", err)
-			}
+			return false, fmt.Errorf("%w. Version 15.5 can leave these rules after shutdown. See shared network namespace cleanup in the 15.5 to 15.6 upgrade guide", err)
 		}
 		return false, err
 	}

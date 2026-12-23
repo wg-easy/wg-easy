@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 
@@ -1098,14 +1098,11 @@ describe('client creation and settings', () => {
   test('allows incremental repairs during inspection without starting the tunnel', async () => {
     await stop();
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    await writeFile(
-      join(manager.dir, '.wg-easy/failed-post-up'),
-      JSON.stringify({
-        name: 'wg0',
-        generation: 'wg-easy-7d479783-e113-ae0b-8fd6-6173e04735f3',
-      }),
-      { mode: 0o600 }
-    );
+    await getDatabase().hooks.update({ postUp: 'exit 1' });
+    await start();
+    expect(await tunnelReady()).toBe(false);
+    await stop();
+    await getDatabase().hooks.update({ postUp: '' });
     await clients.update(1, { serverEndpoint: 'missing-port' });
     await clients.update(2, { serverEndpoint: 'missing-port' });
     const status = () => vpnInterface.get({ id: 1, role: roles.ADMIN });

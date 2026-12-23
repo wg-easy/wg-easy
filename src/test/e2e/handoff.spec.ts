@@ -46,7 +46,7 @@ test('preserves both unmarked development filters until their owner removes each
     expect(status.restartReason).toContain(
       tool + ' filter chain WG_CLIENTS_wg0'
     );
-    expect(status.restartReason).toContain('INPUT and FORWARD');
+    expect(status.restartReason).toContain('ownership cannot be verified');
     expect(await tables()).toBe(before);
     expect(await scenario.savedAddress()).toBe('10.8.0.42');
     await app.shell('test ! -e /sys/class/net/wg0');
@@ -166,13 +166,13 @@ test.describe('native TypeScript', () => {
     await clean(2);
   });
 
-  test('leaves interrupted native cleanup to the native manager and holds a failed hook for inspection', async ({
+  test('requires the native manager to finish teardown and resolve failed hooks', async ({
     app,
     api,
     request,
   }) => {
     test.slow();
-    const { client, peer, savedAddress, stageNetwork } = await restartScenario(
+    const { client, savedAddress, stageNetwork } = await restartScenario(
       app,
       api,
       request
@@ -223,20 +223,16 @@ test.describe('native TypeScript', () => {
     await blocked('hook failure marker');
     expect(await app.read(marker)).toBe(hold);
     await app.shell('test ! -e /sys/class/net/wg0');
-    await app.shell('rm /etc/wireguard/fail');
-    await api.post(iface + '/restart');
-    await generation(app);
-    await app.shell(`test ! -e ${marker}`);
-    expect((await request.get('/api/health')).status()).toBe(204);
-    expect(await savedAddress()).toBe('10.91.0.2');
-    expect(
-      (await api.download(client)) ===
-        profile.replace('10.8.0.42/32', '10.91.0.2/32')
-    ).toBe(true);
-    expect(await app.peers()).toEqual([peer.publicKey]);
-    expect(await app.show('allowed-ips')).toContain('10.91.0.2/32');
-    expect(await app.read(phases)).toBe('up\ndown\nup\ndown\nup');
+    const restart = await request.post(iface + '/restart', {
+      headers: api.headers,
+    });
+    expect(restart.ok()).toBe(false);
+    expect((await api.json(iface)).restartReason).toContain(
+      'originating build'
+    );
+    expect(await app.read(marker)).toBe(hold);
+    expect(await savedAddress()).toBe('10.8.0.42');
+    await app.shell('test ! -e /sys/class/net/wg0');
     await app.stopProcess('TERM');
-    await app.shell(`test ! -s ${marker}`);
   });
 });

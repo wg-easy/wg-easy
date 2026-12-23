@@ -134,10 +134,8 @@ func (x *startup) restoreEndpoints() error {
 			DisableIPv6: s.DisableIPv6,
 		},
 		Filtering: *s.Firewall.Enabled,
-		// Pin the input even if a hook removes it before teardown.
-		PrivateHookConfig: s.Hooks != (hooks.Commands{}),
-		PreDown:           s.Hooks.PreDown,
-		PostDown:          s.Hooks.PostDown,
+		PreDown:   s.Hooks.PreDown,
+		PostDown:  s.Hooks.PostDown,
 	}
 
 	if record.Filtering || record.GrantGuard && s.Hooks.PostUp != "" {
@@ -160,7 +158,7 @@ func (x *startup) preUp() error {
 	if s.Hooks.PreUp == "" {
 		return nil
 	}
-	if err := x.m.journalHook(x.ctx, x.journal, x.record, state.HookPreUp, s.Hooks.PreUp, x.journal.HookConfigDir()); err != nil {
+	if err := x.m.journalHook(x.ctx, x.journal, x.record, state.HookPreUp, s.Hooks.PreUp); err != nil {
 		return err
 	}
 	if err := x.ctx.Err(); err != nil {
@@ -212,7 +210,7 @@ func (x *startup) postUp() error {
 		}
 		x.mtuBeforeHook = link.MTU
 	}
-	return x.m.journalHook(x.m.lifetime(x.name), x.journal, x.record, state.HookPostUp, x.next.Hooks.PostUp, x.journal.HookConfigDir())
+	return x.m.journalHook(x.m.lifetime(x.name), x.journal, x.record, state.HookPostUp, x.next.Hooks.PostUp)
 }
 
 func (x *startup) verify() error {
@@ -284,7 +282,7 @@ func (x *startup) publish() error {
 		return err
 	}
 	// Renumbering keeps its proposal until the publication checkpoint.
-	if x.addressPlan == "" && x.record.PrivateHookConfig && !x.record.HasDownHooks() {
+	if x.addressPlan == "" && s.Hooks != (hooks.Commands{}) && !x.record.HasDownHooks() {
 		if err := x.journal.ClearDownConfig(x.name); err != nil {
 			return err
 		}

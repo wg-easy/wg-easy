@@ -47,9 +47,7 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, down string) error {
 	if err := m.checkServingGrants(name, s, nil); err != nil {
 		return err
 	}
-	g := m.generation(name)
-	r := g.runtime.record
-	if r != nil && !r.HasDownHooks() {
+	if down == "" {
 		return m.owner.WriteConfig(name, s.publicConfig)
 	}
 	j, err := m.owner.OpenHookJournal(m.sessionContext)
@@ -57,22 +55,9 @@ func (m *Manager) exportUpdate(name string, s tunnelConfig, down string) error {
 		return err
 	}
 	defer j.Release()
-	if r == nil {
-		// The link can be gone while PostDown still waits for firewall cleanup.
-		r, err = j.Read(name)
-		if err != nil {
-			return err
-		}
-		if !r.HasDownHooks() {
-			return m.owner.WriteConfig(name, s.publicConfig)
-		}
-	}
-	switch {
-	case down == "":
-		err = j.PreserveLegacyDownConfig(r)
-	case g.runtime.preDownCompleted:
+	if m.generation(name).runtime.preDownCompleted {
 		err = j.RefreshPostDownConfig(name, down)
-	default:
+	} else {
 		err = j.WriteHookConfig(name, down)
 	}
 	if err != nil {
