@@ -16,7 +16,9 @@
       "create": "建立",
       "save": "儲存",
       "revert": "還原",
-      "add": "新增"
+      "add": "新增",
+      "reorder": "拖曳以重新排序，或使用上、下方向鍵",
+      "retry": "重試"
     },
     "yes": "是",
     "no": "否",
@@ -44,14 +46,21 @@
         "advanced": "進階設定"
       },
       "noItems": "沒有項目",
-      "nullNoItems": "沒有項目。使用全域設定"
+      "nullNoItems": "沒有項目。使用全域設定",
+      "nullNotSet": "未設定",
+      "set": "設定",
+      "unset": "取消設定",
+      "chooseOption": "請選擇一個選項"
     },
     "clipboard": {
       "notSupported": "無法複製",
       "copied": "已複製!",
       "failed": "複製失敗",
       "copy": "複製"
-    }
+    },
+    "documentation": "說明文件",
+    "selectLanguage": "選擇語言",
+    "skipToContent": "跳至內容"
   },
   "auth": {
     "logout": "登出",
@@ -73,7 +82,9 @@
         "required": "需要兩步驟驗證",
         "invalid": "兩步驟驗證碼不正確"
       },
-      "expired": "登入已逾時，請再試一次"
+      "expired": "登入已逾時，請再試一次",
+      "title": "歡迎回來",
+      "description": "登入以管理你的私人網路。"
     }
   },
   "account": {
@@ -107,6 +118,7 @@
     "welcomeDescription": "這是您在任何 Linux 主機上安裝與管理 WireGuard 最簡單的方式",
     "existingSetup": "您已有現存的設定了嗎?",
     "createAdminDescription": "請先輸入管理員使用者名稱與高強度密碼。此資訊將用於登入管理面板。",
+    "enablePasswordSignIn": "如要建立第一位管理員並登入，請設定 DISABLE_PASSWORD_AUTH=false，並以更新後的設定重新建立容器。設定完成後，當你已連結並測試管理員的 OAuth 登入後，可再次停用密碼登入。",
     "setupConfigDescription": "請輸入主機與連接埠資訊。此資訊將用於設定用戶端的 WireGuard 連線。",
     "setupMigrationDescription": "若要從先前的 wg-easy 版本移轉資料，請提供備份檔案。",
     "upload": "上傳",
@@ -114,7 +126,8 @@
     "createAccount": "建立帳戶",
     "successful": "設定成功",
     "hostDescription": "用戶端將連線的公開主機名稱",
-    "portDescription": "用戶端將連線的公開 UDP 連接埠，且 WireGuard 會在此監聽"
+    "portDescription": "用戶端將連線的公開 UDP 連接埠，且 WireGuard 會在此監聽",
+    "title": "開始使用"
   },
   "clients": {
     "title": "用戶端",
@@ -124,9 +137,18 @@
       "new": "新增",
       "sort": "排序",
       "newClient": "新增用戶端",
-      "search": "搜尋用戶端..."
+      "search": "搜尋用戶端...",
+      "total": "個用戶端",
+      "title": "你的用戶端",
+      "autoRefresh": "自動更新",
+      "connectionIssue": "連線中斷",
+      "loadError": "無法重新整理你的用戶端。請檢查連線後再試一次。",
+      "hint": "下載設定檔或掃描 QR 碼以連接裝置。一次性連結可讓你安全地分享設定檔。",
+      "noResults": "沒有符合搜尋或篩選條件的用戶端。",
+      "clearSearch": "清除搜尋"
     },
     "create": {
+      "publicKeyHint": "輸入裝置的公開金鑰，或留空以產生金鑰組。",
       "action": "建立用戶端",
       "success": "已建立用戶端",
       "title": "新增用戶端"
@@ -178,9 +200,53 @@
       "lastSeen": "上次連線於 {date}",
       "disable": "停用用戶端",
       "enable": "啟用用戶端",
-      "notConnected": "用戶端未連線"
+      "notConnected": "用戶端未連線",
+      "disabled": "已停用",
+      "online": "線上",
+      "offline": "離線"
+    },
+    "keys": {
+      "title": "金鑰",
+      "publicKey": "公開金鑰",
+      "preSharedKey": "預先共用金鑰",
+      "preSharedKeySet": "已設定",
+      "preSharedKeyNone": "未設定",
+      "actions": {
+        "addPreSharedKey": {
+          "label": "新增預先共用金鑰",
+          "description": "要為 {name} 產生預先共用金鑰嗎？"
+        },
+        "rotatePreSharedKey": {
+          "label": "更換預先共用金鑰",
+          "description": "要為 {name} 產生新的預先共用金鑰嗎？"
+        },
+        "removePreSharedKey": {
+          "label": "移除預先共用金鑰",
+          "description": "要移除 {name} 的預先共用金鑰嗎？"
+        },
+        "rotateKeyPair": {
+          "label": "更換金鑰組",
+          "description": "要為 {name} 產生新的金鑰組嗎？"
+        },
+        "replacePublicKey": {
+          "label": "取代公開金鑰",
+          "description": "要取代 {name} 的公開金鑰嗎？舊金鑰將失去存取權限。"
+        },
+        "useDeviceKey": {
+          "label": "使用裝置金鑰",
+          "description": "要從 wg-easy 移除 {name} 的私人金鑰嗎？保留目前的公開金鑰以維持連線。下載的將是範本，現有的一次性連結將會失效。"
+        },
+        "useManagedKey": {
+          "label": "在 wg-easy 中管理金鑰",
+          "description": "要為 {name} 產生新的金鑰組嗎？請安裝新設定檔以重新連線。現有的一次性連結將會失效。"
+        }
+      },
+      "updated": "金鑰已更新"
     },
     "configuration": {
+      "template": "設定檔範本",
+      "viewTemplate": "檢視設定檔範本",
+      "downloadTemplate": "下載設定檔範本",
       "oneTimeLink": "產生暫時性單次連結",
       "noPrivateKey": "此用戶端沒有已知的私密金鑰，無法建立設定。",
       "showQrCode": "顯示 QR Code",
@@ -192,12 +258,91 @@
     },
     "traffic": {
       "totalDownload": "總下載量: {total}",
-      "totalUpload": "總上傳量: {total}"
+      "totalUpload": "總上傳量: {total}",
+      "download": "下載",
+      "upload": "上傳"
     },
     "hooks": {
       "title": "Hook 設定",
       "description": "Hook 設定僅適用於 wg-quick",
       "fieldDescription": "僅適用於 wg-quick，否則請保持空白"
+    },
+    "bulk": {
+      "title": "批次操作",
+      "done": "完成選取",
+      "selectPage": "選取此頁",
+      "selectClient": "選取 {name}",
+      "selected": "已選取 {count} 個",
+      "clearSelection": "清除選取",
+      "actions": {
+        "enable": {
+          "label": "啟用已選取項目",
+          "title": "要啟用已選取的 {count} 個用戶端嗎？",
+          "description": "已選取的用戶端將可連接至 VPN。已到期的用戶端必須先更新到期日期。",
+          "success": "已啟用 {count} 個用戶端。"
+        },
+        "disable": {
+          "label": "停用已選取項目",
+          "title": "要停用已選取的 {count} 個用戶端嗎？",
+          "description": "已選取的用戶端將失去 VPN 存取權限。你之後可以再次啟用它們。",
+          "success": "已停用 {count} 個用戶端。"
+        },
+        "delete": {
+          "label": "刪除已選取項目",
+          "title": "要刪除已選取的 {count} 個用戶端嗎？",
+          "description": "這些用戶端將失去 VPN 存取權限，其設定檔和一次性連結將被永久刪除。此操作無法復原。",
+          "success": "已刪除 {count} 個用戶端。"
+        }
+      },
+      "applying": "正在套用批次變更…",
+      "failed": "無法套用批次操作。請重新整理清單後再試一次。"
+    },
+    "description": "你的裝置。你的網路。安全連線。",
+    "pagination": {
+      "label": "用戶端清單分頁",
+      "range": "顯示第 {start}–{end} 個，共 {total} 個用戶端",
+      "previous": "上一頁",
+      "next": "下一頁",
+      "pageOf": "第 {page} 頁，共 {total} 頁",
+      "perPage": "每頁顯示"
+    },
+    "sort": {
+      "ascending": "排序：名稱遞增",
+      "descending": "排序：名稱遞減",
+      "label": "排序方式",
+      "options": {
+        "nameAsc": "名稱：A–Z",
+        "nameDesc": "名稱：Z–A",
+        "newest": "最新優先",
+        "oldest": "最舊優先",
+        "addressAsc": "IPv4 位址：由低至高",
+        "addressDesc": "IPv4 位址：由高至低",
+        "expiryAsc": "到期日：最快到期優先",
+        "expiryDesc": "到期日：最晚到期優先"
+      }
+    },
+    "edit": "編輯 {name}",
+    "filters": {
+      "status": {
+        "label": "狀態",
+        "options": {
+          "all": "所有狀態",
+          "enabled": "已啟用",
+          "disabled": "已停用",
+          "online": "線上",
+          "offline": "離線"
+        }
+      },
+      "expiry": {
+        "label": "到期日",
+        "options": {
+          "all": "任何到期日",
+          "permanent": "永不到期",
+          "expiring": "7 天內到期",
+          "expired": "已到期"
+        }
+      },
+      "clear": "清除篩選條件"
     }
   },
   "admin": {
@@ -243,6 +388,10 @@
       "persistentKeepalive": {
         "description": "傳送 keepalive 的間隔秒數。以 0 表示停用 (僅適用於新用戶端)"
       },
+      "generatePreSharedKey": {
+        "label": "產生預先共用金鑰",
+        "description": "自動為新用戶端產生預先共用金鑰"
+      },
       "suggest": {
         "label": "建議",
         "description": "為主機欄位選擇 IP 位址或主機名稱"
@@ -271,6 +420,7 @@
         "description": "重新啟動 WireGuard 介面"
       },
       "restartWarn": "您確定要重新啟動介面嗎? 所有用戶端將被中斷連線。",
+      "restartRequired": "需要重新啟動",
       "restartSuccess": "介面已重新啟動",
       "firewall": "流量過濾",
       "firewallEnabled": {
@@ -281,7 +431,9 @@
     "hooks": {
       "title": "Hook 設定"
     },
-    "introduction": "歡迎使用管理面板。\n\n您可在此管理一般、組態、介面與 Hook 設定。\n\n請從側邊欄選擇任一項目開始。"
+    "introduction": "歡迎使用管理面板。\n\n您可在此管理一般、組態、介面與 Hook 設定。\n\n請從側邊欄選擇任一項目開始。",
+    "description": "設定你的網路並管理你的伺服器。",
+    "overview": "總覽"
   },
   "wireguard": {
     "fields": {
@@ -363,6 +515,43 @@
         "label": "特殊填充封包 5 (I5)",
         "description": "協定模仿封包 (16 進位格式): <b 0x...>"
       },
+      "rangeNote": "以下參數接受單一數字或包含上下限的範圍 (0-65535)，例如 30 或 30-90",
+      "headerProtectionKey": {
+        "label": "標頭保護金鑰",
+        "description": "用於加密封包標頭的 32 位元組 base64 金鑰。兩端必須一致，因此會複製到每個用戶端。要求 S1-S4 至少為 12"
+      },
+      "contentPaddingAddition": {
+        "label": "內容填充附加量",
+        "description": "加密前附加到傳輸封包的隨機位元組數量"
+      },
+      "rekeyAfterTime": {
+        "label": "重新協商金鑰時間",
+        "description": "工作階段重新協商前的秒數 (WireGuard 預設值：120)"
+      },
+      "rekeyTimeout": {
+        "label": "重新協商金鑰逾時",
+        "description": "握手重試之間的秒數 (WireGuard 預設值：5)"
+      },
+      "rejectAfterTime": {
+        "label": "拒絕時間",
+        "description": "工作階段存續時間（秒）(WireGuard 預設值：180)"
+      },
+      "keepaliveTimeout": {
+        "label": "保持連線逾時",
+        "description": "傳送保持連線訊號前的閒置秒數 (WireGuard 預設值：10)"
+      },
+      "maxHandshakeAttempts": {
+        "label": "最大握手嘗試次數",
+        "description": "放棄前的握手嘗試次數 (WireGuard 預設值：18)"
+      },
+      "randomTrailers": {
+        "label": "隨機尾部資料",
+        "description": "在握手封包後附加隨機數量的位元組。兩端必須一致，因此會複製到每個用戶端"
+      },
+      "disableCookies": {
+        "label": "停用 Cookie",
+        "description": "在負載過高時，不以 Cookie 訊息回應握手。僅影響通道的這一端"
+      },
       "mtuNote": "數值取決於 MTU",
       "title": "AmneziaWG 混淆參數"
     }
@@ -382,8 +571,10 @@
     },
     "client": {
       "id": "用戶端 ID",
+      "publicKey": "請輸入有效的非零 32 位元組 WireGuard 公開金鑰 (base64)。",
       "name": "名稱",
       "expiresAt": "到期時間",
+      "expiresAtInvalid": "到期日必須是有效日期 (YYYY-MM-DD) 或附時區的 ISO 時間戳記",
       "address4": "IPv4 位址",
       "address6": "IPv6 位址",
       "serverAllowedIps": "伺服器允許的 IP",
@@ -414,19 +605,26 @@
       "cidr": "CIDR",
       "device": "裝置",
       "cidrValid": "CIDR 格式無效",
-      "routingTable": "路由表必須為 auto、off 或路由表號碼"
+      "routingTable": "路由表必須為 auto、off 或路由表號碼",
+      "headerProtectionJunkSize": "設定標頭保護金鑰時，垃圾資料大小 S1-S4 必須至少為 12"
     },
     "otl": "單次連結",
     "stringMalformed": "字串格式錯誤",
+    "keyMalformed": "金鑰必須是 32 位元組的 base64 編碼金鑰",
     "body": "Body 必須為有效的物件",
     "hook": "Hook",
     "enabled": "啟用",
     "mtu": "MTU",
+    "mtuInteger": "MTU 必須是整數",
+    "ipv6Mtu": "啟用 IPv6 時，MTU 必須至少為 1280",
     "port": "連接埠",
+    "portInteger": "連接埠必須是整數",
     "persistentKeepalive": "保持連線",
     "address": "IP 位址",
     "dns": "DNS",
     "allowedIps": "允許的 IP",
+    "allowedIpsInvalid": "每個 Allowed IPs 項目必須是單一 IP 位址或 CIDR",
+    "endpointInvalid": "請使用主機名稱或 IPv4 位址加上 :port，或 [IPv6]:port (1–65535)",
     "file": "檔案"
   }
 }
