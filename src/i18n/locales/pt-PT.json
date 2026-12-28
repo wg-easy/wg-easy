@@ -16,7 +16,9 @@
       "create": "Criar",
       "save": "Gravar",
       "revert": "Reverter",
-      "add": "Adicionar"
+      "add": "Adicionar",
+      "reorder": "Arraste para reordenar ou use as teclas de seta para cima e para baixo",
+      "retry": "Tentar novamente"
     },
     "yes": "Sim",
     "no": "Não",
@@ -43,18 +45,22 @@
         "general": "Geral",
         "advanced": "Avançado"
       },
-      "noItems": "Sem items",
-      "nullNoItems": "Sem items. A usar a configuração global",
+      "noItems": "Sem itens",
+      "nullNoItems": "Sem itens. A usar a configuração global",
       "nullNotSet": "Não definido",
       "set": "Marcar",
-      "unset": "Desmarcar"
+      "unset": "Desmarcar",
+      "chooseOption": "Escolha uma opção"
     },
     "clipboard": {
       "notSupported": "A função copiar não é suportada",
       "copied": "Copiado!",
       "failed": "A cópia falhou",
       "copy": "Copiar"
-    }
+    },
+    "documentation": "Documentação",
+    "selectLanguage": "Selecionar idioma",
+    "skipToContent": "Saltar para o conteúdo"
   },
   "auth": {
     "logout": "Sair",
@@ -76,7 +82,9 @@
         "required": "É necessária a autenticação de dois fatores",
         "invalid": "A autenticação de dois fatores está incorreta"
       },
-      "expired": "A sua sessão expirou. Tente novamente"
+      "expired": "A sua sessão expirou. Tente novamente",
+      "title": "Bem-vindo de volta",
+      "description": "Inicie sessão para gerir a sua rede privada."
     }
   },
   "account": {
@@ -110,6 +118,7 @@
     "welcomeDescription": "Encontrou a maneira mais fácil de instalar e gerir o WireGuard em qualquer máquina Linux",
     "existingSetup": "Tem uma configuração existente?",
     "createAdminDescription": "Por favor, insira primeiro um nome de utilizador para o administrador e uma palavra-passe forte e segura. Estes dados serão usados para iniciar sessão no seu painel de gestão.",
+    "enablePasswordSignIn": "Para criar o primeiro administrador e iniciar sessão, defina DISABLE_PASSWORD_AUTH=false e recrie o contentor com a definição atualizada. Depois da configuração, pode voltar a desativar o início de sessão com palavra-passe quando tiver associado e testado o início de sessão OAuth do administrador.",
     "setupConfigDescription": "Por favor, insira as informações do host e da porta. Essas informações serão usadas para a configuração do cliente ao instalar o WireGuard nos seus dispositivos.",
     "setupMigrationDescription": "Por favor, forneça o ficheiro de cópia de segurança se pretender migrar os seus dados de uma versão anterior do wg-easy para a sua nova configuração.",
     "upload": "Enviar",
@@ -117,7 +126,8 @@
     "createAccount": "Criar conta",
     "successful": "Configuração concluída",
     "hostDescription": "Nome de host público ao qual os clientes se irão ligar",
-    "portDescription": "Porta UDP pública à qual os clientes se irão ligar e o WireGuard está em escuta"
+    "portDescription": "Porta UDP pública à qual os clientes se irão ligar e o WireGuard está em escuta",
+    "title": "Primeiros passos"
   },
   "clients": {
     "title": "Clientes",
@@ -127,9 +137,18 @@
       "new": "Novo",
       "sort": "Ordenar",
       "newClient": "Novo cliente",
-      "search": "Procurar clientes..."
+      "search": "Procurar clientes...",
+      "total": "clientes",
+      "title": "Os seus clientes",
+      "autoRefresh": "Atualiza automaticamente",
+      "connectionIssue": "Ligação interrompida",
+      "loadError": "Não foi possível atualizar os seus clientes. Verifique a ligação e tente novamente.",
+      "hint": "Transfira uma configuração ou leia um código QR para ligar um dispositivo. As ligações de uso único permitem partilhar configurações em segurança.",
+      "noResults": "Nenhum cliente corresponde à pesquisa ou aos filtros.",
+      "clearSearch": "Limpar pesquisa"
     },
     "create": {
+      "publicKeyHint": "Introduza a chave pública do dispositivo ou deixe em branco para gerar um par de chaves.",
       "action": "Criar Cliente",
       "success": "Cliente criado",
       "title": "Novo cliente"
@@ -172,7 +191,7 @@
     },
     "delete": {
       "title": "Apagar Cliente",
-      "description": "Tem certeza de que deseja apagar {name}? Esta ação não pode ser revertida."
+      "description": "Tem a certeza de que pretende apagar {name}? Esta ação não pode ser revertida."
     },
     "status": {
       "enabled": "Ativado",
@@ -181,9 +200,53 @@
       "lastSeen": "Visto pela última vez em {date}",
       "disable": "Desativar cliente",
       "enable": "Ativar cliente",
-      "notConnected": "Cliente não ligado"
+      "notConnected": "Cliente não ligado",
+      "disabled": "Desativado",
+      "online": "Online",
+      "offline": "Offline"
+    },
+    "keys": {
+      "title": "Chaves",
+      "publicKey": "Chave pública",
+      "preSharedKey": "Chave pré-partilhada",
+      "preSharedKeySet": "Configurada",
+      "preSharedKeyNone": "Não configurada",
+      "actions": {
+        "addPreSharedKey": {
+          "label": "Adicionar chave pré-partilhada",
+          "description": "Gerar uma chave pré-partilhada para {name}?"
+        },
+        "rotatePreSharedKey": {
+          "label": "Renovar chave pré-partilhada",
+          "description": "Gerar uma nova chave pré-partilhada para {name}?"
+        },
+        "removePreSharedKey": {
+          "label": "Remover chave pré-partilhada",
+          "description": "Remover a chave pré-partilhada de {name}?"
+        },
+        "rotateKeyPair": {
+          "label": "Renovar par de chaves",
+          "description": "Gerar um novo par de chaves para {name}?"
+        },
+        "replacePublicKey": {
+          "label": "Substituir chave pública",
+          "description": "Substituir a chave pública de {name}? A chave antiga perde o acesso."
+        },
+        "useDeviceKey": {
+          "label": "Usar a chave do dispositivo",
+          "description": "Remover a chave privada de {name} do wg-easy? Mantenha a chave pública atual para continuar ligado. As transferências passam a ser modelos e as ligações de uso único existentes vão expirar."
+        },
+        "useManagedKey": {
+          "label": "Gerir a chave no wg-easy",
+          "description": "Gerar um novo par de chaves para {name}? Instale a nova configuração para voltar a ligar. As ligações de uso único existentes vão expirar."
+        }
+      },
+      "updated": "Chaves atualizadas"
     },
     "configuration": {
+      "template": "Modelo de configuração",
+      "viewTemplate": "Ver modelo de configuração",
+      "downloadTemplate": "Transferir modelo de configuração",
       "oneTimeLink": "Gerar uma ligação curta de uso único para a configuração",
       "noPrivateKey": "Este cliente não possui uma chave privada conhecida. Não é possível criar a configuração.",
       "showQrCode": "Mostrar Código QR",
@@ -195,12 +258,91 @@
     },
     "traffic": {
       "totalDownload": "Total de download: {total}",
-      "totalUpload": "Total de upload: {total}"
+      "totalUpload": "Total de upload: {total}",
+      "download": "Download",
+      "upload": "Upload"
     },
     "hooks": {
       "title": "Hooks",
       "description": "Os hooks apenas funcionam com wg-quick",
       "fieldDescription": "Apenas para wg-quick. Caso contrário, deixe em branco."
+    },
+    "bulk": {
+      "title": "Ações em massa",
+      "done": "Terminar seleção",
+      "selectPage": "Selecionar esta página",
+      "selectClient": "Selecionar {name}",
+      "selected": "{count} selecionados",
+      "clearSelection": "Limpar seleção",
+      "actions": {
+        "enable": {
+          "label": "Ativar selecionados",
+          "title": "Ativar {count} clientes selecionados?",
+          "description": "Os clientes selecionados vão poder ligar-se à VPN. Nos clientes expirados, é preciso atualizar primeiro a data de expiração.",
+          "success": "{count} clientes ativados."
+        },
+        "disable": {
+          "label": "Desativar selecionados",
+          "title": "Desativar {count} clientes selecionados?",
+          "description": "Os clientes selecionados vão perder o acesso à VPN. Pode voltar a ativá-los mais tarde.",
+          "success": "{count} clientes desativados."
+        },
+        "delete": {
+          "label": "Apagar selecionados",
+          "title": "Apagar {count} clientes selecionados?",
+          "description": "Estes clientes vão perder o acesso à VPN e as suas configurações e ligações de uso único serão apagadas permanentemente. Esta ação não pode ser revertida.",
+          "success": "{count} clientes apagados."
+        }
+      },
+      "applying": "A aplicar as alterações aos clientes selecionados…",
+      "failed": "Não foi possível aplicar a ação em massa. Atualize a lista e tente novamente."
+    },
+    "description": "Os seus dispositivos. A sua rede. Ligados em segurança.",
+    "pagination": {
+      "label": "Paginação da lista de clientes",
+      "range": "A mostrar {start}–{end} de {total} clientes",
+      "previous": "Anterior",
+      "next": "Seguinte",
+      "pageOf": "Página {page} de {total}",
+      "perPage": "Por página"
+    },
+    "sort": {
+      "ascending": "Ordenar: nome ascendente",
+      "descending": "Ordenar: nome descendente",
+      "label": "Ordenar por",
+      "options": {
+        "nameAsc": "Nome: A–Z",
+        "nameDesc": "Nome: Z–A",
+        "newest": "Mais recentes primeiro",
+        "oldest": "Mais antigos primeiro",
+        "addressAsc": "Endereço IPv4: do mais baixo para o mais alto",
+        "addressDesc": "Endereço IPv4: do mais alto para o mais baixo",
+        "expiryAsc": "Expiração: mais próxima primeiro",
+        "expiryDesc": "Expiração: mais distante primeiro"
+      }
+    },
+    "edit": "Editar {name}",
+    "filters": {
+      "status": {
+        "label": "Estado",
+        "options": {
+          "all": "Todos os estados",
+          "enabled": "Ativados",
+          "disabled": "Desativados",
+          "online": "Online",
+          "offline": "Offline"
+        }
+      },
+      "expiry": {
+        "label": "Expiração",
+        "options": {
+          "all": "Qualquer expiração",
+          "permanent": "Nunca expira",
+          "expiring": "Expira em 7 dias",
+          "expired": "Expirados"
+        }
+      },
+      "clear": "Limpar filtros"
     }
   },
   "admin": {
@@ -238,13 +380,17 @@
         "description": "IPs permitidos que os clientes irão usar (configuração global)"
       },
       "dns": {
-        "description": "Servidores DNS que os cliente irão usar (configuração global)"
+        "description": "Servidores DNS que os clientes irão usar (configuração global)"
       },
       "mtu": {
         "description": "Valor da unidade máxima de transmissão (tamanho do pacote) que os clientes irão usar (apenas para novos clientes)"
       },
       "persistentKeepalive": {
         "description": "Intervalo em segundos para enviar keepalives para o servidor. 0 = desativado (apenas para novos clientes)"
+      },
+      "generatePreSharedKey": {
+        "label": "Gerar chaves pré-partilhadas",
+        "description": "Gerar automaticamente chaves pré-partilhadas para novos clientes"
       },
       "suggest": {
         "label": "Sugerir",
@@ -273,7 +419,8 @@
         "label": "Reiniciar interface",
         "description": "Reiniciar a interface do WireGuard"
       },
-      "restartWarn": "Tem certeza de que deseja reiniciar a interface? Isto irá desligar todos os clientes.",
+      "restartWarn": "Tem a certeza de que pretende reiniciar a interface? Isto irá desligar todos os clientes.",
+      "restartRequired": "É necessário reiniciar",
       "restartSuccess": "Interface reiniciada",
       "firewall": "Filtragem de Tráfego",
       "firewallEnabled": {
@@ -284,7 +431,9 @@
     "hooks": {
       "title": "Hooks"
     },
-    "introduction": "Bem-vindo ao painel de gestão.\n\nAqui pode gerir as configurações gerais, a configuração, as definições da interface e os hooks.\n\nEscolha uma das secções na barra lateral para começar."
+    "introduction": "Bem-vindo ao painel de gestão.\n\nAqui pode gerir as configurações gerais, a configuração, as definições da interface e os hooks.\n\nEscolha uma das secções na barra lateral para começar.",
+    "description": "Configure a sua rede e faça a gestão do seu servidor.",
+    "overview": "Visão geral"
   },
   "wireguard": {
     "fields": {
@@ -411,19 +560,21 @@
     "messages": {
       "required": "{field} é obrigatório",
       "validNumber": "{field} deve ser um número válido",
-      "validNumberRange": "{field} deve ser num número válido ou um intervalo de valores",
-      "validString": "{field} deve ser uma texto válida",
+      "validNumberRange": "{field} deve ser um número válido ou um intervalo de valores",
+      "validString": "{field} deve ser um texto válido",
       "validBoolean": "{field} deve ser um valor booleano válido",
       "validArray": "{field} deve ser uma cadeia válida",
       "stringMin": "{field} deve ter pelo menos {min} caracteres",
-      "stringMax": "{field} dever ter no máximo {max} caracteres",
+      "stringMax": "{field} deve ter no máximo {max} caracteres",
       "numberMin": "{field} deve ser maior ou igual a {min}",
-      "numberMax": "{field} dever ser inferior ou igual a {max}"
+      "numberMax": "{field} deve ser inferior ou igual a {max}"
     },
     "client": {
       "id": "ID do cliente",
+      "publicKey": "Introduza uma chave pública WireGuard válida, não nula, de 32 bytes, em base64.",
       "name": "Nome",
       "expiresAt": "Expira em",
+      "expiresAtInvalid": "A expiração tem de ser uma data válida (AAAA-MM-DD) ou um carimbo de data/hora ISO com fuso horário",
       "address4": "Endereço IPv4",
       "address6": "Endereço IPv6",
       "serverAllowedIps": "IPs permitidos pelo servidor",
@@ -454,7 +605,7 @@
       "cidr": "CIDR",
       "device": "Dispositivo",
       "cidrValid": "O CIDR deve ser válido",
-      "routingTable": "A tabela de rotas deve set definida como auto, desativado ou um número de tabela",
+      "routingTable": "A tabela de rotas deve ser definida como auto, desativado ou um número de tabela",
       "headerProtectionJunkSize": "Os tamanhos Junk S1-S4 devem ser pelo menos 12 quando a Proteção do Cabeçalho está ativada"
     },
     "otl": "Link de uso único",
@@ -464,11 +615,16 @@
     "hook": "Hook",
     "enabled": "Ativado",
     "mtu": "MTU",
+    "mtuInteger": "O MTU tem de ser um número inteiro",
+    "ipv6Mtu": "O MTU tem de ser pelo menos 1280 quando o IPv6 está ativado",
     "port": "Porta",
+    "portInteger": "A porta tem de ser um número inteiro",
     "persistentKeepalive": "Keepalive persistente",
     "address": "Endereço IP",
     "dns": "DNS",
     "allowedIps": "IPs permitidos",
+    "allowedIpsInvalid": "Cada entrada de IPs permitidos tem de ser um único endereço IP ou CIDR",
+    "endpointInvalid": "Use um nome de anfitrião ou endereço IPv4 seguido de :porta, ou [IPv6]:porta (1–65535)",
     "file": "Ficheiro"
   }
 }
