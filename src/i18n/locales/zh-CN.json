@@ -16,7 +16,9 @@
       "create": "创建",
       "save": "保存更改",
       "revert": "恢复默认",
-      "add": "添加"
+      "add": "添加",
+      "reorder": "拖动排序，或使用上下方向键",
+      "retry": "重试"
     },
     "yes": "是",
     "no": "否",
@@ -44,14 +46,21 @@
         "advanced": "高级选项"
       },
       "noItems": "未配置",
-      "nullNoItems": "未配置。将使用全局配置"
+      "nullNoItems": "未配置。将使用全局配置",
+      "nullNotSet": "未设置",
+      "set": "设置",
+      "unset": "取消设置",
+      "chooseOption": "请选择一个选项"
     },
     "clipboard": {
       "notSupported": "不支持复制",
       "copied": "已复制!",
       "failed": "复制失败",
       "copy": "复制"
-    }
+    },
+    "documentation": "文档",
+    "selectLanguage": "选择语言",
+    "skipToContent": "跳到正文"
   },
   "auth": {
     "logout": "注销登录",
@@ -59,22 +68,31 @@
       "title": "双重认证",
       "code": "验证码"
     },
+    "external": {
+      "title": "外部认证"
+    },
     "login": {
       "signIn": "登录系统",
+      "signInWith": "使用 {provider} 登录",
+      "or": "或",
       "rememberMe": "记住我",
       "rememberMeDescription": "关闭浏览器后保持登录状态",
       "insecure": "无法通过不安全连接登录。请使用HTTPS。",
       "twoFactor": {
         "required": "需要进行双重认证",
         "invalid": "双重认证验证码错误"
-      }
+      },
+      "expired": "登录已过期，请重试",
+      "title": "欢迎回来",
+      "description": "登录以管理您的私有网络。"
     }
   },
   "account": {
     "title": "账户管理",
     "password": {
       "current": "当前密码",
-      "update": "更新密码"
+      "update": "更新密码",
+      "add": "添加密码"
     },
     "twoFactor": {
       "enable": {
@@ -87,6 +105,12 @@
         "label": "禁用双重认证",
         "description": "您需要输入当前密码来禁用双重认证功能"
       }
+    },
+    "external": {
+      "link": "将您的账户与外部服务商关联",
+      "unlink": "取消关联",
+      "linkedWith": "已与 {provider} 关联",
+      "providerDisabled": "您当前关联的服务商未启用"
     }
   },
   "setup": {
@@ -94,6 +118,7 @@
     "welcomeDescription": "您正在使用最简单的WireGuard Linux主机安装和管理方案",
     "existingSetup": "是否已有现有配置？",
     "createAdminDescription": "请首先输入管理员用户名和强密码。这些信息将用于登录管理面板。",
+    "enablePasswordSignIn": "要创建首位管理员并登录，请设置 DISABLE_PASSWORD_AUTH=false，并用更新后的设置重新创建容器。设置完成后，在关联并测试管理员的 OAuth 登录后，您可以再次禁用密码登录。",
     "setupConfigDescription": "请输入服务器主机和端口信息。这些设置将用于客户端设备连接WireGuard时的配置。",
     "setupMigrationDescription": "如果您希望从旧版wg-easy迁移数据到新安装，请提供备份文件。",
     "upload": "上传文件",
@@ -101,7 +126,8 @@
     "createAccount": "创建账户",
     "successful": "安装配置成功",
     "hostDescription": "客户端将连接到的公共主机名或IP地址",
-    "portDescription": "客户端将连接到的公共UDP端口，也是WireGuard服务监听的端口"
+    "portDescription": "客户端将连接到的公共UDP端口，也是WireGuard服务监听的端口",
+    "title": "开始使用"
   },
   "clients": {
     "title": "客户端管理",
@@ -111,9 +137,18 @@
       "new": "新建",
       "sort": "排序",
       "newClient": "新建客户端",
-      "search": "搜索客户端..."
+      "search": "搜索客户端...",
+      "total": "个客户端",
+      "title": "您的客户端",
+      "autoRefresh": "自动更新",
+      "connectionIssue": "连接已中断",
+      "loadError": "无法刷新客户端列表。请检查连接后重试。",
+      "hint": "下载配置或扫描二维码来连接设备。一次性链接可让您安全地分享配置。",
+      "noResults": "没有符合搜索或筛选条件的客户端。",
+      "clearSearch": "清除搜索"
     },
     "create": {
+      "publicKeyHint": "输入设备的公钥，或留空以生成密钥对。",
       "action": "创建客户端",
       "success": "客户端创建成功",
       "title": "新建客户端"
@@ -165,9 +200,53 @@
       "lastSeen": "最后在线时间 {date}",
       "disable": "禁用客户端",
       "enable": "启用客户端",
-      "notConnected": "客户端未连接"
+      "notConnected": "客户端未连接",
+      "disabled": "已禁用",
+      "online": "在线",
+      "offline": "离线"
+    },
+    "keys": {
+      "title": "密钥",
+      "publicKey": "公钥",
+      "preSharedKey": "预共享密钥",
+      "preSharedKeySet": "已配置",
+      "preSharedKeyNone": "未配置",
+      "actions": {
+        "addPreSharedKey": {
+          "label": "添加预共享密钥",
+          "description": "为 {name} 生成预共享密钥？"
+        },
+        "rotatePreSharedKey": {
+          "label": "轮换预共享密钥",
+          "description": "为 {name} 生成新的预共享密钥？"
+        },
+        "removePreSharedKey": {
+          "label": "移除预共享密钥",
+          "description": "移除 {name} 的预共享密钥？"
+        },
+        "rotateKeyPair": {
+          "label": "轮换密钥对",
+          "description": "为 {name} 生成新的密钥对？"
+        },
+        "replacePublicKey": {
+          "label": "替换公钥",
+          "description": "替换 {name} 的公钥？旧密钥将失去访问权限。"
+        },
+        "useDeviceKey": {
+          "label": "使用设备密钥",
+          "description": "从 wg-easy 中移除 {name} 的私钥？保留当前公钥以保持连接。下载的将是模板，现有一次性链接将失效。"
+        },
+        "useManagedKey": {
+          "label": "在 wg-easy 中管理密钥",
+          "description": "为 {name} 生成新的密钥对？安装新配置以重新连接。现有一次性链接将失效。"
+        }
+      },
+      "updated": "密钥已更新"
     },
     "configuration": {
+      "template": "配置模板",
+      "viewTemplate": "查看配置模板",
+      "downloadTemplate": "下载配置模板",
       "oneTimeLink": "生成一次性使用的短链接配置",
       "noPrivateKey": "此客户端没有已知的私钥，无法创建配置文件",
       "showQrCode": "显示二维码",
@@ -179,12 +258,91 @@
     },
     "traffic": {
       "totalDownload": "总下载流量：{total}",
-      "totalUpload": "总上传流量：{total}"
+      "totalUpload": "总上传流量：{total}",
+      "download": "下载",
+      "upload": "上传"
     },
     "hooks": {
       "title": "钩子脚本",
       "description": "钩子脚本仅在使用wg-quick时有效",
       "fieldDescription": "如果不使用wg-quick，请留空此字段"
+    },
+    "bulk": {
+      "title": "批量操作",
+      "done": "完成选择",
+      "selectPage": "选择本页",
+      "selectClient": "选择 {name}",
+      "selected": "已选择 {count} 个",
+      "clearSelection": "清除选择",
+      "actions": {
+        "enable": {
+          "label": "启用所选",
+          "title": "启用所选的 {count} 个客户端？",
+          "description": "所选客户端将获准连接 VPN。已过期的客户端须先更新到期日期。",
+          "success": "已启用 {count} 个客户端。"
+        },
+        "disable": {
+          "label": "禁用所选",
+          "title": "禁用所选的 {count} 个客户端？",
+          "description": "所选客户端将失去 VPN 访问权限。您可以稍后重新启用。",
+          "success": "已禁用 {count} 个客户端。"
+        },
+        "delete": {
+          "label": "删除所选",
+          "title": "删除所选的 {count} 个客户端？",
+          "description": "这些客户端将失去 VPN 访问权限，其配置和一次性链接将被永久删除。此操作无法撤销。",
+          "success": "已删除 {count} 个客户端。"
+        }
+      },
+      "applying": "正在对所选客户端应用更改…",
+      "failed": "无法执行批量操作。请刷新列表后重试。"
+    },
+    "description": "您的设备。您的网络。安全连接。",
+    "pagination": {
+      "label": "客户端列表分页",
+      "range": "显示第 {start}–{end} 个，共 {total} 个客户端",
+      "previous": "上一页",
+      "next": "下一页",
+      "pageOf": "第 {page} 页，共 {total} 页",
+      "perPage": "每页"
+    },
+    "sort": {
+      "ascending": "排序：名称升序",
+      "descending": "排序：名称降序",
+      "label": "排序方式",
+      "options": {
+        "nameAsc": "名称：A–Z",
+        "nameDesc": "名称：Z–A",
+        "newest": "最新优先",
+        "oldest": "最旧优先",
+        "addressAsc": "IPv4 地址：从低到高",
+        "addressDesc": "IPv4 地址：从高到低",
+        "expiryAsc": "到期时间：最早优先",
+        "expiryDesc": "到期时间：最晚优先"
+      }
+    },
+    "edit": "编辑 {name}",
+    "filters": {
+      "status": {
+        "label": "状态",
+        "options": {
+          "all": "全部状态",
+          "enabled": "已启用",
+          "disabled": "已禁用",
+          "online": "在线",
+          "offline": "离线"
+        }
+      },
+      "expiry": {
+        "label": "到期",
+        "options": {
+          "all": "全部到期情况",
+          "permanent": "永不过期",
+          "expiring": "7 天内到期",
+          "expired": "已过期"
+        }
+      },
+      "clear": "清除筛选"
     }
   },
   "admin": {
@@ -230,6 +388,10 @@
       "persistentKeepalive": {
         "description": "向服务器发送保活数据包的间隔秒数。0表示禁用（仅影响新客户端）"
       },
+      "generatePreSharedKey": {
+        "label": "生成预共享密钥",
+        "description": "自动为新客户端生成预共享密钥"
+      },
       "suggest": {
         "label": "检测",
         "description": "为'主机'字段选择IP地址或主机名"
@@ -241,6 +403,10 @@
       "device": {
         "label": "网络设备",
         "description": "用于转发WireGuard流量的以太网设备"
+      },
+      "routingTable": {
+        "label": "路由表",
+        "description": "WireGuard 路由使用的路由表。设为 auto、off 或表编号。更改托管默认路由的表会为所有客户端重启接口。"
       },
       "mtu": {
         "description": "WireGuard接口使用的MTU"
@@ -254,6 +420,7 @@
         "description": "重新启动WireGuard接口"
       },
       "restartWarn": "确定要重启接口吗？这将断开所有客户端的连接。",
+      "restartRequired": "需要重启",
       "restartSuccess": "接口重启成功",
       "firewall": "流量过滤",
       "firewallEnabled": {
@@ -264,7 +431,9 @@
     "hooks": {
       "title": "钩子脚本"
     },
-    "introduction": "欢迎使用管理控制台。\n\n您可以在这里管理通用设置、网络配置、接口配置和钩子脚本。\n\n请从侧边栏选择一个功能模块开始。"
+    "introduction": "欢迎使用管理控制台。\n\n您可以在这里管理通用设置、网络配置、接口配置和钩子脚本。\n\n请从侧边栏选择一个功能模块开始。",
+    "description": "配置您的网络并管理服务器。",
+    "overview": "概览"
   },
   "wireguard": {
     "fields": {
@@ -346,6 +515,43 @@
         "label": "特殊垃圾数据包 5（I5）",
         "description": "协议模拟数据包（十六进制格式）：<b 0x...>"
       },
+      "rangeNote": "以下参数接受单个数字或包含两端的范围（0-65535），例如 30 或 30-90",
+      "headerProtectionKey": {
+        "label": "包头保护密钥",
+        "description": "用于加密数据包包头的 32 字节 base64 密钥。两端必须一致，因此会复制到每个客户端。要求 S1-S4 至少为 12"
+      },
+      "contentPaddingAddition": {
+        "label": "内容填充附加量",
+        "description": "加密前附加到传输数据包的随机字节数"
+      },
+      "rekeyAfterTime": {
+        "label": "重新协商密钥间隔",
+        "description": "会话重新协商前的秒数（WireGuard 默认值：120）"
+      },
+      "rekeyTimeout": {
+        "label": "重新协商密钥超时",
+        "description": "握手重试之间的秒数（WireGuard 默认值：5）"
+      },
+      "rejectAfterTime": {
+        "label": "拒绝新会话时间",
+        "description": "会话生命周期（秒）（WireGuard 默认值：180）"
+      },
+      "keepaliveTimeout": {
+        "label": "保活超时",
+        "description": "发送保活包前的空闲秒数（WireGuard 默认值：10）"
+      },
+      "maxHandshakeAttempts": {
+        "label": "最大握手尝试次数",
+        "description": "放弃前的握手尝试次数（WireGuard 默认值：18）"
+      },
+      "randomTrailers": {
+        "label": "随机尾部填充",
+        "description": "在握手数据包后附加随机字节数。两端必须一致，因此会复制到每个客户端"
+      },
+      "disableCookies": {
+        "label": "禁用 Cookie",
+        "description": "负载较高时，不以 Cookie 消息回应握手。仅影响隧道本端"
+      },
       "mtuNote": "具体数值取决于 MTU（最大传输单元）",
       "title": "AmneziaWG 混淆参数"
     }
@@ -359,12 +565,16 @@
       "validBoolean": "{field}必须是是/否选项",
       "validArray": "{field}必须是有效数组",
       "stringMin": "{field}至少需要{min}个字符",
-      "numberMin": "{field}不能小于{min}"
+      "stringMax": "{field} 最多为 {max} 个字符",
+      "numberMin": "{field}不能小于{min}",
+      "numberMax": "{field} 最多为 {max}"
     },
     "client": {
       "id": "客户端ID",
+      "publicKey": "请输入有效的非零 32 字节 WireGuard 公钥（base64）。",
       "name": "客户端名称",
       "expiresAt": "过期时间",
+      "expiresAtInvalid": "到期时间必须是有效日期（YYYY-MM-DD）或带时区的 ISO 时间戳",
       "address4": "IPv4地址",
       "address6": "IPv6地址",
       "serverAllowedIps": "服务端允许的IP",
@@ -394,19 +604,27 @@
     "interface": {
       "cidr": "CIDR",
       "device": "网络设备",
-      "cidrValid": "CIDR必须有效"
+      "cidrValid": "CIDR必须有效",
+      "routingTable": "请使用 auto、off，或 0 到 4294967295 的路由表 ID。前导零会使 ID 按八进制处理。",
+      "headerProtectionJunkSize": "设置包头保护密钥时，垃圾数据大小 S1-S4 必须至少为 12"
     },
     "otl": "一次性链接",
     "stringMalformed": "文本格式错误",
+    "keyMalformed": "密钥必须是 32 字节 base64 编码密钥",
     "body": "请求体必须是有效对象",
     "hook": "钩子脚本",
     "enabled": "启用状态",
     "mtu": "MTU",
+    "mtuInteger": "MTU 必须是整数",
+    "ipv6Mtu": "启用 IPv6 时，MTU 必须至少为 1280",
     "port": "端口",
+    "portInteger": "端口必须是整数",
     "persistentKeepalive": "保活间隔",
     "address": "IP地址",
     "dns": "DNS",
     "allowedIps": "允许的IP",
+    "allowedIpsInvalid": "每个 Allowed IPs 条目必须是单个 IP 地址或 CIDR",
+    "endpointInvalid": "请使用主机名或 IPv4 地址后跟 :port，或 [IPv6]:port（1–65535）",
     "file": "文件"
   }
 }
