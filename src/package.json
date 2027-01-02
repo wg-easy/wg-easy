@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@libsql/client": "^0.18.0",
-    "@lucide/vue": "^1.94.0",
+    "@lucide/vue": "^1.97.0",
     "@nuxtjs/color-mode": "^4.2.0",
     "@nuxtjs/i18n": "^10.8.0",
     "@phc/format": "^1.0.0",
@@ -35,7 +35,7 @@
     "@vueuse/core": "^15.1.0",
     "@vueuse/integrations": "^15.1.0",
     "@vueuse/nuxt": "^15.1.0",
-    "apexcharts": "^8.10.1",
+    "apexcharts": "^8.10.2",
     "argon2": "^0.45.3",
     "cidr-tools": "^13.0.4",
     "citty": "^0.2.2",
@@ -50,8 +50,8 @@
     "openid-client": "^6.9.1",
     "otpauth": "^9.6.0",
     "pinia": "^4.1.1",
-    "qr": "^0.7.2",
-    "reka-ui": "^2.12.0",
+    "qr": "^0.7.3",
+    "reka-ui": "^2.13.1",
     "sortablejs": "^1.15.7",
     "tailwindcss": "^4.3.5",
     "verkit": "^0.5.0",
@@ -74,10 +74,10 @@
     "eslint-config-prettier": "^10.2.0",
     "prettier": "^3.10.3",
     "prettier-plugin-tailwindcss": "^0.8.1",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.4.3"
+    "vue-tsc": "^3.4.5"
   },
-  "packageManager": "pnpm@12.30.1"
+  "packageManager": "pnpm@12.31.0"
 }
